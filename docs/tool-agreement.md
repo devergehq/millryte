@@ -4,8 +4,7 @@ How Millryte runs Drafting Desk, Review Desk, the Floor and the rulebook. This i
 
 - It says **how**. The design says why; `D-` and `R-` numbers point there.
 - *Must* means a test fails without it. "The app" includes its update helper unless a line says otherwise.
-- What each tool has to change: [Drafting Desk](tools/drafting-desk.md), [Review Desk](tools/review-desk.md),
-  [the Floor](tools/floor.md), [the rulebook](tools/rulebook.md).
+- This holds the rules for every tool. What each one has to change is on its own ticket.
 - The three risky parts have working proofs in [`proofs/`](../proofs/README.md).
 
 | Part | The answer in one line |
@@ -45,8 +44,8 @@ Later lines are sent while the tool runs. A tool ignores fields it does not know
 
 A changed port, address or name means a restart, not a line.
 
-**What `serve --from-app` exits with:** `0` when standard input ended, also before a start line, or on SIGTERM. `64` when the start line or a listener is wrong,
-`78` when the store is refused (parts 5 and 6). The app does not retry 64 or 78, and shows the last line of standard
+**What `serve --from-app` exits with:** `0` when standard input ended, also before a start line, or on SIGTERM. `64` when
+the start line or a listener is wrong, `78` when the store is refused (parts 5 and 6). The app does not retry 64 or 78, and shows the last line of standard
 error. Anything else is a crash, and so is 0 when the app did not close the pipe.
 
 **The environment.** The app sets `PATH` to the user's own (D-44), and removes `MILLRYTE_LOCK_FD`, `MILLRYTE_SAFE_MODE`
@@ -112,7 +111,8 @@ store and exits with 0. A second signal changes nothing.
   makes the pipe and starts the program under one lock that covers **every** program it starts, or starts them all with
   `POSIX_SPAWN_CLOEXEC_DEFAULT`.
 
-*Example.* `kill -9` the app: the four tools are gone within 5 seconds, then macOS starts the app, which starts them.
+*Example.* `kill -9` the app: macOS starts it again at once, while the old tools finish. They are gone within 5 seconds, the
+new app gets the ports, and it starts the tools.
 
 *Test.* During a slow request close the pipe, then in another run send SIGTERM: each time the answer arrives whole and the
 exit code is 0. The proofs kill an app with two tools (`ports`), and an app whose child does not watch the pipe (`link`).
@@ -141,7 +141,7 @@ loopback address and sends the tool's own `Host`.
 |---|---|
 | `status` | `ok` with `200`. `failing` with `503` and an `error` sentence when the store cannot be read |
 | `store.version` | Read from the open store, for each answer. Never the number the program was built with |
-| `store.counts` | Rows, by name. Each tool's list says which. A name keeps its meaning for good; new ones may be added |
+| `store.counts` | Rows, by name. Each tool documents which. A name keeps its meaning for good; new ones may be added |
 | `last_use` | When a person last typed or clicked on a page. `null` if not since this start |
 | `unsent` | Whether a page last reported text that has not been sent |
 
@@ -184,7 +184,7 @@ file ends, however it ends. `MILLRYTE_HOME` moves the folder, and is obeyed in s
   cannot know whether a swap was counted, so it raises it as well. One too many only makes a command start again.
 - `owner` is `app` or `helper`: the only one that may write the journal, and the one that clears it.
 - `stores` lists only the stores whose version changes.
-- **Clearing** means writing `none` and keeping `swaps`, never deleting the file.
+- **Clearing** means writing `none`, with `owner` back to `app` and `swaps` kept. The file is never deleted.
 
 | `state` | In the design's table | Commands, if `stores` is empty | Commands, if it is not |
 |---|---|---|---|
@@ -198,12 +198,34 @@ file ends, however it ends. `MILLRYTE_HOME` moves the folder, and is obeyed in s
 
 | `state` | `owner` | Who acts | What |
 |---|---|---|---|
-| `trying`, `holding` | `app` | The app | Nothing real has changed. It removes the copies and any helper, clears the journal, and only then starts the tools |
-| `holding` to `going_back` | `helper` | The helper, which macOS starts again | What the design's table says (S-2). The app starts no tools, except in `swapped` |
+| `trying`, `holding` | `app` | The app (*see below*) | Nothing real has changed. It removes the copies and any helper, clears the journal, and only then starts the tools |
+| `holding` to `going_back` | `helper` | The helper, which macOS starts again | What the design's table says (S-2). The app stays down ([next part](#keeping-the-app-down)) |
 | `done` | `helper` | The helper | Clears the journal and removes itself |
 
 If the app finds `owner` is `helper` and macOS has no such job, it registers the helper again and leaves the journal to it.
 The app never clears a journal the helper owns.
+
+> **Waiting for approval.** S-2 has the helper clear `holding`. Here the app does it while `owner` is `app`, because there may
+> be no helper yet, and commands would then wait for ever.
+
+### Keeping the app down
+
+macOS restarts the app when it ends, so "the app quits" is not enough by itself. Its launch agent therefore has `KeepAlive`
+with `SuccessfulExit` set to false: **after exit code 0 it stays down**, and after a crash or SIGKILL it comes back.
+
+- The app exits with 0 when it hands over, when the user quits it, and on SIGTERM.
+- **Every start begins with the journal**, before ports, tools or the menu. While `owner` is `helper`:
+
+| `state` | The app |
+|---|---|
+| `swapped`, and its own version is `to` | Runs, and starts the tools with `changes` false |
+| `going_back`, and its own version is `from` | Runs with no tools and holds no ports. The menu says what it is waiting for |
+| `done` | Runs as usual |
+| Anything else | Exits with 0 at once. If macOS has no helper job, it registers the helper first |
+
+- Just before it swaps, in either direction, the helper asks macOS that the app's job has no process, and stops one if it
+  has. An app that starts in between only reads the journal and exits.
+- The helper starts the app through the service manager after each swap, and whenever it clears the journal without one.
 
 ### Who holds the lock
 
@@ -222,13 +244,14 @@ The app never clears a journal the helper owns.
    open (`proc_listpidspath`, for the store, its `-wal` and its `-shm`). **One look is not enough:** an idle MCP server
    holds no lock and needs a moment to close its store.
 3. If a program still has one open, clears the journal, lets go, starts the tools and names the program in the menu. That is
-   how it finds a Floor process older than the app, which knows nothing of the lock.
+   how it finds a program older than the app, which knows nothing of the lock.
 
 **Handing over.** macOS starts the helper, so it is not the app's child and inherits nothing.
 
 1. The app registers the helper, still as `owner`, and sends it the open lock file over a Unix socket (`SCM_RIGHTS`). When
    no store changes there is no lock to send, and the rest is the same.
-2. The helper writes `"owner":"helper"`, and then answers. The app quits. The helper does nothing else until it has.
+2. The helper writes `"owner":"helper"`, and then answers. The app exits with 0. The helper does nothing else until
+   macOS says the app's job has no process.
 3. With no answer after 10 seconds, the app removes the helper's job, waits until macOS says it has ended, and reads the
    journal. Whatever it says, nothing has been swapped yet, so the app takes `owner` back, clears it and starts the tools.
    This is the only time it writes over the helper.
@@ -333,7 +356,12 @@ the newest value can still be in the `-wal` file.
 
 **A tool, on every open, reads the version through a read-only connection first**, and closes it. A connection that can
 write folds a left-over `-wal` into the store when it closes, even if it only read. If there is no store yet, it goes on to
-make one. Then:
+make one.
+
+**If that read fails because the store needs recovery**, open it for writing instead, let SQLite recover it with a first
+read, and go by the number that gives. This happens when a write was cut off in a store that is not in WAL mode: the
+left-over `-journal` has to be rolled back, which a read-only connection may not do. The tool still writes nothing of its
+own before the check. The app and the helper read the version in the same way. Then:
 
 | Found | Do |
 |---|---|
@@ -348,10 +376,12 @@ Nothing was changed. Update Drafting Desk.`
 column, or a new meaning for one. The app decides from this number alone whether data has to go back.
 
 *Example.* Going back from Floor 0.5.0 (store 5) to 0.4.0 (store 4) without putting the data back: `floor brief` refuses,
-and the store and its `-wal` are the same to the byte.
+and the store and its `-wal` are the same to the byte. The one exception is a store that had to be recovered first.
 
 *Test.* Raise `user_version` by one in a copy, hash the file, run a read, a write, `serve` and `mcp`, and hash it again.
 Do it once more with a `-wal` left by a program that was killed, and hash both files.
+Then kill a program in the middle of a large write to a store that is not in WAL mode, so that a `-journal` is left. A tool
+that knows the version opens it, with no half-written rows. One that does not refuses it.
 
 ## 7. The sign-in link
 
@@ -432,20 +462,20 @@ Without `--from-app`, `MILLRYTE_LOCK_FD` and `MILLRYTE_SAFE_MODE`, a tool behave
 exit codes and store. `serve` takes its own port on `127.0.0.1` only, accepts `127.0.0.1`, `localhost` and `--hostname`,
 does not redirect, and gives its link to a terminal and to nothing else. It does not look for the app.
 
-**Three things do change without the app**, because the design asks for them everywhere:
+**Three rules hold with or without the app**, and win over "as today", because the design asks for them everywhere:
 
-| Change | Tools | From |
-|---|---|---|
-| A newer store is refused, with nothing changed | Drafting Desk; the others already refuse | D-31 |
-| Every change on the page needs the sign-in | Review Desk, the Floor | D-63 |
-| The first passphrase needs the one-time link, printed to a terminal | The rulebook | D-37 |
+| Rule | From |
+|---|---|
+| A newer store is refused, with nothing changed | D-31 |
+| Every change on a page needs the sign-in, or the passphrase | D-63 |
+| A first passphrase needs the one-time link, printed to a terminal | D-37 |
 
 `GET /health` and `POST /use` also exist without the app.
 
-*Example.* `floor serve` in a terminal prints `http://127.0.0.1:4777` as today, now with a sign-in link under it. Its output
+*Example.* `floor serve` in a terminal prints `http://127.0.0.1:4777` as today, with a sign-in link under it. Its output
 sent to a file has no link, and the page is read-only.
 
-*Test.* The tool's present tests pass unchanged, apart from those three. Start `serve` by hand with standard input closed,
+*Test.* The tool's present tests pass unchanged, apart from any that contradict those three. Start `serve` by hand with standard input closed,
 and it stays up.
 
 ## Limits
@@ -454,14 +484,14 @@ and it stays up.
   The agreement stops accidents and single commands.
 - **The check on the app's signature is only as good as the signing key.** On a Mac where the company's Developer ID key can
   be used without asking, any program running as the user, an agent included, can sign one with the app's identifier and
-  so get a link. The proof signs its own programs that way. Users' Macs do not have the key.
+  so get a link. Users' Macs do not have the key.
 - **A session opened while a store is being changed** gets an error from that tool, and has to connect to it again.
 - **A command started by its full path**, not through the launcher, holds no lock. The updater finds it only if it has the
   store open at that moment.
 - **`serve` run by hand through the launcher** holds the lock for as long as it runs, and so delays an update that changes
   a store. The menu names it.
 - **Until sign-ins are kept on disk** they end when a tool restarts, as today. After an update the user clicks Open again.
-- **Files outside the stores** are not backed up or copied. Review Desk's evidence files stay where they are.
+- **Files outside the stores** are not backed up or copied. They stay where they are.
 
 ## Changing this agreement
 
