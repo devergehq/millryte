@@ -205,7 +205,7 @@ file ends, however it ends. `MILLRYTE_HOME` moves the folder, and is obeyed in s
 If the app finds `owner` is `helper` and macOS has no such job, it registers the helper again and leaves the journal to it.
 The app never clears a journal the helper owns.
 
-> **Waiting for approval.** S-2 has the helper clear `holding`. Here the app does it while `owner` is `app`, because there may
+> **An approved change to the design.** S-2 has the helper clear `holding`. Here the app does it while `owner` is `app`, because there may
 > be no helper yet, and commands would then wait for ever.
 
 ### Keeping the app down
