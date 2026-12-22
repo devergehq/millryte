@@ -4,7 +4,8 @@ How Millryte runs Drafting Desk, Review Desk, the Floor and the rulebook. This i
 
 - It says **how**. The design says why; `D-` and `R-` numbers point there.
 - *Must* means a test fails without it. "The app" includes its update helper unless a line says otherwise.
-- This holds the rules for every tool. What each one has to change is on its own ticket.
+- This holds the rules for every tool and for the app. The app does not do all of it yet:
+  [what is not built](app.md#not-built-yet).
 - The three risky parts have working proofs in [`proofs/`](../proofs/README.md).
 
 | Part | The answer in one line |
@@ -16,7 +17,7 @@ How Millryte runs Drafting Desk, Review Desk, the Floor and the rulebook. This i
 | [5. Safe mode](#5-safe-mode) | `MILLRYTE_SAFE_MODE=1`: contact nothing, and refuse the real store |
 | [6. Store versions](#6-store-versions) | `PRAGMA user_version`, read before anything is written |
 | [7. The sign-in link](#7-the-sign-in-link) | The desk says hello, macOS checks the app's answer, and only the reply to it holds the link |
-| [8. No app](#8-no-app) | As today, plus the sign-in and refusal rules |
+| [8. No app](#8-no-app) | As before this agreement, plus the sign-in and refusal rules |
 
 ## The start line
 
@@ -48,11 +49,12 @@ app can see in a trial, where nobody signs in, that changes are refused.
 A changed port, address or name means a restart, not a line.
 
 **What `serve --from-app` exits with:** `0` when standard input ended, also before a start line, or on SIGTERM. `64` when
-the start line or a listener is wrong, `78` when the store is refused (parts 5 and 6). The app does not retry 64 or 78, and shows the last line of standard
-error. Anything else is a crash, and so is 0 when the app did not close the pipe.
+the start line or a listener is wrong, `78` when the store is refused (parts 5 and 6). The app does not retry 64 or 78,
+and shows the last line of standard error. Anything else is a crash, and so is 0 when the app did not close the pipe.
 
 **The environment.** The app sets `PATH` to the user's own (D-44), and removes `MILLRYTE_LOCK_FD`, `MILLRYTE_SAFE_MODE`
-and the four store variables before it adds the ones it means.
+and the four store variables before it adds the ones it means. It also removes `XPC_SERVICE_NAME`, macOS's name for the
+app's own job.
 
 ## 1. Ports and names
 
@@ -82,16 +84,17 @@ it in lower case, so ignoring case is allowed and not required.
 | The one in `address` | Answered | Answered if `Origin` is `address` |
 | `hostname`, when given | Answered | Answered if `Origin` is `https://<hostname>` |
 | `127.0.0.1`, `localhost` or `[::1]`, with the port | `307` to `address` with the same path and query, and `Cache-Control: no-store` | `403` |
-| Any other | Refused, as today | Refused, as today |
+| Any other | Refused | Refused |
 
 `307` and not `301`: a browser remembers a `301`, and would still follow it when the tool runs without the app.
 
 **Every change needs the sign-in** (D-63, R-27), at every address, with or without the app. A change is any request that
-is not `GET`, except trading a sign-in link, unlocking the rulebook, and `POST /use`. `HEAD`
-changes nothing, and a tool may refuse it.
+is not `GET`, except trading a sign-in link, unlocking the rulebook, and `POST /use`. `HEAD` changes nothing: a tool may
+answer it as the table says for `GET`, or refuse it.
 
-**Time limits on links, unlocks and sign-ins count time asleep.** Rust's `Instant` stops while the Mac sleeps, so use
-`clock_gettime(CLOCK_MONOTONIC)`. The 60 seconds of [part 4](#4-the-lock-and-the-journal) may use either.
+**Time limits on links, unlocks and sign-ins count time asleep.** Rust's `Instant` stops while the Mac sleeps, so it is not
+enough alone. Use `clock_gettime` with `CLOCK_MONOTONIC` or `CLOCK_MONOTONIC_RAW`, or `Instant` and the date together,
+where the first to run out ends it. The 60 seconds of [part 4](#4-the-lock-and-the-journal) may use any clock.
 
 *Example.* `curl -i http://127.0.0.1:4777/wall` gives `307` and `Location: http://floor.localhost:4777/wall`.
 
@@ -180,10 +183,12 @@ loopback address and sends the tool's own `Host`.
 | Field | Rule |
 |---|---|
 | `status` | `ok` with `200`. `failing` with `503` and an `error` sentence when the store cannot be read |
+| `store` | Whole while `status` is `ok`. Otherwise parts of it, or all of it, may be missing |
 | `store.version` | Read from the open store, for each answer. Never the number the program was built with |
 | `store.counts` | Rows, by name. Each tool documents which. A name keeps its meaning for good; new ones may be added |
 | `last_use` | When a person last typed or clicked on a page. `null` if not since this start |
 | `unsent` | Whether a page last reported text that has not been sent |
+| `passphrase_set_at` | The rulebook only: when the passphrase was set, or `null` |
 
 It holds no link, token, or anything a person or agent wrote.
 
@@ -192,7 +197,7 @@ the text is sent or cleared. An open tab that refreshes itself is not use. It ne
 but no sign-in, because it changes no record. The answer is `204`. The app keeps the last value it saw across a restart.
 
 **The app's side.** It asks both addresses every 10 seconds and waits up to 5. Three misses in a row count as a crash. A
-tool is healthy when `status` is `ok`, and `tool`, `version` and `safe_mode` are what the app expects.
+tool is healthy when `status` is `ok`, and `agreement`, `tool`, `version` and `safe_mode` are what the app expects.
 
 **In a trial** the app runs the *current* version on the copy first, then the new one on the same copy. Every count both
 report must match (D-32). It compares nothing with the real store, which agents keep writing to.
@@ -252,7 +257,8 @@ nothing else would delete the trial copies. S-2 says the same since revision 6, 
 ### Keeping the app down
 
 macOS restarts the app when it ends, so "the app quits" is not enough by itself. Its launch agent therefore has `KeepAlive`
-with `SuccessfulExit` set to false: **after exit code 0 it stays down**, and after a crash or SIGKILL it comes back.
+with `SuccessfulExit` set to false: **after exit code 0 it stays down**, and after a crash or SIGKILL it comes back. Its
+`ExitTimeOut` is 15 seconds: stopping a tool can take 7 ([part 2](#2-stopping)), and macOS gives 5.
 
 - The app exits with 0 when it hands over, when the user quits it, and on SIGTERM.
 - **Every start begins with the journal**, before ports, tools or the menu. While `owner` is `helper`:
@@ -281,9 +287,12 @@ with `SuccessfulExit` set to false: **after exit code 0 it stays down**, and aft
 **When a store changes version**, the app:
 
 1. Writes `holding` *before* it asks for the lock, or new commands would keep it out. Then it stops the four tools.
-2. For up to 30 seconds in all, tries for the lock, and once it has it, asks macOS every 200 ms which programs have a store
-   open (`proc_listpidspath`, for the store, its `-wal` and its `-shm`). **One look is not enough:** an idle MCP server
-   holds no lock and needs a moment to close its store.
+2. For up to 30 seconds in all, tries for the lock, and once it has it, asks macOS every 200 ms which programs have a
+   store open (`proc_listpidspath`, for the store, its `-wal` and its `-shm`). **One look is not enough:** an idle MCP
+   server holds no lock and needs a moment to close its store. **It asks through a program of its own**, never itself: a
+   question about a program that is stuck in the kernel gets the one who asks stuck too, and no signal ends that. When
+   the time is up it does not wait for that program to end, and it starts no second one before the first has ended. No
+   answer counts as "a program still has it open".
 3. If a program still has one open, clears the journal, lets go, starts the tools and names the program in the menu. That is
    how it finds a program older than the app, which knows nothing of the lock.
 
@@ -300,9 +309,9 @@ with `SuccessfulExit` set to false: **after exit code 0 it stays down**, and aft
 If the helper dies the lock is free until macOS starts it again and it takes it back. The journal keeps commands out
 meanwhile, which is why both are needed.
 
-**Before a store is put back**, the helper must hold the lock, and look again until no program has that store open. It has
-no time limit: data written by an open program would be lost (R-22). The old app is already back by then. It starts no
-tools until Done, and its menu names the program.
+**Before a store is put back**, the helper must hold the lock, and look again, in the same way, until no program has
+that store open. It has no time limit: data written by an open program would be lost (R-22). The old app is already back
+by then. It starts no tools until Done, and its menu names the program.
 
 ### The launcher
 
@@ -369,6 +378,7 @@ turns it on. It applies to **every** command, not only `serve`.
 | Contact Allele, not even to read | A copy holds the same questions, and would prompt real sessions again |
 | Write to GitHub: no review, no push | R-30 |
 | Run the Floor's command | R-30 |
+| Run the rulebook's command, unless `RULEBOOK_DB` is set | Without it the command would go for the real rulebook, and refuse |
 | Send a sign-in link to the app, or open a browser | A copy's link is not the user's way in. Run by hand, it may still print its link to a terminal: that link opens the copy only |
 | Reach the network without being asked | A trial contacts nothing (D-32). A read from GitHub that a person or command asked for is allowed |
 
@@ -519,12 +529,12 @@ program that sets out to control the screen, or to replace the tool.
 
 ## 8. No app
 
-Without `--from-app`, `MILLRYTE_LOCK_FD` and `MILLRYTE_SAFE_MODE`, a tool behaves as it does today: same commands, output,
-exit codes and store. `serve` takes its own port on `127.0.0.1` only, accepts `127.0.0.1`, `localhost` and `--hostname`
-([limited in safe mode](#which-address-a-tool-accepts)), does not redirect, and gives its link to a terminal and to nothing
-else. It does not look for the app.
+Without `--from-app`, `MILLRYTE_LOCK_FD` and `MILLRYTE_SAFE_MODE`, a tool behaves as it did before this agreement: same
+commands, output, exit codes and store. `serve` takes its own port on `127.0.0.1` only, accepts `127.0.0.1`, `localhost`
+and `--hostname` ([limited in safe mode](#which-address-a-tool-accepts)), does not redirect, and gives its link to a
+terminal and to nothing else. It does not look for the app.
 
-**Three rules hold with or without the app**, and win over "as today", because the design asks for them everywhere:
+**Three rules hold with or without the app**, and win over that, because the design asks for them everywhere:
 
 | Rule | From |
 |---|---|
@@ -537,8 +547,8 @@ else. It does not look for the app.
 *Example.* `floor serve` in a terminal prints `http://127.0.0.1:4777` as today, with a sign-in link under it. Its output
 sent to a file has no link, and the page is read-only.
 
-*Test.* The tool's present tests pass unchanged, apart from any that contradict those three. Start `serve` by hand with standard input closed,
-and it stays up.
+*Test.* The tests the tool had before pass unchanged, apart from any that contradict those three. Start `serve` by hand with
+standard input closed, and it stays up.
 
 ## Limits
 
