@@ -282,6 +282,8 @@ with `SuccessfulExit` set to false: **after exit code 0 it stays down**, and aft
 - The app exits with 0 when it hands over, when the user quits it, and on SIGTERM.
 - **Before it quits or ends on SIGTERM, it clears a journal that is still its own**, stops the tools, and then deletes the
   trial copies. Nobody else would clear it, because the app stays down, and commands would wait until somebody opens it.
+  One case is left: on a completely full disk it cannot clear the journal. It tries for 2 seconds and ends, and commands
+  wait until the app is opened again.
 - **Every start begins with the journal**, before ports, tools or the menu. While `owner` is `helper`:
 
 | `state` | The app |
