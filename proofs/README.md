@@ -25,7 +25,7 @@ Development" certificate if there is one. It does not use the network.
 If macOS does not ask before the key is used, then any program running as you can sign with it, and so pass the check in part
 7. See the limits in the agreement.
 
-Last run: macOS 26.7.3, Apple silicon, Rust 1.94. 25, 25 and 11 checks, none failed.
+Last run: macOS 26.7.3, Apple silicon, Rust 1.94. 30, 25 and 11 checks, none failed.
 
 **Not shown here**
 
