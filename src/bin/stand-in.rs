@@ -26,6 +26,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Not the app's own, so that the two cannot be mixed up.
+const VERSION: &str = "0.0.1";
+
 struct Tool {
     name: String,
     address: String,
@@ -88,6 +91,10 @@ fn accepts(name: &str, safe: bool, changes: bool, hostname: bool) -> bool {
 fn main() {
     millryte::signals::block();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--version"] {
+        println!("stand-in {VERSION}");
+        return;
+    }
     if args != ["serve", "--from-app"] {
         end(64, "usage: stand-in serve --from-app");
     }
@@ -319,7 +326,7 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
             let (last_use, unsent) = t.used.lock().unwrap().clone();
             let failing = t.is("failing") || store == Some(None);
             let mut v = json!({
-                "agreement": 1, "tool": t.name, "version": "0.0.1", "stand_in": true, "pid": std::process::id(),
+                "agreement": 1, "tool": t.name, "version": VERSION, "stand_in": true, "pid": std::process::id(),
                 "status": if failing { "failing" } else { "ok" },
                 "store": { "path": t.db, "version": store.flatten(), "counts": {} },
                 "safe_mode": false, "changes": t.changes.load(SeqCst),

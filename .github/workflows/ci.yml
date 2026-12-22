@@ -38,4 +38,9 @@ jobs:
       - run: cargo test --locked
       # The bundle without the company's certificate, so that its script cannot break unnoticed.
       # scripts/check-launchd.sh needs the certificate and a person's login, so it runs on a developer's Mac.
-      - run: SIGN_ID=- scripts/bundle-mac.sh --real target/debug target
+      # The stand-in plays the four tools, which are not in this repository.
+      - run: |
+          mkdir target/tools
+          for t in drafting-desk review-desk floor rulebook; do cp target/debug/stand-in "target/tools/$t"; done
+          SIGN_ID=- scripts/bundle-mac.sh --real target/tools target
+          scripts/check-bundle.sh target/tools
