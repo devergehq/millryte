@@ -22,7 +22,10 @@ Lines marked `(control: ...)` break a rule on purpose, to show that the check ca
 identifiers of its own (`proof.millryte.*`), so nothing it makes can pass for the app. It also tries an "Apple
 Development" certificate if there is one. It does not use the network.
 
-Last run: macOS 26.7.3, Apple silicon, Rust 1.94. 14, 21 and 11 checks, none failed.
+If macOS does not ask before the key is used, then any program running as you can sign with it, and so pass the check in part
+7. See the limits in the agreement.
+
+Last run: macOS 26.7.3, Apple silicon, Rust 1.94. 16, 25 and 11 checks, none failed.
 
 **Not shown here**
 

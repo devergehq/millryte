@@ -18,6 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const FD: &str = "MILLRYTE_LOCK_FD";
+const SWAPS: &str = "MILLRYTE_SWAPS";
 const MS: Duration = Duration::from_millis(1);
 
 fn home() -> PathBuf {
@@ -42,14 +43,13 @@ fn flock(f: &File, how: i32) -> bool {
 
 // ---------------------------------------------------------------- the journal
 
-fn write_journal(state: &str, updates: i64, store_changes: bool) {
+fn write_journal(state: &str, swaps: i64, store_changes: bool) {
     let stores = if store_changes {
         json!([{ "tool": "floor", "from": 4, "to": 5 }])
     } else {
         json!([])
     };
-    let text =
-        json!({ "format": 1, "state": state, "updates": updates, "stores": stores }).to_string();
+    let text = json!({ "format": 1, "state": state, "swaps": swaps, "stores": stores }).to_string();
     let (new, real) = (home().join("journal.new"), home().join("journal.json"));
     let mut f = File::create(&new).unwrap();
     f.write_all(text.as_bytes()).unwrap();
@@ -58,13 +58,13 @@ fn write_journal(state: &str, updates: i64, store_changes: bool) {
     File::open(home()).unwrap().sync_all().unwrap();
 }
 
-/// Whether commands must wait, and how many updates have been finished.
+/// Whether commands must wait, and how many times the app in place has changed.
 fn journal() -> (bool, i64) {
     let Ok(text) = std::fs::read_to_string(home().join("journal.json")) else {
         return (false, 0);
     };
     let v: Value = serde_json::from_str(&text).unwrap_or_default();
-    let updates = v["updates"].as_i64().unwrap_or(0);
+    let swaps = v["swaps"].as_i64().unwrap_or(0);
     let wait = match v["state"].as_str() {
         _ if v["format"] != 1 => true,
         Some("none" | "trying" | "done") => false,
@@ -73,7 +73,7 @@ fn journal() -> (bool, i64) {
         }
         _ => true, // not understood: wait, never write
     };
-    (wait, updates)
+    (wait, swaps)
 }
 
 // ---------------------------------------------------------------- the launcher
@@ -85,10 +85,12 @@ fn handed_on() -> bool {
         return false;
     };
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let mine = open_lock().metadata().unwrap();
-    fd > 2
-        && unsafe { libc::fstat(fd, &mut st) } == 0
-        && (st.st_dev as u64, st.st_ino) == (mine.dev(), mine.ino())
+    // Asked before any file is opened, which could land on a stale number and match.
+    let open = fd > 2 && unsafe { libc::fstat(fd, &mut st) } == 0;
+    let Ok(mine) = std::fs::metadata(home().join("lock")) else {
+        return false;
+    };
+    open && (st.st_dev as u64, st.st_ino) == (mine.dev(), mine.ino())
 }
 
 fn launch(args: &[String]) -> ! {
@@ -97,11 +99,12 @@ fn launch(args: &[String]) -> ! {
     let passed = handed_on();
     // Always a lock of its own, also when one was handed on. The two are then let go separately.
     let lock = open_lock();
-    loop {
+    let swaps = loop {
         if flock(&lock, libc::LOCK_SH) {
             // Read after taking the lock. Before it, the answer could be out of date by now.
-            if passed || !journal().0 {
-                break;
+            let (hold, swaps) = journal();
+            if passed || !hold {
+                break swaps;
             }
             flock(&lock, libc::LOCK_UN);
         }
@@ -110,13 +113,14 @@ fn launch(args: &[String]) -> ! {
             std::process::exit(75);
         }
         std::thread::sleep(20 * MS);
-    }
+    };
     let fd = lock.into_raw_fd();
     close_on_exec(fd, false);
     let e = Command::new(std::env::current_exe().unwrap())
         .arg("tool")
         .args(args)
         .env(FD, fd.to_string())
+        .env(SWAPS, swaps.to_string())
         .exec();
     panic!("{e}")
 }
@@ -165,7 +169,8 @@ fn tool(args: &[String]) {
         // `inbox --wait`: holds the lock and the store only while it looks.
         "wait" => {
             let lock = unsafe { File::from_raw_fd(fd) };
-            let began = journal().1;
+            // From the launcher, read before it chose the version to run.
+            let began: i64 = std::env::var(SWAPS).unwrap().parse().unwrap();
             say("waiting");
             loop {
                 let store = File::open(home().join("store.db")).unwrap();
@@ -179,19 +184,28 @@ fn tool(args: &[String]) {
                 loop {
                     std::thread::sleep(20 * MS);
                     if flock(&lock, libc::LOCK_SH) {
-                        let (hold, updates) = journal();
-                        if updates != began {
+                        let (hold, swaps) = journal();
+                        if hold {
+                            flock(&lock, libc::LOCK_UN);
+                            continue;
+                        }
+                        if swaps != began {
                             return say("updated, start me again");
                         }
-                        if !hold {
-                            break;
-                        }
-                        flock(&lock, libc::LOCK_UN);
+                        break;
                     }
                 }
             }
         }
-        // A Floor from before the app: has the store open and knows nothing of the lock.
+        // An idle MCP server, with the process in front of it: no lock, the store open, the journal read every second.
+        "idle" => {
+            unsafe { libc::close(fd) };
+            let _store = File::open(home().join("store.db")).unwrap();
+            say("idle");
+            while !journal().0 {
+                std::thread::sleep(1000 * MS);
+            }
+        }
         other => panic!("{other}"),
     }
 }
@@ -404,11 +418,14 @@ fn main() {
     r.0.wait().unwrap();
     let mut stale = launcher(&["quick"]);
     stale.env("PROOF_PATIENCE", "200");
-    let no_file = stale.env(FD, "9").output().unwrap().status.code();
+    let no_file = (3..10).all(|n| {
+        let o = stale.env(FD, n.to_string()).output().unwrap();
+        o.status.code() == Some(75)
+    });
     let not_it = stale.env(FD, "0").output().unwrap().status.code();
     c.that(
         "the variable alone, without the open file, opens nothing",
-        no_file == Some(75) && not_it == Some(75),
+        no_file && not_it == Some(75),
     );
     write_journal("done", 8, true);
     c.that(
@@ -471,8 +488,14 @@ fn main() {
         "and has the store closed while it waits",
         !w.ended() && who_has_open(&store).is_empty(),
     );
-    write_journal("done", 8, true);
+    std::fs::write(dir.join("journal.json"), "{ half").unwrap();
     give();
+    std::thread::sleep(200 * MS);
+    c.that(
+        "it keeps waiting while the journal cannot be read",
+        !w.ended(),
+    );
+    write_journal("done", 8, true);
     std::thread::sleep(200 * MS);
     c.that(
         "it carries on after an update that was called off",
@@ -484,6 +507,37 @@ fn main() {
         w.line() == "updated, start me again",
     );
 
+    // An update with no store change that is put back. A command begins on the new version, in between.
+    write_journal("swapped", 10, false);
+    let mut w = Run::new(launcher(&["wait"]));
+    w.line();
+    write_journal("going_back", 10, false);
+    std::thread::sleep(100 * MS);
+    let ran_on = !w.ended();
+    write_journal("done", 11, false);
+    write_journal("none", 11, false);
+    c.that(
+        "a command that began on a version that was put back ends too",
+        ran_on && w.line() == "updated, start me again",
+    );
+
+    // An idle MCP server holds no lock, so the lock is free at once and the store is not.
+    let mut m = Run::new(launcher(&["idle"]));
+    m.line();
+    write_journal("holding", 11, true);
+    let locked = take(1000);
+    c.that(
+        "(control: one look finds an idle MCP server's store still open)",
+        locked && !who_has_open(&store).is_empty(),
+    );
+    c.that(
+        "looking again finds it closed",
+        soon(3000 * MS, || who_has_open(&store).is_empty()),
+    );
+    m.0.wait().unwrap();
+    give();
+
+    // Something that has the store open and knows nothing of the lock.
     let old = File::open(&store).unwrap();
     c.that(
         "an old program with a store open is found, without its help",

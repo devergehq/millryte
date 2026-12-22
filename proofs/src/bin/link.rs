@@ -141,7 +141,7 @@ fn note(log: &str, line: &str) {
 /// Holds the service, asks whoever says hello for its link, and writes down everything it is sent.
 /// The app asks only for the ticket it gave out. A thief (`any`) asks everyone.
 fn receive(service: &str, log: &str, expected: &str) -> ! {
-    // In the app's process group, and deaf to everything: what is left when a tool does not stop by itself.
+    // In the app's process group, and not watching any pipe: only macOS's SIGTERM ends it.
     let left = Command::new("/bin/sleep")
         .arg("60")
         .stdin(Stdio::null())

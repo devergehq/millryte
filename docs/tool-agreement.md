@@ -45,7 +45,7 @@ Later lines are sent while the tool runs. A tool ignores fields it does not know
 
 A changed port, address or name means a restart, not a line.
 
-**What `serve --from-app` exits with:** `0` when standard input ended. `64` when the start line or a listener is wrong,
+**What `serve --from-app` exits with:** `0` when standard input ended, also before a start line, or on SIGTERM. `64` when the start line or a listener is wrong,
 `78` when the store is refused (parts 5 and 6). The app does not retry 64 or 78, and shows the last line of standard
 error. Anything else is a crash, and so is 0 when the app did not close the pipe.
 
@@ -57,6 +57,10 @@ and the four store variables before it adds the ones it means.
 **The app** binds `127.0.0.1:<port>` and `[::1]:<port>`, both or neither, and keeps them for as long as it runs. It
 passes copies to the tool. While the tool is stopped it answers on them itself, with `503` and "not running".
 
+After a crash, macOS starts the app again while its old tools are still finishing, and they still hold the ports. So the
+app tries to bind for **15 seconds** before it says that a port is taken and by what (D-44). It then tries again every 10
+seconds. None of this counts as a failure of the tool.
+
 **The tool**, before it starts any thread or program:
 
 1. Calls `listen` on each number. macOS cannot be asked whether a socket is listening, and this fails on one that cannot.
@@ -67,9 +71,10 @@ passes copies to the tool. While the tool is stopped it answers on them itself, 
 
 It opens no listener of its own, and serves both the same way.
 
-**Names.** `<tool>` is `drafting-desk`, `review-desk`, `floor` or `rulebook`. Compare the whole `Host`, ignoring case.
+**Names.** `<tool>` is `drafting-desk`, `review-desk`, `floor` or `rulebook`. Compare the whole `Host`. Browsers send
+it in lower case, so ignoring case is allowed and not required.
 
-| `Host` | `GET`, `HEAD` | Anything else |
+| `Host` | `GET` | Anything else |
 |---|---|---|
 | The one in `address` | Answered | Answered if `Origin` is `address` |
 | `hostname`, when given | Answered | Answered if `Origin` is `https://<hostname>` |
@@ -79,7 +84,8 @@ It opens no listener of its own, and serves both the same way.
 `307` and not `301`: a browser remembers a `301`, and would still follow it when the tool runs without the app.
 
 **Every change needs the sign-in** (D-63, R-27), at every address, with or without the app. A change is any request that
-is not `GET` or `HEAD`, except trading a sign-in link, unlocking the rulebook, and `POST /use`.
+is not `GET`, except trading a sign-in link, unlocking the rulebook, and `POST /use`. `HEAD`
+changes nothing, and a tool may refuse it.
 
 *Example.* `curl -i http://127.0.0.1:4777/wall` gives `307` and `Location: http://floor.localhost:4777/wall`.
 
@@ -89,23 +95,27 @@ that the child holds neither listener.
 
 ## 2. Stopping
 
-The app holds the only write end of the pipe to the tool's standard input. It sends no signal in the usual case.
+The app holds the only write end of the pipe to the tool's standard input. **To the tool, SIGTERM means the same as the end
+of standard input.** It then takes no new requests, finishes the one it is answering for up to 3 seconds, closes its
+store and exits with 0. A second signal changes nothing.
 
-| Step | Who | What |
+| | The app stops the tool | The app dies |
 |---|---|---|
-| 1 | App | Closes the pipe, or dies |
-| 2 | Tool | Takes no new requests, finishes the one it is answering for up to 3 seconds, closes its store, exits with 0 |
-| 3 | App, if it lives | After 5 seconds sends SIGTERM, and 2 seconds later SIGKILL, to that process id only |
-| 4 | macOS, if the app died | Ends what is left of the app's process group |
+| First | The app closes the pipe | The pipe closes, and macOS sends SIGTERM to the app's process group, both at once |
+| Then | The tool finishes and exits | The same. macOS may already have started the new app, which waits for the port ([part 1](#1-ports-and-names)) |
+| If it does not | After 5 seconds the app sends SIGTERM, and 2 seconds later SIGKILL, to that process id only | It keeps its port, and the menu names it. The new app did not start it, so it does not stop it |
 
 - **Only with `--from-app`.** Run by hand, a tool must not end because its standard input did.
-- **The tool stays in the app's process group.** It must not call `setsid` or `setpgid`, or step 4 misses it.
-- **The app sets close-on-exec on every write end.** If one leaks into the next tool, neither notices the app dying.
+- **The tool stays in the app's process group.** It must not call `setsid` or `setpgid`, or macOS misses it.
+- **No other program may get a write end.** If one leaks into the next tool, neither notices the app dying. Close-on-exec
+  alone is not enough: macOS makes a pipe and marks it in two steps, and a program started in between gets it. So the app
+  makes the pipe and starts the program under one lock that covers **every** program it starts, or starts them all with
+  `POSIX_SPAWN_CLOEXEC_DEFAULT`.
 
 *Example.* `kill -9` the app: the four tools are gone within 5 seconds, then macOS starts the app, which starts them.
 
-*Test.* Close the pipe during a slow request: the answer arrives whole and the exit code is 0. The proofs kill an app with
-two tools (`ports`), and an app whose child ignores everything (`link`).
+*Test.* During a slow request close the pipe, then in another run send SIGTERM: each time the answer arrives whole and the
+exit code is 0. The proofs kill an app with two tools (`ports`), and an app whose child does not watch the pipe (`link`).
 
 ## 3. Health
 
@@ -155,8 +165,8 @@ get `503`.
 | | `~/.millryte/lock` | `~/.millryte/journal.json` |
 |---|---|---|
 | Holds | Nothing. It is only ever locked | Where an update has got to |
-| Written by | Nobody | The app, until it hands over. Then the helper, until Done. **Never a tool or a command** |
-| Read by | - | App, helper, launcher, waiting commands |
+| Written by | Nobody | Whoever `owner` names: the app, then the helper. **Never a tool or a command** |
+| Read by | - | App, helper, launcher, MCP process, waiting commands |
 | Made by | Whoever first needs it, mode `0600` | The app. No file means no update |
 | Never | Deleted, renamed or replaced: a new file is a second lock | Written in place: write a new file, `F_FULLFSYNC`, rename, sync the folder |
 
@@ -166,12 +176,15 @@ file ends, however it ends. `MILLRYTE_HOME` moves the folder, and is obeyed in s
 ### The journal
 
 ```json
-{"format":1,"state":"holding","updates":12,"from":"1.2.0","to":"1.3.0","stores":[{"tool":"floor","from":4,"to":5}]}
+{"format":1,"state":"holding","owner":"app","swaps":12,"from":"1.2.0","to":"1.3.0","stores":[{"tool":"floor","from":4,"to":5}]}
 ```
 
-`updates` counts the updates that finished. It goes up when Done is written for one that stayed, and not for one that was
-called off or put back. `stores` lists only the stores whose version changes. **Clearing the journal means writing
-`none` and keeping `updates`**, never deleting the file: a command that waited through the update still has to see it.
+- **`swaps` goes up by one each time the app in place changes, in either direction.** An update that is put back raises it
+  twice. It is raised in the first write *after* the swap. A helper that finds `ready` or `going_back` after a restart
+  cannot know whether a swap was counted, so it raises it as well. One too many only makes a command start again.
+- `owner` is `app` or `helper`: the only one that may write the journal, and the one that clears it.
+- `stores` lists only the stores whose version changes.
+- **Clearing** means writing `none` and keeping `swaps`, never deleting the file.
 
 | `state` | In the design's table | Commands, if `stores` is empty | Commands, if it is not |
 |---|---|---|---|
@@ -181,38 +194,80 @@ called off or put back. `stores` lists only the stores whose version changes. **
 | `done` | Done | Run | Run |
 | Anything else, another `format`, or not JSON | - | **Wait** | **Wait** |
 
+### Who clears it after a restart
+
+| `state` | `owner` | Who acts | What |
+|---|---|---|---|
+| `trying`, `holding` | `app` | The app | Nothing real has changed. It removes the copies and any helper, clears the journal, and only then starts the tools |
+| `holding` to `going_back` | `helper` | The helper, which macOS starts again | What the design's table says (S-2). The app starts no tools, except in `swapped` |
+| `done` | `helper` | The helper | Clears the journal and removes itself |
+
+If the app finds `owner` is `helper` and macOS has no such job, it registers the helper again and leaves the journal to it.
+The app never clears a journal the helper owns.
+
 ### Who holds the lock
 
 | Who | How | When |
 |---|---|---|
 | A command, through the launcher | Shared | While it runs |
 | A waiting command (`inbox --wait`, `report --in`) | Shared | Only while it looks |
-| The MCP process | Shared | Only while a call runs |
+| The MCP process, for its server | Shared | Only while a call runs |
 | A tool the app started | Not at all | The app stops all four before it asks for the lock |
 | The app, then the helper | Alone | From `holding` to Done, only when a store changes version |
 
-**The updater** writes `holding` *before* it asks for the lock, or new commands would keep it out. Then it stops the four
-tools, tries for 30 seconds, and asks macOS which programs have a store open (`proc_listpidspath`). That finds a Floor
-process older than the app, which holds no lock. If any step fails it clears the journal and starts the tools again.
+**When a store changes version**, the app:
 
-**Handing over.** macOS starts the helper, so it is not the app's child and inherits nothing. The app sends it the open
-lock file over a Unix socket (`SCM_RIGHTS`), waits for the answer, then quits. If the helper dies the lock is free until
-macOS starts it again. The journal keeps commands out meanwhile, which is why both are needed.
+1. Writes `holding` *before* it asks for the lock, or new commands would keep it out. Then it stops the four tools.
+2. For up to 30 seconds in all, tries for the lock, and once it has it, asks macOS every 200 ms which programs have a store
+   open (`proc_listpidspath`, for the store, its `-wal` and its `-shm`). **One look is not enough:** an idle MCP server
+   holds no lock and needs a moment to close its store.
+3. If a program still has one open, clears the journal, lets go, starts the tools and names the program in the menu. That is
+   how it finds a Floor process older than the app, which knows nothing of the lock.
+
+**Handing over.** macOS starts the helper, so it is not the app's child and inherits nothing.
+
+1. The app registers the helper, still as `owner`, and sends it the open lock file over a Unix socket (`SCM_RIGHTS`). When
+   no store changes there is no lock to send, and the rest is the same.
+2. The helper writes `"owner":"helper"`, and then answers. The app quits. The helper does nothing else until it has.
+3. With no answer after 10 seconds, the app removes the helper's job, waits until macOS says it has ended, and reads the
+   journal. Whatever it says, nothing has been swapped yet, so the app takes `owner` back, clears it and starts the tools.
+   This is the only time it writes over the helper.
+
+If the helper dies the lock is free until macOS starts it again and it takes it back. The journal keeps commands out
+meanwhile, which is why both are needed.
+
+**Before a store is put back**, the helper must hold the lock, and look again until no program has that store open. It has
+no time limit: data written by an open program would be lost (R-22). The old app is already back by then. It starts no
+tools until Done, and its menu names the program.
 
 ### The launcher
 
-1. If `MILLRYTE_LOCK_FD` names an open file that *is* the lock file (same device and inode), this command was **handed the
-   lock** by one that holds it. The variable without the open file proves nothing.
+1. **Before opening any file**, look at the number in `MILLRYTE_LOCK_FD`. If it is an open file with the lock file's device
+   and inode (`fstat` against `stat` of the path), this command was **handed the lock** by one that holds it. The variable
+   without the open file proves nothing. Opened first, the launcher's own file could land on a stale number and match.
 2. Open the lock file and take it, shared. Do this also when it was handed on, so each command has its own to let go of.
 3. Read the journal, **after** taking the lock. If commands wait and the lock was not handed on, let go and go back to 2.
 4. After 60 seconds, exit with 75 and say why. The tool has not started.
-5. Otherwise become the tool, with the lock file open and its number in `MILLRYTE_LOCK_FD`. Arguments, folder and input
-   are unchanged.
+5. Otherwise become the tool, with the lock file open and its number in `MILLRYTE_LOCK_FD`, and the `swaps` read in step 3
+   in `MILLRYTE_SWAPS`. Arguments, folder and input are unchanged. The tool must not read its first `swaps` itself: a swap
+   just before that would go unnoticed.
 
-**`<tool> mcp` is different**, because it runs for days. The launcher becomes the session's MCP process (D-36) without
-taking the lock. That process opens the lock file once, and its server inherits it through `MILLRYTE_LOCK_FD`. For each call
-it does steps 2 to 4, then unlocks when the answer is out. The server keeps its store open between calls, so the process
-also stops it when the journal makes commands wait, and starts it again for the next call.
+### The MCP process
+
+`<tool> mcp` runs for days, so the launcher becomes the session's MCP process (D-36) without taking the lock. That process
+opens the lock file once, and its server, the tool itself, inherits it.
+
+| When | What it does |
+|---|---|
+| The session sends a request, `initialize` and `tools/list` included | Steps 2 to 4 of the launcher, starts the server if there is none, passes the request on, and unlocks when the answer is out. It answers `ping` itself |
+| Step 4 runs out | Answers **that request** with an error, "an update is running, try again in a minute", and stays up. It never exits with 75 |
+| No request is running | Reads the journal **every second** |
+| Commands must wait | Stops the server at once, because it keeps its store open between calls |
+| `swaps` is not what it was when the server started | Stops the server, also when no store changed. Starts the new version, under the lock |
+| It has started a server that is not the session's first | Sends it the session's own `initialize` and `notifications/initialized`, keeps the answer to itself, then sends the session `notifications/tools/list_changed` |
+
+A request that is running is always finished first. The process stops the server by closing its input, and after 5 seconds
+as in [part 2](#2-stopping).
 
 ### What a tool must do
 
@@ -221,9 +276,11 @@ also stops it when the journal makes commands wait, and starts it again for the 
 - **Hand the lock on only to another of the four tools**, by clearing close-on-exec just before starting it.
 - **Waiting commands**, between two looks: close the store, unlock, sleep. To look again: take the lock, read the
   journal, then open the store.
-  - `updates` or the store's version has changed: print "updated, start me again" and exit with 0. With JSON output, add
-    `"updated": true`.
-  - Commands must wait: unlock and sleep again. There is no 60-second limit here.
+  1. **First:** if commands must wait, or the journal cannot be read, unlock and sleep again. There is no 60-second limit
+     here. If the command's own `--timeout` runs out meanwhile, it exits with 75 and says that an update is running.
+  2. If `swaps` is not `MILLRYTE_SWAPS`, or the store's version has changed: print "updated, start me again" and exit with
+     0. With JSON output, add `"updated": true`. This also ends a command that began on a version that was put back.
+  3. Otherwise look.
 - With no `MILLRYTE_LOCK_FD`, or one that is not the lock file, do none of this.
 
 *Example.* An update that changes the Floor's store starts while an agent runs `rulebook propose --from-post 42`. The
@@ -231,7 +288,7 @@ rulebook's call to the Floor passes, both finish, and only then does the updater
 meanwhile waits, then runs on the new version.
 
 *Test.* [`proofs/src/bin/lock.rs`](../proofs/src/bin/lock.rs) covers each row. In a tool: start a waiting command on a
-scratch `MILLRYTE_HOME` in safe mode, check with `lsof` that the store is closed between looks, raise `updates`, and
+scratch `MILLRYTE_HOME` in safe mode, check with `lsof` that the store is closed between looks, raise `swaps`, and
 expect the message.
 
 ## 5. Safe mode
@@ -243,11 +300,11 @@ turns it on. It applies to **every** command, not only `serve`.
 
 | Never | Because |
 |---|---|
-| Open the default store, or run without its own store variable set | A copy must not touch the real data. Compare device and inode, so a link does not get past |
+| Open the default store, or run without being told which store: by its variable, or by an option such as `--db` | A copy must not touch the real data. Compare device and inode, so a link does not get past |
 | Contact Allele, not even to read | A copy holds the same questions, and would prompt real sessions again |
 | Write to GitHub: no review, no push | R-30 |
 | Run the Floor's command | R-30 |
-| Send a sign-in link, or open a browser | A copy's link is not the user's way in |
+| Send a sign-in link to the app, or open a browser | A copy's link is not the user's way in. Run by hand, it may still print its link to a terminal: that link opens the copy only |
 | Reach the network without being asked | A trial contacts nothing (D-32). A read from GitHub that a person or command asked for is allowed |
 
 An act that is refused says "safe mode: ..." and fails *before* it changes the store. A refused store exits with 78 from
@@ -274,13 +331,15 @@ nothing connected. Then try the default store by its path, by a link to it, and 
 The version is SQLite's `PRAGMA user_version`. The app reads it through SQLite, read-only. **Not from the file's bytes**:
 the newest value can still be in the `-wal` file.
 
-**A tool, on every open, before it writes anything** (setting the journal mode is a write):
+**A tool, on every open, reads the version through a read-only connection first**, and closes it. A connection that can
+write folds a left-over `-wal` into the store when it closes, even if it only read. If there is no store yet, it goes on to
+make one. Then:
 
 | Found | Do |
 |---|---|
 | Higher than it knows | Refuse, and change nothing |
 | The one it knows | Carry on, and write nothing |
-| Lower | Take the write lock, read it again, upgrade and set the number in that one transaction |
+| Lower | Open it for writing. For each step, or for all of them: take the write lock, read the number again, upgrade and set the new number in one transaction |
 
 The refusal names both numbers and the tool, such as: `this store is version 10, and Drafting Desk 0.9.0 reads up to 9.
 Nothing was changed. Update Drafting Desk.`
@@ -289,10 +348,10 @@ Nothing was changed. Update Drafting Desk.`
 column, or a new meaning for one. The app decides from this number alone whether data has to go back.
 
 *Example.* Going back from Floor 0.5.0 (store 5) to 0.4.0 (store 4) without putting the data back: `floor brief` refuses,
-and the file is the same to the byte.
+and the store and its `-wal` are the same to the byte.
 
 *Test.* Raise `user_version` by one in a copy, hash the file, run a read, a write, `serve` and `mcp`, and hash it again.
-There is also no `-wal` file left behind.
+Do it once more with a `-wal` left by a program that was killed, and hash both files.
 
 ## 7. The sign-in link
 
@@ -393,6 +452,10 @@ and it stays up.
 
 - **Agents run as the user.** One can set these variables, hold the lock, or start a tool with a start line of its own.
   The agreement stops accidents and single commands.
+- **The check on the app's signature is only as good as the signing key.** On a Mac where the company's Developer ID key can
+  be used without asking, any program running as the user, an agent included, can sign one with the app's identifier and
+  so get a link. The proof signs its own programs that way. Users' Macs do not have the key.
+- **A session opened while a store is being changed** gets an error from that tool, and has to connect to it again.
 - **A command started by its full path**, not through the launcher, holds no lock. The updater finds it only if it has the
   store open at that moment.
 - **`serve` run by hand through the launcher** holds the lock for as long as it runs, and so delays an update that changes

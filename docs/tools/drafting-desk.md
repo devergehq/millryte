@@ -32,7 +32,7 @@ Checked against version 0.8.0, commit `30611a5`. Parts refer to [the agreement](
 | 8 | End when standard input ends. There is no graceful stop at all today | `crates/server/src/lib.rs:186` | 2 |
 | 9 | Add `GET /health`. Today the path falls through to the page | `crates/server/src/lib.rs:137-168`; fallback `:166` | 3 |
 | 10 | Read the version from the store there. `/api/about` gives the built-in number, and an address that is always `127.0.0.1` | `crates/server/src/lib.rs:459`, `:460` | 3 |
-| 11 | Add `POST /use`, and report typing and clicking from the page. Its timers are not use | `crates/server/src/lib.rs:137-168`; timers in `web/app/pages/index.vue:31`, `web/app/pages/sessions/[slug].vue:74` | 3 |
+| 11 | Add `POST /use`, and report typing and clicking from the page. Its timers are not use, on any page; the two named are examples | `crates/server/src/lib.rs:137-168`; timers in `web/app/pages/index.vue:31`, `web/app/pages/sessions/[slug].vue:74` | 3 |
 | 12 | Refuse changes with `503` while `changes` is false. The page keeps what was typed and says so | `crates/server/src/lib.rs:204-243` | Start line |
 | 13 | Make a token for each `open`, for 60 seconds. Today there is one, made at the start | `crates/server/src/lib.rs:69-70`, `:134`; `crates/cli/src/main.rs:1744-1747` | 7 |
 | 14 | Send the link to the app over XPC. With the app, never print it or open a browser | `crates/cli/src/main.rs:1760-1796` | 7 |

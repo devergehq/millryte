@@ -123,8 +123,13 @@ fn take(fd: i32) -> Result<TcpListener, String> {
 fn tool(args: &[String]) {
     let mut first = String::new();
     let mut input = std::io::BufReader::new(std::io::stdin());
-    input.read_line(&mut first).unwrap();
-    assert!(first.contains("\"agreement\":1"), "no start line");
+    if input.read_line(&mut first).unwrap_or(0) == 0 {
+        std::process::exit(0); // The app went before it said anything.
+    }
+    if !first.contains("\"agreement\":1") {
+        eprintln!("tool: no start line I know");
+        std::process::exit(64);
+    }
     let both = [take(3), take(4)].map(|l| match l {
         Ok(l) => l,
         Err(e) => {
@@ -358,6 +363,24 @@ fn main() {
     c.that(
         "a tool given no listeners refuses to start, with 64",
         bad.wait().unwrap().code() == Some(64),
+    );
+    let start = |line: &str| {
+        let mut t = Command::new(std::env::current_exe().unwrap())
+            .arg("tool")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let _ = t.stdin.take().unwrap().write_all(line.as_bytes());
+        t.wait().unwrap().code()
+    };
+    c.that(
+        "one whose input ends before a start line ends with 0",
+        start("") == Some(0),
+    );
+    c.that(
+        "one that does not know the agreement refuses, with 64",
+        start("{\"agreement\":2}\n") == Some(64),
     );
     c.finish()
 }
