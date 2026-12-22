@@ -28,9 +28,26 @@ fn hold(port: u16) -> std::io::Result<[TcpListener; 2]> {
 
 /// Start the tool: the listeners become its 3 and 4, and its standard input is the pipe to the app.
 fn start(l: &[TcpListener; 2], extra: &[&str]) -> Child {
+    let port = l[0].local_addr().unwrap().port();
+    let line = start_line(&format!("http://floor.localhost:{port}"), None, true);
+    start_at(l, extra, &line, false)
+}
+
+fn start_line(address: &str, hostname: Option<&str>, changes: bool) -> String {
+    let line = serde_json::json!({
+        "agreement": 1, "ports": [3, 4], "address": address, "hostname": hostname, "changes": changes
+    });
+    format!("{line}\n")
+}
+
+fn start_at(l: &[TcpListener; 2], extra: &[&str], line: &str, safe: bool) -> Child {
     let fds = [l[0].as_raw_fd(), l[1].as_raw_fd()];
     let mut c = Command::new(std::env::current_exe().unwrap());
     c.arg("tool").args(extra).stdin(Stdio::piped());
+    c.env_remove("MILLRYTE_SAFE_MODE");
+    if safe {
+        c.env("MILLRYTE_SAFE_MODE", "1");
+    }
     unsafe {
         c.pre_exec(move || {
             // Copies first, well out of the way, so that neither can land on the other's number.
@@ -47,10 +64,6 @@ fn start(l: &[TcpListener; 2], extra: &[&str]) -> Child {
         });
     }
     let mut child = c.spawn().unwrap();
-    let port = l[0].local_addr().unwrap().port();
-    let line = format!(
-        "{{\"agreement\":1,\"ports\":[3,4],\"address\":\"http://floor.localhost:{port}\"}}\n"
-    );
     child
         .stdin
         .as_mut()
@@ -58,6 +71,30 @@ fn start(l: &[TcpListener; 2], extra: &[&str]) -> Child {
         .write_all(line.as_bytes())
         .unwrap();
     child
+}
+
+/// This stand-in is the Floor. A copy may have a name of its own, but never another real tool's: browsers do not
+/// keep cookies apart by port, so it would overwrite that tool's sign-in.
+fn accepts(address: &str, port: u16, safe: bool, changes: bool) -> bool {
+    const TOOLS: [&str; 4] = ["drafting-desk", "review-desk", "floor", "rulebook"];
+    let end = format!(".localhost:{port}");
+    let Some(name) = address
+        .strip_prefix("http://")
+        .and_then(|a| a.strip_suffix(end.as_str()))
+    else {
+        return false;
+    };
+    let label = (1..=63).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-');
+    match name {
+        // In safe mode only a trial has the tool's own name, and a trial never takes changes.
+        "floor" => !safe || !changes,
+        _ => safe && label && !TOOLS.contains(&name),
+    }
 }
 
 /// What the app answers while the tool is stopped, for as long as `during` runs.
@@ -137,6 +174,19 @@ fn tool(args: &[String]) {
             std::process::exit(64);
         }
     });
+    let line: serde_json::Value = serde_json::from_str(&first).unwrap_or_default();
+    let address = line["address"].as_str().unwrap_or_default();
+    let safe = std::env::var("MILLRYTE_SAFE_MODE").is_ok_and(|v| !v.is_empty() && v != "0");
+    let ports = [&both[0], &both[1]].map(|l| l.local_addr().unwrap().port());
+    // Without a clear `false`, changes count as accepted.
+    let changes = line["changes"] != false;
+    let named = !line["hostname"].is_null();
+    if ports[0] != ports[1] || (safe && named) || !accepts(address, ports[0], safe, changes) {
+        eprintln!(
+            "tool: {address} is not an address for this tool, or it has a name it may not have"
+        );
+        std::process::exit(64);
+    }
     // The app is gone when standard input ends. Nothing is ever sent to say so.
     std::thread::spawn(move || {
         let mut line = String::new();
@@ -381,6 +431,83 @@ fn main() {
     c.that(
         "one that does not know the agreement refuses, with 64",
         start("{\"agreement\":2}\n") == Some(64),
+    );
+
+    // All with working listeners. Without them every case would end with 64 and show nothing.
+    let port = at[0].port();
+    let full = |name: &str, port: u16, safe: bool, hostname: Option<&str>, changes: bool| {
+        let address = format!("http://{name}:{port}");
+        let line = start_line(&address, hostname, changes);
+        let mut t = start_at(&l, &[], &line, safe);
+        // Asked only once it has had time to refuse: a connection to a tool that has ended waits in the queue.
+        let ended = soon(SEC / 2, || t.try_wait().unwrap().is_some());
+        let answers = !ended && get(at[0]).starts_with(&format!("tool {} ", t.id()));
+        drop(t.stdin.take());
+        let code = t.wait().unwrap().code();
+        assert!(answers || code == Some(64), "{address}: {code:?}");
+        answers
+    };
+    let runs = |name: &str, port: u16, safe: bool| full(name, port, safe, None, true);
+    let own = "floor.localhost";
+    let copy = "floor-1644.localhost";
+    let other = "rulebook.localhost";
+    let two = "a.floor.localhost";
+    c.that("a tool accepts its own name", runs(own, port, false));
+    c.that(
+        "also in safe mode, for a trial, which takes no changes",
+        full(own, port, true, None, false),
+    );
+    c.that(
+        "a copy that takes changes may not have the tool's own name",
+        !runs(own, port, true),
+    );
+    c.that(
+        "a tool accepts a hostname",
+        full(own, port, false, Some("app.floor.local"), true),
+    );
+    c.that(
+        "a copy may not have one, whatever its address",
+        !full(
+            "floor-1644.localhost",
+            port,
+            true,
+            Some("app.floor.local"),
+            true,
+        ),
+    );
+    c.that(
+        "in safe mode, a copy's name is accepted",
+        runs(copy, port, true),
+    );
+    c.that(
+        "without safe mode it is refused, with 64",
+        !runs(copy, port, false),
+    );
+    c.that("another tool's name is refused", !runs(other, port, false));
+    c.that(
+        "also in safe mode, with or without changes",
+        !runs(other, port, true) && !full(other, port, true, None, false),
+    );
+    c.that(
+        "a name of two labels is refused in safe mode",
+        !runs(two, port, true),
+    );
+    c.that(
+        "a name with - at the end, or of 64 letters, is refused in safe mode",
+        !runs("dd-.localhost", port, true)
+            && !runs(&format!("{}.localhost", "a".repeat(64)), port, true),
+    );
+    c.that(
+        "(control: one of 63 letters is accepted)",
+        runs(&format!("{}.localhost", "a".repeat(63)), port, true),
+    );
+    c.that(
+        "a name outside .localhost is refused in safe mode",
+        !runs("floor.local", port, true),
+    );
+    c.that(
+        "a port that is not the listeners' is refused, for both names",
+        !runs(own, port ^ 1, false) && !runs(copy, port ^ 1, true),
     );
     c.finish()
 }
