@@ -2,9 +2,13 @@
   "identifier": "au.com.deverge.millryte",
   "home": "~/.millryte",
   "tools": [
-    { "name": "drafting-desk", "title": "Drafting Desk", "port": 7341, "program": "Helpers/drafting-desk" },
-    { "name": "review-desk", "title": "Review Desk", "port": 7777, "program": "Helpers/review-desk" },
-    { "name": "floor", "title": "Floor", "port": 4777, "program": "Helpers/floor" },
-    { "name": "rulebook", "title": "Rulebook", "port": 4778, "program": "Helpers/rulebook" }
+    { "name": "drafting-desk", "title": "Drafting Desk", "port": 7341, "program": "Helpers/drafting-desk",
+      "store": { "variable": "DRAFTING_DESK_DB", "path": "~/.drafting-desk/desk.db" } },
+    { "name": "review-desk", "title": "Review Desk", "port": 7777, "program": "Helpers/review-desk",
+      "store": { "variable": "REVIEW_DESK_DB", "path": "~/.review-desk/review-desk.db" } },
+    { "name": "floor", "title": "Floor", "port": 4777, "program": "Helpers/floor",
+      "store": { "variable": "FLOOR_DB", "path": "~/.floor/floor.db" } },
+    { "name": "rulebook", "title": "Rulebook", "port": 4778, "program": "Helpers/rulebook",
+      "store": { "variable": "RULEBOOK_DB", "path": "~/.rulebook/rulebook.db" } }
   ]
 }

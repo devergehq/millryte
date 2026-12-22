@@ -120,13 +120,29 @@ fn manage(tools: &[ToolStatus]) -> Vec<Entry> {
 
 pub fn menu(s: &Status) -> Vec<Entry> {
     let mut all = vec![entry(&s.heading(), None), line()];
-    all.extend(s.tools.iter().map(row));
+    if let Some(n) = &s.notice {
+        // No tool can be started, so there is nothing to click.
+        all.extend(
+            n.text
+                .split_inclusive(". ")
+                .map(|l| entry(&short(l.trim()), None)),
+        );
+        all.push(line());
+        all.extend(s.tools.iter().map(|t| Entry {
+            action: None,
+            ..row(t)
+        }));
+    } else {
+        all.extend(s.tools.iter().map(row));
+        all.extend([
+            line(),
+            Entry {
+                children: manage(&s.tools),
+                ..entry("Manage Tools", None)
+            },
+        ]);
+    }
     all.extend([
-        line(),
-        Entry {
-            children: manage(&s.tools),
-            ..entry("Manage Tools", None)
-        },
         line(),
         Entry {
             key: "q",
@@ -227,6 +243,7 @@ mod tests {
         Status {
             version: "1.2.3".into(),
             test_copy: false,
+            notice: None,
             tools: vec![tool],
         }
     }
@@ -274,6 +291,30 @@ mod tests {
             70,
             "a long reason does not make a wide menu"
         );
+    }
+
+    #[test]
+    fn why_no_tool_runs_is_said_first_and_nothing_can_be_started() {
+        let mut s = status(State::Stopped, None);
+        s.notice = Some(millryte::status::Notice {
+            text: "One thing. Do another. ".into(),
+            wrong: true,
+        });
+        let m = menu(&s);
+        let labels: Vec<_> = m.iter().map(|e| e.label.as_str()).collect();
+        let want = [
+            "One thing.",
+            "Do another.",
+            "",
+            "Floor",
+            "",
+            "Quit Millryte",
+        ];
+        assert_eq!(labels[2..], want);
+        assert!(m[..m.len() - 1].iter().all(|e| e.action.is_none()));
+        assert!(s.needs_attention());
+        s.notice.as_mut().unwrap().wrong = false;
+        assert!(!s.needs_attention(), "an update that is being finished");
     }
 
     #[test]

@@ -27,6 +27,10 @@ const LOG_LIMIT: u64 = 5 * 1024 * 1024;
 pub enum Msg {
     /// The sender hears back once the tool's state shows it.
     Act(Act, Sender<()>),
+    /// Stop the tool and start it no more until `Release`: an update needs its store closed. The sender hears back once
+    /// there is no process.
+    Hold(Sender<()>),
+    Release,
     Quit,
     /// The user's own `PATH`, which a tool waits for before it starts.
     Path(String),
@@ -63,6 +67,14 @@ impl Shared {
             },
             retry_at: None,
         }
+    }
+
+    /// For an app that starts no tool.
+    pub fn waiting(t: &ToolConfig, logs: &Path) -> Self {
+        let mut s = Shared::new(t, logs);
+        s.status.state = State::Stopped;
+        s.status.summary = "Not started".into();
+        s
     }
 
     pub fn now(&self) -> ToolStatus {
@@ -146,6 +158,11 @@ struct Machine {
     answer_due: bool,
     /// Counts processes, so that news of an earlier one is not taken for news of this one.
     run: u64,
+    held: bool,
+    /// Who waits for the process to be gone, during a hold.
+    still: Option<Sender<()>>,
+    /// Whether a start was put off by a hold.
+    put_off: bool,
     /// The app's last line in the tool's log, so that a port that stays taken is not written every 10 seconds.
     logged: RefCell<String>,
 }
@@ -179,6 +196,14 @@ impl Runner {
                     let _ = heard.send(());
                     false
                 }
+                Some(Msg::Hold(still)) => {
+                    m.hold(still);
+                    false
+                }
+                Some(Msg::Release) => {
+                    m.release();
+                    false
+                }
                 Some(Msg::Path(p)) => {
                     if matches!(m.phase, Phase::Shell) {
                         m.launch_with(&p);
@@ -200,6 +225,7 @@ impl Runner {
             if done {
                 return;
             }
+            m.say_still();
         }
     }
 }
@@ -220,6 +246,9 @@ impl Machine {
             asking: Arc::default(),
             answer_due: false,
             run: 0,
+            held: false,
+            still: None,
+            put_off: false,
             logged: RefCell::default(),
         }
     }
@@ -288,6 +317,37 @@ impl Machine {
             // It is starting already.
             (Phase::Shell, _) => {}
             (Phase::Down | Phase::Wait(_), _) => self.launch(),
+        }
+    }
+
+    // ------------------------------------------------------------ holding still for an update
+
+    fn hold(&mut self, still: Sender<()>) {
+        self.held = true;
+        self.still = Some(still);
+        match self.phase {
+            Phase::Up(_) => self.stop(Then::Start),
+            // Puts the start off, and says so.
+            Phase::Shell | Phase::Wait(_) => self.launch(),
+            // One that is stopping gets there when it has ended. The app keeps its port, or keeps trying for it.
+            Phase::Stopping { .. } | Phase::Port { .. } | Phase::Down => {}
+        }
+    }
+
+    fn say_still(&mut self) {
+        if !matches!(self.phase, Phase::Up(_) | Phase::Stopping { .. }) {
+            if let Some(s) = self.still.take() {
+                let _ = s.send(());
+            }
+        }
+    }
+
+    /// Only a tool whose start was put off starts now: not one that the user stopped, or that would not run.
+    fn release(&mut self) {
+        self.held = false;
+        self.still = None;
+        if std::mem::take(&mut self.put_off) && self.wanted && matches!(self.phase, Phase::Down) {
+            self.launch();
         }
     }
 
@@ -378,6 +438,11 @@ impl Machine {
     // ------------------------------------------------------------ the process
 
     fn launch(&mut self) {
+        if self.held {
+            self.put_off = true;
+            self.phase = Phase::Down;
+            return self.set(State::Stopped, "Stopped for an update", None);
+        }
         if self.ports.is_none() {
             let now = Instant::now();
             self.phase = Phase::Port {
@@ -651,7 +716,7 @@ fn open_log(path: &Path) -> Result<(File, u64)> {
 }
 
 /// The last line written since `from`, cut to a length that fits a menu.
-fn last_line(path: &Path, from: u64) -> Option<String> {
+pub(crate) fn last_line(path: &Path, from: u64) -> Option<String> {
     let mut f = File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     f.seek(SeekFrom::Start(from.max(len.saturating_sub(4096))))

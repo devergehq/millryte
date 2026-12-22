@@ -13,6 +13,7 @@ pub mod spawn;
 pub mod status;
 pub mod supervisor;
 mod tool;
+pub mod update;
 
 /// The version of docs/tool-agreement.md that this app follows.
 pub const AGREEMENT: u32 = 1;

@@ -1,14 +1,14 @@
 //! All the tools together.
 
 use crate::config::{Config, Timing};
-use crate::status::Status;
+use crate::status::{Notice, Status};
 use crate::tool::{Msg, Runner, Shared};
 use serde::{Deserialize, Serialize};
 use std::io::Result;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What a person can ask of a tool, from the menu or with the command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,9 +29,46 @@ struct Tool {
 pub struct Supervisor {
     tools: Vec<Tool>,
     real: bool,
+    notice: Option<Notice>,
 }
 
 impl Supervisor {
+    /// Hold no port and run no tool, and say why.
+    pub fn idle(config: &Config, why: Notice) -> Supervisor {
+        let logs = config.home.join("logs");
+        let tools = config.tools.iter().map(|t| Tool {
+            name: t.name.clone(),
+            // Nobody listens.
+            tx: channel().0,
+            shared: Arc::new(Mutex::new(Shared::waiting(t, &logs))),
+            thread: Mutex::new(None),
+        });
+        Supervisor {
+            tools: tools.collect(),
+            real: config.real,
+            notice: Some(why),
+        }
+    }
+
+    /// Stop every tool for an update, and start none until `release`. False when one has not ended after `limit`.
+    pub fn hold(&self, limit: Duration) -> bool {
+        let (tx, still) = channel();
+        for t in &self.tools {
+            let _ = t.tx.send(Msg::Hold(tx.clone()));
+        }
+        let until = Instant::now() + limit;
+        self.tools.iter().all(|_| {
+            let left = until.saturating_duration_since(Instant::now());
+            still.recv_timeout(left).is_ok()
+        })
+    }
+
+    pub fn release(&self) {
+        for t in &self.tools {
+            let _ = t.tx.send(Msg::Release);
+        }
+    }
+
     /// Take every port and start every tool. Returns at once.
     pub fn start(config: &Config, timing: Timing) -> Result<Supervisor> {
         let logs = config.home.join("logs");
@@ -61,6 +98,7 @@ impl Supervisor {
         Ok(Supervisor {
             tools: tools.collect::<Result<_>>()?,
             real: config.real,
+            notice: None,
         })
     }
 
@@ -73,6 +111,7 @@ impl Supervisor {
         Status {
             version: env!("CARGO_PKG_VERSION").into(),
             test_copy: !self.real || tools.iter().any(|t| t.stand_in),
+            notice: self.notice.clone(),
             tools,
         }
     }

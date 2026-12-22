@@ -2,10 +2,13 @@
 
 use crate::config::{Config, Timing};
 use crate::control;
+use crate::spawn;
 use crate::supervisor::Supervisor;
+use crate::update::{self, Start};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Result};
 use std::os::unix::fs::DirBuilderExt;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,8 +40,30 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    // DEV-1647: the journal is read here, before any port, tool or menu.
-    let tools = Arc::new(Supervisor::start(config, timing)?);
+    // Before any port, tool or menu (part 4).
+    let job = format!(
+        "gui/{}/{}",
+        unsafe { libc::getuid() },
+        update::helper_job(&config.identifier)
+    );
+    let working = move || {
+        let ctl = Path::new("/bin/launchctl");
+        spawn::output(ctl, &["print", &job], Duration::from_secs(5)).is_some()
+    };
+    let tools = Arc::new(match update::at_start(&config.home, &working)? {
+        Start::Go => Supervisor::start(config, timing)?,
+        Start::Stay(why) => {
+            let home = config.home.clone();
+            // Once nothing is in the way any more, end with 1, and macOS starts the app afresh.
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(1));
+                if update::stay(&home, || true).is_none() {
+                    std::process::exit(1);
+                }
+            });
+            Supervisor::idle(config, why)
+        }
+    });
     control::serve(&config.home, tools.clone())?;
     Ok(App {
         tools,

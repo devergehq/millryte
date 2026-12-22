@@ -87,6 +87,7 @@ impl Run {
             port,
             program: env!("CARGO_BIN_EXE_stand-in").into(),
             version: None,
+            store: None,
             env: BTreeMap::from([
                 ("STAND_IN".into(), words.into()),
                 (
