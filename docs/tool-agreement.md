@@ -353,6 +353,7 @@ turns it on. It applies to **every** command, not only `serve`.
 | Never | Because |
 |---|---|
 | Open the default store, or run without being told which store: by its variable, or by an option such as `--db` | A copy must not touch the real data. Compare device and inode, so a link does not get past |
+| Accept a store value that starts with `file:`, from its variable or from an option such as `--db` | SQLite can read it as an address with settings of its own, so checking it as a path proves nothing. Refuse it before anything is opened |
 | Contact Allele, not even to read | A copy holds the same questions, and would prompt real sessions again |
 | Write to GitHub: no review, no push | R-30 |
 | Run the Floor's command | R-30 |
@@ -376,7 +377,10 @@ attempt is recorded.
 
 *Test.* Put programs named `gh`, `git`, `floor` and `open` first on `PATH`, each of which writes a file when run, and a
 socket where Allele's would be. Run every command and leave the server up for two of its sweeps. Nothing was run and
-nothing connected. Then try the default store by its path, by a link to it, and with no variable.
+nothing connected. Then try the default store by its path, by a link to it, and with no variable. Do this with a
+scratch home folder, so that the default store is a copy. Last, give `file:` with the default store's path, and the same with
+`?mode=ro` at the end, by variable and by option: each is refused like any other store, and the default store and its folder
+are unchanged.
 
 ## 6. Store versions
 
