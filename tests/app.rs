@@ -60,7 +60,7 @@ impl App {
 
     /// Wait until both tools run, and give their process ids.
     fn running(&self) -> Vec<i32> {
-        let end = Instant::now() + Duration::from_secs(25);
+        let end = Instant::now() + Duration::from_secs(60);
         loop {
             let j = self.json();
             let up: Vec<i32> = (0..2)
@@ -256,17 +256,23 @@ fn a_shell_that_hangs_is_asked_once_and_keeps_nobody_waiting() {
     let d = tempfile::tempdir().unwrap();
     let (shell, asked) = (d.path().join("shell"), d.path().join("asked"));
     let body = format!(
-        "#!/bin/sh\necho x >> '{}'\nexec /bin/sleep 60\n",
+        "#!/bin/sh\n[ \"$1\" = first ] && exit\necho x >> '{}'\nexec /bin/sleep 60\n",
         asked.display()
     );
     std::fs::write(&shell, body).unwrap();
     std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // macOS checks a new program at its first start, which can take seconds on a busy Mac.
+    assert!(Command::new(&shell)
+        .arg("first")
+        .status()
+        .unwrap()
+        .success());
     let env = [
         ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
         ("SHELL", shell.to_str().unwrap()),
     ];
     let is_asked = || {
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + Duration::from_secs(60);
         while !asked.exists() {
             assert!(Instant::now() < end, "the shell is asked");
             std::thread::sleep(Duration::from_millis(20));
