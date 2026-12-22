@@ -30,7 +30,7 @@ The app runs `<tool> serve --from-app` with no other option, and writes one line
 |---|---|
 | `agreement` | This document's version. A tool that does not know it exits with 64 |
 | `ports` | File numbers of two open listeners: `127.0.0.1` first, then `::1`, on the same port |
-| `address` | The tool's own address. Always plain `http`, with the port |
+| `address` | The tool's own address. Always plain `http`, with the port. [Which ones a tool refuses](#which-address-a-tool-accepts) |
 | `hostname` | The local name behind the proxy, such as `app.floor.local`, or `null` while names are off (D-63) |
 | `changes` | `false`: refuse every change made on the page, and start nothing that writes by itself |
 | `end_sign_ins` | `true`: forget every sign-in kept from an earlier run (D-44). Nothing to do while sign-ins live in memory |
@@ -63,7 +63,8 @@ seconds. None of this counts as a failure of the tool.
 **The tool**, before it starts any thread or program:
 
 1. Calls `listen` on each number. macOS cannot be asked whether a socket is listening, and this fails on one that cannot.
-2. Checks that each has a loopback address, and that both have the port in `address`.
+2. Checks that each has a loopback address, that both have the port in `address`, and that it
+   [accepts that address](#which-address-a-tool-accepts).
 3. Sets close-on-exec on each. Otherwise `gh` or `git` keeps the port after the tool has gone.
 4. Sets the blocking mode it needs, **on the listener and on every accepted connection**. The app and the tool share the
    socket and so its mode, and on macOS an accepted connection copies it.
@@ -91,6 +92,38 @@ changes nothing, and a tool may refuse it.
 *Test.* Play the app as [`proofs/src/bin/ports.rs`](../proofs/src/bin/ports.rs) does. Ask both addresses for each row of
 the table. Kill the tool with SIGKILL and check that the port was never free. Start it with a long-running child and check
 that the child holds neither listener.
+
+### Which address a tool accepts
+
+`address` is `http://<name>.localhost:<port>` and nothing after it. The tool exits with 64 for any other.
+
+| `<name>` | Without safe mode | In safe mode |
+|---|---|---|
+| The tool's own | Accepted | Accepted only when `changes` is `false`: a trial. Otherwise 64 |
+| The name of another of the four tools | 64 | **64** |
+| Any other single label, such as `dd-1642`: 1 to 63 of `a-z`, `0-9` and `-`, with no `-` at either end | 64 | Accepted |
+| Anything else | 64 | 64 |
+
+**The port must always be the listeners' port**, in safe mode too.
+
+Browsers do not keep cookies apart by port. So a copy that people sign in to, at the same name as a real tool, would
+overwrite the real tool's sign-in. Two more rules in safe mode close the other ways to a real tool's name:
+
+- **`hostname` must be `null`**, or the tool exits with 64.
+- **`serve --hostname`, run by hand, takes only `<name>.localhost`** with a name from the third row. A tool cannot know which
+  other names the real tools have. It refuses anything else with its usual error.
+
+**A development copy** therefore has a name of its own (D-23), given by whoever starts it. **A trial during an update** keeps
+the tool's own name, on spare ports, and ignores a later `{"changes":true}`. Nobody can sign in to it: in safe mode a tool
+sends no link to the app ([part 5](#5-safe-mode)), and with `--from-app` it never prints one ([part 7](#7-the-sign-in-link)).
+
+*Example.* With safe mode on, `http://dd-1642.localhost:51234` starts Drafting Desk, and `http://floor.localhost:51234`
+makes it exit with 64.
+
+*Test.* Give the tool two working listeners and try each cell of the table, its own name with another port, and a
+`hostname` in safe mode. Without working listeners every case exits with 64, and the test shows nothing. The proof `ports`
+shows how. Then run `serve` by hand in safe mode with `--hostname` set to a copy's name, a real tool's, and one that does not
+end in `.localhost`.
 
 ## 2. Stopping
 
@@ -198,15 +231,16 @@ file ends, however it ends. `MILLRYTE_HOME` moves the folder, and is obeyed in s
 
 | `state` | `owner` | Who acts | What |
 |---|---|---|---|
-| `trying`, `holding` | `app` | The app (*see below*) | Nothing real has changed. It removes the copies and any helper, clears the journal, and only then starts the tools |
+| `trying`, `holding` | `app` | The app | Nothing real has changed. It deletes the trial copies, removes any helper, clears the journal, and only then starts the tools |
 | `holding` to `going_back` | `helper` | The helper, which macOS starts again | What the design's table says (S-2). The app stays down ([next part](#keeping-the-app-down)) |
 | `done` | `helper` | The helper | Clears the journal and removes itself |
 
 If the app finds `owner` is `helper` and macOS has no such job, it registers the helper again and leaves the journal to it.
 The app never clears a journal the helper owns.
 
-> **An approved change to the design.** S-2 has the helper clear `holding`. Here the app does it while `owner` is `app`, because there may
-> be no helper yet, and commands would then wait for ever.
+**Why the app cleans up first:** while `owner` is `app`, nothing real has changed and there may be no helper yet. If the app
+stopped in `holding`, nothing else would clear the journal, and commands would wait for ever. If it stopped in `trying`,
+nothing else would delete the trial copies. S-2 says the same since revision 6, which the user has confirmed.
 
 ### Keeping the app down
 
@@ -323,7 +357,8 @@ turns it on. It applies to **every** command, not only `serve`.
 
 | Never | Because |
 |---|---|
-| Open the default store, or run without being told which store: by its variable, or by an option such as `--db` | A copy must not touch the real data. Compare device and inode, so a link does not get past |
+| Open the default store, or run without being told which store: by its variable, or by an option such as `--db` | A copy must not touch the real data. [How to compare](#is-it-the-default-store) |
+| Accept a store value that starts with `file:`, from its variable or from an option such as `--db` | SQLite can read it as an address with settings of its own, so checking it as a path proves nothing. Refuse it before anything is opened |
 | Contact Allele, not even to read | A copy holds the same questions, and would prompt real sessions again |
 | Write to GitHub: no review, no push | R-30 |
 | Run the Floor's command | R-30 |
@@ -332,6 +367,13 @@ turns it on. It applies to **every** command, not only `serve`.
 
 An act that is refused says "safe mode: ..." and fails *before* it changes the store. A refused store exits with 78 from
 `serve --from-app`, and with the tool's usual error elsewhere.
+
+### Is it the default store?
+
+- **If both files exist**, compare device and inode with `stat`, so that a link does not get past. Never open the store to
+  compare it: closing that file drops the locks SQLite holds in the same process.
+- **If either does not exist yet**, compare the two paths. Resolve the deepest folder that exists, links included, then
+  compare the rest, ignoring case. Otherwise a copy given the default path on a new Mac would create the real store.
 
 | Tool | Store variable | Default store |
 |---|---|---|
@@ -347,7 +389,10 @@ attempt is recorded.
 
 *Test.* Put programs named `gh`, `git`, `floor` and `open` first on `PATH`, each of which writes a file when run, and a
 socket where Allele's would be. Run every command and leave the server up for two of its sweeps. Nothing was run and
-nothing connected. Then try the default store by its path, by a link to it, and with no variable.
+nothing connected. Then try the default store by its path, by a link to it, and with no variable. Do this with a
+scratch home folder, once with a default store in it and once empty, when nothing may be created. Last, give `file:` with
+the default store's path, and the same with `?mode=ro` at the end, by variable and by option: each is refused like any other
+store, and the default store and its folder are unchanged.
 
 ## 6. Store versions
 
@@ -459,7 +504,8 @@ program that sets out to control the screen, or to replace the tool.
 ## 8. No app
 
 Without `--from-app`, `MILLRYTE_LOCK_FD` and `MILLRYTE_SAFE_MODE`, a tool behaves as it does today: same commands, output,
-exit codes and store. `serve` takes its own port on `127.0.0.1` only, accepts `127.0.0.1`, `localhost` and `--hostname`,
+exit codes and store. `serve` takes its own port on `127.0.0.1` only, accepts `127.0.0.1`, `localhost` and `--hostname`
+([limited in safe mode](#which-address-a-tool-accepts)),
 does not redirect, and gives its link to a terminal and to nothing else. It does not look for the app.
 
 **Three rules hold with or without the app**, and win over "as today", because the design asks for them everywhere:
