@@ -7,7 +7,7 @@ use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
-    /// Open an address in the browser.
+    /// Open a tool's page, signed in.
     Open(String),
     /// Open a tool as soon as it runs. `start`: ask for that first.
     OpenWhenUp {
@@ -75,7 +75,7 @@ fn short(s: &str) -> String {
 /// The row of a tool. A click does the most useful thing there is: open it, or else help to get there.
 fn row(t: &ToolStatus) -> Entry {
     let action = match t.state {
-        State::Running => Some(Action::Open(t.address.clone())),
+        State::Running => Some(Action::Open(t.name.clone())),
         State::Stopped => Some(Action::OpenWhenUp {
             tool: t.name.clone(),
             start: true,
@@ -91,6 +91,7 @@ fn row(t: &ToolStatus) -> Entry {
     // belongs in the log and in `millryte status`.
     let below = match (&t.reason, t.state) {
         (Some(r), State::Refused) => format!("{}: {r}", t.summary),
+        (_, State::Running) => t.note.as_ref().unwrap_or(&t.summary).clone(),
         _ => t.summary.clone(),
     };
     Entry {
@@ -175,7 +176,7 @@ pub fn wait_for(waiting: &mut Vec<Waiting>, tool: &str, until: Instant) {
     });
 }
 
-/// Of the tools that wait to be opened: the addresses to open now. Those are taken off the list, and so are the
+/// Of the tools that wait to be opened: the ones to open now. Those are taken off the list, and so are the
 /// ones that will not get there without the user.
 pub fn ready(waiting: &mut Vec<Waiting>, s: &Status) -> Vec<String> {
     let mut open = Vec::new();
@@ -184,7 +185,7 @@ pub fn ready(waiting: &mut Vec<Waiting>, s: &Status) -> Vec<String> {
             return false;
         };
         if t.state == State::Running {
-            open.push(t.address.clone());
+            open.push(t.name.clone());
             return false;
         }
         let stopped = matches!(t.state, State::Stopped | State::Stopping);
@@ -216,6 +217,7 @@ mod tests {
             state,
             summary: "a summary".into(),
             reason: reason.map(Into::into),
+            note: None,
             needs_attention: state.needs_attention(),
             pid: None,
             version: None,
@@ -244,7 +246,7 @@ mod tests {
             })
         };
         let log = Some(Action::Log("/l/floor.log".into()));
-        let open = Some(Action::Open("http://floor.localhost:4777".into()));
+        let open = Some(Action::Open("floor".into()));
         assert_eq!(click(State::Running), open);
         assert_eq!(click(State::Stopped), when_up(true));
         assert_eq!(click(State::Starting), when_up(false));
@@ -273,6 +275,19 @@ mod tests {
             m[2].below.chars().count(),
             70,
             "a long reason does not make a wide menu"
+        );
+    }
+
+    #[test]
+    fn a_page_opened_without_signing_in_is_said_under_its_tool() {
+        let mut s = status(State::Running, None);
+        s.tools[0].note = Some("Opened without".into());
+        assert_eq!(menu(&s)[2].below, "Opened without");
+        s.tools[0].state = State::Stopped;
+        assert_eq!(
+            menu(&s)[2].below,
+            "a summary",
+            "what it does now matters more"
         );
     }
 
@@ -327,10 +342,7 @@ mod tests {
         let mut w = waits(later);
         assert!(ready(&mut w, &status(State::Stopped, None)).is_empty());
         assert!(ready(&mut w, &status(State::Starting, None)).is_empty());
-        assert_eq!(
-            ready(&mut w, &status(State::Running, None)),
-            ["http://floor.localhost:4777"]
-        );
+        assert_eq!(ready(&mut w, &status(State::Running, None)), ["floor"]);
         assert!(w.is_empty());
         for (state, until) in [(State::Refused, later), (State::Starting, Instant::now())] {
             let mut w = waits(until);

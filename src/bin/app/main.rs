@@ -9,6 +9,8 @@ mod menu;
 mod service;
 
 use millryte::config::{Config, Timing};
+use millryte::links::Links;
+use millryte::seal;
 
 fn fail(why: &str) -> ! {
     eprintln!("millryte: {why}");
@@ -30,6 +32,13 @@ fn main() {
         Some("--draw-icon") => return icon::write_png(std::env::args().nth(2)),
         _ => {}
     }
+    // Before macOS is told about this copy, and before it can be sent a link: a changed table could name any program.
+    if let Err(e) = Config::bundle().map_or_else(|e| Err(e.to_string()), |b| seal::check(&b)) {
+        // For a person at a terminal, and then for the log.
+        eprintln!("millryte: {e}");
+        log_to_file(&config);
+        fail(&e);
+    }
     if !service::is_job(&config.identifier) {
         match service::hand_over(&config.identifier) {
             Ok(()) => return,
@@ -45,7 +54,9 @@ fn main() {
         tools.quit();
         std::process::exit(0);
     });
-    menu::run(app.tools.clone())
+    let service = format!("{}.links", config.identifier);
+    let links = Links::listen(&service, app.tools.clone(), Box::new(menu::open_in_browser));
+    menu::run(app.tools.clone(), links)
 }
 
 /// launchd gives a job nowhere to write. Best effort: the app is worth more than its log.

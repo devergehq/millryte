@@ -89,6 +89,29 @@ impl Supervisor {
         true
     }
 
+    pub fn address(&self, tool: &str) -> Option<String> {
+        let t = self.tools.iter().find(|t| t.name == tool)?;
+        Some(t.shared.lock().unwrap().now().address)
+    }
+
+    /// Shown with the tool until it is taken back with `None`.
+    pub(crate) fn note(&self, tool: &str, note: Option<&str>) {
+        if let Some(t) = self.tools.iter().find(|t| t.name == tool) {
+            t.shared.lock().unwrap().note(note);
+        }
+    }
+
+    /// Have a tool send a sign-in link for this ticket (part 7). False when it does not run or does not listen.
+    /// Not an `Act`: the control socket takes those from any program, and only the menu may ask for a link.
+    pub(crate) fn ask_for_link(&self, tool: &str, ticket: &str) -> bool {
+        let Some(t) = self.tools.iter().find(|t| t.name == tool) else {
+            return false;
+        };
+        let (tx, heard) = channel();
+        t.tx.send(Msg::Open(ticket.into(), tx)).is_ok()
+            && heard.recv_timeout(Duration::from_secs(1)) == Ok(true)
+    }
+
     /// Stop every tool, all at the same time, and wait until they have ended: at most 7 seconds and a little.
     pub fn quit(&self) {
         for t in &self.tools {

@@ -114,11 +114,15 @@ impl Config {
         Ok(c)
     }
 
-    /// The table that ships with a program in the bundle: `Contents/<somewhere>/<program>`.
-    pub fn in_bundle() -> Result<Config> {
+    /// The bundle around this program: `<bundle>/Contents/<somewhere>/<program>`.
+    pub fn bundle() -> Result<PathBuf> {
         let me = std::fs::canonicalize(std::env::current_exe()?)?;
-        let contents = me.parent().and_then(Path::parent).unwrap_or(Path::new("/"));
-        Config::load(&contents.join("Resources/millryte.json"))
+        Ok(me.ancestors().nth(3).unwrap_or(Path::new("/")).into())
+    }
+
+    /// The table that ships with a program in the bundle.
+    pub fn in_bundle() -> Result<Config> {
+        Config::load(&Config::bundle()?.join("Contents/Resources/millryte.json"))
     }
 }
 

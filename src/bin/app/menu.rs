@@ -3,6 +3,8 @@
 use crate::icon;
 use crate::layout::{self, Action, Entry, Mark};
 use block2::RcBlock;
+use dispatch2::DispatchQueue;
+use millryte::links::Links;
 use millryte::supervisor::{Act, Supervisor};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -22,6 +24,7 @@ use std::time::{Duration, Instant};
 
 struct Inside {
     tools: Arc<Supervisor>,
+    links: Links,
     item: Retained<NSStatusItem>,
     menu: Retained<NSMenu>,
     shown: RefCell<Vec<Entry>>,
@@ -63,20 +66,24 @@ define_class!(
                     let until = Instant::now() + Duration::from_secs(60);
                     layout::wait_for(&mut i.waiting.borrow_mut(), &tool, until);
                     if start {
-                        act(Action::Tool(Act::Start, tool), i.tools.clone());
+                        act(Action::Tool(Act::Start, tool), i);
                     }
                 }
-                Some(a) => act(a, i.tools.clone()),
+                Some(a) => act(a, i),
                 None => {}
             }
         }
     }
 );
 
-fn open(address: &str) {
-    if let Some(u) = NSURL::URLWithString(&NSString::from_str(address)) {
-        NSWorkspace::sharedWorkspace().openURL(&u);
-    }
+/// Through macOS and not the `open` command, whose arguments other programs can read. From any thread.
+pub fn open_in_browser(address: &str) {
+    let address = address.to_string();
+    DispatchQueue::main().exec_async(move || {
+        if let Some(u) = NSURL::URLWithString(&NSString::from_str(&address)) {
+            NSWorkspace::sharedWorkspace().openURL(&u);
+        }
+    });
 }
 
 /// Stop the tools, and then end. The menu stays alive meanwhile.
@@ -88,10 +95,10 @@ fn quit(tools: Arc<Supervisor>) {
     });
 }
 
-fn act(a: Action, tools: Arc<Supervisor>) {
+fn act(a: Action, i: &Inside) {
+    let tools = i.tools.clone();
     match a {
-        // DEV-1649 asks the tool for a sign-in link first.
-        Action::Open(address) => open(&address),
+        Action::Open(tool) => i.links.open(&tool),
         Action::Log(file) => {
             let u = NSURL::fileURLWithPath(&NSString::from_str(&file));
             NSWorkspace::sharedWorkspace().openURL(&u);
@@ -114,7 +121,7 @@ fn act(a: Action, tools: Arc<Supervisor>) {
 }
 
 impl Menu {
-    fn new(tools: Arc<Supervisor>, mtm: MainThreadMarker) -> Retained<Self> {
+    fn new(tools: Arc<Supervisor>, links: Links, mtm: MainThreadMarker) -> Retained<Self> {
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         let menu = NSMenu::new(mtm);
         // Otherwise AppKit decides what is grey.
@@ -122,6 +129,7 @@ impl Menu {
         item.setMenu(Some(&menu));
         let inside = Inside {
             tools,
+            links,
             item,
             menu,
             shown: RefCell::default(),
@@ -136,8 +144,8 @@ impl Menu {
     fn refresh(&self, mtm: MainThreadMarker) {
         let i = self.ivars();
         let now = i.tools.status();
-        for address in layout::ready(&mut i.waiting.borrow_mut(), &now) {
-            open(&address);
+        for tool in layout::ready(&mut i.waiting.borrow_mut(), &now) {
+            i.links.open(&tool);
         }
         let icon = (layout::says(&now), layout::beside_icon(&now));
         if *i.icon.borrow() != icon {
@@ -243,11 +251,11 @@ fn symbol(m: Mark) -> Option<Retained<NSImage>> {
 }
 
 /// Does not return.
-pub fn run(tools: Arc<Supervisor>) -> ! {
+pub fn run(tools: Arc<Supervisor>, links: Links) -> ! {
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let menu = Menu::new(tools, mtm);
+    let menu = Menu::new(tools, links, mtm);
     app.setDelegate(Some(ProtocolObject::from_ref(&*menu)));
     menu.refresh(mtm);
     let each_second = RcBlock::new(move |_: NonNull<NSTimer>| menu.refresh(mtm));
