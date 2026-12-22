@@ -312,35 +312,110 @@ fn helper() {
     let _ = std::io::stdin().read_line(&mut String::new());
 }
 
-/// The programs that have a file open, by asking macOS and not the programs.
-fn who_has_open(path: &std::path::Path) -> Vec<i32> {
-    extern "C" {
-        fn proc_listpidspath(
-            kind: u32,
-            info: u32,
-            path: *const libc::c_char,
-            flags: u32,
-            buf: *mut libc::c_void,
-            size: i32,
-        ) -> i32;
+/// The programs that have the store, its `-wal` or its `-shm` open, by asking macOS and not the programs. No answer
+/// within `limit` is an error, with the program that was being asked about.
+///
+/// The question goes through a program of its own: one about a program that is stuck in the kernel gets the one who asks
+/// stuck too. It is not waited for, and does not get the lock file: Rust opens every file close-on-exec.
+fn who_has_open(asker: Command, limit: Duration) -> (Result<Vec<i32>, Option<i32>>, Child) {
+    let Run(child, out) = Run::new(asker);
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in out.lines().map_while(Result::ok) {
+            let _ = tell.send(line);
+        }
+    });
+    let (until, mut asking, mut open) = (Instant::now() + limit, None, vec![]);
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        // Out of time, or it ended without having asked about them all.
+        let Ok(line) = told.recv_timeout(left) else {
+            return (Err(asking), child);
+        };
+        match line.split_once(' ') {
+            Some(("ask", pid)) => asking = pid.parse().ok(),
+            Some(("open", pid)) => open.push(pid.parse().unwrap()),
+            _ => return (Ok(open), child),
+        }
     }
-    let p = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
-    let mut pids = [0i32; 1024];
-    let n = unsafe {
-        proc_listpidspath(
-            1,
-            0,
-            p.as_ptr(),
-            0,
-            pids.as_mut_ptr().cast(),
-            std::mem::size_of_val(&pids) as i32,
-        )
+}
+
+/// `asker <store>`: says which program it is about to ask about, before it does.
+fn asker(store: &str) {
+    let mut files = vec![];
+    for end in ["", "-wal", "-shm"] {
+        match std::fs::metadata(format!("{store}{end}")) {
+            Ok(f) => files.push((f.dev() as u32, f.ino())),
+            // Nobody has it open. After a clean close the last two are gone.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("{store}{end}: {e}"),
+        }
+    }
+    let mut pids = vec![0i32; 1 << 16];
+    let room = std::mem::size_of_val(&pids[..]) as i32;
+    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), room) };
+    assert!(n > 0, "no list of programs");
+    let stuck = std::env::var("PROOF_STUCK_AT").ok();
+    for pid in &pids[..n as usize] {
+        say(&format!("ask {pid}"));
+        if stuck.as_deref() == Some(&pid.to_string()) {
+            std::thread::sleep(3600 * 1000 * MS);
+        }
+        if has_open(*pid, &files) {
+            say(&format!("open {pid}"));
+        }
+    }
+    say("end");
+}
+
+/// Whether a program has one of these files open, by device and inode.
+fn has_open(pid: i32, files: &[(u32, u64)]) -> bool {
+    // `struct vnode_fdinfo` of <sys/proc_info.h>, which the libc crate does not have.
+    #[repr(C)]
+    struct Found {
+        file: [u64; 3],
+        vnode: libc::vnode_info,
+    }
+    const PROC_PIDFDVNODEINFO: i32 = 1;
+
+    let none = libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
     };
-    pids[..(n.max(0) as usize / 4)]
+    let mut fds = vec![none; 1024];
+    let n = loop {
+        let room = std::mem::size_of_val(&fds[..]) as i32;
+        let to = fds.as_mut_ptr().cast();
+        // It answers 0 both for an error and for a program with no files.
+        let n = unsafe {
+            *libc::__error() = 0;
+            libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, to, room)
+        };
+        // Full: there may be more.
+        if n < room {
+            break n;
+        }
+        fds.resize(fds.len() * 4, none);
+    };
+    if n <= 0 {
+        // It has ended, or it is another user's, which macOS does not show. Anything else is no answer.
+        let e = std::io::Error::last_os_error();
+        let fine = [Some(0), Some(libc::ESRCH), Some(libc::EPERM)];
+        assert!(fine.contains(&e.raw_os_error()), "program {pid}: {e}");
+        return false;
+    }
+    fds[..n as usize / std::mem::size_of_val(&none)]
         .iter()
-        .copied()
-        .filter(|p| *p > 0)
-        .collect()
+        .filter(|f| f.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32)
+        .any(|f| {
+            let mut found: Found = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<Found>() as i32;
+            let to = (&raw mut found).cast();
+            // Less than all of it: the program has closed this one meanwhile.
+            let n = unsafe { libc::proc_pidfdinfo(pid, f.proc_fd, PROC_PIDFDVNODEINFO, to, size) };
+            let stat = &found.vnode.vi_stat;
+            n == size && files.contains(&(stat.vst_dev, stat.vst_ino))
+        })
 }
 
 // ---------------------------------------------------------------- the checks
@@ -352,6 +427,7 @@ fn main() {
         Some("tool") => return tool(&args[1..]),
         Some("app") => return app(),
         Some("helper") => return helper(),
+        Some("asker") => return asker(&args[1]),
         _ => {}
     }
     let dir = std::fs::canonicalize(std::env::temp_dir())
@@ -484,9 +560,19 @@ fn main() {
     write_journal("holding", 8, true);
     std::thread::sleep(100 * MS);
     let store = dir.join("store.db");
+    let ask = || {
+        let mut c = me("asker");
+        c.arg(&store);
+        c
+    };
+    let open = || {
+        let (answer, mut asker) = who_has_open(ask(), 20 * 1000 * MS);
+        asker.wait().unwrap();
+        answer.expect("no answer")
+    };
     c.that(
         "and has the store closed while it waits",
-        !w.ended() && who_has_open(&store).is_empty(),
+        !w.ended() && open().is_empty(),
     );
     std::fs::write(dir.join("journal.json"), "{ half").unwrap();
     give();
@@ -528,11 +614,11 @@ fn main() {
     let locked = take(1000);
     c.that(
         "(control: one look finds an idle MCP server's store still open)",
-        locked && !who_has_open(&store).is_empty(),
+        locked && !open().is_empty(),
     );
     c.that(
         "looking again finds it closed",
-        soon(3000 * MS, || who_has_open(&store).is_empty()),
+        soon(3000 * MS, || open().is_empty()),
     );
     m.0.wait().unwrap();
     give();
@@ -541,9 +627,39 @@ fn main() {
     let old = File::open(&store).unwrap();
     c.that(
         "an old program with a store open is found, without its help",
-        who_has_open(&store) == [std::process::id() as i32],
+        open() == [std::process::id() as i32],
     );
     drop(old);
+    let wal = dir.join("store.db-wal");
+    let missing = !wal.exists() && open().is_empty();
+    let old = File::create(&wal).unwrap();
+    c.that(
+        "a missing -wal counts as not open, and one that a program has open is found",
+        missing && open() == [std::process::id() as i32],
+    );
+    drop(old);
+    std::fs::remove_file(&wal).unwrap();
+
+    // The one who asks gets stuck. A stand-in: a program cannot be made to get stuck in the kernel.
+    let lock = open_lock();
+    assert!(soon(3000 * MS, || flock(&lock, libc::LOCK_EX)));
+    let mine = std::process::id();
+    let mut stuck = ask();
+    stuck.env("PROOF_STUCK_AT", mine.to_string());
+    let (answer, mut asker) = who_has_open(stuck, 5000 * MS);
+    c.that(
+        "no answer in time is not taken for \"nobody\", and says which program was asked about",
+        answer == Err(Some(mine as i32)),
+    );
+    // Closed and not unlocked, or it would be free for everyone who has it open.
+    drop(lock);
+    c.that(
+        "the one who asks does not keep the lock while it is stuck",
+        asker.try_wait().unwrap().is_none() && take(500),
+    );
+    give();
+    asker.kill().unwrap();
+    asker.wait().unwrap();
 
     // Hand over. The helper is not the app's child, so the open file goes over a socket.
     write_journal("swapped", 9, true);

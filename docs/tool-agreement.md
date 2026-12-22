@@ -188,7 +188,7 @@ loopback address and sends the tool's own `Host`.
 | `store.counts` | Rows, by name. Each tool documents which. A name keeps its meaning for good; new ones may be added |
 | `last_use` | When a person last typed or clicked on a page. `null` if not since this start |
 | `unsent` | Whether a page last reported text that has not been sent |
-| `passphrase_set_at` | The rulebook only: when the passphrase was set, or `null` |
+| `passphrase_set_at` | The rulebook only: when the passphrase was set, or `null`. Missing while `status` is `failing` |
 
 It holds no link, token, or anything a person or agent wrote.
 
@@ -287,14 +287,11 @@ with `SuccessfulExit` set to false: **after exit code 0 it stays down**, and aft
 **When a store changes version**, the app:
 
 1. Writes `holding` *before* it asks for the lock, or new commands would keep it out. Then it stops the four tools.
-2. For up to 30 seconds in all, tries for the lock, and once it has it, asks macOS every 200 ms which programs have a
-   store open (`proc_listpidspath`, for the store, its `-wal` and its `-shm`). **One look is not enough:** an idle MCP
-   server holds no lock and needs a moment to close its store. **It asks through a program of its own**, never itself: a
-   question about a program that is stuck in the kernel gets the one who asks stuck too, and no signal ends that. When
-   the time is up it does not wait for that program to end, and it starts no second one before the first has ended. No
-   answer counts as "a program still has it open".
-3. If a program still has one open, clears the journal, lets go, starts the tools and names the program in the menu. That is
-   how it finds a program older than the app, which knows nothing of the lock.
+2. For up to 30 seconds in all, tries for the lock, and once it has it, [looks for programs](#who-has-a-store-open) that
+   have a store open, again and again, 200 ms apart. **One look is not enough:** an idle MCP server holds no lock and needs
+   a moment to close its store.
+3. If a program still has one open, or the last look got no answer, clears the journal, lets go, starts the tools and names
+   the program in the menu. That is how it finds a program older than the app, which knows nothing of the lock.
 
 **Handing over.** macOS starts the helper, so it is not the app's child and inherits nothing.
 
@@ -309,9 +306,25 @@ with `SuccessfulExit` set to false: **after exit code 0 it stays down**, and aft
 If the helper dies the lock is free until macOS starts it again and it takes it back. The journal keeps commands out
 meanwhile, which is why both are needed.
 
-**Before a store is put back**, the helper must hold the lock, and look again, in the same way, until no program has
-that store open. It has no time limit: data written by an open program would be lost (R-22). The old app is already back
-by then. It starts no tools until Done, and its menu names the program.
+**Before a store is put back**, the helper must hold the lock, and look again and again until no program has that store
+open. It has no time limit: data written by an open program would be lost (R-22). The old app is already back by then. It
+starts no tools until Done. It looks too, only to name the program in its menu.
+
+### Who has a store open
+
+The app and the helper never ask macOS about other programs themselves. A question about a program that is stuck in the
+kernel gets the one who asks stuck too, and no signal ends that. So each look is a program of its own, **the asker**:
+
+- It asks about one program at a time (`proc_pidinfo`, `proc_pidfdinfo`), and writes each process id before it asks.
+  `proc_listpidspath` asks about all of them in one call, and cannot say which one it is stuck on.
+- It compares device and inode with the store, its `-wal` and its `-shm`. **A file that is not there is not open:** the last
+  two are normally gone after a clean close. A program that has ended, or is another user's, does not count.
+- Any other error is no answer, and so is nothing within 5 seconds. **No answer never means "nobody".**
+- It does not get the lock file. Stuck, it would keep commands out until the Mac restarts.
+- Whoever started it does not wait for it to end, and starts no second one before it has.
+
+With no answer, the menu names the program that was being asked about. When a store is being put back, it also says to
+restart the Mac if this lasts: that ends the stuck program, and the journal then lets the helper carry on.
 
 ### The launcher
 
@@ -488,11 +501,11 @@ sequenceDiagram
 **The tool**
 
 - Makes a new one-time token for each `open`. It works once, for 60 seconds, and is kept in memory only.
-- Replies with the link only to a dictionary whose `want` is the ticket. On any error, or after 5 seconds, it drops the
-  token and writes one line to standard error, without the link.
-- **Keeps the connection open until 5 seconds after its first message**, also when it has replied, and closes it in one
-  place. The app can hear of the closing before it gets the reply, and the link is then lost. A send barrier does not
-  prevent that.
+- Replies with the link only to a dictionary whose `want` is the ticket. If it could not hand the link over, because of an
+  error or because 5 seconds have passed, it drops the token and writes one line to standard error, without the link.
+- **When it has replied with the link, keeps the connection open until 5 seconds after its first message.** The app can
+  hear of the closing before it gets the reply, and the link is then lost. A send barrier does not prevent that. After an
+  error it may close at once.
 - With `--from-app`, never prints a link or opens a browser, even when its output is a terminal.
 - Never returns a link from `status`, `/health`, an MCP tool or any command.
 
