@@ -318,13 +318,27 @@ kernel gets the one who asks stuck too, and no signal ends that. So each look is
 - It asks about one program at a time (`proc_pidinfo`, `proc_pidfdinfo`), and writes each process id before it asks.
   `proc_listpidspath` asks about all of them in one call, and cannot say which one it is stuck on.
 - It compares device and inode with the store, its `-wal` and its `-shm`. **A file that is not there is not open:** the last
-  two are normally gone after a clean close. A program that has ended, or is another user's, does not count.
+  two are normally gone after a clean close.
+- Some errors only mean "go on to the next one":
+
+| Asked about | Error | Why |
+|---|---|---|
+| A program | `ESRCH` | It has ended |
+| A program | `EPERM` | It is another user's or the system's, and macOS does not show it |
+| One open file | `EBADF`, `ENOENT`, `ENOTSUP`, `ESRCH` | It was closed meanwhile, or the program has ended |
+| One open file | `EPERM` | The asker may not see this file. It is not the store, whose device and inode the asker has just read |
+
 - Any other error is no answer, and so is nothing within 5 seconds. **No answer never means "nobody".**
 - It does not get the lock file. Stuck, it would keep commands out until the Mac restarts.
-- Whoever started it does not wait for it to end, and starts no second one before it has.
+- Whoever started it ends it with SIGKILL after the 5 seconds, or one that is only paused would block every later look. They
+  do not wait for it, and start no second one before it has ended.
 
-With no answer, the menu names the program that was being asked about. When a store is being put back, it also says to
-restart the Mac if this lasts: that ends the stuck program, and the journal then lets the helper carry on.
+With no answer, the menu names the program that was being asked about, or says that macOS gave no answer if there was none
+yet. When a store is being put back, it also says to restart the Mac if this lasts: that ends the stuck program, and the
+journal then lets the helper carry on.
+
+**What it does not find:** a program of another user or of the system that has a store open, and one that was killed but
+cannot finish ending. macOS answers `ESRCH` for that one too. It runs no more of its own code.
 
 ### The launcher
 

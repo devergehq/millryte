@@ -316,7 +316,8 @@ fn helper() {
 /// within `limit` is an error, with the program that was being asked about.
 ///
 /// The question goes through a program of its own: one about a program that is stuck in the kernel gets the one who asks
-/// stuck too. It is not waited for, and does not get the lock file: Rust opens every file close-on-exec.
+/// stuck too. It does not get the lock file: Rust opens every file close-on-exec. With no answer, the caller ends it with
+/// SIGKILL.
 fn who_has_open(asker: Command, limit: Duration) -> (Result<Vec<i32>, Option<i32>>, Child) {
     let Run(child, out) = Run::new(asker);
     let (tell, told) = std::sync::mpsc::channel();
@@ -368,6 +369,21 @@ fn asker(store: &str) {
     say("end");
 }
 
+/// What macOS answers, or 0 for an error that means "go on to the next one". Any other error is no answer, so it ends the
+/// one who asks.
+fn answered(pid: i32, go_on: &[i32], ask: impl FnOnce() -> i32) -> i32 {
+    // macOS answers 0 both for an error and for a program with no files.
+    unsafe { *libc::__error() = 0 };
+    let n = ask();
+    let e = std::io::Error::last_os_error();
+    let error = e.raw_os_error().filter(|e| n <= 0 && *e != 0);
+    assert!(
+        error.is_none_or(|e| go_on.contains(&e)),
+        "program {pid}: {e}"
+    );
+    n.max(0)
+}
+
 /// Whether a program has one of these files open, by device and inode.
 fn has_open(pid: i32, files: &[(u32, u64)]) -> bool {
     // `struct vnode_fdinfo` of <sys/proc_info.h>, which the libc crate does not have.
@@ -386,24 +402,15 @@ fn has_open(pid: i32, files: &[(u32, u64)]) -> bool {
     let n = loop {
         let room = std::mem::size_of_val(&fds[..]) as i32;
         let to = fds.as_mut_ptr().cast();
-        // It answers 0 both for an error and for a program with no files.
-        let n = unsafe {
-            *libc::__error() = 0;
+        let n = answered(pid, &[libc::ESRCH, libc::EPERM], || unsafe {
             libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, to, room)
-        };
+        });
         // Full: there may be more.
         if n < room {
             break n;
         }
         fds.resize(fds.len() * 4, none);
     };
-    if n <= 0 {
-        // It has ended, or it is another user's, which macOS does not show. Anything else is no answer.
-        let e = std::io::Error::last_os_error();
-        let fine = [Some(0), Some(libc::ESRCH), Some(libc::EPERM)];
-        assert!(fine.contains(&e.raw_os_error()), "program {pid}: {e}");
-        return false;
-    }
     fds[..n as usize / std::mem::size_of_val(&none)]
         .iter()
         .filter(|f| f.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32)
@@ -411,8 +418,19 @@ fn has_open(pid: i32, files: &[(u32, u64)]) -> bool {
             let mut found: Found = unsafe { std::mem::zeroed() };
             let size = std::mem::size_of::<Found>() as i32;
             let to = (&raw mut found).cast();
-            // Less than all of it: the program has closed this one meanwhile.
-            let n = unsafe { libc::proc_pidfdinfo(pid, f.proc_fd, PROC_PIDFDVNODEINFO, to, size) };
+            // Closed meanwhile, or a file this program may not see. That is not the store: it has just read the store's
+            // own device and inode.
+            let gone = [
+                libc::EBADF,
+                libc::ENOENT,
+                libc::ENOTSUP,
+                libc::ESRCH,
+                libc::EPERM,
+            ];
+            let n = answered(pid, &gone, || unsafe {
+                libc::proc_pidfdinfo(pid, f.proc_fd, PROC_PIDFDVNODEINFO, to, size)
+            });
+            assert!(n == 0 || n == size, "program {pid}: {n} bytes");
             let stat = &found.vnode.vi_stat;
             n == size && files.contains(&(stat.vst_dev, stat.vst_ino))
         })
