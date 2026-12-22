@@ -150,21 +150,44 @@ pub fn start(p: &Program) -> Result<i32> {
 
 /// Wait until a program has ended, without collecting it. Its id stays its own until `reap`, so a signal sent
 /// meanwhile cannot reach another program that was given the same number.
+///
+/// On macOS `waitid` also returns for a program that was only paused, and again at once each time it is asked. So
+/// it is only asked, and the waiting is done with kqueue.
 pub fn wait_until_ended(pid: i32) {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    loop {
-        let r = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if r == 0 || Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            return;
+    let queue = unsafe { libc::kqueue() };
+    let queue = (queue >= 0).then(|| unsafe { OwnedFd::from_raw_fd(queue) });
+    while !has_ended(pid) {
+        let quiet = queue.as_ref().is_some_and(|q| {
+            let mut e: libc::kevent = unsafe { std::mem::zeroed() };
+            e.ident = pid as usize;
+            e.filter = libc::EVFILT_PROC;
+            e.flags = libc::EV_ADD | libc::EV_ONESHOT;
+            e.fflags = libc::NOTE_EXIT;
+            let mut got = e;
+            // The limit is for news that was missed. One that has just ended gives an error instead of news.
+            let limit = libc::timespec {
+                tv_sec: 5,
+                tv_nsec: 0,
+            };
+            unsafe { libc::kevent(q.as_raw_fd(), &e, 1, &mut got, 1, &limit) == 0 }
+        });
+        if !quiet {
+            // The news can come a moment before the program can be collected.
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
+}
+
+/// Also true when there is no such child.
+fn has_ended(pid: i32) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let how = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
+    let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, how) };
+    if r != 0 {
+        return Error::last_os_error().raw_os_error() != Some(libc::EINTR);
+    }
+    let end = [libc::CLD_EXITED, libc::CLD_KILLED, libc::CLD_DUMPED];
+    info.si_pid == pid && end.contains(&info.si_code)
 }
 
 /// Collect a program that has ended. Waits if it has not.
@@ -219,9 +242,11 @@ pub fn output(path: &Path, args: &[&str], limit: Duration) -> Option<String> {
     let in_time = ended.recv_timeout(limit).is_ok();
     if !in_time {
         signal(pid, libc::SIGKILL);
+        // Not here: one that is stuck in the kernel, on a network disk for example, does not end even so.
+        std::thread::spawn(move || reap(pid));
+        return None;
     }
-    let exit = reap(pid);
-    if !in_time || exit != Exit::Code(0) {
+    if reap(pid) != Exit::Code(0) {
         return None;
     }
     // Something it left behind may hold the pipe open, so this wait has the same end.
@@ -304,6 +329,40 @@ mod tests {
             None
         );
         assert!(t.elapsed() < S);
+    }
+
+    #[test]
+    fn a_paused_program_has_not_ended() {
+        let pid = start(&Program {
+            path: Path::new("/bin/sleep"),
+            args: &["60"],
+            env: &[],
+            dir: None,
+            fds: &[],
+        })
+        .unwrap();
+        // Paused before anybody watches it, so that the first look finds it so.
+        signal(pid, libc::SIGSTOP);
+        std::thread::sleep(Duration::from_millis(300));
+        let (tx, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            wait_until_ended(pid);
+            let _ = tx.send(());
+        });
+        assert!(ended.recv_timeout(Duration::from_secs(1)).is_err());
+        signal(pid, libc::SIGKILL);
+        assert!(ended.recv_timeout(Duration::from_secs(10)).is_ok());
+        assert_eq!(reap(pid), Exit::Signal(libc::SIGKILL));
+        // One that is gone already is not waited for.
+        wait_until_ended(pid);
+    }
+
+    #[test]
+    fn a_program_that_is_given_up_on_is_not_waited_for() {
+        let t = Instant::now();
+        let limit = Duration::from_millis(100);
+        assert_eq!(output(Path::new("/bin/sleep"), &["60"], limit), None);
+        assert!(t.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

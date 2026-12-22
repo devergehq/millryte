@@ -28,6 +28,7 @@ struct Tool {
 
 pub struct Supervisor {
     tools: Vec<Tool>,
+    real: bool,
 }
 
 impl Supervisor {
@@ -58,17 +59,20 @@ impl Supervisor {
         });
         Ok(Supervisor {
             tools: tools.collect::<Result<_>>()?,
+            real: config.real,
         })
     }
 
     pub fn status(&self) -> Status {
+        let tools: Vec<_> = self
+            .tools
+            .iter()
+            .map(|t| t.shared.lock().unwrap().now())
+            .collect();
         Status {
             version: env!("CARGO_PKG_VERSION").into(),
-            tools: self
-                .tools
-                .iter()
-                .map(|t| t.shared.lock().unwrap().now())
-                .collect(),
+            test_copy: !self.real || tools.iter().any(|t| t.stand_in),
+            tools,
         }
     }
 

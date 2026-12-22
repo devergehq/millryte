@@ -181,18 +181,19 @@ fn main() {
             continue;
         }
         let t = t.clone();
-        std::thread::spawn(move || {
-            for c in l.incoming().flatten() {
-                if t.stopping.load(SeqCst) {
-                    return;
-                }
-                t.busy.fetch_add(1, SeqCst);
-                let t = t.clone();
-                std::thread::spawn(move || {
-                    one(&t, c);
-                    t.busy.fetch_sub(1, SeqCst);
-                });
+        std::thread::spawn(move || loop {
+            let Ok(c) = millryte::ports::accept(&l) else {
+                continue;
+            };
+            if t.stopping.load(SeqCst) {
+                return;
             }
+            t.busy.fetch_add(1, SeqCst);
+            let t = t.clone();
+            std::thread::spawn(move || {
+                one(&t, c);
+                t.busy.fetch_sub(1, SeqCst);
+            });
         });
     }
     loop {
@@ -318,7 +319,7 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
             let (last_use, unsent) = t.used.lock().unwrap().clone();
             let failing = t.is("failing") || store == Some(None);
             let mut v = json!({
-                "agreement": 1, "tool": t.name, "version": "0.0.1", "pid": std::process::id(),
+                "agreement": 1, "tool": t.name, "version": "0.0.1", "stand_in": true, "pid": std::process::id(),
                 "status": if failing { "failing" } else { "ok" },
                 "store": { "path": t.db, "version": store.flatten(), "counts": {} },
                 "safe_mode": false, "changes": t.changes.load(SeqCst),

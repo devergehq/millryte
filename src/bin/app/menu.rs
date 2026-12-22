@@ -5,10 +5,11 @@ use crate::layout::{self, Action, Entry, Mark};
 use block2::RcBlock;
 use millryte::supervisor::{Act, Supervisor};
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSColor, NSImage, NSImageSymbolConfiguration,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSApplicationTerminateReply, NSCellImagePosition, NSColor, NSImage, NSImageSymbolConfiguration,
     NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
 };
 use objc2_foundation::{
@@ -24,11 +25,12 @@ struct Inside {
     item: Retained<NSStatusItem>,
     menu: Retained<NSMenu>,
     shown: RefCell<Vec<Entry>>,
-    alert: RefCell<Option<bool>>,
+    /// What the icon says now: its description and the word beside it.
+    icon: RefCell<(String, &'static str)>,
     /// An item's tag is a place in this list.
     actions: RefCell<Vec<Action>>,
     /// Tools to open once they run, and until when that is still wanted.
-    waiting: RefCell<Vec<(String, Instant)>>,
+    waiting: RefCell<Vec<layout::Waiting>>,
 }
 
 define_class!(
@@ -41,6 +43,16 @@ define_class!(
 
     unsafe impl NSObjectProtocol for Menu {}
 
+    unsafe impl NSApplicationDelegate for Menu {
+        /// macOS asks this at logout, and when another program tells the app to quit. AppKit would end the app
+        /// at once, with its tools still running.
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            quit(self.ivars().tools.clone());
+            NSApplicationTerminateReply::TerminateLater
+        }
+    }
+
     impl Menu {
         #[unsafe(method(clicked:))]
         fn clicked(&self, sender: &NSMenuItem) {
@@ -49,7 +61,7 @@ define_class!(
             match a {
                 Some(Action::OpenWhenUp { tool, start }) => {
                     let until = Instant::now() + Duration::from_secs(60);
-                    i.waiting.borrow_mut().push((tool.clone(), until));
+                    layout::wait_for(&mut i.waiting.borrow_mut(), &tool, until);
                     if start {
                         act(Action::Tool(Act::Start, tool), i.tools.clone());
                     }
@@ -65,6 +77,15 @@ fn open(address: &str) {
     if let Some(u) = NSURL::URLWithString(&NSString::from_str(address)) {
         NSWorkspace::sharedWorkspace().openURL(&u);
     }
+}
+
+/// Stop the tools, and then end. The menu stays alive meanwhile.
+fn quit(tools: Arc<Supervisor>) {
+    std::thread::spawn(move || {
+        tools.quit();
+        // 0: macOS leaves the app down until the next login, or until it is opened.
+        std::process::exit(0);
+    });
 }
 
 fn act(a: Action, tools: Arc<Supervisor>) {
@@ -83,18 +104,12 @@ fn act(a: Action, tools: Arc<Supervisor>) {
         }
         Action::RestartAll => {
             std::thread::spawn(move || {
-                for t in tools.status().tools {
-                    tools.act(&t.name, Act::Restart);
+                for t in layout::to_restart(&tools.status()) {
+                    tools.act(&t, Act::Restart);
                 }
             });
         }
-        Action::Quit => {
-            std::thread::spawn(move || {
-                tools.quit();
-                // 0: macOS leaves the app down until the next login, or until it is opened.
-                std::process::exit(0);
-            });
-        }
+        Action::Quit => quit(tools),
     }
 }
 
@@ -110,7 +125,7 @@ impl Menu {
             item,
             menu,
             shown: RefCell::default(),
-            alert: RefCell::default(),
+            icon: RefCell::default(),
             actions: RefCell::default(),
             waiting: RefCell::default(),
         };
@@ -124,12 +139,22 @@ impl Menu {
         for address in layout::ready(&mut i.waiting.borrow_mut(), &now) {
             open(&address);
         }
-        let alert = now.needs_attention();
-        if i.alert.replace(Some(alert)) != Some(alert) {
+        let icon = (layout::says(&now), layout::beside_icon(&now));
+        if *i.icon.borrow() != icon {
             if let Some(b) = i.item.button(mtm) {
-                b.setImage(Some(&icon::image(alert)));
-                b.setToolTip(Some(&NSString::from_str(icon::says(alert))));
+                let says = NSString::from_str(&icon.0);
+                let image = icon::image(now.needs_attention());
+                image.setAccessibilityDescription(Some(&says));
+                b.setImage(Some(&image));
+                b.setToolTip(Some(&says));
+                b.setTitle(&NSString::from_str(icon.1));
+                b.setImagePosition(if icon.1.is_empty() {
+                    NSCellImagePosition::ImageOnly
+                } else {
+                    NSCellImagePosition::ImageLeading
+                });
             }
+            i.icon.replace(icon);
         }
         let want = layout::menu(&now);
         if *i.shown.borrow() != want {
@@ -223,6 +248,7 @@ pub fn run(tools: Arc<Supervisor>) -> ! {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let menu = Menu::new(tools, mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*menu)));
     menu.refresh(mtm);
     let each_second = RcBlock::new(move |_: NonNull<NSTimer>| menu.refresh(mtm));
     unsafe {

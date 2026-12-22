@@ -61,6 +61,8 @@ that "with no exceptions" eval '[[ -z "$(codesign -d --entitlements - --xml "$AP
 if soon 25 running; then ok "macOS runs it, and all four tools run"; else
   no "macOS runs it, and all four tools run"; cat "$DIR/home/logs/app.log"; exit 1
 fi
+SAYS="$("$APP/Contents/Helpers/millryte" status)"
+that "it says that it is a test copy" grep -q "TEST COPY, not your real tools" <<<"$SAYS"
 ABOUT="$(launchctl print "$JOB")"
 that "the job names the sign-in service" grep -q "$ID.links" <<<"$ABOUT"
 that "macOS gives it time to stop its tools" grep -q "exit timeout = 15" <<<"$ABOUT"
@@ -69,6 +71,7 @@ that "a tool started this way finds gh" grep -q '"gh":true' <<<"$G"
 that "a tool started this way finds floor" grep -q '"floor":true' <<<"$G"
 
 OLD="$(pid)"; TOOLS="$(tool_pids)"
+that "started with the job's name but not by macOS, it only hands over" env XPC_SERVICE_NAME="$ID" "$APP/Contents/MacOS/Millryte"
 [[ -n "$OLD" && -n "$TOOLS" ]] || { no "a process to kill"; exit 1; }
 kill -9 "$OLD"
 that "killed, macOS starts it again" soon 15 new_app
@@ -85,4 +88,15 @@ sleep 12 # Longer than the 10 seconds macOS waits between two starts.
 that "and macOS leaves it down" no_pid
 "$APP/Contents/MacOS/Millryte"
 that "opened again, all four tools run" soon 25 running
+
+# macOS asks apps to quit this way at logout. A paused tool does not notice that the app is gone, so it is only
+# ended if the app stays to do it.
+TOOLS="$(tool_pids)"; P="$(head -1 <<<"$TOOLS")"
+[[ -n "$P" ]] || { no "a tool to pause"; exit 1; }
+kill -STOP "$P"
+osascript -e "tell application id \"$ID\" to quit" >/dev/null 2>&1 & ASK=$!
+that "told to quit, it ends" soon 12 no_pid
+for p in $TOOLS; do that "and tool $p with it" ended "$p" || true; done
+if ! ended "$P"; then kill -9 "$P"; fi
+wait "$ASK"
 if [[ -n "${KEEP_OPEN:-}" ]]; then echo "open for $KEEP_OPEN s: $APP"; sleep "$KEEP_OPEN"; fi

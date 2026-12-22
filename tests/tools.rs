@@ -19,12 +19,28 @@ fn quick() -> Timing {
         stop_term: MS(500),
         stop_kill: MS(300),
         health_every: MS(250),
-        // Long enough for a busy machine. A tool that is well answers in a millisecond.
-        health_wait: MS(1000),
+        // A tool that is well answers in a millisecond, but a busy Mac can stand still for seconds.
+        health_wait: MS(10_000),
         health_misses: 3,
         failures: 5,
         failure_window: Duration::from_secs(60),
         restart_after: MS(20),
+    }
+}
+
+/// With time to see that a tool crashed before it is started again.
+fn seen() -> Timing {
+    Timing {
+        restart_after: MS(1500),
+        ..quick()
+    }
+}
+
+/// For a tool that does not answer, which has to be waited for.
+fn silent() -> Timing {
+    Timing {
+        health_wait: MS(1000),
+        ..seen()
     }
 }
 
@@ -47,6 +63,10 @@ struct Run {
 
 impl Run {
     fn new(words: &str, timing: Timing, change: impl FnOnce(&mut ToolConfig)) -> Run {
+        Run::with(false, words, timing, change)
+    }
+
+    fn with(real: bool, words: &str, timing: Timing, change: impl FnOnce(&mut ToolConfig)) -> Run {
         let dir = tempfile::tempdir().unwrap();
         let port = free();
         let mut t = ToolConfig {
@@ -68,6 +88,7 @@ impl Run {
             identifier: "test".into(),
             home: dir.path().into(),
             tools: vec![t],
+            real,
         };
         Run {
             s: Supervisor::start(&config, timing).unwrap(),
@@ -235,18 +256,21 @@ fn after_five_crashes_it_stops_trying_until_it_is_asked() {
     assert!(t.needs_attention && r.s.status().needs_attention());
     let starts = || {
         let log = std::fs::read_to_string(r.dir.path().join("logs/floor.log")).unwrap();
-        log.lines()
+        let n = log
+            .lines()
             .filter(|l| l.starts_with("stand-in: crashing"))
-            .count()
+            .count();
+        (n, log)
     };
-    assert_eq!(starts(), 5);
+    let (n, log) = starts();
+    assert_eq!(n, 5, "{log}");
     std::thread::sleep(MS(500));
-    assert_eq!(starts(), 5, "no sixth try");
+    assert_eq!(starts().0, 5, "no sixth try");
     assert_eq!(r.get("/").code(), Some(503));
     r.s.act("floor", Act::Start);
     r.until(State::Restarting);
     r.until(State::GaveUp);
-    assert_eq!(starts(), 10, "asking for it gives it five more");
+    assert_eq!(starts().0, 10, "asking for it gives it five more");
 }
 
 #[test]
@@ -295,8 +319,23 @@ fn an_address_the_tool_does_not_accept_is_refused_and_not_tried_again() {
 }
 
 #[test]
+fn a_test_copy_is_told_from_the_real_app() {
+    // Another table than the one that ships.
+    let r = Run::new("", quick(), |_| {});
+    assert!(r.s.status().test_copy);
+    // The table that ships, with nothing odd about its tools.
+    let r = Run::with(true, "", quick(), |t| t.program = "/no/such/tool".into());
+    r.until(State::Missing);
+    assert!(!r.s.status().test_copy);
+    // The same table, but the stand-in has a tool's name.
+    let r = Run::with(true, "", quick(), |_| {});
+    r.until(State::Running);
+    assert!(r.s.status().test_copy);
+}
+
+#[test]
 fn an_end_with_0_that_nobody_asked_for_is_a_crash() {
-    let r = Run::new("exit=0,once", quick(), |_| {});
+    let r = Run::new("exit=0,once", seen(), |_| {});
     // The first start makes the store and ends with 0. The second one behaves.
     r.until(State::Restarting);
     r.until(State::Running);
@@ -304,7 +343,7 @@ fn an_end_with_0_that_nobody_asked_for_is_a_crash() {
 
 #[test]
 fn a_tool_that_does_not_answer_is_restarted() {
-    let r = Run::new("deaf,once", quick(), |_| {});
+    let r = Run::new("deaf,once", silent(), |_| {});
     let t = r.until(State::Restarting);
     assert!(t
         .reason
@@ -315,26 +354,43 @@ fn a_tool_that_does_not_answer_is_restarted() {
 
 #[test]
 fn failing_health_and_a_wrong_version_count_as_misses() {
-    let r = Run::new("failing", quick(), |_| {});
-    assert!(r
-        .until(State::Restarting)
-        .reason
-        .unwrap()
-        .contains("the store cannot be read"));
-    let r = Run::new("half", quick(), |_| {});
+    let r = Run::new("failing", seen(), |_| {});
+    let why = r.until(State::Restarting).reason.unwrap();
+    assert!(why.contains("the store cannot be read"), "{why}");
+    let r = Run::new("half", silent(), |_| {});
+    let why = r.until(State::Restarting).reason.unwrap();
     assert!(
-        r.until(State::Restarting)
-            .reason
-            .unwrap()
-            .contains("no answer"),
-        "one address is not enough"
+        why.contains("no answer"),
+        "one address is not enough: {why}"
     );
-    let r = Run::new("", quick(), |t| t.version = Some("9.9.9".into()));
-    assert!(r
-        .until(State::Restarting)
-        .reason
-        .unwrap()
-        .contains("version 0.0.1, not 9.9.9"));
+    let r = Run::new("", seen(), |t| t.version = Some("9.9.9".into()));
+    let why = r.until(State::Restarting).reason.unwrap();
+    assert!(why.contains("version 0.0.1, not 9.9.9"), "{why}");
+}
+
+#[test]
+fn a_paused_tool_is_restarted_and_can_be_stopped() {
+    let pause = |r: &Run| {
+        let pid = r.until(State::Running).pid.unwrap();
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        pid
+    };
+    let r = Run::new("", silent(), |_| {});
+    let pid = pause(&r);
+    let t = r.until(State::Restarting);
+    assert!(t.reason.unwrap().contains("3 health checks failed"));
+    assert!(!alive(pid));
+
+    let pid = pause(&r);
+    r.s.act("floor", Act::Stop);
+    r.until(State::Stopped);
+    assert!(!alive(pid));
+
+    r.s.act("floor", Act::Start);
+    let pid = pause(&r);
+    let t = Instant::now();
+    r.s.quit();
+    assert!(!alive(pid) && t.elapsed() < Duration::from_secs(10));
 }
 
 #[test]

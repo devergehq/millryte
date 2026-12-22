@@ -13,13 +13,15 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 /// Removed before the app adds the ones it means (see "The environment" in the agreement).
-pub const NOT_FOR_TOOLS: [&str; 6] = [
+pub const NOT_FOR_TOOLS: [&str; 7] = [
     "MILLRYTE_LOCK_FD",
     "MILLRYTE_SAFE_MODE",
     "DRAFTING_DESK_DB",
     "REVIEW_DESK_DB",
     "FLOOR_DB",
     "RULEBOOK_DB",
+    // launchd's name for this app. A program that has it can take itself for the app.
+    "XPC_SERVICE_NAME",
 ];
 
 /// Used only when /etc/paths cannot be read. Too long a list costs one needless question to the shell.
@@ -88,27 +90,57 @@ fn ask(shell: &Path, limit: Duration) -> Option<String> {
     path.contains(':').then(|| path.to_owned())
 }
 
-/// The user's own `PATH`. Asked for once, and again at the next start of a tool if there was no answer: right
-/// after a login the Mac is busy, and a tool started then must not stay without `gh` for good.
-pub fn user_path() -> String {
-    static KNOWN: Mutex<Option<String>> = Mutex::new(None);
-    let mut known = KNOWN.lock().unwrap();
-    if let Some(p) = &*known {
-        return p.clone();
-    }
+type Then = Box<dyn FnOnce(String) + Send>;
+
+/// What is known of the user's `PATH`, and who waits for it.
+struct Asked {
+    known: Option<String>,
+    asking: bool,
+    waiting: Vec<Then>,
+}
+
+/// Give the user's own `PATH` to `then`, at once or on another thread: a shell can take long, and nobody may wait
+/// for it who has something else to do. Everyone who asks meanwhile gets the same answer.
+///
+/// Asked for once, and again at the next start of a tool if there was no answer: right after a login the Mac is
+/// busy, and a tool started then must not stay without `gh` for good.
+pub fn user_path(then: impl FnOnce(String) + Send + 'static) {
+    static ASKED: Mutex<Asked> = Mutex::new(Asked {
+        known: None,
+        asking: false,
+        waiting: Vec::new(),
+    });
+    let mut a = ASKED.lock().unwrap();
     let mine = std::env::var("PATH").unwrap_or_default();
-    if !is_short(&mine, &stock()) {
-        return known.insert(mine).clone();
+    if a.known.is_none() && !is_short(&mine, &stock()) {
+        a.known = Some(mine.clone());
     }
-    match ask(&shell(), Duration::from_secs(10)) {
-        Some(p) => known.insert(p).clone(),
-        None => {
+    if let Some(p) = a.known.clone() {
+        drop(a);
+        return then(p);
+    }
+    a.waiting.push(Box::new(then));
+    if std::mem::replace(&mut a.asking, true) {
+        return;
+    }
+    drop(a);
+    std::thread::spawn(move || {
+        let answer = ask(&shell(), Duration::from_secs(10));
+        if answer.is_none() {
             eprintln!(
                 "millryte: the login shell did not give a PATH, so tools may not find gh or floor"
             );
-            mine
         }
-    }
+        let mut a = ASKED.lock().unwrap();
+        a.known = answer.clone();
+        a.asking = false;
+        let waiting = std::mem::take(&mut a.waiting);
+        drop(a);
+        let path = answer.unwrap_or(mine);
+        for then in waiting {
+            then(path.clone());
+        }
+    });
 }
 
 /// What a tool gets: `base` without the variables above, with `path`, and then `extra`.
@@ -171,6 +203,7 @@ mod tests {
 
     #[test]
     fn a_tool_gets_none_of_the_variables_that_would_mislead_it() {
+        assert!(NOT_FOR_TOOLS.contains(&"XPC_SERVICE_NAME"));
         let base = NOT_FOR_TOOLS
             .iter()
             .chain(&["LANG", "PATH"])

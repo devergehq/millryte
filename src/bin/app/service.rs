@@ -14,9 +14,11 @@ fn agent(identifier: &str) -> Retained<SMAppService> {
     unsafe { SMAppService::agentServiceWithPlistName(&plist) }
 }
 
-/// launchd tells a job its label. An app that was opened by hand gets another name here.
+/// launchd tells a job its label. An app that was opened by hand gets another name here. The variable can be
+/// passed on, so launchd must be the parent as well.
 pub fn is_job(identifier: &str) -> bool {
-    std::env::var("XPC_SERVICE_NAME").is_ok_and(|n| n == identifier)
+    let from_launchd = unsafe { libc::getppid() } == 1;
+    from_launchd && std::env::var("XPC_SERVICE_NAME").is_ok_and(|n| n == identifier)
 }
 
 /// Have macOS run the app, now and at every login.

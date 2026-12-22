@@ -29,6 +29,9 @@ One thread looks after each tool (`src/tool.rs`). The table of tools is `resourc
 | Another program has its port | After 15 seconds names that program, and keeps trying |
 | The user stops it | Answers "not running" on its port, until it is started or the app starts again |
 
+The table can name the version each tool must report. It names none yet, so any version counts as healthy. The release
+build fills them in, and that comes with updates (DEV-1647).
+
 Every program is started in `src/spawn.rs`, and nowhere else: it is what keeps one tool's pipe and ports out of the next.
 
 Logs are in `~/.millryte/logs`: `<tool>.log` is the tool's standard error, with the app's own lines about it between, and
@@ -38,6 +41,12 @@ Logs are in `~/.millryte/logs`: `<tool>.log` is the tool's standard error, with 
 
 `src/bin/app/layout.rs` says what is in the menu, `menu.rs` shows it, and `icon.rs` draws the icon. The menu and
 `millryte status` are both made from one `Status`, so they cannot disagree. The command also gives the reasons.
+
+## Test copies
+
+Only the table that ships, in a bundle, makes the real app. With any other identifier, folder, port, program or setting, or
+with the stand-in in a tool's place, it is a test copy. The menu then begins with "TEST COPY, not your real tools", as does
+`millryte status`, and the menu bar has "TEST" beside the icon. The app works this out itself; there is nothing to set.
 
 ## Trying a tool against the app
 
@@ -53,6 +62,10 @@ Write a table with ports and a folder of your own, and never those in `resources
 cargo run --bin headless -- table.json
 MILLRYTE_SAFE_MODE=1 MILLRYTE_HOME=/tmp/my-test cargo run --bin millryte -- status
 ```
+
+**Do not sign in to it.** The address has the real tool's name, and a browser does not keep cookies apart by port, so
+signing in would overwrite the real tool's sign-in. A copy with a name of its own runs in safe mode, which the app does not
+do.
 
 Name a throwaway store, as above: the app does not run a tool in safe mode, so without it the tool opens the real one.
 To see a tool that already behaves, use `target/debug/stand-in` as the program. The words that make it misbehave are at the

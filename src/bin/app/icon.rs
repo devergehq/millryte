@@ -7,7 +7,7 @@ use objc2_app_kit::{
     NSBezierPath, NSBitmapImageFileType, NSBitmapImageRep, NSColor, NSGraphicsContext, NSImage,
     NSWindingRule,
 };
-use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize};
 
 /// The size of the picture. The dot goes beside it.
 const SIZE: f64 = 18.0;
@@ -56,15 +56,6 @@ fn draw(alert: bool) {
     }
 }
 
-/// The picture does not spell the name, so this is shown when the pointer rests on it, and read out.
-pub fn says(alert: bool) -> &'static str {
-    if alert {
-        "Millryte: a tool needs attention"
-    } else {
-        "Millryte"
-    }
-}
-
 /// A template image: macOS gives it the menu bar's own colour, light or dark. `alert` adds the dot.
 pub fn image(alert: bool) -> Retained<NSImage> {
     let size = NSSize::new(if alert { SIZE + DOT } else { SIZE }, SIZE);
@@ -74,12 +65,6 @@ pub fn image(alert: bool) -> Retained<NSImage> {
     });
     let i = NSImage::imageWithSize_flipped_drawingHandler(size, true, &block);
     i.setTemplate(true);
-    let says = if alert {
-        "Millryte, a tool needs attention"
-    } else {
-        "Millryte"
-    };
-    i.setAccessibilityDescription(Some(&NSString::from_str(says)));
     i
 }
 

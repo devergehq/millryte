@@ -20,6 +20,9 @@ pub struct Health {
     pub unsent: bool,
     #[serde(default)]
     pub error: Option<String>,
+    /// Only the stand-in says this. With it in a real tool's place, the app is a test copy.
+    #[serde(default)]
+    pub stand_in: bool,
 }
 
 /// Ask both addresses. Healthy means healthy on both; otherwise the reason, as a part of a sentence.

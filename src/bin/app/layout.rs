@@ -106,10 +106,11 @@ fn manage(tools: &[ToolStatus]) -> Vec<Entry> {
     for t in tools {
         let act = |label, a| entry(label, Some(Action::Tool(a, t.name.clone())));
         all.push(entry(&t.title, None));
+        // Always as many rows, or the ones below would move under the pointer while the menu is open.
         if t.state.is_up() {
             all.extend([act("Stop", Act::Stop), act("Restart", Act::Restart)]);
         } else {
-            all.push(act("Start", Act::Start));
+            all.extend([act("Start", Act::Start), entry("Restart", None)]);
         }
         all.extend([entry("Show Log", Some(Action::Log(t.log.clone()))), line()]);
     }
@@ -118,7 +119,7 @@ fn manage(tools: &[ToolStatus]) -> Vec<Entry> {
 }
 
 pub fn menu(s: &Status) -> Vec<Entry> {
-    let mut all = vec![entry(&format!("Millryte {}", s.version), None), line()];
+    let mut all = vec![entry(&s.heading(), None), line()];
     all.extend(s.tools.iter().map(row));
     all.extend([
         line(),
@@ -135,21 +136,72 @@ pub fn menu(s: &Status) -> Vec<Entry> {
     all
 }
 
+/// The word beside the icon. The user's own app has none.
+pub fn beside_icon(s: &Status) -> &'static str {
+    if s.test_copy {
+        "TEST"
+    } else {
+        ""
+    }
+}
+
+/// Shown when the pointer rests on the icon, and read out: the picture does not spell the name.
+pub fn says(s: &Status) -> String {
+    let test = if s.test_copy { " TEST COPY" } else { "" };
+    let alert = if s.needs_attention() {
+        ", a tool needs attention"
+    } else {
+        ""
+    };
+    format!("Millryte{test}{alert}")
+}
+
+/// A tool that the user wants opened as soon as it runs.
+#[derive(Debug)]
+pub struct Waiting {
+    tool: String,
+    until: Instant,
+    /// Whether it has been seen on its way up. If it is stopped after that, nobody waits for it any more.
+    seen: bool,
+}
+
+/// Once for each tool, however often it is clicked.
+pub fn wait_for(waiting: &mut Vec<Waiting>, tool: &str, until: Instant) {
+    waiting.retain(|w| w.tool != tool);
+    waiting.push(Waiting {
+        tool: tool.into(),
+        until,
+        seen: false,
+    });
+}
+
 /// Of the tools that wait to be opened: the addresses to open now. Those are taken off the list, and so are the
 /// ones that will not get there without the user.
-pub fn ready(waiting: &mut Vec<(String, Instant)>, s: &Status) -> Vec<String> {
+pub fn ready(waiting: &mut Vec<Waiting>, s: &Status) -> Vec<String> {
     let mut open = Vec::new();
-    waiting.retain(|(name, until)| {
-        let Some(t) = s.tools.iter().find(|t| t.name == *name) else {
+    waiting.retain_mut(|w| {
+        let Some(t) = s.tools.iter().find(|t| t.name == w.tool) else {
             return false;
         };
         if t.state == State::Running {
             open.push(t.address.clone());
             return false;
         }
-        !t.needs_attention && Instant::now() < *until
+        let stopped = matches!(t.state, State::Stopped | State::Stopping);
+        let given_up = stopped && w.seen;
+        w.seen |= !stopped;
+        !given_up && !t.needs_attention && Instant::now() < w.until
     });
     open
+}
+
+/// What "Restart All Tools" restarts: not a tool that the user has stopped.
+pub fn to_restart(s: &Status) -> Vec<String> {
+    s.tools
+        .iter()
+        .filter(|t| !matches!(t.state, State::Stopped | State::Stopping))
+        .map(|t| t.name.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -169,10 +221,12 @@ mod tests {
             version: None,
             last_use: None,
             unsent: false,
+            stand_in: false,
             log: "/l/floor.log".into(),
         };
         Status {
             version: "1.2.3".into(),
+            test_copy: false,
             tools: vec![tool],
         }
     }
@@ -223,6 +277,20 @@ mod tests {
     }
 
     #[test]
+    fn a_test_copy_is_known_by_its_first_line_and_beside_the_icon() {
+        let mut s = status(State::Running, None);
+        assert_eq!(menu(&s)[0].label, "Millryte 1.2.3");
+        assert_eq!((beside_icon(&s), says(&s).as_str()), ("", "Millryte"));
+        s.test_copy = true;
+        assert_eq!(
+            menu(&s)[0].label,
+            "Millryte 1.2.3, TEST COPY, not your real tools"
+        );
+        assert_eq!(beside_icon(&s), "TEST");
+        assert_eq!(says(&s), "Millryte TEST COPY");
+    }
+
+    #[test]
     fn the_rest_is_in_one_submenu_by_tool() {
         let labels = |state| {
             let m = menu(&status(state, None));
@@ -241,14 +309,22 @@ mod tests {
         assert_eq!(labels(State::Running), up);
         assert_eq!(
             labels(State::GaveUp),
-            ["Floor", "Start", "Show Log", "Restart All Tools"]
+            ["Floor", "Start", "Restart", "Show Log", "Restart All Tools"]
         );
+    }
+
+    fn waits(until: Instant) -> Vec<Waiting> {
+        let mut w = Vec::new();
+        // Two clicks.
+        wait_for(&mut w, "floor", until);
+        wait_for(&mut w, "floor", until);
+        w
     }
 
     #[test]
     fn a_tool_that_waits_is_opened_once_when_it_runs() {
         let later = Instant::now() + std::time::Duration::from_secs(60);
-        let mut w = vec![("floor".to_string(), later)];
+        let mut w = waits(later);
         assert!(ready(&mut w, &status(State::Stopped, None)).is_empty());
         assert!(ready(&mut w, &status(State::Starting, None)).is_empty());
         assert_eq!(
@@ -257,8 +333,46 @@ mod tests {
         );
         assert!(w.is_empty());
         for (state, until) in [(State::Refused, later), (State::Starting, Instant::now())] {
-            let mut w = vec![("floor".to_string(), until)];
+            let mut w = waits(until);
             assert!(ready(&mut w, &status(state, None)).is_empty() && w.is_empty());
         }
+    }
+
+    #[test]
+    fn a_tool_stopped_on_its_way_up_is_not_opened_later() {
+        let mut w = waits(Instant::now() + std::time::Duration::from_secs(60));
+        for state in [
+            State::Starting,
+            State::Stopping,
+            State::Stopped,
+            State::Running,
+        ] {
+            assert!(ready(&mut w, &status(state, None)).is_empty(), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn rows_do_not_move_when_a_tool_changes() {
+        let rows = |s| {
+            menu(&status(s, None))
+                .iter()
+                .map(|e| e.children.len())
+                .collect::<Vec<_>>()
+        };
+        for s in [
+            State::GaveUp,
+            State::Stopped,
+            State::Stopping,
+            State::Missing,
+        ] {
+            assert_eq!(rows(s), rows(State::Running), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn restarting_all_leaves_a_stopped_tool_alone() {
+        assert_eq!(to_restart(&status(State::Running, None)), ["floor"]);
+        assert_eq!(to_restart(&status(State::GaveUp, None)), ["floor"]);
+        assert!(to_restart(&status(State::Stopped, None)).is_empty());
     }
 }

@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 pub struct Status {
     /// The app's own version.
     pub version: String,
+    /// Not the user's own app: another identifier, folder, port or program, or a stand-in for a tool.
+    pub test_copy: bool,
     pub tools: Vec<ToolStatus>,
 }
 
@@ -27,6 +29,8 @@ pub struct ToolStatus {
     pub version: Option<String>,
     pub last_use: Option<String>,
     pub unsent: bool,
+    /// It is the stand-in, and not the tool.
+    pub stand_in: bool,
     pub log: String,
 }
 
@@ -72,10 +76,20 @@ impl Status {
         self.tools.iter().any(|t| t.needs_attention)
     }
 
+    /// The first line of the menu, and of `millryte status`.
+    pub fn heading(&self) -> String {
+        let test = if self.test_copy {
+            ", TEST COPY, not your real tools"
+        } else {
+            ""
+        };
+        format!("Millryte {}{test}", self.version)
+    }
+
     /// For a person or an agent at a terminal.
     pub fn text(&self) -> String {
         let wide = self.tools.iter().map(|t| t.name.len()).max().unwrap_or(0);
-        let mut s = format!("Millryte {}\n", self.version);
+        let mut s = format!("{}\n", self.heading());
         for t in &self.tools {
             s += &format!("  {:wide$}  {}  {}\n", t.name, t.address, t.summary);
             if let Some(r) = &t.reason {

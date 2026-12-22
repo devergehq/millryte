@@ -27,6 +27,8 @@ pub enum Msg {
     /// The sender hears back once the tool's state shows it.
     Act(Act, Sender<()>),
     Quit,
+    /// The user's own `PATH`, which a tool waits for before it starts.
+    Path(String),
     Ended(u64),
     Health(u64, std::result::Result<Health, String>),
 }
@@ -53,6 +55,7 @@ impl Shared {
                 version: None,
                 last_use: None,
                 unsent: false,
+                stand_in: false,
                 log: log_file(logs, t).display().to_string(),
             },
             retry_at: None,
@@ -95,6 +98,8 @@ enum Phase {
         since: Instant,
         next: Instant,
     },
+    /// The port is ours, and answers. The user's shell has not yet said what `PATH` to give the tool.
+    Shell,
     /// Crashed. The next start is at this time.
     Wait(Instant),
     Up(Child),
@@ -179,6 +184,12 @@ impl Runner {
                     let _ = heard.send(());
                     false
                 }
+                Some(Msg::Path(p)) => {
+                    if matches!(m.phase, Phase::Shell) {
+                        m.launch_with(&p);
+                    }
+                    false
+                }
                 Some(Msg::Ended(run)) if run == m.run => m.ended(),
                 Some(Msg::Health(run, h)) if run == m.run => {
                     m.health(h);
@@ -196,7 +207,7 @@ impl Runner {
 impl Machine {
     fn due(&self) -> Option<Instant> {
         match &self.phase {
-            Phase::Down | Phase::Up(_) => None,
+            Phase::Down | Phase::Shell | Phase::Up(_) => None,
             Phase::Port { next, .. } => Some(*next),
             Phase::Wait(at) => Some(*at),
             Phase::Stopping { next, .. } => *next,
@@ -221,7 +232,7 @@ impl Machine {
                 *next = (*signal == libc::SIGTERM).then(|| Instant::now() + t.stop_kill);
                 *signal = libc::SIGKILL;
             }
-            Phase::Down | Phase::Up(_) => {}
+            Phase::Down | Phase::Shell | Phase::Up(_) => {}
         }
     }
 
@@ -251,10 +262,12 @@ impl Machine {
                 *next = *since;
                 self.set(State::Starting, "Starting", None);
             }
-            (Phase::Down | Phase::Wait(_), Act::Stop) => {
+            (Phase::Down | Phase::Shell | Phase::Wait(_), Act::Stop) => {
                 self.phase = Phase::Down;
                 self.set(State::Stopped, "Stopped", None);
             }
+            // It is starting already.
+            (Phase::Shell, _) => {}
             (Phase::Down | Phase::Wait(_), _) => self.launch(),
         }
     }
@@ -334,9 +347,18 @@ impl Machine {
             let what = format!("{} does not exist", self.r.tool.program.display());
             return self.set(State::Missing, "Not in this copy of Millryte", Some(what));
         }
+        self.phase = Phase::Shell;
+        self.set(State::Starting, "Starting", None);
+        let tx = self.r.tx.clone();
+        env::user_path(move |p| {
+            let _ = tx.send(Msg::Path(p));
+        });
+    }
+
+    fn launch_with(&mut self, path: &str) {
         self.placeholder = None;
         self.run += 1;
-        match self.start() {
+        match self.start(path) {
             Ok(child) => {
                 self.set(State::Starting, "Starting", None);
                 self.shared(|s| s.status.pid = Some(child.pid));
@@ -349,7 +371,7 @@ impl Machine {
         }
     }
 
-    fn start(&self) -> Result<Child> {
+    fn start(&self, path: &str) -> Result<Child> {
         let (t, Some(ports)) = (&self.r.tool, &self.ports) else {
             return Err(std::io::ErrorKind::NotConnected.into());
         };
@@ -357,7 +379,7 @@ impl Machine {
         // Files and not pipes: a tool that is finishing after the app has died can still write.
         let (err, log_from) = open_log(&log)?;
         let (out, _) = open_log(&log.with_extension("out.log"))?;
-        let env = env::for_tool(std::env::vars_os(), &env::user_path(), &t.env);
+        let env = env::for_tool(std::env::vars_os(), path, &t.env);
         let (read, mut write) = std::io::pipe()?;
         let pid = spawn::start(&Program {
             path: &t.program,
@@ -496,13 +518,15 @@ impl Machine {
         match h {
             Ok(h) => {
                 child.misses = 0;
-                self.set(State::Running, "Running", None);
                 self.shared(|s| {
                     s.status.version = Some(h.version);
+                    s.status.stand_in = h.stand_in;
                     // Null after a restart does not mean that nobody used it before.
                     s.status.last_use = h.last_use.or(s.status.last_use.take());
                     s.status.unsent = h.unsent;
                 });
+                // Last, so that nobody sees it running without the rest.
+                self.set(State::Running, "Running", None);
             }
             Err(why) => {
                 child.misses += 1;

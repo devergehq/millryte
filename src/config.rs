@@ -14,9 +14,27 @@ pub struct Config {
     /// Where the app keeps its socket and logs. `~/` is the user's home.
     pub home: PathBuf,
     pub tools: Vec<ToolConfig>,
+    /// Whether this is the table that ships, in a bundle: the user's own app. The file cannot say so itself, and
+    /// anything else is a test copy, which the menu shows.
+    #[serde(skip)]
+    pub real: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// The table that ships.
+const SHIPPED: &str = include_str!("../resources/millryte.json");
+
+/// The same table, whichever versions it asks for: a release may fill those in.
+fn same(a: &Config, b: &Config) -> bool {
+    let tool = |t: &ToolConfig| ToolConfig {
+        version: None,
+        ..t.clone()
+    };
+    a.identifier == b.identifier
+        && a.home == b.home
+        && a.tools.iter().map(tool).eq(b.tools.iter().map(tool))
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolConfig {
     /// `drafting-desk`, `review-desk`, `floor` or `rulebook`. It is also the first part of the address.
@@ -51,6 +69,9 @@ impl Config {
             |e: String| Error::new(ErrorKind::InvalidData, format!("{}: {e}", file.display()));
         let mut c: Config =
             serde_json::from_slice(&std::fs::read(file)?).map_err(|e| bad(e.to_string()))?;
+        // As written, before any path is filled in. A program name in it is then the bundle's own Helpers.
+        c.real = file.ends_with("Contents/Resources/millryte.json")
+            && serde_json::from_str(SHIPPED).is_ok_and(|s| same(&c, &s));
         if let Ok(rest) = c.home.strip_prefix("~") {
             c.home = crate::env::home().join(rest);
         }
@@ -157,6 +178,32 @@ mod tests {
         assert!(c.tools[0].program.ends_with("A.app/Contents/Helpers/floor"));
         assert_eq!(c.home, crate::env::home().join(".m"));
         assert_eq!(c.tools[0].address(), "http://floor.localhost:4777");
+    }
+
+    #[test]
+    fn only_the_table_that_ships_in_a_bundle_is_the_real_app() {
+        let bundle = "A.app/Contents/Resources/millryte.json";
+        let real = |at: &str, from: &str, to: &str| {
+            assert!(SHIPPED.contains(from), "{from}");
+            load(at, &SHIPPED.replace(from, to)).unwrap().real
+        };
+        assert!(real(bundle, "", ""));
+        let pinned = "\"port\": 4777, \"version\": \"1.0.0\"";
+        assert!(real(bundle, "\"port\": 4777", pinned));
+
+        assert!(!real("millryte.json", "", ""), "not in a bundle");
+        for (from, to) in [
+            ("au.com.deverge.millryte", "au.com.deverge.millryte.test"),
+            ("~/.millryte", "/tmp/millryte"),
+            ("4777", "24777"),
+            ("Helpers/floor", "Helpers/stand-in"),
+            (
+                "\"port\": 4777",
+                "\"port\": 4777, \"env\": {\"FLOOR_DB\": \"/tmp/f\"}",
+            ),
+        ] {
+            assert!(!real(bundle, from, to), "{to}");
+        }
     }
 
     #[test]
