@@ -400,7 +400,8 @@ turns it on. It applies to **every** command, not only `serve`.
 
 | Never | Because |
 |---|---|
-| Open the default store, or run without being told which store: by its variable, or by an option such as `--db` | A copy must not touch the real data. [How to compare](#is-it-the-default-store) |
+| Open the default store or anything else in its folder, or run without being told which store: by its variable, or by an option such as `--db` | A copy must not touch the real data. [How to compare](#is-it-the-default-store) |
+| Start when `HOME` is not set, is empty, is not a full path or is not valid text | It cannot tell which store is the real one |
 | Accept a store value that starts with `file:`, from its variable or from an option such as `--db` | SQLite can read it as an address with settings of its own, so checking it as a path proves nothing. Refuse it before anything is opened |
 | Contact Allele, not even to read | A copy holds the same questions, and would prompt real sessions again |
 | Write to GitHub: no review, no push | R-30 |
@@ -414,15 +415,26 @@ An act that is refused says "safe mode: ..." and fails *before* it changes the s
 
 ### Is it the default store?
 
-- **If both files exist**, compare device and inode with `stat`, so that a link does not get past. Never open the store to
-  compare it: closing that file drops the locks SQLite holds in the same process.
-- **If either does not exist yet**, follow any link first, also one to a file that is not there. Then take the deepest
-  folder of each path that exists. Compare the two folders by device and inode, because a Mac can have two names for one
-  folder. Compare what is left of the paths after turning it into upper case and then lower case, by Unicode's rules.
-  Lower case alone is not enough: a Mac's disk takes `U+017F` for `s` and `U+FB02` for `fl`. Otherwise a copy given the
-  default path on a new Mac would create the real store.
-- **If it is not clear where a path leads, refuse it.** One with `..` after a folder that does not exist yet leads somewhere
-  else as soon as that folder is made.
+In safe mode a tool refuses the default store, **and every store that would land in the default store's folder or in any
+folder inside it**, whatever its name. A copy belongs somewhere else, and one rule is easier to keep than a list of names.
+
+That folder is the one in the default path, such as `~/.floor`, after following links. If the default store itself is a
+link to a file in another folder, only that file is refused, not that folder.
+
+1. **Find where both lead**, the store that was given and the default store's folder. Follow every link, also one to a file
+   or folder that is not there yet.
+2. **Compare every folder on the way** to the given store that exists with the default store's folder, by device and
+   inode, because a Mac can have two names for one folder. If one is the same, refuse.
+3. **If the default store's folder does not exist yet**, take the deepest folder of each path that does. If they are the
+   same, compare the names that are left, name by name, after turning them into upper case and then lower case, by
+   Unicode's rules. If the given store's begin with the default folder's, refuse. Lower case alone is not enough: a
+   Mac's disk takes `U+017F` for `s` and `U+FB02` for `fl`. Otherwise a copy given the default path on a new Mac would
+   create the real store.
+4. **Compare the two stores as well**, because the default store can have a second name in another folder, or be a link to
+   a file in one. If both exist, compare device and inode with `stat`. If not, compare where they would land, as in
+   step 3. Never open the store to compare it: closing that file drops the locks SQLite holds in the same process.
+5. **If it is not clear where a path leads, refuse it.** One with `..` after a folder that does not exist yet leads
+   somewhere else as soon as that folder is made.
 
 | Tool | Store variable | Default store |
 |---|---|---|
@@ -431,7 +443,8 @@ An act that is refused says "safe mode: ..." and fails *before* it changes the s
 | The Floor | `FLOOR_DB` | `~/.floor/floor.db` |
 | The rulebook | `RULEBOOK_DB` | `~/.rulebook/rulebook.db` |
 
-A trial runs with safe mode on, the variable set to the copy, spare ports, and `changes` false.
+A trial runs with safe mode on, the variable set to the copy, spare ports, and `changes` false. The app therefore never
+puts a trial's copy in a tool's own folder.
 
 *Example.* `MILLRYTE_SAFE_MODE=1 review-desk post 12 ...` fails with "safe mode: nothing is posted to GitHub", and no
 attempt is recorded.
@@ -439,10 +452,14 @@ attempt is recorded.
 *Test.* Put programs named `gh`, `git`, `floor` and `open` first on `PATH`, each of which writes a file when run, and a
 socket where Allele's would be. Run every command and leave the server up for two of its sweeps. Nothing was run and
 nothing connected. Then try the default store by its path, by a link to it, and with no variable. Do this with a
-scratch home folder, once with a default store in it and once empty, when nothing may be created. Last, give `file:` with
+scratch home folder, once with a default store in it and once empty, when nothing may be created. Then give `file:` with
 the default store's path, and the same with `?mode=ro` at the end, by variable and by option: each is refused like any other
 store, and the default store and its folder are unchanged. In the empty home folder, try the default path in three more
 forms: in other case and with such a letter, with `/System/Volumes/Data` in front, and as `~/.missing/../` and the rest.
+Try another name in the default folder, one in a folder inside it, and one through a link to it: without the folder, with
+it, and with a store there. Each is refused and nothing is created. A copy in `~/.floor-copy`, whose name only begins the
+same, in `~/.millryte` or in a temporary folder still opens. Last, start with `HOME` not set, empty, set to `.`, and set to
+bytes that are not UTF-8: each is refused.
 
 ## 6. Store versions
 
