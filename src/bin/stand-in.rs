@@ -65,6 +65,26 @@ fn take(fd: i32, port: u16) -> TcpListener {
     }
 }
 
+const TOOLS: [&str; 4] = ["drafting-desk", "review-desk", "floor", "rulebook"];
+
+/// "Which address a tool accepts" in part 1. A real tool has one name of its own. This one plays any of the four,
+/// so it cannot refuse the names of the other three.
+fn accepts(name: &str, safe: bool, changes: bool, hostname: bool) -> bool {
+    let label = (1..=63).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-');
+    match (TOOLS.contains(&name), safe) {
+        (true, false) => true,
+        // A trial, which takes no changes.
+        (true, true) => !changes && !hostname,
+        (false, true) => label && !hostname,
+        (false, false) => false,
+    }
+}
+
 fn main() {
     millryte::signals::block();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -95,7 +115,16 @@ fn main() {
 
     let set = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let db = set("STAND_IN_DB");
-    if set("MILLRYTE_SAFE_MODE").is_some_and(|v| v != "0") && db.is_none() {
+    let safe = set("MILLRYTE_SAFE_MODE").is_some_and(|v| v != "0");
+    // Without a clear `false`, changes count as accepted.
+    let changes = start["changes"] != false;
+    if !accepts(&name, safe, changes, !start["hostname"].is_null()) {
+        end(
+            64,
+            &format!("stand-in: {address} is not an address for this tool"),
+        );
+    }
+    if safe && db.is_none() {
         end(78, "stand-in: safe mode: name a store with STAND_IN_DB");
     }
     let mut words: Vec<String> = set("STAND_IN")
@@ -136,7 +165,7 @@ fn main() {
         address,
         hostname: text("hostname"),
         db,
-        changes: AtomicBool::new(start["changes"] != false),
+        changes: AtomicBool::new(changes),
         busy: AtomicUsize::new(0),
         stopping: AtomicBool::new(false),
         used: Mutex::new((None, false)),
@@ -173,7 +202,9 @@ fn main() {
         }
         let v: Value = serde_json::from_str(&line).unwrap_or_default();
         if let Some(c) = v["changes"].as_bool() {
-            t.changes.store(c, SeqCst);
+            // A trial never takes changes, whatever it is told later.
+            t.changes
+                .store(c && !(safe && TOOLS.contains(&t.name.as_str())), SeqCst);
         }
         if v["open"].is_string() {
             eprintln!("stand-in: I have no sign-in, so no link was sent");
@@ -325,5 +356,24 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
             plain("200 OK", "whole")
         }
         _ => plain("200 OK", &t.name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accepts;
+
+    #[test]
+    fn the_table_of_addresses() {
+        // name, safe mode, changes, hostname
+        assert!(accepts("floor", false, true, true));
+        assert!(accepts("floor", true, false, false), "a trial");
+        assert!(!accepts("floor", true, true, false));
+        assert!(!accepts("fl-1646", false, true, false));
+        assert!(accepts("fl-1646", true, true, false), "a development copy");
+        assert!(!accepts("fl-1646", true, true, true));
+        for bad in ["", "-a", "a-", "A", "a.b", &"a".repeat(64)] {
+            assert!(!accepts(bad, true, true, false), "{bad}");
+        }
     }
 }

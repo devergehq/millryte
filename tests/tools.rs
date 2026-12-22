@@ -285,6 +285,16 @@ fn a_tool_that_refuses_is_not_tried_again() {
 }
 
 #[test]
+fn an_address_the_tool_does_not_accept_is_refused_and_not_tried_again() {
+    let r = Run::new("", quick(), |t| t.name = "someone-else".into());
+    let t = r.until(State::Refused);
+    assert!(t
+        .reason
+        .unwrap()
+        .contains("is not an address for this tool"));
+}
+
+#[test]
 fn an_end_with_0_that_nobody_asked_for_is_a_crash() {
     let r = Run::new("exit=0,once", quick(), |_| {});
     // The first start makes the store and ends with 0. The second one behaves.
