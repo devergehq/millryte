@@ -70,6 +70,8 @@ G="$(curl -s -m 5 -H "Host: review-desk.localhost:27777" http://127.0.0.1:27777/
 that "a tool started this way finds gh" grep -q '"gh":true' <<<"$G"
 that "a tool started this way finds floor" grep -q '"floor":true' <<<"$G"
 
+SAYS="$(M port-holder 27341)"
+that "the helper names who has a port" grep -q "(pid [0-9]*)" <<<"$SAYS"
 OLD="$(pid)"; TOOLS="$(tool_pids)"
 that "started with the job's name but not by macOS, it only hands over" env XPC_SERVICE_NAME="$ID" "$APP/Contents/MacOS/Millryte"
 [[ -n "$OLD" && -n "$TOOLS" ]] || { no "a process to kill"; exit 1; }

@@ -214,17 +214,33 @@ pub fn signal(pid: i32, signal: i32) {
 
 /// Run a short program and give what it printed, or `None` if it failed or took longer than `limit`.
 pub fn output(path: &Path, args: &[&str], limit: Duration) -> Option<String> {
-    let (mut read, write) = std::io::pipe().ok()?;
+    output_then(path, args, limit, || {})
+}
+
+/// The same, and calls `collected` once the program has really ended, which can be long after this has returned.
+pub fn output_then(
+    path: &Path,
+    args: &[&str],
+    limit: Duration,
+    collected: impl FnOnce() + Send + 'static,
+) -> Option<String> {
+    let Ok((mut read, write)) = std::io::pipe() else {
+        collected();
+        return None;
+    };
     let env: Vec<_> = std::env::vars_os().collect();
     use std::os::fd::AsFd;
-    let pid = start(&Program {
+    let started = start(&Program {
         path,
         args,
         env: &env,
         dir: None,
         fds: &[(write.as_fd(), 1)],
-    })
-    .ok()?;
+    });
+    let Ok(pid) = started else {
+        collected();
+        return None;
+    };
     drop(write);
     // Read on another thread: a program that prints more than a pipe holds would otherwise never end.
     let (tx, rx) = std::sync::mpsc::channel();
@@ -243,10 +259,15 @@ pub fn output(path: &Path, args: &[&str], limit: Duration) -> Option<String> {
     if !in_time {
         signal(pid, libc::SIGKILL);
         // Not here: one that is stuck in the kernel, on a network disk for example, does not end even so.
-        std::thread::spawn(move || reap(pid));
+        std::thread::spawn(move || {
+            reap(pid);
+            collected();
+        });
         return None;
     }
-    if reap(pid) != Exit::Code(0) {
+    let exit = reap(pid);
+    collected();
+    if exit != Exit::Code(0) {
         return None;
     }
     // Something it left behind may hold the pipe open, so this wait has the same end.

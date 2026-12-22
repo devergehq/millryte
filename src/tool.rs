@@ -16,6 +16,7 @@ use std::fs::File;
 use std::io::{PipeWriter, Read, Result, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -29,6 +30,8 @@ pub enum Msg {
     Quit,
     /// The user's own `PATH`, which a tool waits for before it starts.
     Path(String),
+    /// Who has the port, if that could be found out.
+    Holder(Option<String>),
     Ended(u64),
     Health(u64, std::result::Result<Health, String>),
 }
@@ -123,6 +126,7 @@ pub struct Runner {
     pub tool: ToolConfig,
     pub timing: Timing,
     pub home: PathBuf,
+    pub helper: PathBuf,
     pub shared: Arc<Mutex<Shared>>,
     pub tx: Sender<Msg>,
     pub rx: Receiver<Msg>,
@@ -136,6 +140,10 @@ struct Machine {
     ports: Option<Listeners>,
     placeholder: Option<Placeholder>,
     failures: VecDeque<Instant>,
+    /// Set while a helper is looking up who has the port.
+    asking: Arc<AtomicBool>,
+    /// Whether that helper's answer, or its silence, is still to be heard of.
+    answer_due: bool,
     /// Counts processes, so that news of an earlier one is not taken for news of this one.
     run: u64,
     /// The app's last line in the tool's log, so that a port that stays taken is not written every 10 seconds.
@@ -145,20 +153,7 @@ struct Machine {
 impl Runner {
     /// Returns when the app is quitting and the tool has ended. The port is let go of then, and not before.
     pub fn run(self) {
-        let now = Instant::now();
-        let mut m = Machine {
-            r: self,
-            phase: Phase::Port {
-                since: now,
-                next: now,
-            },
-            wanted: true,
-            ports: None,
-            placeholder: None,
-            failures: VecDeque::new(),
-            run: 0,
-            logged: RefCell::default(),
-        };
+        let mut m = Machine::new(self);
         loop {
             let msg = match m.due() {
                 None => m.r.rx.recv().ok(),
@@ -190,6 +185,11 @@ impl Runner {
                     }
                     false
                 }
+                Some(Msg::Holder(who)) => {
+                    m.answer_due = false;
+                    m.port_taken(who);
+                    false
+                }
                 Some(Msg::Ended(run)) if run == m.run => m.ended(),
                 Some(Msg::Health(run, h)) if run == m.run => {
                     m.health(h);
@@ -205,6 +205,25 @@ impl Runner {
 }
 
 impl Machine {
+    fn new(r: Runner) -> Machine {
+        let now = Instant::now();
+        Machine {
+            r,
+            phase: Phase::Port {
+                since: now,
+                next: now,
+            },
+            wanted: true,
+            ports: None,
+            placeholder: None,
+            failures: VecDeque::new(),
+            asking: Arc::default(),
+            answer_due: false,
+            run: 0,
+            logged: RefCell::default(),
+        }
+    }
+
     fn due(&self) -> Option<Instant> {
         match &self.phase {
             Phase::Down | Phase::Shell | Phase::Up(_) => None,
@@ -304,18 +323,43 @@ impl Machine {
             }
             Err(e) => {
                 let port = self.r.tool.port;
-                if self.wanted {
-                    let what = match ports::holder(port) {
-                        Some(who) => format!("Port {port} is used by {who}, trying again"),
-                        None => format!("Port {port} cannot be used, trying again: {e}"),
-                    };
-                    self.set(State::PortTaken, &what, None);
+                if e.kind() != std::io::ErrorKind::AddrInUse {
+                    if self.wanted {
+                        let what = format!("Port {port} cannot be used, trying again: {e}");
+                        self.set(State::PortTaken, &what, None);
+                    }
+                } else if self.wanted {
+                    // The answer comes as a message.
+                    let tx = self.r.tx.clone();
+                    let (helper, wait) = (&self.r.helper, t.holder_wait);
+                    if ports::ask_holder(helper, port, wait, &self.asking, move |who| {
+                        let _ = tx.send(Msg::Holder(who));
+                    }) {
+                        self.answer_due = true;
+                    } else if !self.answer_due && !self.says_port_taken() {
+                        // An earlier helper is stuck, so there will be no name.
+                        self.port_taken(None);
+                    }
                 }
                 self.phase = Phase::Port {
                     since,
                     next: Instant::now() + t.port_retry,
                 };
             }
+        }
+    }
+
+    fn says_port_taken(&self) -> bool {
+        self.r.shared.lock().unwrap().status.state == State::PortTaken
+    }
+
+    fn port_taken(&mut self, who: Option<String>) {
+        // It may be ours by now, or stopped by the user.
+        if self.wanted && matches!(self.phase, Phase::Port { .. }) {
+            let port = self.r.tool.port;
+            let who = who.unwrap_or_else(|| "another program".into());
+            let what = format!("Port {port} is used by {who}, trying again");
+            self.set(State::PortTaken, &what, None);
         }
     }
 
@@ -623,6 +667,42 @@ fn last_line(path: &Path, from: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_taken_port_is_said_also_while_an_earlier_helper_is_stuck() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("logs")).unwrap();
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let tool: ToolConfig = serde_json::from_value(serde_json::json!({
+            "name": "floor", "title": "Floor", "port": port, "program": "/no/such/tool"
+        }))
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut m = Machine::new(Runner {
+            shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
+            tool,
+            timing: Timing {
+                port_patience: std::time::Duration::ZERO,
+                ..Timing::default()
+            },
+            home: d.path().into(),
+            helper: "/no/such/helper".into(),
+            tx,
+            rx,
+        });
+        m.asking.store(true, std::sync::atomic::Ordering::SeqCst);
+        m.answer_due = true;
+        m.take_port(Instant::now());
+        assert!(!m.says_port_taken(), "the answer is still to come");
+        m.answer_due = false;
+        m.take_port(Instant::now());
+        let says = m.r.shared.lock().unwrap().now().summary;
+        assert_eq!(
+            says,
+            format!("Port {port} is used by another program, trying again")
+        );
+    }
 
     #[test]
     fn only_lines_of_this_start_count() {

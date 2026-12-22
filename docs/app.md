@@ -26,11 +26,14 @@ One thread looks after each tool (`src/tool.rs`). The table of tools is `resourc
 | The tool crashes, or fails three health checks | Starts it again after 1 second, then 2, 4 and 8 |
 | Five failures in ten minutes | Stops trying, and says so in the menu until the user starts it |
 | It exits with 64 or 78 | Does not try again, and shows the last line of its standard error |
-| Another program has its port | After 15 seconds names that program, and keeps trying |
+| Another program has its port | After 15 seconds says so, with its name if a helper can find it, and keeps trying |
 | The user stops it | Answers "not running" on its port, until it is started or the app starts again |
 
 The table can name the version each tool must report. It names none yet, so any version counts as healthy. The release
 build fills them in, and that comes with updates (DEV-1647).
+
+The app never asks macOS about other programs itself. A question about one that is stuck in the kernel gets the one who asks
+stuck too. `millryte port-holder <port>` asks, as a process of its own, and the app stops waiting for it after 3 seconds.
 
 Every program is started in `src/spawn.rs`, and nowhere else: it is what keeps one tool's pipe and ports out of the next.
 

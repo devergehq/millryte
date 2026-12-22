@@ -16,6 +16,7 @@ fn quick() -> Timing {
         port_patience: MS(700),
         port_try: MS(20),
         port_retry: MS(200),
+        holder_wait: MS(20_000),
         stop_term: MS(500),
         stop_kill: MS(300),
         health_every: MS(250),
@@ -67,6 +68,17 @@ impl Run {
     }
 
     fn with(real: bool, words: &str, timing: Timing, change: impl FnOnce(&mut ToolConfig)) -> Run {
+        let helper = env!("CARGO_BIN_EXE_millryte").into();
+        Run::helped(helper, real, words, timing, change)
+    }
+
+    fn helped(
+        helper: std::path::PathBuf,
+        real: bool,
+        words: &str,
+        timing: Timing,
+        change: impl FnOnce(&mut ToolConfig),
+    ) -> Run {
         let dir = tempfile::tempdir().unwrap();
         let port = free();
         let mut t = ToolConfig {
@@ -89,6 +101,7 @@ impl Run {
             home: dir.path().into(),
             tools: vec![t],
             real,
+            helper,
         };
         Run {
             s: Supervisor::start(&config, timing).unwrap(),
@@ -429,6 +442,50 @@ fn a_taken_port_is_named_and_taken_back_when_it_is_free() {
         "{}",
         t.summary
     );
+    other.borrow_mut().take();
+    r.until(State::Running);
+}
+
+#[test]
+fn a_helper_that_never_answers_holds_nothing_up() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let (helper, asked) = (d.path().join("helper"), d.path().join("asked"));
+    let body = format!(
+        "#!/bin/sh\necho \"$1\" >> '{}'\nexec /bin/sleep 60\n",
+        asked.display()
+    );
+    std::fs::write(&helper, body).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let other = std::cell::RefCell::new(None);
+    let take = |t: &mut ToolConfig| {
+        *other.borrow_mut() = Some(TcpListener::bind((Ipv6Addr::LOCALHOST, t.port)).unwrap());
+    };
+
+    // While the helper is silent, the tool's thread still does what it is asked.
+    let r = Run::helped(helper.clone(), false, "", quick(), take);
+    let end = Instant::now() + Duration::from_secs(20);
+    while !asked.exists() {
+        assert!(Instant::now() < end, "the helper is started");
+        std::thread::sleep(MS(5));
+    }
+    // Time for a second one, which must not come.
+    std::thread::sleep(MS(700));
+    let t = Instant::now();
+    r.s.act("floor", Act::Stop);
+    assert_eq!(r.now().state, State::Stopped);
+    r.s.quit();
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    let asked = std::fs::read_to_string(&asked).unwrap();
+    assert_eq!(asked, "port-holder\n", "one helper at a time");
+
+    // After the limit it says what it knows, and takes the port when that is free.
+    let mut t = quick();
+    t.holder_wait = MS(300);
+    let r = Run::helped(helper, false, "", t, take);
+    let t = r.until(State::PortTaken);
+    let want = format!("Port {} is used by another program, trying again", r.port);
+    assert_eq!(t.summary, want);
     other.borrow_mut().take();
     r.until(State::Running);
 }

@@ -43,6 +43,7 @@ impl Supervisor {
                 tool: t.clone(),
                 timing,
                 home: config.home.clone(),
+                helper: config.helper.clone(),
                 shared: shared.clone(),
                 tx: tx.clone(),
                 rx,

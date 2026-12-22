@@ -87,6 +87,11 @@ fn main() {
         ["start", tool] => act(Act::Start, tool),
         ["stop", tool] => act(Act::Stop, tool),
         ["restart", tool] => act(Act::Restart, tool),
+        // For the app, which must not ask macOS this itself. Not in the help.
+        ["port-holder", port] => match port.parse().ok().and_then(millryte::ports::holder) {
+            Some(who) => println!("{who}"),
+            None => std::process::exit(1),
+        },
         ["version" | "--version" | "-V"] => println!("millryte {}", env!("CARGO_PKG_VERSION")),
         ["help" | "--help" | "-h"] => print!("{HELP}"),
         _ => {

@@ -6,6 +6,9 @@ use std::mem::size_of;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -21,8 +24,9 @@ pub fn hold(port: u16) -> Result<Listeners> {
 
 /// Who has the port, such as `node (pid 812)`. `None` when it is another user's program, which macOS does not show.
 ///
-/// Asked of macOS itself. `lsof` looks at every mounted disk first, and hung for minutes on a busy network disk,
-/// where not even SIGKILL ends it.
+/// Never call this in the app. A question about a program that is stuck in the kernel gets the one who asks stuck
+/// too, and then not even SIGKILL ends it. `lsof` has the same fault, and also looks at every mounted disk. So the
+/// `millryte` command calls this, as a process of its own, and the app uses `ask_holder`.
 pub fn holder(port: u16) -> Option<String> {
     let mut pids = vec![0i32; 4096];
     let room = (pids.len() * size_of::<i32>()) as i32;
@@ -38,6 +42,29 @@ pub fn holder(port: u16) -> Option<String> {
     let n = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
     let name = String::from_utf8_lossy(&name[..n.max(0) as usize]).into_owned();
     Some(format!("{name} (pid {pid})"))
+}
+
+/// Have the command `helper` look up who has the port, and give the answer to `then` on another thread: `None` if
+/// there is none within `limit`. `busy` stays set until the helper has really ended, and while it is set nobody
+/// is asked, so that helpers which are stuck do not pile up. False when that is so.
+pub fn ask_holder(
+    helper: &Path,
+    port: u16,
+    limit: Duration,
+    busy: &Arc<AtomicBool>,
+    then: impl FnOnce(Option<String>) + Send + 'static,
+) -> bool {
+    if busy.swap(true, SeqCst) {
+        return false;
+    }
+    let (helper, busy) = (helper.to_owned(), busy.clone());
+    std::thread::spawn(move || {
+        let ended = move || busy.store(false, SeqCst);
+        let args = ["port-holder", &port.to_string()];
+        let out = crate::spawn::output_then(&helper, &args, limit, ended);
+        then(out.map(|o| o.trim().to_owned()).filter(|o| !o.is_empty()));
+    });
+    true
 }
 
 /// Whether a program listens on this port, and if so, whether on a loopback address.

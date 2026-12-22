@@ -18,6 +18,9 @@ pub struct Config {
     /// anything else is a test copy, which the menu shows.
     #[serde(skip)]
     pub real: bool,
+    /// The `millryte` command, which the app has look up who holds a port.
+    #[serde(skip)]
+    pub helper: PathBuf,
 }
 
 /// The table that ships.
@@ -85,6 +88,12 @@ impl Config {
         } else {
             folder
         };
+        c.helper = if folder.ends_with("Contents/Resources") {
+            base.join("Helpers/millryte")
+        } else {
+            // `headless`: they are built into the same folder.
+            std::env::current_exe()?.with_file_name("millryte")
+        };
         for (i, t) in c.tools.iter_mut().enumerate() {
             t.program = base.join(&t.program);
             if t.port == 0 || t.name.is_empty() {
@@ -121,6 +130,8 @@ pub struct Timing {
     pub port_try: Duration,
     /// How often it tries again after that.
     pub port_retry: Duration,
+    /// How long to wait for the name of the program that has it.
+    pub holder_wait: Duration,
     /// From closing the pipe to SIGTERM, and from there to SIGKILL (part 2).
     pub stop_term: Duration,
     pub stop_kill: Duration,
@@ -142,6 +153,7 @@ impl Default for Timing {
             port_patience: s(15),
             port_try: Duration::from_millis(100),
             port_retry: s(10),
+            holder_wait: s(3),
             stop_term: s(5),
             stop_kill: s(2),
             health_every: s(10),
@@ -176,6 +188,7 @@ mod tests {
         )
         .unwrap();
         assert!(c.tools[0].program.ends_with("A.app/Contents/Helpers/floor"));
+        assert!(c.helper.ends_with("A.app/Contents/Helpers/millryte"));
         assert_eq!(c.home, crate::env::home().join(".m"));
         assert_eq!(c.tools[0].address(), "http://floor.localhost:4777");
     }
