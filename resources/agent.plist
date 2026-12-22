@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Contents/Library/LaunchAgents/IDENTIFIER.plist, registered by the app with SMAppService.agent.
+     KeepAlive: started again only after a failure. After code 0 the app stays down, which an update needs.
+     ExitTimeOut: stopping a tool that will not stop takes 7 seconds (part 2 of the agreement), and macOS gives 5.
+     MachServices: the name the tools send sign-in links to. Nothing listens on it until DEV-1649. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>IDENTIFIER</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/Millryte</string>
+	<key>AssociatedBundleIdentifiers</key>
+	<string>IDENTIFIER</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ExitTimeOut</key>
+	<integer>15</integer>
+	<key>MachServices</key>
+	<dict>
+		<key>IDENTIFIER.links</key>
+		<true/>
+	</dict>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>

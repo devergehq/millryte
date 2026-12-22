@@ -1,0 +1,97 @@
+//! The `millryte` command: what the menu shows and does, for agents and for a terminal.
+
+use millryte::config::Config;
+use millryte::control::{ask, Ask};
+use millryte::status::{State, Status};
+use millryte::supervisor::Act;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const HELP: &str = "\
+Usage: millryte <command>
+
+  status [--json]    What every tool is doing, as the menu shows it
+  start <tool>       Start a tool, also one the app has stopped trying to start
+  stop <tool>        Stop a tool until it is started again, or the app is
+  restart <tool>
+  version
+
+<tool> is drafting-desk, review-desk, floor or rulebook.
+
+Exit codes: 0 done, 1 the tool did not get there, 64 wrong use, 69 Millryte is not running.
+";
+
+fn fail(code: i32, why: &str) -> ! {
+    eprintln!("millryte: {why}");
+    std::process::exit(code)
+}
+
+/// The folder of the app this command belongs to. `MILLRYTE_HOME` moves it in safe mode only (part 4).
+fn home() -> PathBuf {
+    let safe = std::env::var("MILLRYTE_SAFE_MODE").is_ok_and(|v| !v.is_empty() && v != "0");
+    if let (true, Some(h)) = (safe, std::env::var_os("MILLRYTE_HOME")) {
+        return h.into();
+    }
+    match Config::in_bundle() {
+        Ok(c) => c.home,
+        Err(e) => fail(69, &format!("this command is not inside the app: {e}")),
+    }
+}
+
+fn say(a: &Ask) -> Status {
+    ask(&home(), a).unwrap_or_else(|e| match e.kind() {
+        std::io::ErrorKind::InvalidInput => fail(64, &e.to_string()),
+        _ => fail(69, &e.to_string()),
+    })
+}
+
+fn act(act: Act, tool: &str) {
+    let mut now = say(&Ask::Act {
+        act,
+        tool: tool.into(),
+    });
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let Some(t) = now.tools.iter().find(|t| t.name == tool) else {
+            fail(64, &format!("there is no tool named {tool}"))
+        };
+        let settled = !matches!(t.state, State::Starting | State::Stopping);
+        if settled || Instant::now() > until {
+            let why = t
+                .reason
+                .as_ref()
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default();
+            println!("{}: {}{why}", t.name, t.summary);
+            let want = if act == Act::Stop {
+                State::Stopped
+            } else {
+                State::Running
+            };
+            std::process::exit(i32::from(t.state != want));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        now = say(&Ask::Status);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args[..] {
+        ["status"] => print!("{}", say(&Ask::Status).text()),
+        ["status", "--json"] => match serde_json::to_string_pretty(&say(&Ask::Status)) {
+            Ok(s) => println!("{s}"),
+            Err(e) => fail(1, &e.to_string()),
+        },
+        ["start", tool] => act(Act::Start, tool),
+        ["stop", tool] => act(Act::Stop, tool),
+        ["restart", tool] => act(Act::Restart, tool),
+        ["version" | "--version" | "-V"] => println!("millryte {}", env!("CARGO_PKG_VERSION")),
+        ["help" | "--help" | "-h"] => print!("{HELP}"),
+        _ => {
+            eprint!("{HELP}");
+            std::process::exit(64)
+        }
+    }
+}

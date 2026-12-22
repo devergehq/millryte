@@ -1,0 +1,30 @@
+[package]
+name = "millryte"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+license = "Apache-2.0"
+publish = false
+default-run = "millryte"
+description = "A menu-bar app that runs a set of local developer tools and keeps them running."
+
+# What each program is: see "The programs" in docs/app.md.
+[[bin]]
+name = "millryte-app"
+path = "src/bin/app/main.rs"
+
+[dependencies]
+libc = "0.2.192"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSRunLoop", "NSString", "NSTimer", "NSURL", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSApplication", "NSBezierPath", "NSBitmapImageRep", "NSButton", "NSButtonCell", "NSCell", "NSColor", "NSControl", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWorkspace", "objc2-core-foundation"] }
+objc2-service-management = { version = "0.3", features = ["SMAppService"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+panic = "abort"

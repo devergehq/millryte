@@ -3,7 +3,7 @@
 A small Mac app that runs a set of local developer tools and keeps them up to date. You say it "millwright": the person
 who installs a factory's machines and keeps them running.
 
-**Status: being designed.** There is nothing to install yet.
+**Status: being built.** There is nothing to install yet. How the app works is in [docs/app.md](docs/app.md).
 
 ## What it will do
 
