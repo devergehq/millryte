@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 /// How many backups are kept (D-32).
 const KEEP: usize = 5;
 /// How long to wait for a program that is writing.
-const PATIENCE: Duration = Duration::from_secs(10);
+pub(super) const PATIENCE: Duration = Duration::from_secs(10);
 /// Left free on the disk, whatever is copied.
 const SPARE: u64 = 100 << 20;
 
@@ -265,8 +265,8 @@ fn now() -> String {
 }
 
 /// Delete a folder that a program which is just ending may still be writing in.
-pub(super) fn remove(folder: &Path) -> std::io::Result<()> {
-    let until = Instant::now() + PATIENCE;
+pub(super) fn remove(folder: &Path, patience: Duration) -> std::io::Result<()> {
+    let until = Instant::now() + patience;
     loop {
         match std::fs::remove_dir_all(folder) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),

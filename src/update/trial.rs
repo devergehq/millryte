@@ -1,7 +1,7 @@
 //! Trying a new version on copies of the stores (D-32, part 3). The tools it runs never go through the supervisor, so
 //! nothing that shows tools can show one of these. The real stores are only read.
 
-use super::journal::{Change, Owner, Pen};
+use super::journal::{self, Change, Owner, Pen};
 use super::store::{self, Problem};
 use super::{CalledOff, Patience, Step};
 use crate::config::{Config, ToolConfig};
@@ -60,7 +60,7 @@ pub fn run(a: &Attempt) -> Result<Tried, CalledOff> {
     (a.step)("trying");
     let tried = all(a);
     // Before the journal is cleared, or a crash in between would leave them.
-    if let Err(e) = store::remove(&folder(home)) {
+    if let Err(e) = store::remove(&folder(home), store::PATIENCE) {
         eprintln!("millryte: the copies of a trial could not be deleted: {e}");
     }
     (a.step)("copies deleted");
@@ -82,8 +82,8 @@ type Stores = (Vec<Change>, Vec<(String, PathBuf)>);
 fn all(a: &Attempt) -> Result<Stores, CalledOff> {
     let at = folder(&a.now.home);
     let later = |e: std::io::Error| CalledOff::Later(format!("No copies could be made: {e}"));
-    store::remove(&at).map_err(later)?;
-    store::folder(&at).map_err(later)?;
+    store::remove(&at, store::PATIENCE).map_err(later)?;
+    journal::before_the_end(&a.now.home, || store::folder(&at)).map_err(later)?;
 
     // Everything that can be known without running anything comes first.
     let mut found = vec![];
@@ -162,7 +162,9 @@ fn one(
     path: &str,
 ) -> Result<(i64, i64), CalledOff> {
     let step = |s: &str| (a.step)(&format!("{} {s}", new.name));
-    store::folder(at).map_err(|e| not_now(new, e.into()))?;
+    // An app that is quitting deletes them, so none is made after that.
+    let made = journal::before_the_end(&a.now.home, || store::folder(at));
+    made.map_err(|e| not_now(new, e.into()))?;
     let copy = at.join("copy.db");
     if let Some(real) = real {
         store::copy(real, &copy).map_err(|e| not_now(new, e))?;
@@ -197,7 +199,9 @@ fn one(
             Some(m) if m != n => {
                 return Err(bad(format!("it counts {m} {what}, and there are {n}")));
             }
-            _ => {}
+            Some(_) => {}
+            // A name keeps its meaning for good (part 3), and rows that nobody counts could be gone.
+            None => return Err(bad(format!("it no longer says how many {what} there are"))),
         }
     }
     Ok((before.version, after.version))
@@ -295,12 +299,12 @@ fn with_port(
     });
 
     let until = Instant::now() + p.first_answer;
-    let mut wrong = 0;
+    let mut wrong: Option<Instant> = None;
     let answer = loop {
         let why = match health::check_trial(&t, p.health_wait) {
             Ok(h) => break Ok(h),
             Err(Miss::Wrong(why)) => {
-                wrong += 1;
+                wrong.get_or_insert_with(Instant::now);
                 why
             }
             // macOS can take half a minute to check a new program before it lets it start.
@@ -313,7 +317,7 @@ fn with_port(
                 None => how.to_string(),
             });
         }
-        if wrong >= 3 || Instant::now() > until {
+        if wrong.is_some_and(|w| w.elapsed() >= p.wrong) || Instant::now() > until {
             break Err(why);
         }
     };

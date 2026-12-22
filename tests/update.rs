@@ -519,6 +519,8 @@ fn a_bad_version_is_caught_on_the_copy_and_nothing_real_changes() {
         ("half", "no answer"),
         ("deaf", "no answer"),
         ("store=2,loses", "it counts 19 notes, and there are 20"),
+        ("forgets", "it no longer says how many notes there are"),
+        ("store=2,loses,forgets", "it no longer says how many notes"),
         ("lies", "it says that its store is version 2, and it is 1"),
         ("real", "it is not in safe mode"),
         ("crash=0,slow=300", "as I was told to"),
@@ -606,6 +608,19 @@ fn a_program_that_takes_30_seconds_to_start_passes() {
 }
 
 #[test]
+fn a_wrong_answer_counts_once_it_has_lasted() {
+    // It answers before its store is open.
+    let mut w = World::new("opening=3000");
+    w.try_it().unwrap().end();
+    w.patience.wrong = S(1);
+    let t = Instant::now();
+    let e = w.try_it().unwrap_err().to_string();
+    assert!(e.contains("the store cannot be read"), "{e}");
+    assert!(t.elapsed() < S(60), "not the two minutes of a silent one");
+    w.is_clean();
+}
+
+#[test]
 fn what_a_trial_says_never_holds_its_address() {
     let w = World::new("tells");
     let e = w.try_it().unwrap_err().to_string();
@@ -651,6 +666,74 @@ fn while_everything_is_held_no_tool_can_be_started_and_afterwards_they_run() {
     assert_eq!(notes(&w.store(0)), before);
     w.is_clean();
     s.quit();
+}
+
+#[test]
+fn a_tool_that_does_not_stop_in_time_calls_it_off() {
+    let mut w = World::new("store=2");
+    let words = "stubborn".to_string();
+    w.now.tools[0].env.insert("STAND_IN".into(), words);
+    (w.patience.stop_term, w.patience.stop_kill) = (S(1), S(1));
+    w.patience.stop = Duration::from_millis(300);
+    let s = w.supervisor();
+    s.act("rulebook", Act::Stop);
+    let state = |i: usize| s.status().tools[i].clone();
+    soon("stopped", || state(1).state == State::Stopped);
+    let first = state(0).pid;
+    let e = held_or(&w, &s).err().unwrap().to_string();
+    assert_eq!(e, "A tool could not be stopped");
+    w.is_clean();
+    // It is killed in the end, and started again.
+    soon("a new one runs", || {
+        let t = state(0);
+        t.state == State::Running && t.pid != first
+    });
+    assert_eq!(state(1).state, State::Stopped, "as the user left it");
+    s.quit();
+}
+
+#[test]
+fn what_is_missing_before_the_hold_calls_it_off_and_no_tool_is_stopped() {
+    let w = World::new("store=2");
+    let s = w.supervisor();
+    let pids = || s.status().tools.iter().map(|t| t.pid).collect::<Vec<_>>();
+    let before = pids();
+    let l = Looker::new(&w.helper);
+    let steps = Mutex::new(vec![]);
+    let try_to = |t: Tried| {
+        let step = |x: &str| steps.lock().unwrap().push(x.to_owned());
+        let r = hold(t, &w.now.home, &s, &l, &w.patience, &step);
+        r.err().unwrap().to_string()
+    };
+    // The store has gone since the trial.
+    let (at, away) = (w.store(0), w.dir.path().join("away.db"));
+    let t = w.try_it().unwrap();
+    std::fs::rename(&at, &away).unwrap();
+    try_to(t);
+    w.is_clean();
+    // It has grown to 8 TB since the trial: a file with nothing in it, whose first page says so.
+    std::fs::rename(&away, &at).unwrap();
+    let t = w.try_it().unwrap();
+    std::fs::rename(&at, &away).unwrap();
+    huge(&at);
+    let e = try_to(t);
+    assert!(e.starts_with("For a backup, the disk needs "), "{e}");
+    w.is_clean();
+    assert!(steps.lock().unwrap().is_empty(), "nobody had to wait");
+    assert_eq!(pids(), before);
+    s.quit();
+}
+
+fn huge(at: &Path) {
+    use std::os::unix::fs::FileExt;
+    let c = Connection::open(at).unwrap();
+    c.execute_batch("PRAGMA page_size=4096; CREATE TABLE notes(text TEXT); PRAGMA user_version=1;")
+        .unwrap();
+    drop(c);
+    let pages = 1u32 << 31;
+    let f = File::options().write(true).open(at).unwrap();
+    f.set_len(u64::from(pages) * 4096).unwrap();
+    f.write_all_at(&pages.to_be_bytes(), 28).unwrap();
 }
 
 #[test]
@@ -814,6 +897,16 @@ impl App {
     fn kill(mut self) -> tempfile::TempDir {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
+        self.leave()
+    }
+
+    /// As at a logout, or when the user quits it.
+    fn ask_to_stop(mut self) -> (Option<i32>, tempfile::TempDir) {
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        (self.child.wait().unwrap().code(), self.leave())
+    }
+
+    fn leave(&mut self) -> tempfile::TempDir {
         let new = tempfile::tempdir().unwrap();
         std::mem::replace(&mut self.dir, new)
     }
@@ -884,6 +977,73 @@ fn killed_at_every_step_the_next_app_cleans_up_and_the_tools_run() {
     let count = |s, c| seen.iter().filter(|x| **x == (s, c)).count();
     assert!(count(journal::State::Trying, true) >= 6, "{seen:?}");
     assert!(count(journal::State::Holding, false) >= 4, "{seen:?}");
+}
+
+/// macOS leaves the app down after this, so nobody else would clean up.
+#[test]
+fn asked_to_stop_at_every_step_it_leaves_nothing_behind() {
+    let mut a = App::trying(App::dir(), None);
+    let (steps, _) = a.steps(None);
+    drop(a);
+    assert!(steps.len() > 15 && steps.iter().any(|s| s == "locked"));
+    let left = Mutex::new(steps);
+    let check = |a: App, step: &str| {
+        let (code, dir) = a.ask_to_stop();
+        assert_eq!(code, Some(0), "{step}");
+        let home = dir.path().join("home");
+        let j = journal::read(&home).unwrap();
+        assert_eq!(j.state, journal::State::None, "{step}");
+        assert!(!home.join("trial").exists(), "{step}: copies are left");
+        assert!(Lock::open(&home).unwrap().try_alone().is_ok(), "{step}");
+        for name in ["floor", "rulebook"] {
+            let s = dir.path().join(format!("{name}.db"));
+            assert_eq!(store::about(&s).unwrap().0, 1, "{step}");
+            assert_eq!(notes(&s).len(), 20, "{step}");
+        }
+    };
+    std::thread::scope(|t| {
+        for _ in 0..4 {
+            t.spawn(|| loop {
+                let Some(step) = left.lock().unwrap().pop() else {
+                    return;
+                };
+                // Once standing still there, and once in full run just after it.
+                let mut a = App::trying(App::dir(), Some(&step));
+                a.steps(Some(&step));
+                check(a, &step);
+                let mut a = App::trying(App::dir(), None);
+                a.steps(Some(&step));
+                check(a, &step);
+            });
+        }
+    });
+}
+
+#[test]
+fn the_tools_start_also_when_what_was_left_cannot_be_deleted() {
+    let dir = App::dir();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let pen = Pen::take(&home, Owner::App).unwrap();
+    pen.begin("1", "2").unwrap();
+    let change = Change {
+        tool: "floor".into(),
+        from: 1,
+        to: 2,
+    };
+    pen.hold(&[change]).unwrap();
+    let stuck = home.join("trial/floor");
+    std::fs::create_dir_all(&stuck).unwrap();
+    std::fs::write(stuck.join("copy.db"), "x").unwrap();
+    let may = |m| std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(m)).unwrap();
+    may(0o500);
+    let a = App::start(dir, &[]);
+    a.run();
+    assert_eq!(journal::commands(&home), Commands::Run(0), "commands go on");
+    assert!(stuck.exists() && a.json()["notice"].is_null());
+    may(0o700);
+    soon("it is deleted later", || !home.join("trial").exists());
+    a.run();
 }
 
 #[test]

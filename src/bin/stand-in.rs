@@ -13,10 +13,12 @@
 //! | `deaf` | Accepts connections and never answers |
 //! | `half` | Answers on `127.0.0.1` only |
 //! | `failing` | Says `failing` in `/health` |
+//! | `opening=500` | Says `failing` for so many milliseconds, and then is well |
 //! | `stubborn` | Ignores the end of its input, and SIGTERM |
 //!
 //! | `store=2` | Knows this version of the store, and upgrades an older one. Without it, 1 |
 //! | `loses` | Drops a row of its store at each start |
+//! | `forgets` | Leaves the number of notes out of `/health` |
 //! | `lies` | Reports a version of its store that is not so |
 //! | `slow=500` | Takes so many milliseconds before it does anything |
 //! | `tells` | Prints its address and a link, and ends with code 1 |
@@ -45,6 +47,8 @@ struct Tool {
     store: Option<Mutex<rusqlite::Connection>>,
     words: Vec<String>,
     changes: AtomicBool,
+    /// Until then it says that it is failing.
+    opening: Instant,
     busy: AtomicUsize,
     stopping: AtomicBool,
     used: Mutex<(Option<String>, bool)>,
@@ -229,6 +233,7 @@ fn main() {
         db,
         store,
         changes: AtomicBool::new(changes),
+        opening: Instant::now() + Duration::from_millis(number("opening=").unwrap_or(0)),
         busy: AtomicUsize::new(0),
         stopping: AtomicBool::new(false),
         used: Mutex::new((None, false)),
@@ -383,7 +388,7 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
                 ))
             });
             let (last_use, unsent) = t.used.lock().unwrap().clone();
-            let failing = t.is("failing") || store == Some(None);
+            let failing = t.is("failing") || Instant::now() < t.opening || store == Some(None);
             let mut v = json!({
                 "agreement": 1, "tool": t.name, "version": VERSION, "stand_in": true, "pid": std::process::id(),
                 "status": if failing { "failing" } else { "ok" },
@@ -397,7 +402,9 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
             match store {
                 Some(Some((version, notes))) => {
                     v["store"]["version"] = version.into();
-                    v["store"]["counts"]["notes"] = notes.into();
+                    if !t.is("forgets") {
+                        v["store"]["counts"]["notes"] = notes.into();
+                    }
                 }
                 // It has no store.
                 None => v["store"]["version"] = 0.into(),

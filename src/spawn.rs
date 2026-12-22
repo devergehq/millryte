@@ -224,6 +224,17 @@ pub fn output_then(
     limit: Duration,
     collected: impl FnOnce() + Send + 'static,
 ) -> Option<String> {
+    let (exit, text) = run(path, args, limit, collected)?;
+    (exit == Exit::Code(0)).then_some(text)
+}
+
+/// The same with how it ended, also when it failed. `None` only when it could not be run, or took too long.
+pub fn run(
+    path: &Path,
+    args: &[&str],
+    limit: Duration,
+    collected: impl FnOnce() + Send + 'static,
+) -> Option<(Exit, String)> {
     let Ok((mut read, write)) = std::io::pipe() else {
         collected();
         return None;
@@ -267,15 +278,12 @@ pub fn output_then(
     }
     let exit = reap(pid);
     collected();
-    if exit != Exit::Code(0) {
-        return None;
-    }
     // Something it left behind may hold the pipe open, so this wait has the same end.
     let rest = until
         .saturating_duration_since(Instant::now())
         .max(Duration::from_millis(200));
     let all = rx.recv_timeout(rest).ok()?;
-    Some(String::from_utf8_lossy(&all).into_owned())
+    Some((exit, String::from_utf8_lossy(&all).into_owned()))
 }
 
 #[cfg(test)]

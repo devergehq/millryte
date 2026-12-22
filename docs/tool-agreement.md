@@ -185,7 +185,7 @@ loopback address and sends the tool's own `Host`.
 | `status` | `ok` with `200`. `failing` with `503` and an `error` sentence when the store cannot be read |
 | `store` | Whole while `status` is `ok`. Otherwise parts of it, or all of it, may be missing |
 | `store.version` | Read from the open store, for each answer. Never the number the program was built with |
-| `store.counts` | Rows, by name. Each tool documents which. A name keeps its meaning for good; new ones may be added |
+| `store.counts` | Rows, by name. Each tool documents which. A name, once reported, is never dropped and never gets another meaning. New ones may be added |
 | `last_use` | When a person last typed or clicked on a page. `null` if not since this start |
 | `unsent` | Whether a page last reported text that has not been sent |
 | `passphrase_set_at` | The rulebook only: when the passphrase was set, or `null`. Missing while `status` is `failing` |
@@ -199,8 +199,14 @@ but no sign-in, because it changes no record. The answer is `204`. The app keeps
 **The app's side.** It asks both addresses every 10 seconds and waits up to 5. Three misses in a row count as a crash. A
 tool is healthy when `status` is `ok`, and `agreement`, `tool`, `version` and `safe_mode` are what the app expects.
 
-**In a trial** the app runs the *current* version on the copy first, then the new one on the same copy. Every count both
-report must match (D-32). It compares nothing with the real store, which agents keep writing to.
+**In a trial** the app runs the *current* version on the copy first, then the new one on the same copy. It compares nothing
+with the real store, which agents keep writing to.
+
+- **Every count the current version reports must be there and match** (D-32). One that the new version leaves out makes it a
+  bad version, because the rows could be gone. So a tool that reorganises its data goes on reporting what the old name
+  counted.
+- **A wrong answer counts once it has lasted 10 seconds**, because a tool may say `failing` while it opens its store. They
+  begin at the first wrong answer, not at the start of the program: a slow first start has 2 minutes of its own.
 
 *Test.* Change `user_version` in a copy under a running tool, and see the answer change. Make the store unreadable, and
 get `503`.
@@ -243,12 +249,18 @@ file ends, however it ends. `MILLRYTE_HOME` moves the folder, and is obeyed in s
 
 | `state` | `owner` | Who acts | What |
 |---|---|---|---|
-| `trying`, `holding` | `app` | The app | Nothing real has changed. It deletes the trial copies, removes any helper, clears the journal, and only then starts the tools |
+| `trying`, `holding` | `app` | The app | Nothing real has changed. It removes any helper, clears the journal, deletes the trial copies, and then starts the tools |
 | `holding` to `going_back` | `helper` | The helper, which macOS starts again | What the design's table says (S-2). The app stays down ([next part](#keeping-the-app-down)) |
 | `done` | `helper` | The helper | Clears the journal and removes itself |
 
 If the app finds `owner` is `helper` and macOS has no such job, it registers the helper again and leaves the journal to it.
 The app never clears a journal the helper owns.
+
+**If the app cannot clear its own journal**, on a full disk for example, it keeps trying, and commands wait until then. It
+starts the tools meanwhile only if macOS says that the helper's job does not exist. Without that answer it starts none and
+says why, because a helper may be taking the journal over at that moment. Copies that cannot be deleted stop nothing.
+
+**At every start** the app deletes trial copies, also when the journal is clear: it can have ended between the two.
 
 **A journal that cannot be read** (not JSON, another `format`, or a value that is not in this document) may be the helper's.
 A power cut cannot cause one, because each write is whole. The app leaves it as it is, holds no port, starts no tool, and
@@ -258,7 +270,8 @@ Once the file is gone or can be read again, the app ends with 1, and macOS start
 
 **Why the app cleans up first:** while `owner` is `app`, nothing real has changed and there may be no helper yet. If the app
 stopped in `holding`, nothing else would clear the journal, and commands would wait for ever. If it stopped in `trying`,
-nothing else would delete the trial copies. S-2 says the same since revision 6, which the user has confirmed.
+nothing else would delete the trial copies. S-2 has had the same steps since revision 6,
+with the copies before the journal. Here the journal goes first, because commands wait for it.
 
 ### Keeping the app down
 
@@ -267,6 +280,8 @@ with `SuccessfulExit` set to false: **after exit code 0 it stays down**, and aft
 `ExitTimeOut` is 15 seconds: stopping a tool can take 7 ([part 2](#2-stopping)), and macOS gives 5.
 
 - The app exits with 0 when it hands over, when the user quits it, and on SIGTERM.
+- **Before it quits or ends on SIGTERM, it clears a journal that is still its own**, stops the tools, and then deletes the
+  trial copies. Nobody else would clear it, because the app stays down, and commands would wait until somebody opens it.
 - **Every start begins with the journal**, before ports, tools or the menu. While `owner` is `helper`:
 
 | `state` | The app |

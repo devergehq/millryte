@@ -55,8 +55,11 @@ Built so far, in `src/update/`: the part that cannot change anything real. Nothi
 - The copies and the backups can be read by the user only. The last five backups are kept, in `~/.millryte/backups`.
 - A trial's tools are not among the app's tools, so the menu and `millryte status` cannot show one. If what such a tool says
   holds an address, it is left out.
-- **At every start**, before ports and tools, the app deletes what a trial left and clears the journal. If the journal is
-  not its own to clear, it starts no tool and says why.
+- A wrong answer counts once it has lasted 10 seconds. A tool may answer before its store is open.
+- **At every start**, before ports and tools, the app clears the journal and deletes what a trial left. If the journal is
+  not its own to clear, it starts no tool and says why. If clearing fails, it tries again in the background.
+- **When it quits**, it clears a journal of its own first, and deletes the copies last. From the first of these on, nothing
+  can write the journal any more, so an update that is going on cannot make commands wait again.
 - A store is only ever opened through SQLite. To read one in WAL mode that nobody has open, SQLite makes an empty `-wal` and
   a `-shm` beside it. The store itself stays the same to the byte.
 

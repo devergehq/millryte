@@ -3,8 +3,10 @@
 use crate::config::{Config, Timing};
 use crate::status::{Notice, Status};
 use crate::tool::{Msg, Runner, Shared};
+use crate::update;
 use serde::{Deserialize, Serialize};
 use std::io::Result;
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -28,6 +30,7 @@ struct Tool {
 
 pub struct Supervisor {
     tools: Vec<Tool>,
+    home: PathBuf,
     real: bool,
     notice: Option<Notice>,
 }
@@ -45,6 +48,7 @@ impl Supervisor {
         });
         Supervisor {
             tools: tools.collect(),
+            home: config.home.clone(),
             real: config.real,
             notice: Some(why),
         }
@@ -97,6 +101,7 @@ impl Supervisor {
         });
         Ok(Supervisor {
             tools: tools.collect::<Result<_>>()?,
+            home: config.home.clone(),
             real: config.real,
             notice: None,
         })
@@ -128,8 +133,10 @@ impl Supervisor {
         true
     }
 
-    /// Stop every tool, all at the same time, and wait until they have ended: at most 7 seconds and a little.
+    /// Call off an update that is going on, stop every tool, all at the same time, and wait until they have ended: at
+    /// most 7 seconds and a little. The process must end after this: an update's own thread stands still from here.
     pub fn quit(&self) {
+        update::quitting(&self.home);
         for t in &self.tools {
             let _ = t.tx.send(Msg::Quit);
         }
@@ -138,5 +145,6 @@ impl Supervisor {
                 let _ = h.join();
             }
         }
+        update::ended(&self.home);
     }
 }

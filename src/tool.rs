@@ -734,6 +734,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_tool_that_waits_for_its_path_or_its_next_try_does_not_start_during_a_hold() {
+        for phase in [Phase::Shell, Phase::Wait(Instant::now())] {
+            let d = tempfile::tempdir().unwrap();
+            let tool: ToolConfig = serde_json::from_value(serde_json::json!({
+                "name": "floor", "title": "Floor", "port": 1, "program": "/no/such/tool"
+            }))
+            .unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut m = Machine::new(Runner {
+                shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
+                tool,
+                timing: Timing::default(),
+                home: d.path().into(),
+                helper: "/no/such/helper".into(),
+                tx,
+                rx,
+            });
+            m.phase = phase;
+            let (tell, still) = std::sync::mpsc::channel();
+            m.hold(tell);
+            m.say_still();
+            still.try_recv().unwrap();
+            // Its PATH, when it comes, finds nobody waiting for it, and there is no next try.
+            assert!(matches!(m.phase, Phase::Down) && m.due().is_none());
+            let now = m.r.shared.lock().unwrap().now();
+            assert_eq!(now.summary, "Stopped for an update");
+            m.release();
+            assert!(!matches!(m.phase, Phase::Down), "it starts now");
+        }
+    }
+
+    #[test]
     fn a_taken_port_is_said_also_while_an_earlier_helper_is_stuck() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir(d.path().join("logs")).unwrap();
