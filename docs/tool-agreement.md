@@ -250,6 +250,12 @@ file ends, however it ends. `MILLRYTE_HOME` moves the folder, and is obeyed in s
 If the app finds `owner` is `helper` and macOS has no such job, it registers the helper again and leaves the journal to it.
 The app never clears a journal the helper owns.
 
+**A journal that cannot be read** (not JSON, another `format`, or a value that is not in this document) may be the helper's.
+A power cut cannot cause one, because each write is whole. The app leaves it as it is, holds no port, starts no tool, and
+says why in the menu and in `millryte status`. If macOS has the helper's job, it says that an update is being finished.
+Otherwise it says what the user can do: install the newest Millryte, and if that does not help, move the file to the Bin.
+Once the file is gone or can be read again, the app ends with 1, and macOS starts it afresh.
+
 **Why the app cleans up first:** while `owner` is `app`, nothing real has changed and there may be no helper yet. If the app
 stopped in `holding`, nothing else would clear the journal, and commands would wait for ever. If it stopped in `trying`,
 nothing else would delete the trial copies. S-2 says the same since revision 6, which the user has confirmed.
@@ -456,13 +462,17 @@ make one.
 **If that read fails because the store needs recovery**, open it for writing instead, let SQLite recover it with a first
 read, and go by the number that gives. This happens when a write was cut off in a store that is not in WAL mode: the
 left-over `-journal` has to be rolled back, which a read-only connection may not do. The tool still writes nothing of its
-own before the check. The app and the helper read the version in the same way. Then:
+own before the check. Then:
 
 | Found | Do |
 |---|---|
 | Higher than it knows | Refuse, and change nothing |
 | The one it knows | Carry on, and write nothing |
 | Lower | Open it for writing. For each step, or for all of them: take the write lock, read the number again, upgrade and set the new number in one transaction |
+
+**The app and the helper** read the version in the same way, with one difference: they recover a store only while they hold
+the lock alone and nobody has it open. **A trial only ever reads the real stores.** If one needs recovery, the trial is
+called off as "try again later" and not as a bad version: the tool recovers its store the next time it opens it.
 
 The refusal names both numbers and the tool, such as: `this store is version 10, and Drafting Desk 0.9.0 reads up to 9.
 Nothing was changed. Update Drafting Desk.`

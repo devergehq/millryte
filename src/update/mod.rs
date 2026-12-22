@@ -17,6 +17,7 @@ pub mod trial;
 use crate::status::Notice;
 use journal::{Owner, Pen, State};
 use look::{NotQuiet, Program};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -102,8 +103,12 @@ impl std::fmt::Display for CalledOff {
 /// Clear the journal, however long that takes: while it says `holding`, commands wait.
 fn clear(pen: &Pen) {
     while let Err(e) = pen.clear() {
-        // Not ours any more, so it is not ours to clear.
-        if e.kind() == std::io::ErrorKind::PermissionDenied && pen.read().is_err() {
+        // It belongs to the helper now, or cannot be read. Then it is not ours to clear.
+        if matches!(
+            e.kind(),
+            ErrorKind::PermissionDenied | ErrorKind::InvalidData
+        ) {
+            eprintln!("millryte: the journal was not cleared: {e}");
             return;
         }
         std::thread::sleep(Duration::from_secs(1));

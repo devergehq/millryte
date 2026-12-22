@@ -29,8 +29,9 @@ One thread looks after each tool (`src/tool.rs`). The table of tools is `resourc
 | Another program has its port | After 15 seconds says so, with its name if a helper can find it, and keeps trying |
 | The user stops it | Answers "not running" on its port, until it is started or the app starts again |
 
-The table can name the version each tool must report. It names none yet, so any version counts as healthy. The release
-build fills them in, and that comes with updates (DEV-1647).
+The table names the version each tool must report, and one that reports another is not healthy. `scripts/bundle-mac.sh`
+fills the versions in: it asks each tool it bundles, before the app is signed, and stops if a tool is missing or does not
+say. The table in this repository names none, so without a bundle any version is healthy.
 
 The app never asks macOS about other programs itself. A question about one that is stuck in the kernel gets the one who asks
 stuck too. `millryte port-holder <port>` asks, as a process of its own, and the app stops waiting for it after 3 seconds.
@@ -39,6 +40,32 @@ Every program is started in `src/spawn.rs`, and nowhere else: it is what keeps o
 
 Logs are in `~/.millryte/logs`: `<tool>.log` is the tool's standard error, with the app's own lines about it between, and
 `app.log` is the app's.
+
+## Updates
+
+Built so far, in `src/update/`: the part that cannot change anything real. Nothing in the app starts it yet.
+
+| Step | What happens | If it fails |
+|---|---|---|
+| Try | Copies each store into `~/.millryte/trial`, runs the current version of each tool on its copy, then the new one. Safe mode, spare ports. Each must answer, and count the same rows | The copies are deleted. Says whether the new version is bad, or to try again later |
+| Hold, only if a store changes version | Commands wait, the tools stop, the app takes the lock, and looks until nobody has these stores open. 30 seconds in all | Lets everything go, starts the tools again, and names the program that was in the way |
+
+- A new program gets two minutes for its first answer. macOS checks it at its first start, which has taken tens of seconds.
+- Before anything is copied, and again before anything is held, the disk must have room for twice the copies and 100 MB.
+- The copies and the backups can be read by the user only. The last five backups are kept, in `~/.millryte/backups`.
+- A trial's tools are not among the app's tools, so the menu and `millryte status` cannot show one. If what such a tool says
+  holds an address, it is left out.
+- **At every start**, before ports and tools, the app deletes what a trial left and clears the journal. If the journal is
+  not its own to clear, it starts no tool and says why.
+- A store is only ever opened through SQLite. To read one in WAL mode that nobody has open, SQLite makes an empty `-wal` and
+  a `-shm` beside it. The store itself stays the same to the byte.
+
+`lock.rs` and `journal.rs` are for the launcher and the update helper too. `look.rs` finds who has a store open, through
+`millryte store-holders`, a process of its own for the same reason as `port-holder`. What may only be done while nobody has
+a store open asks for a `Quiet`, and only a look with the lock held alone gives one.
+
+To try the tools of another table on copies: `cargo run --bin headless -- table.json --try new.json`. Each tool in both
+tables then needs `"store": { "variable": "FLOOR_DB", "path": "/tmp/my-test/floor.db" }`.
 
 ## The menu
 
@@ -78,14 +105,15 @@ top of `src/bin/stand-in.rs`.
 
 ```
 cargo fmt --check && cargo clippy --all-targets && cargo test
+scripts/check-bundle.sh <folder with the four tools>
 scripts/check-launchd.sh
 ```
 
-The second one signs a test app with an identifier of its own, has macOS run it, kills it, quits it, opens it again and
+The last one signs a test app with an identifier of its own, has macOS run it, kills it, quits it, opens it again and
 removes it. It needs a "Developer ID Application" certificate, so it does not run in CI. `scripts/bundle-mac.sh` makes the
 bundle; the real identifier has to be asked for with `--real`, because opening that bundle adds it to your login items.
 
 ## Not built yet
 
-Updates, the launcher, signing in, the MCP process and local names. Until signing in is built, a click opens a tool's plain
+Swapping the app, going back, downloading, the launcher, signing in, the MCP process and local names. Until signing in is built, a click opens a tool's plain
 address.
