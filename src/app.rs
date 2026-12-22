@@ -41,7 +41,8 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
     // Before any port, tool or menu (part 4).
     let id = config.identifier.clone();
     let helper = move || update::helper(&id);
-    let tools = Arc::new(match update::at_start(&config.home, &helper)? {
+    let leftovers = || update::end_leftovers(config);
+    let tools = Arc::new(match update::at_start(&config.home, &helper, leftovers)? {
         Start::Go => Supervisor::start(config, timing)?,
         Start::Stay(why) => {
             let home = config.home.clone();

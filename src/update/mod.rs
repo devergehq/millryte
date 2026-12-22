@@ -14,6 +14,7 @@ pub mod look;
 pub mod store;
 pub mod trial;
 
+use crate::config::{Config, ToolConfig};
 use crate::spawn::{self, Exit};
 use crate::status::Notice;
 use journal::{Journal, Owner, Pen, State};
@@ -158,8 +159,12 @@ pub fn helper(identifier: &str) -> Helper {
     }
 }
 
-/// `helper` is asked only if the answer matters.
-pub fn at_start(home: &Path, helper: impl Fn() -> Helper) -> std::io::Result<Start> {
+/// `helper` is asked only if the answer matters. `leftovers` ends what a trial left running, while its copies are there.
+pub fn at_start(
+    home: &Path,
+    helper: impl Fn() -> Helper,
+    leftovers: impl Fn(),
+) -> std::io::Result<Start> {
     if let Some(why) = stay(home, &helper) {
         return Ok(Start::Stay(why));
     }
@@ -170,6 +175,7 @@ pub fn at_start(home: &Path, helper: impl Fn() -> Helper) -> std::io::Result<Sta
         let old = (j.state != State::None).then_some(j);
         let clear = || old.as_ref().map_or(Ok(()), |j| clear_old(home, j));
         let first = clear();
+        leftovers();
         let removed = store::remove(&trial::folder(home), store::PATIENCE);
         // Without the copies there may be room for it.
         let cleared = first.or_else(|_| clear());
@@ -197,6 +203,13 @@ pub fn at_start(home: &Path, helper: impl Fn() -> Helper) -> std::io::Result<Sta
         }
     }
     Ok(Start::Go)
+}
+
+/// For `at_start`.
+pub fn end_leftovers(config: &Config) {
+    let file = |t: &ToolConfig| Some(t.program.file_name()?.to_str()?.to_owned());
+    let names: Vec<String> = config.tools.iter().filter_map(file).collect();
+    trial::end_leftovers(&config.home, &look::Looker::new(&config.helper), &names);
 }
 
 /// For an app that stays: whether it still has to. It tries again to clear what is its own.
@@ -242,10 +255,12 @@ pub fn quitting(home: &Path) {
     if let Err(e) = journal::end(home) {
         eprintln!("millryte: the journal could not be cleared: {e}");
     }
+    trial::ask_to_stop(home);
 }
 
 /// The last thing before the app ends: no copy of the user's data stays behind.
 pub fn ended(home: &Path) {
+    trial::stop(home, Duration::from_secs(1));
     if !journal::read(home).is_ok_and(|j| j.owner == Owner::App) {
         return;
     }
@@ -298,11 +313,11 @@ mod tests {
         let home = d.path();
         let asked = std::cell::Cell::new(0);
         let start = |working| {
-            at_start(home, || {
+            let helper = || {
                 asked.set(asked.get() + 1);
                 [Helper::Unknown, Helper::There][usize::from(working)]
-            })
-            .unwrap()
+            };
+            at_start(home, helper, || {}).unwrap()
         };
         let file = home.join("journal.json");
         assert_eq!(start(true), Start::Go);
@@ -369,7 +384,7 @@ mod tests {
                 pen.begin("1", "2").unwrap();
                 pen.clear().unwrap();
             }
-            let start = at_start(d.path(), || panic!("nobody needs to know"));
+            let start = at_start(d.path(), || panic!("nobody needs to know"), || {});
             assert_eq!(start.unwrap(), Start::Go);
             assert!(!d.path().join("trial").exists());
         }
@@ -390,7 +405,7 @@ mod tests {
         // Nothing can be written there, as on a full disk.
         let may = |m| std::fs::set_permissions(home, std::fs::Permissions::from_mode(m)).unwrap();
         may(0o500);
-        let start = |h| at_start(home, move || h).unwrap();
+        let start = |h| at_start(home, move || h, || {}).unwrap();
         let Start::Stay(n) = start(Helper::There) else {
             panic!()
         };

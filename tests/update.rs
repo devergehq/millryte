@@ -1020,6 +1020,39 @@ fn asked_to_stop_at_every_step_it_leaves_nothing_behind() {
 }
 
 #[test]
+fn a_trials_tool_that_will_not_stop_does_not_outlive_the_app() {
+    let runs = |pid| unsafe { libc::kill(pid, 0) } == 0;
+    for killed in [false, true] {
+        let dir = App::dir();
+        let new = dir.path().join("new.json");
+        let table = std::fs::read_to_string(&new).unwrap();
+        std::fs::write(&new, table.replace("store=2", "store=2,stubborn")).unwrap();
+        let mut a = App::trying(dir, Some("floor new version up"));
+        a.steps(Some("floor new version up"));
+        let copy = a.home().join("trial/floor/copy.db");
+        let l = Looker::new(Path::new(HELPER));
+        let who = l.who(std::slice::from_ref(&copy), S(60)).unwrap();
+        let pid = who[0].0.pid;
+        if killed {
+            let dir = a.kill();
+            assert!(runs(pid), "nobody ended it");
+            // This test has the copy open too, and is not one of the app's tools.
+            let _mine = File::open(&copy).unwrap();
+            let a = App::start(dir, &[]);
+            a.run();
+            soon("the next app has ended it", || !runs(pid));
+        } else {
+            let t = Instant::now();
+            let (code, dir) = a.ask_to_stop();
+            assert_eq!(code, Some(0));
+            assert!(t.elapsed() < S(12), "macOS gives it 15 seconds");
+            assert!(!runs(pid), "{pid} still runs");
+            assert!(!dir.path().join("home/trial").exists());
+        }
+    }
+}
+
+#[test]
 fn the_tools_start_also_when_what_was_left_cannot_be_deleted() {
     let dir = App::dir();
     let home = dir.path().join("home");

@@ -2,6 +2,7 @@
 //! nothing that shows tools can show one of these. The real stores are only read.
 
 use super::journal::{self, Change, Owner, Pen};
+use super::look::{self, Looker};
 use super::store::{self, Problem};
 use super::{CalledOff, Patience, Step};
 use crate::config::{Config, ToolConfig};
@@ -15,10 +16,100 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub(super) fn folder(home: &Path) -> PathBuf {
     home.join("trial")
+}
+
+/// The tools that trials run now, for an app that quits: it stops them as it stops its own.
+struct Trials {
+    running: Vec<(PathBuf, i32)>,
+    quitting: Vec<PathBuf>,
+}
+
+static TRIALS: Mutex<Trials> = Mutex::new(Trials {
+    running: vec![],
+    quitting: vec![],
+});
+
+impl Trials {
+    /// One that is in the list has not been reaped, so its number cannot belong to another program yet.
+    fn signal(&self, home: &Path, signal: i32) -> bool {
+        let mine = self.running.iter().filter(|(h, _)| h == home);
+        mine.map(|(_, pid)| spawn::signal(*pid, signal)).count() > 0
+    }
+}
+
+fn started(home: &Path, pid: i32) {
+    let mut t = TRIALS.lock().unwrap();
+    t.running.push((home.into(), pid));
+    if t.quitting.iter().any(|h| h == home) {
+        spawn::signal(pid, libc::SIGKILL);
+    }
+}
+
+fn reap(pid: i32) -> spawn::Exit {
+    spawn::wait_until_ended(pid);
+    TRIALS.lock().unwrap().running.retain(|(_, p)| *p != pid);
+    spawn::reap(pid)
+}
+
+/// The app is quitting: ask the tools of a trial to stop.
+pub(super) fn ask_to_stop(home: &Path) {
+    let mut t = TRIALS.lock().unwrap();
+    t.quitting.push(home.into());
+    t.signal(home, libc::SIGTERM);
+}
+
+/// End those that have not stopped after this long.
+pub(super) fn stop(home: &Path, patience: Duration) {
+    for (wait, signal) in [(patience, libc::SIGKILL), (Duration::from_secs(1), 0)] {
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            if !TRIALS.lock().unwrap().signal(home, 0) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        TRIALS.lock().unwrap().signal(home, signal);
+    }
+}
+
+/// End what a trial left running when its app died. Known by what it has open, a trial's own copy, and by the name of its
+/// program, both times it is looked at: a number alone could belong to another program by now.
+pub(super) fn end_leftovers(home: &Path, looker: &Looker, names: &[String]) {
+    let Ok(all) = std::fs::read_dir(folder(home)) else {
+        return;
+    };
+    let copies: Vec<PathBuf> = all
+        .flatten()
+        .map(|e| e.path().join("copy.db"))
+        .filter(|p| p.is_file())
+        .collect();
+    if copies.is_empty() {
+        return;
+    }
+    let look = || -> Vec<look::Program> {
+        let who = looker.who(&copies, look::LIMIT).unwrap_or_else(|_| {
+            eprintln!("millryte: macOS did not say whether a trial's tool is left");
+            vec![]
+        });
+        let mut who: Vec<_> = who.into_iter().map(|(p, _)| p).collect();
+        who.retain(|p| names.contains(&p.name));
+        who
+    };
+    let first = look();
+    if first.is_empty() {
+        return;
+    }
+    // Its input is closed since its app died, so one that behaves is about to end.
+    std::thread::sleep(Duration::from_secs(1));
+    for p in look().iter().filter(|p| first.contains(p)) {
+        eprintln!("millryte: {p} was left by a trial, and is ended");
+        spawn::signal(p.pid, libc::SIGKILL);
+    }
 }
 
 /// What to try.
@@ -174,7 +265,7 @@ fn one(
         // It runs on the real store already, so if this fails, the new version is not to blame.
         Some(now) => {
             let up = || step("current version up");
-            let r = start(now, &copy, at, path, &a.patience, up);
+            let r = start(now, &copy, at, &a.now.home, path, &a.patience, up);
             let r = r.map_err(|why| {
                 let what = "the version you have now did not run on a copy of its data";
                 CalledOff::Later(format!("{}: {what}: {why}", new.title))
@@ -189,7 +280,7 @@ fn one(
         why: format!("{}: {why}", new.title),
     };
     let up = || step("new version up");
-    let after = start(new, &copy, at, path, &a.patience, up).map_err(bad)?;
+    let after = start(new, &copy, at, &a.now.home, path, &a.patience, up).map_err(bad)?;
     step("new version down");
     let Some(before) = before else {
         return Ok((after.version, after.version));
@@ -227,12 +318,13 @@ fn start(
     t: &ToolConfig,
     copy: &Path,
     at: &Path,
+    home: &Path,
     path: &str,
     p: &Patience,
     up: impl Fn(),
 ) -> Result<Store, String> {
     let (on, port) = spare().map_err(|e| format!("no free port: {e}"))?;
-    let r = with_port(t, copy, at, path, p, up, &on, port);
+    let r = with_port(t, copy, at, home, path, p, up, &on, port);
     // What a tool says about itself can hold its address, or a link.
     r.map_err(|why| {
         if why.contains("://") || why.contains(&port.to_string()) {
@@ -248,6 +340,7 @@ fn with_port(
     t: &ToolConfig,
     copy: &Path,
     at: &Path,
+    home: &Path,
     path: &str,
     p: &Patience,
     up: impl Fn(),
@@ -286,6 +379,7 @@ fn with_port(
         ],
     })
     .map_err(failed)?;
+    started(home, pid);
     drop(read);
     let line = serde_json::json!({
         "agreement": AGREEMENT, "ports": [3, 4], "address": t.address(),
@@ -311,7 +405,7 @@ fn with_port(
             Err(Miss::Silent(why)) => why,
         };
         if ended.recv_timeout(p.between).is_ok() {
-            let how = spawn::reap(pid);
+            let how = reap(pid);
             return Err(match crate::tool::last_line(&said, 0) {
                 Some(s) => format!("{how}: {s}"),
                 None => how.to_string(),
@@ -335,7 +429,7 @@ fn with_port(
     // Not waited for without a limit: one that is stuck in the kernel does not end.
     let (tell, gone) = channel();
     std::thread::spawn(move || {
-        spawn::reap(pid);
+        reap(pid);
         let _ = tell.send(());
     });
     if gone.recv_timeout(Duration::from_secs(10)).is_err() {
