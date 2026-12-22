@@ -1,0 +1,729 @@
+//! One tool, looked after by one thread: its port, its process, its health, and when to try again.
+//!
+//! Everything that happens arrives as a message, and every wait is a time in `Phase`, so there is one place where
+//! the tool's state changes.
+
+use crate::config::{Timing, ToolConfig};
+use crate::health::{self, Health};
+use crate::ports::{self, Listeners, Placeholder};
+use crate::spawn::{self, Exit, Program};
+use crate::status::{State, ToolStatus};
+use crate::supervisor::Act;
+use crate::{env, AGREEMENT};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{PipeWriter, Read, Result, Seek, SeekFrom, Write};
+use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// A log is put aside at the next start of the tool once it is larger than this.
+const LOG_LIMIT: u64 = 5 * 1024 * 1024;
+
+pub enum Msg {
+    /// The sender hears back once the tool's state shows it.
+    Act(Act, Sender<()>),
+    Quit,
+    /// The user's own `PATH`, which a tool waits for before it starts.
+    Path(String),
+    /// Who has the port, if that could be found out.
+    Holder(Option<String>),
+    Ended(u64),
+    Health(u64, std::result::Result<Health, String>),
+}
+
+/// What the menu and the command read.
+pub struct Shared {
+    status: ToolStatus,
+    /// When the next try is, while there is one. The countdown is made when somebody looks.
+    retry_at: Option<Instant>,
+}
+
+impl Shared {
+    pub fn new(t: &ToolConfig, logs: &Path) -> Self {
+        Shared {
+            status: ToolStatus {
+                name: t.name.clone(),
+                title: t.title.clone(),
+                address: t.address(),
+                state: State::Starting,
+                summary: "Starting".into(),
+                reason: None,
+                needs_attention: false,
+                pid: None,
+                version: None,
+                last_use: None,
+                unsent: false,
+                stand_in: false,
+                log: log_file(logs, t).display().to_string(),
+            },
+            retry_at: None,
+        }
+    }
+
+    pub fn now(&self) -> ToolStatus {
+        let mut s = self.status.clone();
+        if let Some(at) = self.retry_at {
+            let left = at
+                .saturating_duration_since(Instant::now())
+                .as_secs_f32()
+                .ceil();
+            s.summary = format!("Crashed, starting again in {left} s");
+        }
+        s
+    }
+}
+
+/// Standard error, which is what a person wants to see. Standard output goes beside it.
+fn log_file(logs: &Path, t: &ToolConfig) -> PathBuf {
+    logs.join(format!("{}.log", t.name))
+}
+
+struct Child {
+    pid: i32,
+    /// The only write end of the pipe to the tool's standard input. Closing it asks the tool to stop.
+    input: Option<PipeWriter>,
+    /// Dropped to end the health checks.
+    _checks: Sender<()>,
+    misses: u32,
+    log_from: u64,
+}
+
+enum Phase {
+    /// No process, and none is planned.
+    Down,
+    /// The port is not ours yet.
+    Port {
+        since: Instant,
+        next: Instant,
+    },
+    /// The port is ours, and answers. The user's shell has not yet said what `PATH` to give the tool.
+    Shell,
+    /// Crashed. The next start is at this time.
+    Wait(Instant),
+    Up(Child),
+    /// The pipe is closed. `next` is when it gets the signal, if it has not ended.
+    Stopping {
+        child: Child,
+        then: Then,
+        signal: i32,
+        next: Option<Instant>,
+    },
+}
+
+enum Then {
+    Stay,
+    Start,
+    Crashed(String),
+    Quit,
+}
+
+pub struct Runner {
+    pub tool: ToolConfig,
+    pub timing: Timing,
+    pub home: PathBuf,
+    pub helper: PathBuf,
+    pub shared: Arc<Mutex<Shared>>,
+    pub tx: Sender<Msg>,
+    pub rx: Receiver<Msg>,
+}
+
+struct Machine {
+    r: Runner,
+    phase: Phase,
+    /// Whether the tool should run once its port is ours.
+    wanted: bool,
+    ports: Option<Listeners>,
+    placeholder: Option<Placeholder>,
+    failures: VecDeque<Instant>,
+    /// Set while a helper is looking up who has the port.
+    asking: Arc<AtomicBool>,
+    /// Whether that helper's answer, or its silence, is still to be heard of.
+    answer_due: bool,
+    /// Counts processes, so that news of an earlier one is not taken for news of this one.
+    run: u64,
+    /// The app's last line in the tool's log, so that a port that stays taken is not written every 10 seconds.
+    logged: RefCell<String>,
+}
+
+impl Runner {
+    /// Returns when the app is quitting and the tool has ended. The port is let go of then, and not before.
+    pub fn run(self) {
+        let mut m = Machine::new(self);
+        loop {
+            let msg = match m.due() {
+                None => m.r.rx.recv().ok(),
+                Some(at) => {
+                    match m
+                        .r
+                        .rx
+                        .recv_timeout(at.saturating_duration_since(Instant::now()))
+                    {
+                        Ok(x) => Some(x),
+                        Err(RecvTimeoutError::Timeout) => {
+                            m.time();
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => None,
+                    }
+                }
+            };
+            let done = match msg {
+                None | Some(Msg::Quit) => m.quit(),
+                Some(Msg::Act(a, heard)) => {
+                    m.act(a);
+                    let _ = heard.send(());
+                    false
+                }
+                Some(Msg::Path(p)) => {
+                    if matches!(m.phase, Phase::Shell) {
+                        m.launch_with(&p);
+                    }
+                    false
+                }
+                Some(Msg::Holder(who)) => {
+                    m.answer_due = false;
+                    m.port_taken(who);
+                    false
+                }
+                Some(Msg::Ended(run)) if run == m.run => m.ended(),
+                Some(Msg::Health(run, h)) if run == m.run => {
+                    m.health(h);
+                    false
+                }
+                Some(_) => false,
+            };
+            if done {
+                return;
+            }
+        }
+    }
+}
+
+impl Machine {
+    fn new(r: Runner) -> Machine {
+        let now = Instant::now();
+        Machine {
+            r,
+            phase: Phase::Port {
+                since: now,
+                next: now,
+            },
+            wanted: true,
+            ports: None,
+            placeholder: None,
+            failures: VecDeque::new(),
+            asking: Arc::default(),
+            answer_due: false,
+            run: 0,
+            logged: RefCell::default(),
+        }
+    }
+
+    fn due(&self) -> Option<Instant> {
+        match &self.phase {
+            Phase::Down | Phase::Shell | Phase::Up(_) => None,
+            Phase::Port { next, .. } => Some(*next),
+            Phase::Wait(at) => Some(*at),
+            Phase::Stopping { next, .. } => *next,
+        }
+    }
+
+    fn time(&mut self) {
+        let t = self.r.timing;
+        match &mut self.phase {
+            Phase::Port { since, .. } => {
+                let since = *since;
+                self.take_port(since);
+            }
+            Phase::Wait(_) => self.launch(),
+            Phase::Stopping {
+                child,
+                signal,
+                next,
+                ..
+            } => {
+                spawn::signal(child.pid, *signal);
+                *next = (*signal == libc::SIGTERM).then(|| Instant::now() + t.stop_kill);
+                *signal = libc::SIGKILL;
+            }
+            Phase::Down | Phase::Shell | Phase::Up(_) => {}
+        }
+    }
+
+    fn act(&mut self, a: Act) {
+        self.wanted = a != Act::Stop;
+        if a != Act::Stop {
+            // The user asks for it, so it gets its five tries again.
+            self.failures.clear();
+        }
+        match (&mut self.phase, a) {
+            (Phase::Up(_), Act::Start) => {}
+            (Phase::Up(_), Act::Restart) => self.stop(Then::Start),
+            (Phase::Up(_), Act::Stop) => self.stop(Then::Stay),
+            (Phase::Stopping { then, .. }, _) => {
+                if !matches!(then, Then::Quit) {
+                    *then = if a == Act::Stop {
+                        Then::Stay
+                    } else {
+                        Then::Start
+                    };
+                }
+            }
+            // The app keeps trying for the port also while the tool is stopped: it is held either way.
+            (Phase::Port { .. }, Act::Stop) => self.set(State::Stopped, "Stopped", None),
+            (Phase::Port { since, next }, _) => {
+                *since = Instant::now();
+                *next = *since;
+                self.set(State::Starting, "Starting", None);
+            }
+            (Phase::Down | Phase::Shell | Phase::Wait(_), Act::Stop) => {
+                self.phase = Phase::Down;
+                self.set(State::Stopped, "Stopped", None);
+            }
+            // It is starting already.
+            (Phase::Shell, _) => {}
+            (Phase::Down | Phase::Wait(_), _) => self.launch(),
+        }
+    }
+
+    fn quit(&mut self) -> bool {
+        match &mut self.phase {
+            Phase::Up(_) => self.stop(Then::Quit),
+            Phase::Stopping { then, .. } => *then = Then::Quit,
+            _ => return true,
+        }
+        false
+    }
+
+    // ------------------------------------------------------------ the port
+
+    fn take_port(&mut self, since: Instant) {
+        let t = self.r.timing;
+        match ports::hold(self.r.tool.port) {
+            Ok(l) => {
+                self.ports = Some(l);
+                self.not_running();
+                if self.wanted {
+                    self.launch();
+                } else {
+                    self.phase = Phase::Down;
+                }
+            }
+            // An app that was just killed left tools that are still finishing. That is not worth a word yet.
+            Err(_) if since.elapsed() < t.port_patience => {
+                self.phase = Phase::Port {
+                    since,
+                    next: Instant::now() + t.port_try,
+                };
+            }
+            Err(e) => {
+                let port = self.r.tool.port;
+                if e.kind() != std::io::ErrorKind::AddrInUse {
+                    if self.wanted {
+                        let what = format!("Port {port} cannot be used, trying again: {e}");
+                        self.set(State::PortTaken, &what, None);
+                    }
+                } else if self.wanted {
+                    // The answer comes as a message.
+                    let tx = self.r.tx.clone();
+                    let (helper, wait) = (&self.r.helper, t.holder_wait);
+                    if ports::ask_holder(helper, port, wait, &self.asking, move |who| {
+                        let _ = tx.send(Msg::Holder(who));
+                    }) {
+                        self.answer_due = true;
+                    } else if !self.answer_due && !self.says_port_taken() {
+                        // An earlier helper is stuck, so there will be no name.
+                        self.port_taken(None);
+                    }
+                }
+                self.phase = Phase::Port {
+                    since,
+                    next: Instant::now() + t.port_retry,
+                };
+            }
+        }
+    }
+
+    fn says_port_taken(&self) -> bool {
+        self.r.shared.lock().unwrap().status.state == State::PortTaken
+    }
+
+    fn port_taken(&mut self, who: Option<String>) {
+        // It may be ours by now, or stopped by the user.
+        if self.wanted && matches!(self.phase, Phase::Port { .. }) {
+            let port = self.r.tool.port;
+            let who = who.unwrap_or_else(|| "another program".into());
+            let what = format!("Port {port} is used by {who}, trying again");
+            self.set(State::PortTaken, &what, None);
+        }
+    }
+
+    fn not_running(&mut self) {
+        if let (Some(l), None) = (&self.ports, &self.placeholder) {
+            match Placeholder::start(l, &self.r.tool.title) {
+                Ok(p) => self.placeholder = Some(p),
+                Err(e) => eprintln!(
+                    "millryte: {}: cannot answer on its port: {e}",
+                    self.r.tool.name
+                ),
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ the process
+
+    fn launch(&mut self) {
+        if self.ports.is_none() {
+            let now = Instant::now();
+            self.phase = Phase::Port {
+                since: now,
+                next: now,
+            };
+            return self.set(State::Starting, "Starting", None);
+        }
+        if !self.r.tool.program.is_file() {
+            self.phase = Phase::Down;
+            let what = format!("{} does not exist", self.r.tool.program.display());
+            return self.set(State::Missing, "Not in this copy of Millryte", Some(what));
+        }
+        self.phase = Phase::Shell;
+        self.set(State::Starting, "Starting", None);
+        let tx = self.r.tx.clone();
+        env::user_path(move |p| {
+            let _ = tx.send(Msg::Path(p));
+        });
+    }
+
+    fn launch_with(&mut self, path: &str) {
+        self.placeholder = None;
+        self.run += 1;
+        match self.start(path) {
+            Ok(child) => {
+                self.set(State::Starting, "Starting", None);
+                self.shared(|s| s.status.pid = Some(child.pid));
+                self.phase = Phase::Up(child);
+            }
+            Err(e) => {
+                self.not_running();
+                self.crashed(format!("it could not be started: {e}"));
+            }
+        }
+    }
+
+    fn start(&self, path: &str) -> Result<Child> {
+        let (t, Some(ports)) = (&self.r.tool, &self.ports) else {
+            return Err(std::io::ErrorKind::NotConnected.into());
+        };
+        let log = log_file(&self.r.home.join("logs"), t);
+        // Files and not pipes: a tool that is finishing after the app has died can still write.
+        let (err, log_from) = open_log(&log)?;
+        let (out, _) = open_log(&log.with_extension("out.log"))?;
+        let env = env::for_tool(std::env::vars_os(), path, &t.env);
+        let (read, mut write) = std::io::pipe()?;
+        let pid = spawn::start(&Program {
+            path: &t.program,
+            args: &["serve", "--from-app"],
+            env: &env,
+            dir: Some(&env::home()),
+            fds: &[
+                (read.as_fd(), 0),
+                (out.as_fd(), 1),
+                (err.as_fd(), 2),
+                (ports[0].as_fd(), 3),
+                (ports[1].as_fd(), 4),
+            ],
+        })?;
+        drop(read);
+        // Local names and updates change these three values later (DEV-1651, DEV-1647).
+        let line = serde_json::json!({
+            "agreement": AGREEMENT, "ports": [3, 4], "address": t.address(),
+            "hostname": null, "changes": true, "end_sign_ins": false,
+        });
+        // If it has ended already this fails, and the news of its end says why.
+        let _ = write.write_all(format!("{line}\n").as_bytes());
+
+        let (run, tx) = (self.run, self.r.tx.clone());
+        std::thread::spawn(move || {
+            spawn::wait_until_ended(pid);
+            let _ = tx.send(Msg::Ended(run));
+        });
+        let (checks, stop) = std::sync::mpsc::channel::<()>();
+        let (tool, timing, tx) = (t.clone(), self.r.timing, self.r.tx.clone());
+        std::thread::spawn(move || loop {
+            let next = Instant::now() + timing.health_every;
+            // The first question goes out at once. It waits in the socket until the tool accepts it.
+            let answer = health::check(&tool, timing.health_wait);
+            if tx.send(Msg::Health(run, answer)).is_err() {
+                return;
+            }
+            let left = next.saturating_duration_since(Instant::now());
+            if stop.recv_timeout(left) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+        });
+        Ok(Child {
+            pid,
+            input: Some(write),
+            _checks: checks,
+            misses: 0,
+            log_from,
+        })
+    }
+
+    fn stop(&mut self, then: Then) {
+        match std::mem::replace(&mut self.phase, Phase::Down) {
+            Phase::Up(mut child) => {
+                child.input = None;
+                let next = Some(Instant::now() + self.r.timing.stop_term);
+                self.phase = Phase::Stopping {
+                    child,
+                    then,
+                    signal: libc::SIGTERM,
+                    next,
+                };
+                self.set(State::Stopping, "Stopping", None);
+            }
+            other => self.phase = other,
+        }
+    }
+
+    /// The process has ended. True when that was the last thing to wait for.
+    fn ended(&mut self) -> bool {
+        let (child, then) = match std::mem::replace(&mut self.phase, Phase::Down) {
+            Phase::Up(c) => (c, None),
+            Phase::Stopping { child, then, .. } => (child, Some(then)),
+            other => {
+                self.phase = other;
+                return false;
+            }
+        };
+        let exit = spawn::reap(child.pid);
+        self.shared(|s| s.status.pid = None);
+        if matches!(then, Some(Then::Quit)) {
+            return true;
+        }
+        self.not_running();
+        match then {
+            Some(Then::Start) => self.launch(),
+            Some(Then::Crashed(why)) => self.crashed(why),
+            Some(_) => self.set(State::Stopped, "Stopped", None),
+            None => {
+                let log = log_file(&self.r.home.join("logs"), &self.r.tool);
+                let said = last_line(&log, child.log_from);
+                match exit {
+                    // 64: it does not know this app. 78: it refuses its store. Trying again changes neither.
+                    Exit::Code(64 | 78) => {
+                        let why = said.unwrap_or_else(|| format!("{exit}, and it did not say why"));
+                        self.set(State::Refused, "Would not start", Some(why));
+                    }
+                    _ => self.crashed(match said {
+                        Some(s) => format!("{exit}: {s}"),
+                        None => exit.to_string(),
+                    }),
+                }
+            }
+        }
+        false
+    }
+
+    fn crashed(&mut self, why: String) {
+        let t = self.r.timing;
+        let now = Instant::now();
+        self.failures.push_back(now);
+        while self
+            .failures
+            .front()
+            .is_some_and(|f| now - *f > t.failure_window)
+        {
+            self.failures.pop_front();
+        }
+        let n = self.failures.len();
+        if n >= t.failures {
+            self.phase = Phase::Down;
+            let what = format!("Stopped trying after {n} crashes");
+            return self.set(State::GaveUp, &what, Some(why));
+        }
+        let at = now + t.restart_after * (1 << (n - 1));
+        self.phase = Phase::Wait(at);
+        self.set(State::Restarting, "Crashed", Some(why));
+        self.shared(|s| s.retry_at = Some(at));
+    }
+
+    fn health(&mut self, h: std::result::Result<Health, String>) {
+        let limit = self.r.timing.health_misses;
+        let Phase::Up(child) = &mut self.phase else {
+            return;
+        };
+        match h {
+            Ok(h) => {
+                child.misses = 0;
+                self.shared(|s| {
+                    s.status.version = Some(h.version);
+                    s.status.stand_in = h.stand_in;
+                    // Null after a restart does not mean that nobody used it before.
+                    s.status.last_use = h.last_use.or(s.status.last_use.take());
+                    s.status.unsent = h.unsent;
+                });
+                // Last, so that nobody sees it running without the rest.
+                self.set(State::Running, "Running", None);
+            }
+            Err(why) => {
+                child.misses += 1;
+                if child.misses >= limit {
+                    self.stop(Then::Crashed(format!(
+                        "{limit} health checks failed: {why}"
+                    )));
+                } else {
+                    self.shared(|s| {
+                        s.status.reason = Some(format!("a health check failed: {why}"))
+                    });
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ what others see
+
+    fn set(&self, state: State, summary: &str, reason: Option<String>) {
+        if state.needs_attention() || state == State::Restarting {
+            // The menu shows this log when the user asks what is wrong, also when the tool never wrote a line.
+            let why = reason
+                .as_ref()
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default();
+            let what = format!("{summary}{why}");
+            if self.logged.borrow().as_str() != what {
+                let log = log_file(&self.r.home.join("logs"), &self.r.tool);
+                if let Ok((mut f, _)) = open_log(&log) {
+                    let _ = writeln!(f, "[{} millryte] {what}", clock());
+                }
+                self.logged.replace(what);
+            }
+        } else {
+            self.logged.take();
+        }
+        self.shared(|s| {
+            s.status.state = state;
+            s.status.summary = summary.into();
+            s.status.reason = reason;
+            s.status.needs_attention = state.needs_attention();
+            s.retry_at = None;
+        });
+    }
+
+    fn shared(&self, f: impl FnOnce(&mut Shared)) {
+        f(&mut self.r.shared.lock().unwrap());
+    }
+}
+
+/// The local time, such as `2026-12-22 22:14:05`.
+fn clock() -> String {
+    let mut text = [0u8; 32];
+    let n = unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut t: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut t);
+        libc::strftime(
+            text.as_mut_ptr().cast(),
+            text.len(),
+            c"%Y-%m-%d %H:%M:%S".as_ptr(),
+            &t,
+        )
+    };
+    String::from_utf8_lossy(&text[..n]).into_owned()
+}
+
+/// Open a log to add to, and give its length. A long one is put aside first.
+fn open_log(path: &Path) -> Result<(File, u64)> {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > LOG_LIMIT) {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".old");
+        std::fs::rename(path, old)?;
+    }
+    let f = File::options().append(true).create(true).open(path)?;
+    let from = f.metadata()?.len();
+    Ok((f, from))
+}
+
+/// The last line written since `from`, cut to a length that fits a menu.
+fn last_line(path: &Path, from: u64) -> Option<String> {
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(from.max(len.saturating_sub(4096))))
+        .ok()?;
+    let mut all = Vec::new();
+    f.take(4096).read_to_end(&mut all).ok()?;
+    let all = String::from_utf8_lossy(&all);
+    let line = all.lines().map(str::trim).rfind(|l| !l.is_empty())?;
+    let short: String = line.chars().take(300).collect();
+    Some(short)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_taken_port_is_said_also_while_an_earlier_helper_is_stuck() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("logs")).unwrap();
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let tool: ToolConfig = serde_json::from_value(serde_json::json!({
+            "name": "floor", "title": "Floor", "port": port, "program": "/no/such/tool"
+        }))
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut m = Machine::new(Runner {
+            shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
+            tool,
+            timing: Timing {
+                port_patience: std::time::Duration::ZERO,
+                ..Timing::default()
+            },
+            home: d.path().into(),
+            helper: "/no/such/helper".into(),
+            tx,
+            rx,
+        });
+        m.asking.store(true, std::sync::atomic::Ordering::SeqCst);
+        m.answer_due = true;
+        m.take_port(Instant::now());
+        assert!(!m.says_port_taken(), "the answer is still to come");
+        m.answer_due = false;
+        m.take_port(Instant::now());
+        let says = m.r.shared.lock().unwrap().now().summary;
+        assert_eq!(
+            says,
+            format!("Port {port} is used by another program, trying again")
+        );
+    }
+
+    #[test]
+    fn only_lines_of_this_start_count() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.log");
+        std::fs::write(&p, "from an earlier start\n").unwrap();
+        let (mut f, from) = open_log(&p).unwrap();
+        assert_eq!(last_line(&p, from), None);
+        writeln!(f, "first\nthis store is version 10\n").unwrap();
+        assert_eq!(
+            last_line(&p, from).as_deref(),
+            Some("this store is version 10")
+        );
+    }
+
+    #[test]
+    fn a_long_log_is_put_aside() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.log");
+        File::create(&p).unwrap().set_len(LOG_LIMIT + 1).unwrap();
+        assert_eq!(open_log(&p).unwrap().1, 0);
+        assert!(d.path().join("a.log.old").exists());
+    }
+}

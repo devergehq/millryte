@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Check the signed app as macOS runs it: registered with SMAppService, killed, quit, opened again, removed.
+#
+#   scripts/check-launchd.sh            # about a minute
+#
+# It uses an identifier, ports and a folder of its own, with the stand-in as all four tools, and removes them at
+# the end, also when a check fails. macOS may show "Background Items Added" once. It needs the signing identity.
+# Do not run it where the menu bar of a person at work must not change.
+set -uo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ID="test.millryte.app-$$"
+DIR="$(mktemp -d /tmp/millryte-check.XXXXXX)"
+JOB="gui/$(id -u)/$ID"
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+FAILED=0
+ok() { echo "ok    $1"; }
+no() { echo "FAIL  $1"; FAILED=1; }
+that() { local what="$1"; shift; if "$@"; then ok "$what"; else no "$what"; fi; }
+soon() { local n="$1"; shift; for ((k = 0; k < n * 5; k++)); do "$@" && return 0; sleep 0.2; done; return 1; }
+
+APP="$DIR/Millryte.app"
+M() { "$APP/Contents/Helpers/millryte" "$@"; }
+finish() {
+  if [[ -x "$APP/Contents/MacOS/Millryte" ]]; then "$APP/Contents/MacOS/Millryte" --unregister; fi
+  soon 15 gone || launchctl bootout "$JOB"
+  that "removed: macOS has no such job" gone
+  "$LSREGISTER" -u "$APP" 2>/dev/null
+  if [[ "$DIR" == /tmp/millryte-check.* ]]; then rm -rf "$DIR"; fi
+  [[ $FAILED == 0 ]] && echo "all passed" || echo "some failed"
+  exit $FAILED
+}
+gone() { ! launchctl print "$JOB" >/dev/null 2>&1; }
+pid() { launchctl print "$JOB" 2>/dev/null | sed -n 's/^[[:space:]]*pid = //p' | head -1; }
+running() { [[ "$(M status --json 2>/dev/null | grep -c '"state": "running"')" == 4 ]]; }
+new_app() { local p; p="$(pid)"; [[ -n "$p" && "$p" != "$OLD" ]]; }
+no_pid() { [[ -z "$(pid)" ]]; }
+ended() { ! kill -0 "$1" 2>/dev/null; }
+tool_pids() { M status --json | sed -n 's/.*"pid": \([0-9]*\).*/\1/p'; }
+trap finish EXIT
+
+cat > "$DIR/table.json" <<T
+{ "identifier": "$ID", "home": "$DIR/home", "tools": [
+  { "name": "drafting-desk", "title": "Drafting Desk", "port": 27341, "program": "Helpers/stand-in" },
+  { "name": "review-desk", "title": "Review Desk", "port": 27777, "program": "Helpers/stand-in" },
+  { "name": "floor", "title": "Floor", "port": 24777, "program": "Helpers/stand-in" },
+  { "name": "rulebook", "title": "Rulebook", "port": 24778, "program": "Helpers/stand-in" } ] }
+T
+cargo build -q --manifest-path "$ROOT/Cargo.toml" --bin stand-in || exit 1
+BIN="${CARGO_TARGET_DIR:-$ROOT/target}/debug"
+"$ROOT/scripts/bundle-mac.sh" --test "$ID" "$DIR/table.json" "$BIN" "$DIR" >/dev/null || { no "bundle and sign"; exit 1; }
+
+RULE="anchor apple generic and identifier \"$ID\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists
+ and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"X5QKPRCC72\""
+that "signed as the agreement requires, for this identifier" codesign --verify -R="$RULE" "$APP"
+that "the command does not pass for the app" eval '! codesign --verify -R="$RULE" "$APP/Contents/Helpers/millryte" 2>/dev/null'
+ABOUT="$(codesign -dvv "$APP" 2>&1)"
+that "hardened runtime" grep -q "flags=.*runtime" <<<"$ABOUT"
+that "with no exceptions" eval '[[ -z "$(codesign -d --entitlements - --xml "$APP" 2>/dev/null)" ]]'
+
+"$APP/Contents/MacOS/Millryte" || { no "opened by hand, it hands over to macOS"; exit 1; }
+if soon 25 running; then ok "macOS runs it, and all four tools run"; else
+  no "macOS runs it, and all four tools run"; cat "$DIR/home/logs/app.log"; exit 1
+fi
+SAYS="$("$APP/Contents/Helpers/millryte" status)"
+that "it says that it is a test copy" grep -q "TEST COPY, not your real tools" <<<"$SAYS"
+ABOUT="$(launchctl print "$JOB")"
+that "the job names the sign-in service" grep -q "$ID.links" <<<"$ABOUT"
+that "macOS gives it time to stop its tools" grep -q "exit timeout = 15" <<<"$ABOUT"
+G="$(curl -s -m 5 -H "Host: review-desk.localhost:27777" http://127.0.0.1:27777/given)"
+that "a tool started this way finds gh" grep -q '"gh":true' <<<"$G"
+that "a tool started this way finds floor" grep -q '"floor":true' <<<"$G"
+
+SAYS="$(M port-holder 27341)"
+that "the helper names who has a port" grep -q "(pid [0-9]*)" <<<"$SAYS"
+OLD="$(pid)"; TOOLS="$(tool_pids)"
+that "started with the job's name but not by macOS, it only hands over" env XPC_SERVICE_NAME="$ID" "$APP/Contents/MacOS/Millryte"
+[[ -n "$OLD" && -n "$TOOLS" ]] || { no "a process to kill"; exit 1; }
+# One of them paused: it cannot notice by itself that the app is gone.
+kill -STOP "$(head -1 <<<"$TOOLS")"
+kill -9 "$OLD"
+that "killed, macOS starts it again" soon 15 new_app
+that "and the tools come back" soon 25 running
+for p in $TOOLS; do that "old tool $p has ended" soon 8 ended "$p"; done
+
+TOOLS="$(tool_pids)"
+OLD="$(pid)"
+[[ -n "$OLD" && -n "$TOOLS" ]] || { no "a process to stop"; exit 1; }
+kill -TERM "$OLD"
+that "asked to stop, it ends" soon 12 no_pid
+for p in $TOOLS; do that "and tool $p with it" ended "$p"; done
+sleep 12 # Longer than the 10 seconds macOS waits between two starts.
+that "and macOS leaves it down" no_pid
+"$APP/Contents/MacOS/Millryte"
+that "opened again, all four tools run" soon 25 running
+
+# macOS asks apps to quit this way at logout. A paused tool takes the full 7 seconds to stop, so an app that is
+# gone sooner has not stopped its tools.
+TOOLS="$(tool_pids)"; P="$(head -1 <<<"$TOOLS")"
+[[ -n "$P" ]] || { no "a tool to pause"; exit 1; }
+kill -STOP "$P"
+osascript -e "tell application id \"$ID\" to quit" >/dev/null 2>&1 & ASK=$!
+sleep 3
+that "told to quit, it stays until its tools have ended" eval '[[ -n "$(pid)" ]]'
+that "and then ends" soon 12 no_pid
+for p in $TOOLS; do that "and tool $p with it" ended "$p" || true; done
+if ! ended "$P"; then kill -9 "$P"; fi
+wait "$ASK"
+if [[ -n "${KEEP_OPEN:-}" ]]; then echo "open for $KEEP_OPEN s: $APP"; sleep "$KEEP_OPEN"; fi

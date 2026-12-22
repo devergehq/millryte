@@ -1,0 +1,10 @@
+{
+  "identifier": "au.com.deverge.millryte",
+  "home": "~/.millryte",
+  "tools": [
+    { "name": "drafting-desk", "title": "Drafting Desk", "port": 7341, "program": "Helpers/drafting-desk" },
+    { "name": "review-desk", "title": "Review Desk", "port": 7777, "program": "Helpers/review-desk" },
+    { "name": "floor", "title": "Floor", "port": 4777, "program": "Helpers/floor" },
+    { "name": "rulebook", "title": "Rulebook", "port": 4778, "program": "Helpers/rulebook" }
+  ]
+}

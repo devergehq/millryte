@@ -1,0 +1,380 @@
+//! A small tool that follows docs/tool-agreement.md, to test the app against. It is not part of the bundle.
+//!
+//! It covers the start line, the two listeners, stopping, the name table, `/health`, `/use`, the `changes` line
+//! and refusing in safe mode. It leaves out the sign-in link and the lock.
+//!
+//! `STAND_IN` in its environment makes it misbehave: words with a comma between them.
+//!
+//! | Word | What it does |
+//! |---|---|
+//! | `exit=78` | Says why on standard error and ends with this code, before it answers anything |
+//! | `crash=500` | Ends with code 1 after so many milliseconds |
+//! | `once` | With `crash` or `deaf`: only at the first start. Needs `STAND_IN_DB` |
+//! | `deaf` | Accepts connections and never answers |
+//! | `half` | Answers on `127.0.0.1` only |
+//! | `failing` | Says `failing` in `/health` |
+//! | `stubborn` | Ignores the end of its input, and SIGTERM |
+//!
+//! `STAND_IN_DB` names its store, a file that holds a version number.
+
+use millryte::http::{self, Message};
+use serde_json::{json, Value};
+use std::io::BufRead;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::FromRawFd;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+struct Tool {
+    name: String,
+    address: String,
+    host: String,
+    hostname: Option<String>,
+    db: Option<String>,
+    words: Vec<String>,
+    changes: AtomicBool,
+    busy: AtomicUsize,
+    stopping: AtomicBool,
+    used: Mutex<(Option<String>, bool)>,
+}
+
+fn end(code: i32, why: &str) -> ! {
+    if !why.is_empty() {
+        eprintln!("{why}");
+    }
+    std::process::exit(code)
+}
+
+/// Part 1, the tool's four steps.
+fn take(fd: i32, port: u16) -> TcpListener {
+    unsafe {
+        if libc::listen(fd, 128) != 0 {
+            end(64, &format!("stand-in: {fd} is not a listening socket"));
+        }
+        let l = TcpListener::from_raw_fd(fd);
+        if !l
+            .local_addr()
+            .is_ok_and(|a: SocketAddr| a.ip().is_loopback() && a.port() == port)
+        {
+            end(64, &format!("stand-in: {fd} is not my address"));
+        }
+        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        let _ = l.set_nonblocking(false);
+        l
+    }
+}
+
+const TOOLS: [&str; 4] = ["drafting-desk", "review-desk", "floor", "rulebook"];
+
+/// "Which address a tool accepts" in part 1. A real tool has one name of its own. This one plays any of the four,
+/// so it cannot refuse the names of the other three.
+fn accepts(name: &str, safe: bool, changes: bool, hostname: bool) -> bool {
+    let label = (1..=63).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-');
+    match (TOOLS.contains(&name), safe) {
+        (true, false) => true,
+        // A trial, which takes no changes.
+        (true, true) => !changes && !hostname,
+        (false, true) => label && !hostname,
+        (false, false) => false,
+    }
+}
+
+fn main() {
+    millryte::signals::block();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args != ["serve", "--from-app"] {
+        end(64, "usage: stand-in serve --from-app");
+    }
+    let mut input = std::io::BufReader::new(std::io::stdin());
+    let mut line = String::new();
+    if input.read_line(&mut line).unwrap_or(0) == 0 {
+        end(0, "");
+    }
+    let start: Value = serde_json::from_str(&line).unwrap_or_default();
+    if start["agreement"] != 1 {
+        end(64, "stand-in: I do not know this version of the agreement");
+    }
+    let text = |k: &str| start[k].as_str().map(str::to_owned);
+    let address = text("address").unwrap_or_default();
+    let host = address
+        .strip_prefix("http://")
+        .unwrap_or_default()
+        .to_owned();
+    let (name, port) = match host.split_once(".localhost:") {
+        Some((n, p)) if p.parse::<u16>().is_ok() => (n.to_owned(), p.parse().unwrap_or(0)),
+        _ => end(64, "stand-in: the address is wrong"),
+    };
+    let fd = |i: usize| start["ports"][i].as_i64().unwrap_or(-1) as i32;
+    let both = [take(fd(0), port), take(fd(1), port)];
+
+    let set = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let db = set("STAND_IN_DB");
+    let safe = set("MILLRYTE_SAFE_MODE").is_some_and(|v| v != "0");
+    // Without a clear `false`, changes count as accepted.
+    let changes = start["changes"] != false;
+    if !accepts(&name, safe, changes, !start["hostname"].is_null()) {
+        end(
+            64,
+            &format!("stand-in: {address} is not an address for this tool"),
+        );
+    }
+    if safe && db.is_none() {
+        end(78, "stand-in: safe mode: name a store with STAND_IN_DB");
+    }
+    let mut words: Vec<String> = set("STAND_IN")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    if let Some(db) = &db {
+        let again = std::path::Path::new(db).exists();
+        if !again && std::fs::write(db, "1").is_err() {
+            end(78, "stand-in: the store cannot be made");
+        }
+        if again && words.iter().any(|w| w == "once") {
+            words.clear();
+        }
+    }
+    let number = |w: &str| {
+        words
+            .iter()
+            .find_map(|x| x.strip_prefix(w)?.parse::<u64>().ok())
+    };
+    if let Some(code) = number("exit=") {
+        end(
+            code as i32,
+            "stand-in: this store is version 10, and I read up to 9. Nothing was changed.",
+        );
+    }
+    if let Some(ms) = number("crash=") {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(ms));
+            end(1, "stand-in: crashing, as I was told to");
+        });
+    }
+
+    let t = Arc::new(Tool {
+        name,
+        host,
+        address,
+        hostname: text("hostname"),
+        db,
+        changes: AtomicBool::new(changes),
+        busy: AtomicUsize::new(0),
+        stopping: AtomicBool::new(false),
+        used: Mutex::new((None, false)),
+        words,
+    });
+    if !t.is("stubborn") {
+        let s = t.clone();
+        millryte::signals::on_stop(move || stop(&s));
+    }
+    for l in both {
+        if t.is("half") && l.local_addr().is_ok_and(|a| a.is_ipv6()) {
+            std::mem::forget(l);
+            continue;
+        }
+        let t = t.clone();
+        std::thread::spawn(move || loop {
+            let Ok(c) = millryte::ports::accept(&l) else {
+                continue;
+            };
+            if t.stopping.load(SeqCst) {
+                return;
+            }
+            t.busy.fetch_add(1, SeqCst);
+            let t = t.clone();
+            std::thread::spawn(move || {
+                one(&t, c);
+                t.busy.fetch_sub(1, SeqCst);
+            });
+        });
+    }
+    loop {
+        line.clear();
+        if input.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let v: Value = serde_json::from_str(&line).unwrap_or_default();
+        if let Some(c) = v["changes"].as_bool() {
+            // A trial never takes changes, whatever it is told later.
+            t.changes
+                .store(c && !(safe && TOOLS.contains(&t.name.as_str())), SeqCst);
+        }
+        if v["open"].is_string() {
+            eprintln!("stand-in: I have no sign-in, so no link was sent");
+        }
+    }
+    if !t.is("stubborn") {
+        stop(&t);
+    }
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Part 2: take nothing new, finish what is being answered for up to 3 seconds, end with 0.
+fn stop(t: &Tool) {
+    if t.stopping.swap(true, SeqCst) {
+        return;
+    }
+    let until = Instant::now() + Duration::from_secs(3);
+    while t.busy.load(SeqCst) > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::process::exit(0);
+}
+
+impl Tool {
+    fn is(&self, word: &str) -> bool {
+        self.words.iter().any(|w| w == word)
+    }
+}
+
+fn one(t: &Tool, mut c: TcpStream) {
+    let _ = c.set_nonblocking(false);
+    if t.is("deaf") {
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    let Ok(m) = http::read(&mut c, Instant::now() + Duration::from_secs(5), false) else {
+        return;
+    };
+    let (code, headers, body) = route(t, &m);
+    let _ = http::answer(&mut c, code, &headers, &body);
+}
+
+/// The name table of part 1, then the few pages there are.
+fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
+    let plain = |code, s: &str| (code, String::new(), format!("{s}\n"));
+    let mut words = m.first.split(' ');
+    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or("/"));
+    let host = m.header("host").unwrap_or("").to_ascii_lowercase();
+    let port = t.host.rsplit(':').next().unwrap_or("");
+    let origin = if host == t.host {
+        t.address.clone()
+    } else if t.hostname.as_ref().is_some_and(|h| *h == host) {
+        format!("https://{host}")
+    } else if ["127.0.0.1", "localhost", "[::1]"]
+        .iter()
+        .any(|h| host == format!("{h}:{port}"))
+    {
+        if method != "GET" {
+            return plain("403 Forbidden", "use my own address");
+        }
+        let to = format!(
+            "Location: {}{path}\r\nCache-Control: no-store\r\n",
+            t.address
+        );
+        return ("307 Temporary Redirect", to, String::new());
+    } else {
+        return plain("403 Forbidden", "I do not know that name");
+    };
+    let json = |code, v: Value| {
+        (
+            code,
+            "Content-Type: application/json\r\n".into(),
+            v.to_string(),
+        )
+    };
+
+    if method != "GET" {
+        if m.header("origin") != Some(&origin) {
+            return plain("403 Forbidden", "not from my page");
+        }
+        if path == "/use" && method == "POST" {
+            let v: Value = serde_json::from_slice(&m.body).unwrap_or_default();
+            let Some(unsent) = v["unsent"].as_bool() else {
+                return plain("400 Bad Request", "unsent is missing");
+            };
+            *t.used.lock().unwrap() = (Some("2026-01-01T00:00:00Z".into()), unsent);
+            return ("204 No Content", String::new(), String::new());
+        }
+        if !t.changes.load(SeqCst) {
+            let wait = "Retry-After: 5\r\n".into();
+            return (
+                "503 Service Unavailable",
+                wait,
+                "updating, try again in a moment\n".into(),
+            );
+        }
+        return plain(
+            "401 Unauthorized",
+            "every change needs the sign-in, and I have none",
+        );
+    }
+    match path {
+        "/health" => {
+            let store = t.db.as_ref().map(|p| {
+                std::fs::read_to_string(p)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+            });
+            let (last_use, unsent) = t.used.lock().unwrap().clone();
+            let failing = t.is("failing") || store == Some(None);
+            let mut v = json!({
+                "agreement": 1, "tool": t.name, "version": "0.0.1", "stand_in": true, "pid": std::process::id(),
+                "status": if failing { "failing" } else { "ok" },
+                "store": { "path": t.db, "version": store.flatten(), "counts": {} },
+                "safe_mode": false, "changes": t.changes.load(SeqCst),
+                "last_use": last_use, "unsent": unsent,
+            });
+            v["safe_mode"] = std::env::var("MILLRYTE_SAFE_MODE")
+                .is_ok_and(|v| !v.is_empty() && v != "0")
+                .into();
+            if failing {
+                v["error"] = "the store cannot be read".into();
+                return json("503 Service Unavailable", v);
+            }
+            json("200 OK", v)
+        }
+        // For the app's tests: what this process was given.
+        "/given" => {
+            let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+            let finds = |p: &str| {
+                let all = std::env::var("PATH").unwrap_or_default();
+                all.split(':')
+                    .any(|d| std::path::Path::new(d).join(p).is_file())
+            };
+            json(
+                "200 OK",
+                json!({
+                    "env": env, "pid": std::process::id(), "group": unsafe { libc::getpgrp() },
+                    "folder": std::env::current_dir().ok(),
+                    "finds": { "gh": finds("gh"), "floor": finds("floor") },
+                }),
+            )
+        }
+        // Takes a second, to see whether a stop waits for it.
+        "/slow" => {
+            std::thread::sleep(Duration::from_secs(1));
+            plain("200 OK", "whole")
+        }
+        _ => plain("200 OK", &t.name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accepts;
+
+    #[test]
+    fn the_table_of_addresses() {
+        // name, safe mode, changes, hostname
+        assert!(accepts("floor", false, true, true));
+        assert!(accepts("floor", true, false, false), "a trial");
+        assert!(!accepts("floor", true, true, false));
+        assert!(!accepts("fl-1646", false, true, false));
+        assert!(accepts("fl-1646", true, true, false), "a development copy");
+        assert!(!accepts("fl-1646", true, true, true));
+        for bad in ["", "-a", "a-", "A", "a.b", &"a".repeat(64)] {
+            assert!(!accepts(bad, true, true, false), "{bad}");
+        }
+    }
+}
