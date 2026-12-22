@@ -46,7 +46,7 @@ cat > "$DIR/table.json" <<T
   { "name": "floor", "title": "Floor", "port": 24777, "program": "Helpers/stand-in", $ENV },
   { "name": "rulebook", "title": "Rulebook", "port": 24778, "program": "Helpers/stand-in", $ENV } ] }
 T
-cargo build -q --manifest-path "$ROOT/Cargo.toml" --bin stand-in || exit 1
+cargo build -q --manifest-path "$ROOT/Cargo.toml" --bin stand-in || { no "build"; exit 1; }
 BIN="${CARGO_TARGET_DIR:-$ROOT/target}/debug"
 "$ROOT/scripts/bundle-mac.sh" --test "$ID" "$DIR/table.json" "$BIN" "$DIR" >/dev/null || { no "bundle and sign"; exit 1; }
 
@@ -119,7 +119,8 @@ wait "$ASK"
 # The same when macOS starts it: no tool, no port, and nothing that listens for links.
 change "$APP"
 launchctl kickstart "$JOB"
-refused() { grep -q "not as it was signed" "$DIR/home/logs/app.log"; }
+# Its own path: the other changed copy has written to the same log.
+refused() { grep -q "$APP is not as it was signed" "$DIR/home/logs/app.log"; }
 that "changed while it was down, it says why in its log" soon 10 refused
 that "and does not run" eval '! M status >/dev/null 2>&1'
 restore "$APP"

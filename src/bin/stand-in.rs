@@ -384,13 +384,15 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
             std::thread::sleep(Duration::from_secs(1));
             plain("200 OK", "whole")
         }
-        _ => plain(
-            "200 OK",
-            &format!(
+        _ => {
+            // For a check by hand: which browser the app opened.
+            println!("showed {path} to {}", m.header("user-agent").unwrap_or("-"));
+            let says = format!(
                 "This is a test page of Millryte, in place of {}. You can close it.",
                 t.name
-            ),
-        ),
+            );
+            plain("200 OK", &says)
+        }
     }
 }
 
