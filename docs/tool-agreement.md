@@ -30,7 +30,7 @@ The app runs `<tool> serve --from-app` with no other option, and writes one line
 |---|---|
 | `agreement` | This document's version. A tool that does not know it exits with 64 |
 | `ports` | File numbers of two open listeners: `127.0.0.1` first, then `::1`, on the same port |
-| `address` | The tool's own address. Always plain `http`, with the port |
+| `address` | The tool's own address. Always plain `http`, with the port. [Which ones a tool refuses](#which-address-a-tool-accepts) |
 | `hostname` | The local name behind the proxy, such as `app.floor.local`, or `null` while names are off (D-63) |
 | `changes` | `false`: refuse every change made on the page, and start nothing that writes by itself |
 | `end_sign_ins` | `true`: forget every sign-in kept from an earlier run (D-44). Nothing to do while sign-ins live in memory |
@@ -63,7 +63,8 @@ seconds. None of this counts as a failure of the tool.
 **The tool**, before it starts any thread or program:
 
 1. Calls `listen` on each number. macOS cannot be asked whether a socket is listening, and this fails on one that cannot.
-2. Checks that each has a loopback address, and that both have the port in `address`.
+2. Checks that each has a loopback address, that both have the port in `address`, and that it
+   [accepts that address](#which-address-a-tool-accepts).
 3. Sets close-on-exec on each. Otherwise `gh` or `git` keeps the port after the tool has gone.
 4. Sets the blocking mode it needs, **on the listener and on every accepted connection**. The app and the tool share the
    socket and so its mode, and on macOS an accepted connection copies it.
@@ -91,6 +92,33 @@ changes nothing, and a tool may refuse it.
 *Test.* Play the app as [`proofs/src/bin/ports.rs`](../proofs/src/bin/ports.rs) does. Ask both addresses for each row of
 the table. Kill the tool with SIGKILL and check that the port was never free. Start it with a long-running child and check
 that the child holds neither listener.
+
+### Which address a tool accepts
+
+`address` is `http://<name>.localhost:<port>` and nothing after it. The tool exits with 64 for any other.
+
+| `<name>` | Without safe mode | In safe mode |
+|---|---|---|
+| The tool's own | Accepted | Accepted |
+| The name of another of the four tools | 64 | **64** |
+| Any other single label: `a-z`, `0-9` and `-`, such as `dd-1642` | 64 | Accepted |
+| More than one label, or none | 64 | 64 |
+
+**The port must always be the listeners' port**, in safe mode too.
+
+Browsers do not keep cookies apart by port. So a copy that people sign in to, at the same name as a real tool, would
+overwrite the real tool's sign-in.
+
+- **A development copy must be given a name of its own** (D-23). The tool cannot tell it from a trial, so this is the duty of
+  whoever starts it.
+- **A trial during an update keeps the tool's own name**, on spare ports. That is safe: `changes` is false, and nobody signs
+  in there.
+
+*Example.* With safe mode on, `http://dd-1642.localhost:51234` starts Drafting Desk, and `http://floor.localhost:51234`
+makes it exit with 64.
+
+*Test.* Give the tool two working listeners and try each cell of the table, and its own name with another port. Without
+working listeners every case exits with 64, and the test shows nothing. The proof `ports` shows how.
 
 ## 2. Stopping
 
@@ -198,15 +226,16 @@ file ends, however it ends. `MILLRYTE_HOME` moves the folder, and is obeyed in s
 
 | `state` | `owner` | Who acts | What |
 |---|---|---|---|
-| `trying`, `holding` | `app` | The app (*see below*) | Nothing real has changed. It removes the copies and any helper, clears the journal, and only then starts the tools |
+| `trying`, `holding` | `app` | The app | Nothing real has changed. It deletes the trial copies, removes any helper, clears the journal, and only then starts the tools |
 | `holding` to `going_back` | `helper` | The helper, which macOS starts again | What the design's table says (S-2). The app stays down ([next part](#keeping-the-app-down)) |
 | `done` | `helper` | The helper | Clears the journal and removes itself |
 
 If the app finds `owner` is `helper` and macOS has no such job, it registers the helper again and leaves the journal to it.
 The app never clears a journal the helper owns.
 
-> **An approved change to the design.** S-2 has the helper clear `holding`. Here the app does it while `owner` is `app`, because there may
-> be no helper yet, and commands would then wait for ever.
+**Why the app cleans up first:** while `owner` is `app`, nothing real has changed and there may be no helper yet. If the app
+stopped in `holding`, nothing else would clear the journal, and commands would wait for ever. If it stopped in `trying`,
+nothing else would delete the trial copies. S-2 says the same since revision 6, which the user has confirmed.
 
 ### Keeping the app down
 

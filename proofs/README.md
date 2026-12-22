@@ -12,7 +12,7 @@ cargo run --bin link     # part 7
 
 | Proof | Shows | Leaves behind |
 |---|---|---|
-| `ports` | Both loopback addresses held by the app and handed over. The port is never free, even after a crash. The tools end with the app | Nothing. It uses free ports |
+| `ports` | Both loopback addresses held by the app and handed over. The port is never free, even after a crash. The tools end with the app. A tool refuses an address that is not its to use | Nothing. It uses free ports |
 | `lock` | Commands share the lock and an update waits for them. An inherited lock passes and a bare variable does not. SIGKILL frees it. The app hands it to a helper that is not its child | Nothing. It uses a temporary folder |
 | `link` | Only the signed app gets the link. Five other programs do not. macOS ends the rest of a killed app's group | Nothing. It uses temporary launchd jobs with unique names, and removes them |
 
@@ -25,7 +25,7 @@ Development" certificate if there is one. It does not use the network.
 If macOS does not ask before the key is used, then any program running as you can sign with it, and so pass the check in part
 7. See the limits in the agreement.
 
-Last run: macOS 26.7.3, Apple silicon, Rust 1.94. 16, 25 and 11 checks, none failed.
+Last run: macOS 26.7.3, Apple silicon, Rust 1.94. 25, 25 and 11 checks, none failed.
 
 **Not shown here**
 
