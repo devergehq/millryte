@@ -73,6 +73,8 @@ that "a tool started this way finds floor" grep -q '"floor":true' <<<"$G"
 OLD="$(pid)"; TOOLS="$(tool_pids)"
 that "started with the job's name but not by macOS, it only hands over" env XPC_SERVICE_NAME="$ID" "$APP/Contents/MacOS/Millryte"
 [[ -n "$OLD" && -n "$TOOLS" ]] || { no "a process to kill"; exit 1; }
+# One of them paused: it cannot notice by itself that the app is gone.
+kill -STOP "$(head -1 <<<"$TOOLS")"
 kill -9 "$OLD"
 that "killed, macOS starts it again" soon 15 new_app
 that "and the tools come back" soon 25 running
@@ -89,13 +91,15 @@ that "and macOS leaves it down" no_pid
 "$APP/Contents/MacOS/Millryte"
 that "opened again, all four tools run" soon 25 running
 
-# macOS asks apps to quit this way at logout. A paused tool does not notice that the app is gone, so it is only
-# ended if the app stays to do it.
+# macOS asks apps to quit this way at logout. A paused tool takes the full 7 seconds to stop, so an app that is
+# gone sooner has not stopped its tools.
 TOOLS="$(tool_pids)"; P="$(head -1 <<<"$TOOLS")"
 [[ -n "$P" ]] || { no "a tool to pause"; exit 1; }
 kill -STOP "$P"
 osascript -e "tell application id \"$ID\" to quit" >/dev/null 2>&1 & ASK=$!
-that "told to quit, it ends" soon 12 no_pid
+sleep 3
+that "told to quit, it stays until its tools have ended" eval '[[ -n "$(pid)" ]]'
+that "and then ends" soon 12 no_pid
 for p in $TOOLS; do that "and tool $p with it" ended "$p" || true; done
 if ! ended "$P"; then kill -9 "$P"; fi
 wait "$ASK"
