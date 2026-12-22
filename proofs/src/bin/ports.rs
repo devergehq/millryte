@@ -5,7 +5,7 @@
 // Some children are left running on purpose: what happens to them is what is being checked.
 #![allow(clippy::zombie_processes)]
 
-use millryte_proofs::{alive, close_on_exec, soon, Checks};
+use millryte_proofs::{accept, alive, close_on_exec, soon, Checks};
 use std::io::{BufRead, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
@@ -107,8 +107,8 @@ fn not_running<T>(l: &[TcpListener; 2], during: impl FnOnce() -> T) -> T {
             let stop = &stop;
             s.spawn(move || {
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    match l.accept() {
-                        Ok((c, _)) => answer(c, "503 Service Unavailable", "not running"),
+                    match accept(l) {
+                        Ok(c) => answer(c, "503 Service Unavailable", "not running"),
                         Err(_) => std::thread::sleep(Duration::from_millis(10)),
                     }
                 }
@@ -210,8 +210,12 @@ fn tool(args: &[String]) {
     for l in both {
         let tx = tx.clone();
         std::thread::spawn(move || {
-            for c in l.incoming().flatten() {
-                let _ = tx.send(c);
+            loop {
+                match accept(&l) {
+                    Ok(c) => drop(tx.send(c)),
+                    // Such as too many open files. Trying again at once would only keep the Mac busy.
+                    Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                }
             }
         });
     }

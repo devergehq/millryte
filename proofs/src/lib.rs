@@ -52,3 +52,16 @@ pub fn close_on_exec(fd: i32, on: bool) {
     let r = unsafe { libc::fcntl(fd, libc::F_SETFD, if on { libc::FD_CLOEXEC } else { 0 }) };
     assert_eq!(r, 0, "fd {fd}: {}", std::io::Error::last_os_error());
 }
+
+/// The next connection, without asking whose it is. macOS can hand back one with no address. `TcpListener::accept`
+/// and `incoming` then read what was left in memory as the address, and can panic, which ends the thread: one of the
+/// two addresses goes quiet and nothing says so.
+pub fn accept(l: &std::net::TcpListener) -> std::io::Result<std::net::TcpStream> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let fd = unsafe { libc::accept(l.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut()) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    close_on_exec(fd, true);
+    Ok(unsafe { std::net::TcpStream::from_raw_fd(fd) })
+}

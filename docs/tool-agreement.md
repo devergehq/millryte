@@ -42,6 +42,9 @@ Later lines are sent while the tool runs. A tool ignores fields it does not know
 | `{"changes":false}` or `{"changes":true}` | Refuses or accepts changes from now on. Refused: `503`, `Retry-After: 5`, "updating, try again in a moment" |
 | `{"open":"<ticket>"}` | Sends a sign-in link to the app ([part 7](#7-the-sign-in-link)) |
 
+**While `changes` is `false`, 503 comes before the sign-in check**, and after the checks of `Host` and `Origin`. So the
+app can see in a trial, where nobody signs in, that changes are refused.
+
 A changed port, address or name means a restart, not a line.
 
 **What `serve --from-app` exits with:** `0` when standard input ended, also before a start line, or on SIGTERM. `64` when
@@ -87,6 +90,9 @@ it in lower case, so ignoring case is allowed and not required.
 is not `GET`, except trading a sign-in link, unlocking the rulebook, and `POST /use`. `HEAD`
 changes nothing, and a tool may refuse it.
 
+**Time limits on links, unlocks and sign-ins count time asleep.** Rust's `Instant` stops while the Mac sleeps, so use
+`clock_gettime(CLOCK_MONOTONIC)`. The 60 seconds of [part 4](#4-the-lock-and-the-journal) may use either.
+
 *Example.* `curl -i http://127.0.0.1:4777/wall` gives `307` and `Location: http://floor.localhost:4777/wall`.
 
 *Test.* Play the app as [`proofs/src/bin/ports.rs`](../proofs/src/bin/ports.rs) does. Ask both addresses for each row of
@@ -114,8 +120,9 @@ overwrite the real tool's sign-in. Two more rules in safe mode close the other w
   other names the real tools have. It refuses anything else with its usual error.
 
 **A development copy** therefore has a name of its own (D-23), given by whoever starts it. **A trial during an update** keeps
-the tool's own name, on spare ports, and ignores a later `{"changes":true}`. Nobody can sign in to it: in safe mode a tool
-sends no link to the app ([part 5](#5-safe-mode)), and with `--from-app` it never prints one ([part 7](#7-the-sign-in-link)).
+the tool's own name, on spare ports, and ignores a later `{"changes":true}`. The app opens
+no page of a trial and never shows its port. No link leaves it either: in safe mode a tool sends none to the app
+([part 5](#5-safe-mode)), and with `--from-app` it never prints one ([part 7](#7-the-sign-in-link)).
 
 *Example.* With safe mode on, `http://dd-1642.localhost:51234` starts Drafting Desk, and `http://floor.localhost:51234`
 makes it exit with 64.
@@ -372,8 +379,13 @@ An act that is refused says "safe mode: ..." and fails *before* it changes the s
 
 - **If both files exist**, compare device and inode with `stat`, so that a link does not get past. Never open the store to
   compare it: closing that file drops the locks SQLite holds in the same process.
-- **If either does not exist yet**, compare the two paths. Resolve the deepest folder that exists, links included, then
-  compare the rest, ignoring case. Otherwise a copy given the default path on a new Mac would create the real store.
+- **If either does not exist yet**, follow any link first, also one to a file that is not there. Then take the deepest
+  folder of each path that exists. Compare the two folders by device and inode, because a Mac can have two names for one
+  folder. Compare what is left of the paths after turning it into upper case and then lower case, by Unicode's rules.
+  Lower case alone is not enough: a Mac's disk takes `U+017F` for `s` and `U+FB02` for `fl`. Otherwise a copy given the
+  default path on a new Mac would create the real store.
+- **If it is not clear where a path leads, refuse it.** One with `..` after a folder that does not exist yet leads somewhere
+  else as soon as that folder is made.
 
 | Tool | Store variable | Default store |
 |---|---|---|
@@ -392,7 +404,8 @@ socket where Allele's would be. Run every command and leave the server up for tw
 nothing connected. Then try the default store by its path, by a link to it, and with no variable. Do this with a
 scratch home folder, once with a default store in it and once empty, when nothing may be created. Last, give `file:` with
 the default store's path, and the same with `?mode=ro` at the end, by variable and by option: each is refused like any other
-store, and the default store and its folder are unchanged.
+store, and the default store and its folder are unchanged. In the empty home folder, try the default path in three more
+forms: in other case and with such a letter, with `/System/Volumes/Data` in front, and as `~/.missing/../` and the rest.
 
 ## 6. Store versions
 
@@ -467,6 +480,9 @@ sequenceDiagram
 - Makes a new one-time token for each `open`. It works once, for 60 seconds, and is kept in memory only.
 - Replies with the link only to a dictionary whose `want` is the ticket. On any error, or after 5 seconds, it drops the
   token and writes one line to standard error, without the link.
+- **Keeps the connection open until 5 seconds after its first message**, also when it has replied, and closes it in one
+  place. The app can hear of the closing before it gets the reply, and the link is then lost. A send barrier does not
+  prevent that.
 - With `--from-app`, never prints a link or opens a browser, even when its output is a terminal.
 - Never returns a link from `status`, `/health`, an MCP tool or any command.
 
@@ -505,8 +521,8 @@ program that sets out to control the screen, or to replace the tool.
 
 Without `--from-app`, `MILLRYTE_LOCK_FD` and `MILLRYTE_SAFE_MODE`, a tool behaves as it does today: same commands, output,
 exit codes and store. `serve` takes its own port on `127.0.0.1` only, accepts `127.0.0.1`, `localhost` and `--hostname`
-([limited in safe mode](#which-address-a-tool-accepts)),
-does not redirect, and gives its link to a terminal and to nothing else. It does not look for the app.
+([limited in safe mode](#which-address-a-tool-accepts)), does not redirect, and gives its link to a terminal and to nothing
+else. It does not look for the app.
 
 **Three rules hold with or without the app**, and win over "as today", because the design asks for them everywhere:
 

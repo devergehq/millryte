@@ -14,6 +14,8 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 type Obj = *mut c_void;
@@ -38,7 +40,6 @@ extern "C" {
         queue: Obj,
         handler: &Block<dyn Fn(Obj)>,
     );
-    fn xpc_connection_send_barrier(c: Obj, barrier: &Block<dyn Fn()>);
     fn xpc_get_type(o: Obj) -> *const c_void;
     fn xpc_retain(o: Obj) -> Obj;
     fn xpc_dictionary_create(keys: *const c_void, values: *const c_void, n: usize) -> Obj;
@@ -88,6 +89,8 @@ fn desk(service: &str, requirement: &str, how: &str, ticket: &str) -> ! {
             "bad requirement"
         );
         let (conn, mine) = (c as usize, ticket.to_string());
+        let sent = Arc::new(AtomicBool::new(false));
+        let replied = sent.clone();
         let handler = RcBlock::new(move |m: Obj| {
             let end = |s: &str, code| {
                 println!("{s}");
@@ -99,11 +102,7 @@ fn desk(service: &str, requirement: &str, how: &str, ticket: &str) -> ! {
                     let r = xpc_dictionary_create_reply(m);
                     set(r, "link", LINK);
                     xpc_connection_send_message(conn as Obj, r);
-                    let done = RcBlock::new(|| {
-                        println!("sent");
-                        std::process::exit(0)
-                    });
-                    xpc_connection_send_barrier(conn as Obj, &done);
+                    replied.store(true, Ordering::SeqCst);
                 }
             } else if std::ptr::eq(m, &raw const _xpc_error_peer_code_signing_requirement) {
                 end("refused: not the app", 3);
@@ -121,7 +120,13 @@ fn desk(service: &str, requirement: &str, how: &str, ticket: &str) -> ! {
             dict(&[("ticket", ticket)])
         };
         xpc_connection_send_message(c, first);
-        std::thread::sleep(Duration::from_secs(4));
+        // Also after the reply. The app can hear of the closing before it gets the reply, and the link is then lost.
+        // A send barrier does not prevent that. Closing at once lost 14 links of 800.
+        std::thread::sleep(Duration::from_secs(5));
+        if sent.load(Ordering::SeqCst) {
+            println!("sent");
+            std::process::exit(0)
+        }
         println!("no answer");
         std::process::exit(6)
     }
@@ -162,10 +167,16 @@ fn receive(service: &str, log: &str, expected: &str) -> ! {
             }
             let peer = xpc_retain(peer) as usize;
             let (log, expected) = (log.clone(), expected.clone());
+            let hello = std::cell::Cell::new(None);
             let handler = RcBlock::new(move |m: Obj| {
                 if !is(m, &_xpc_type_dictionary) {
+                    if let Some(at) = hello.take() {
+                        let open = std::time::Instant::now().duration_since(at);
+                        note(&log, &format!("closed after {} ms", open.as_millis()));
+                    }
                     return;
                 }
+                hello.set(Some(std::time::Instant::now()));
                 let ticket = text(m, "ticket").unwrap_or_default();
                 note(&log, &format!("hello {ticket}"));
                 if let Some(link) = text(m, "link") {
@@ -308,6 +319,7 @@ fn main() {
     match a[..] {
         ["desk", service, requirement, how, ticket] => desk(service, requirement, how, ticket),
         ["receive", service, log, expected] => receive(service, log, expected),
+        ["scanned"] => return,
         _ => {}
     }
     let Some(company) = std::env::var("PROOF_SIGN_ID")
@@ -326,6 +338,9 @@ fn main() {
         let to = dir.join(name);
         std::fs::copy(&me, &to).unwrap();
         sign(&to, identity, identifier);
+        // The first start of a new copy can take longer than the tool waits. Likely macOS scanning it, which is not
+        // proven. So start it once before anything is timed.
+        run(to.to_str().unwrap(), &["scanned"]);
         to
     };
     const APP: &str = "proof.millryte.app";
@@ -354,9 +369,20 @@ fn main() {
 
     let job = Job::new(&dir, "real", &app, "T1");
     let said = ask(&job.label, "asked", "T1");
+    let got = said == "sent" && job.has_secret();
+    if !got {
+        println!("the tool said {said:?}, the app heard {:?}", job.heard());
+    }
+    c.that("the signed app gets the link", got);
+    // The app's own clock, from the tool's first message. One tool shows it, with no crowd and no luck.
+    let open = || {
+        let heard = job.heard();
+        let ms = heard.split("closed after ").nth(1)?;
+        ms.split(' ').next()?.parse::<u64>().ok()
+    };
     c.that(
-        "the signed app gets the link",
-        said == "sent" && job.has_secret(),
+        "the tool keeps the connection open for seconds after its reply",
+        soon(Duration::from_secs(2), || open().is_some()) && open() >= Some(3000),
     );
     let said = ask(&job.label, "asked", "T2");
     c.that(
