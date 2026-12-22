@@ -356,6 +356,9 @@ sequenceDiagram
 
 `<base>` is `https://<hostname>` while names are on, and `address` otherwise.
 
+*Example.* The user clicks Open on Drafting Desk. The app writes `{"open":"9f2c"}`, the desk says hello with `9f2c`, the app
+asks for it, and the reply is `http://drafting-desk.localhost:7341/#auth=<token>`. The browser opens, signed in.
+
 *Test.* [`proofs/src/bin/link.rs`](../proofs/src/bin/link.rs): the signed app gets the link. Five others do not: a program
 with no certificate, the launcher, the MCP process, `millryte dev`, and the app's identifier with a development
 certificate. In a tool, without the app: send `open`, then search its output, its errors, `/health` and every command for
@@ -379,6 +382,9 @@ does not redirect, and gives its link to a terminal and to nothing else. It does
 | The first passphrase needs the one-time link, printed to a terminal | The rulebook | D-37 |
 
 `GET /health` and `POST /use` also exist without the app.
+
+*Example.* `floor serve` in a terminal prints `http://127.0.0.1:4777` as today, now with a sign-in link under it. Its output
+sent to a file has no link, and the page is read-only.
 
 *Test.* The tool's present tests pass unchanged, apart from those three. Start `serve` by hand with standard input closed,
 and it stays up.
