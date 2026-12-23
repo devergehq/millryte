@@ -17,6 +17,10 @@ use std::time::Duration;
 /// D-61, and a minute for the Mac to find its network after a login.
 pub const FIRST: Duration = Duration::from_secs(60);
 pub const EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// After a look without a connection. A Mac that wakes up often has none yet.
+const NO_CONNECTION: Duration = Duration::from_secs(10 * 60);
+/// After any other look that failed. GitHub may be telling us to stop.
+const FAILED: Duration = Duration::from_secs(60 * 60);
 
 /// In the status, for the menu.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +60,9 @@ struct Now {
     offer: Option<Offer>,
     /// A release whose download did not pass. It is not downloaded again before the next start.
     unsound: Option<String>,
+    /// How many times it was found out that the user has to be asked, whatever the version was. The menu has a count of its own
+    /// and asks when this one is ahead, so it never goes back.
+    asked: u32,
 }
 
 pub struct Offers {
@@ -108,27 +115,23 @@ impl Offers {
                 std::thread::sleep(Duration::from_secs(1));
             }
             self.again();
-            let mut next = clock() + first;
+            let mut looks = Looks {
+                next: clock() + first,
+                every,
+            };
             loop {
-                let left = next.saturating_sub(clock());
-                if left.is_zero() {
-                    if let Err(e) = self.look() {
-                        eprintln!("millryte: no look for a new version: {e}");
-                    }
-                    next = clock() + every;
-                }
-                // Not the whole time at once: a sleep does not count the time that the Mac sleeps.
-                std::thread::sleep(left.min(Duration::from_secs(30)));
+                std::thread::sleep(looks.go_on(clock, || self.look()));
             }
         });
     }
 
-    /// The user has clicked. `agreed` are the tools that the question named. Only one click counts at a time.
-    pub fn install(self: &Arc<Self>, agreed: Vec<String>) {
+    /// The user has clicked on this version. `agreed` are the tools that the question named. Only one click counts at a time, and
+    /// none if another version has taken its place since: the user has not agreed to that one.
+    pub fn install(self: &Arc<Self>, version: &str, agreed: Vec<String>) {
         {
             let mut now = self.now.lock().unwrap();
             match &mut now.offer {
-                Some(o) if !o.trying => {
+                Some(o) if !o.trying && o.version == version => {
                     o.trying = true;
                     o.ask.clear();
                 }
@@ -137,9 +140,14 @@ impl Offers {
             self.show(&now);
         }
         self.with.tools.update(None);
-        let me = self.clone();
+        let (me, version) = (self.clone(), version.to_owned());
         std::thread::spawn(move || {
             let _work = me.work.lock().unwrap();
+            // Whoever had the work until now can have put another one there.
+            let still = |o: &Offer| o.trying && o.version == version;
+            if !me.now.lock().unwrap().offer.as_ref().is_some_and(still) {
+                return;
+            }
             match (me.with.begin)(&agreed) {
                 // The work is never let go of again.
                 Ok(()) => (me.with.leave)(),
@@ -151,12 +159,13 @@ impl Offers {
     fn called_off(&self, e: &CalledOff) {
         let tools = &self.with.tools;
         let mut now = self.now.lock().unwrap();
+        let count = now.asked + 1;
         let Some(o) = &mut now.offer else { return };
         o.trying = false;
         match e {
             CalledOff::Ask { tools, may } => {
-                (o.ask, o.may) = (tools.clone(), *may);
-                o.asked += 1;
+                (o.ask, o.may, o.asked) = (tools.clone(), *may, count);
+                now.asked = count;
             }
             _ => {
                 eprintln!("millryte: the update to {} was not begun: {e}", o.version);
@@ -191,7 +200,7 @@ impl Offers {
 
     fn offer(&self, version: &str) {
         let mut now = self.now.lock().unwrap();
-        let asked = now.offer.as_ref().map_or(0, |o| o.asked);
+        let asked = now.asked;
         now.offer = Some(Offer {
             version: version.into(),
             asked,
@@ -255,11 +264,15 @@ impl Offers {
         let at = folder(&self.with.home).join("release");
         let done = self.fetch(&version, &at);
         let _ = std::fs::remove_dir_all(&at);
-        done
+        // GitHub was reached just now, and this is a large file.
+        done.map_err(|e| match e {
+            Why::Offline(e) => Why::Other(e),
+            e => e,
+        })
     }
 
     fn fetch(&self, version: &str, at: &Path) -> Result<(), Why> {
-        let bad = |e: std::io::Error| Why::Offline(e.to_string());
+        let bad = |e: std::io::Error| Why::Other(e.to_string());
         let _ = std::fs::remove_dir_all(at);
         store::folder(&folder(&self.with.home)).map_err(bad)?;
         store::folder(at).map_err(bad)?;
@@ -267,7 +280,7 @@ impl Offers {
         match self.take(&files, at, Some(version)) {
             Ok(_) | Err(Refused::Waits(_) | Refused::Bad(_) | Refused::Open) => Ok(()),
             // The disk is full, for example.
-            Err(Refused::Not(Not::Read(e))) => Err(Why::Offline(e)),
+            Err(Refused::Not(Not::Read(e))) => Err(Why::Other(e)),
             Err(Refused::Not(e)) => {
                 eprintln!("millryte: the download of {version} was not accepted: {e}");
                 self.now.lock().unwrap().unsound = Some(version.into());
@@ -349,6 +362,39 @@ impl std::fmt::Display for Refused {
     }
 }
 
+/// When to look for a new version.
+struct Looks {
+    next: Duration,
+    every: Duration,
+}
+
+impl Looks {
+    /// Looks if it is time to, and says how long to sleep until it is asked again. However long the Mac slept, that is one look.
+    fn go_on(
+        &mut self,
+        clock: impl Fn() -> Duration,
+        look: impl FnOnce() -> Result<(), Why>,
+    ) -> Duration {
+        if clock() >= self.next {
+            let wait = match look() {
+                Ok(()) => self.every,
+                Err(e) => {
+                    eprintln!("millryte: no look for a new version: {e}");
+                    let wait = match e {
+                        Why::Offline(_) => NO_CONNECTION,
+                        _ => FAILED,
+                    };
+                    wait.min(self.every)
+                }
+            };
+            self.next = clock() + wait;
+        }
+        // Not the whole time at once: a sleep does not count the time that the Mac sleeps.
+        let left = self.next.saturating_sub(clock());
+        left.min(Duration::from_secs(30))
+    }
+}
+
 /// Goes on while the Mac sleeps.
 fn clock() -> Duration {
     let mut t = libc::timespec {
@@ -357,4 +403,70 @@ fn clock() -> Duration {
     };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut t) };
     Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// Plays this many hours, with a Mac that sleeps between the two given hours. Returns the minutes in which it looked.
+    fn play(hours: u64, sleeps: (u64, u64), look: impl Fn(u64) -> Result<(), Why>) -> Vec<u64> {
+        let now = Cell::new(Duration::ZERO);
+        let mut looks = Looks {
+            next: FIRST,
+            every: EVERY,
+        };
+        let (from, to) = (sleeps.0 * 3600, sleeps.1 * 3600);
+        let mut all = vec![];
+        while now.get().as_secs() < hours * 3600 {
+            let minute = now.get().as_secs() / 60;
+            let wait = looks.go_on(
+                || now.get(),
+                || {
+                    all.push(minute);
+                    look(minute)
+                },
+            );
+            assert!(!wait.is_zero(), "it never runs hot");
+            now.set(now.get() + wait);
+            if (from..to).contains(&now.get().as_secs()) {
+                now.set(Duration::from_secs(to));
+            }
+        }
+        all
+    }
+
+    const AWAKE: (u64, u64) = (0, 0);
+
+    #[test]
+    fn it_looks_every_six_hours_and_sooner_only_after_a_look_that_failed() {
+        assert_eq!(play(13, AWAKE, |_| Ok(())), [1, 361, 721]);
+        // No connection in the first half hour.
+        let late = |m| match m {
+            0..30 => Err(Why::Offline("no connection".into())),
+            _ => Ok(()),
+        };
+        assert_eq!(play(7, AWAKE, late), [1, 11, 21, 31, 391]);
+        // Whatever GitHub says, it is left alone for an hour.
+        for e in [
+            Why::Status(429),
+            Why::Status(500),
+            Why::Other("cut off".into()),
+        ] {
+            assert_eq!(play(3, AWAKE, |_| Err(e.clone())), [1, 61, 121], "{e}");
+        }
+    }
+
+    #[test]
+    fn a_mac_that_wakes_up_looks_once() {
+        // Asleep for 19 hours, in which it would have looked three times.
+        assert_eq!(play(27, (1, 20), |_| Ok(())), [1, 1200, 1560]);
+        // Awake before its network is.
+        let late = |m| match m {
+            1200..1205 => Err(Why::Offline("no connection".into())),
+            _ => Ok(()),
+        };
+        assert_eq!(play(21, (1, 20), late), [1, 1200, 1210]);
+    }
 }

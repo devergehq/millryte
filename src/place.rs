@@ -211,7 +211,7 @@ fn mark(at: &Path) -> Option<String> {
 }
 
 /// Best effort, with all that is inside. The app itself comes last: while it has the mark, this is not done.
-fn take_off(at: &Path) {
+pub(crate) fn take_off(at: &Path) {
     if at.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         for f in std::fs::read_dir(at).into_iter().flatten().flatten() {
             take_off(&f.path());

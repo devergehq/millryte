@@ -136,12 +136,12 @@ a store open asks for a `Quiet`, and only a look with the lock held alone gives 
 
 ### Finding a new version
 
-**Only an app that was built with `UPDATES=1 scripts/bundle-mac.sh --real` does this.** One that you build yourself never looks
+**Only an app that was built with `UPDATES=1 PROFILE=release scripts/bundle-mac.sh --real` does this.** One that you build yourself never looks
 for a version and never replaces itself.
 
 | | |
 |---|---|
-| When | A minute after the start, and every six hours. Time asleep counts |
+| When | A minute after the start, and every six hours. Time asleep counts. Again after ten minutes if there was no connection, and after an hour if a look failed in another way |
 | Which hosts | `github.com`, one request, of which only the redirect is read: it names the newest version. For a newer one also `release-assets.githubusercontent.com`, where GitHub keeps the files. No other host, whatever a redirect says |
 | What a request says | "Millryte", and nothing about you, your Mac or your version. No cookies. The settings and proxy that you have for curl are not used |
 | What it gets | `Millryte-v<version>-macos.zip` and the same name with `.sha256`. Two requests to each host, once for each version |
@@ -153,6 +153,7 @@ for a version and never replaces itself.
   The command makes a copy for the app, because macOS may not let the app read where the file is.
 - **One version waits at most.** Of two the newer one stays, and the other is deleted. It is checked again at each start.
 - **A version that did not work here is not offered again,** neither as a download nor as a file. The next one is.
+- **After an update that was refused or put off,** the version stays and is offered again, also one from a file.
 - **A download that does not pass the checks** is said in the menu, and not tried again before the next start.
 - The app that waits is `~/.millryte/update/Millryte.app`. `~/.millryte/download` is only used meanwhile.
 

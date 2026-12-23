@@ -178,7 +178,7 @@ fn act(a: Action, i: &Inside) {
                 quit(tools);
             }
         }
-        Action::Install(agreed, question) => {
+        Action::Install(version, agreed, question) => {
             let Some(offers) = i.offers.clone() else {
                 return;
             };
@@ -186,7 +186,7 @@ fn act(a: Action, i: &Inside) {
             DispatchQueue::main().exec_async(move || {
                 let mtm = MainThreadMarker::new().expect("main thread");
                 if question.is_none_or(|q| ask(&q, mtm)) {
-                    offers.install(agreed);
+                    offers.install(&version, agreed);
                 }
             });
         }
@@ -237,7 +237,10 @@ impl Menu {
         if let Some(o) = now.offer.as_ref().filter(|o| o.asked > i.asked.get()) {
             i.asked.set(o.asked);
             if let Some(q) = layout::although(&now) {
-                act(Action::Install(o.ask.clone(), Some(q)), i);
+                act(
+                    Action::Install(o.version.clone(), o.ask.clone(), Some(q)),
+                    i,
+                );
             }
         }
         let icon = (layout::says(&now), layout::beside_icon(&now));

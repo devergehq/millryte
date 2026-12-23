@@ -1331,6 +1331,7 @@ fn the_command_hands_over_a_file_and_says_what_came_of_it() {
     std::fs::remove_file(&files.sum).unwrap();
     assert_eq!(update(&files.zip), no("there is no .sha256 file beside it"));
     std::fs::write(&files.sum, sum).unwrap();
+    github::mark(&files.zip);
     let missing = update(&d.path().join("none.zip"));
     assert!(
         missing.1.contains("it could not be read: "),
@@ -1342,7 +1343,31 @@ fn the_command_hands_over_a_file_and_says_what_came_of_it() {
     assert_eq!(update(&files.zip), (0, good.into()));
     w.soon("it waits", S(5), || waits(&w).as_deref() == Some("1.3.0"));
     w.soon("all tools run", S(30), || w.runs().is_some());
+    // macOS refuses the exchange. The file is not needed a second time.
+    let folder = w.root().join("Applications");
+    let may_write = |yes: bool| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(if yes { 0o755 } else { 0o555 });
+        std::fs::set_permissions(&folder, mode).unwrap();
+    };
     w.go();
+    // Not before: an update does not even begin in a folder that cannot be changed.
+    w.soon("the trial runs", S(30), || {
+        journal::read(&w.home()).is_ok_and(|j| j.state == State::Trying)
+    });
+    may_write(false);
     w.soon("a result", S(60), || w.report().is_some());
+    w.soon("it is over", S(60), || over(&w));
+    assert_eq!(w.report().unwrap().outcome, Outcome::Refused);
+    w.is_whole("1.2.0", 1, 0, "refused");
+    w.soon("it is offered again", S(10), || {
+        waits(&w).as_deref() == Some("1.3.0")
+    });
+    assert!(said(&w).unwrap().refused);
+    may_write(true);
+    w.go();
+    w.soon("another result", S(60), || {
+        w.report().is_some_and(|r| r.outcome != Outcome::Refused)
+    });
     w.is_whole("1.3.0", 2, 0, "from a file");
+    assert_eq!(github::marked(&w.place()), 0);
 }

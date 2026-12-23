@@ -486,7 +486,11 @@ impl World {
         assert_eq!((j.state, j.owner), (State::None, Owner::App), "{what}");
         assert!(matches!(journal::commands(&home), Commands::Run(_)));
         drop(alone(&home));
-        assert!(!self.plan.other.exists(), "{what}: the other app is left");
+        // One that nothing is wrong with is offered again.
+        let how = self.report().outcome;
+        let again = v == "1.2.0" && matches!(how, Outcome::Refused | Outcome::TryLater);
+        let left = App::at(&self.plan.other).ok().map(|a| a.version);
+        assert_eq!(left.as_deref(), again.then_some("1.3.0"), "{what}: {how:?}");
         self.fits(what);
         v
     }

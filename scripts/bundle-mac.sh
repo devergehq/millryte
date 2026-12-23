@@ -10,7 +10,7 @@
 # SIGN_ID is the signing identity. The default is "Developer ID Application"; "-" is no certificate, to check a build
 # without the key. The app then ends at its start: it runs only when it is signed with the company's certificate. PROFILE=release makes a release build.
 #
-# UPDATES=1 makes an app that looks for new versions at GitHub and takes one from a file. Only with --real, and only for a release:
+# UPDATES=1 makes an app that looks for new versions at GitHub and takes one from a file. Only with --real and PROFILE=release:
 # an app that somebody builds for themselves is never replaced by another one.
 #
 #   Contents/MacOS/Millryte                             the app
@@ -50,6 +50,8 @@ done
 SWITCH=(env -u MILLRYTE_UPDATES)
 if [[ "${UPDATES:-}" == 1 ]]; then
   [[ "$1" == --real ]] || fail "a test copy never updates itself"
+  # A debug build has hooks for tests, and one of them says where new versions come from.
+  [[ "${PROFILE:-}" == release ]] || fail "one that updates itself has to be a release build: PROFILE=release"
   SWITCH=(env MILLRYTE_UPDATES=1)
 fi
 PROFILE="${PROFILE:-debug}"; FLAG=()

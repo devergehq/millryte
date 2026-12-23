@@ -32,12 +32,18 @@ fn releases(config: &Config, _bundle: &std::path::Path) -> Option<(Releases, Dur
 
 /// In a test copy, this file is a click on the version that waits. Its lines are the tools for which the user has agreed.
 #[cfg(debug_assertions)]
-fn click_by_file(offers: std::sync::Arc<offers::Offers>, file: std::path::PathBuf) {
+fn click_by_file(
+    tools: std::sync::Arc<millryte::supervisor::Supervisor>,
+    offers: std::sync::Arc<offers::Offers>,
+    file: std::path::PathBuf,
+) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(200));
         let agreed = std::fs::read_to_string(&file).unwrap_or_default();
         if std::fs::remove_file(&file).is_ok() {
-            offers.install(agreed.lines().map(str::to_owned).collect());
+            if let Some(o) = tools.status().offer {
+                offers.install(&o.version, agreed.lines().map(str::to_owned).collect());
+            }
         }
     });
 }
@@ -110,7 +116,11 @@ fn main() {
         offers.clone().run(first, every);
         #[cfg(debug_assertions)]
         if !config.real {
-            click_by_file(offers.clone(), config.home.join("test-click"));
+            click_by_file(
+                app.tools.clone(),
+                offers.clone(),
+                config.home.join("test-click"),
+            );
         }
         offers
     });

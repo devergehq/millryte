@@ -61,7 +61,7 @@ impl Releases {
         let version = to.strip_prefix(&format!("{page}/tag/v"));
         match version.filter(|v| is_version(v)) {
             Some(v) => Ok(Some(v.into())),
-            None => Err(Why::Offline("GitHub names no version".into())),
+            None => Err(Why::Other("GitHub names no version".into())),
         }
     }
 
@@ -200,6 +200,9 @@ pub fn accept(
     if !newer(&new.version, now) {
         return Err(Not::Newer(now.into()));
     }
+    // A file from a browser has the mark of a download, and `tar` gives it to all that it unpacks. macOS would run the app from
+    // a temporary path. Not before the signature was checked.
+    crate::place::take_off(&app);
     Ok((app, new))
 }
 

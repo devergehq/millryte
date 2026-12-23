@@ -19,6 +19,23 @@ pub fn sh(dir: &Path, program: &str, args: &[&str]) {
     assert!(done.status.success(), "{program} {args:?}: {done:?}");
 }
 
+/// As a browser marks what it has downloaded.
+pub fn mark(file: &Path) {
+    let value = "0083;694a0000;Safari;0F0E0D0C-0000-0000-0000-000000000000";
+    let args = ["-w", MARK, value, file.to_str().unwrap()];
+    sh(Path::new("/"), "/usr/bin/xattr", &args);
+}
+
+const MARK: &str = "com.apple.quarantine";
+
+/// How many files and folders in there have the mark.
+pub fn marked(at: &Path) -> usize {
+    let args = ["-r", "-l", at.to_str().unwrap()];
+    let out = Command::new("/usr/bin/xattr").args(args).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).matches(MARK).count()
+}
+
 /// An app that is signed without a certificate, zipped as a release is, with its sum beside it.
 pub fn zipped(dir: &Path, version: &str, identifier: &str) -> Files {
     let c = dir.join("Millryte.app/Contents");

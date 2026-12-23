@@ -2,7 +2,7 @@
 
 mod github;
 
-use github::{server, sh, sum, zip, zipped};
+use github::{mark, marked, server, sh, sum, zip, zipped};
 use millryte::seal;
 use millryte::update::fetch::Why;
 use millryte::update::release::{accept, zip_name, Files, Not};
@@ -83,6 +83,31 @@ fn a_file_is_accepted_only_if_everything_about_it_is_right() {
     let link = Files::of(d.join("link.zip"));
     sum(&link);
     assert_eq!(check(&link, None), Err(Not::NoMillryte));
+}
+
+/// With the mark, macOS would run the app from a temporary path.
+#[test]
+fn the_mark_of_a_download_is_taken_off_after_the_signature_was_checked() {
+    let d = tempfile::tempdir().unwrap();
+    let files = zipped(d.path(), "0.9.0", APP);
+    mark(&files.zip);
+    let into = tempfile::tempdir().unwrap();
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    let sealed = |p: &Path| {
+        seen.store(marked(p), std::sync::atomic::Ordering::SeqCst);
+        seal::sealed(p, &format!("identifier \"{APP}\"")).ok()
+    };
+    let (app, _) = accept(&files, into.path(), "0.8.0", None, &sealed).unwrap();
+    assert!(
+        seen.into_inner() > 3,
+        "it still had the mark when it was checked"
+    );
+    assert_eq!(marked(&app), 0);
+    // One that is not ours keeps it.
+    let into = tempfile::tempdir().unwrap();
+    let e = accept(&files, into.path(), "0.8.0", None, &|_| None).err();
+    assert_eq!(e, Some(Not::Signed));
+    assert!(marked(&into.path().join("Millryte.app")) > 3);
 }
 
 /// Through `..`, a whole path, or a link that is in the same file.

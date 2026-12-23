@@ -106,7 +106,9 @@ fn main() {
         if std::fs::remove_file(when).is_ok() {
             let agreed: Vec<String> = agreed.lines().map(str::to_owned).collect();
             if let Some(o) = &offers {
-                o.install(agreed);
+                if let Some(waits) = app.tools.status().offer {
+                    o.install(&waits.version, agreed);
+                }
                 continue;
             }
             match really(&config, &app.tools, &agreed) {

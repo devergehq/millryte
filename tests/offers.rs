@@ -141,9 +141,14 @@ impl World {
         App::at(&new_app(&self.home())).ok().map(|a| a.version)
     }
 
+    /// On what the menu shows now.
     fn click(&self, agreed: &[&str]) {
-        self.offers
-            .install(agreed.iter().map(|s| s.to_string()).collect());
+        self.click_on(&self.waits().unwrap_or_default(), agreed);
+    }
+
+    fn click_on(&self, version: &str, agreed: &[&str]) {
+        let agreed = agreed.iter().map(|s| s.to_string()).collect();
+        self.offers.install(version, agreed);
     }
 
     fn ends(&self, r: Result<(), CalledOff>) {
@@ -331,6 +336,47 @@ fn the_user_is_asked_once_for_each_click_about_tools_that_do_not_work() {
     soon("it has begun", || w.begun.lock().unwrap().len() == 3);
     assert_eq!(w.begun.lock().unwrap()[2], ["floor"]);
     w.ends(Err(CalledOff::Later("x".into())));
+}
+
+#[test]
+fn an_answer_counts_only_for_the_version_that_it_was_given_for() {
+    let w = World::new();
+    w.file("0.9.0", 1).unwrap();
+    w.click(&[]);
+    let ask = || CalledOff::Ask {
+        tools: vec!["floor".into()],
+        may: false,
+    };
+    w.ends(Err(ask()));
+    // While the question is open.
+    w.file("0.9.1", 2).unwrap();
+    w.click_on("0.9.0", &["floor"]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(w.begun.lock().unwrap().len(), 1, "nothing has begun");
+    let o = w.offer().unwrap();
+    assert_eq!((o.version.as_str(), o.trying), ("0.9.1", false));
+}
+
+/// The menu asks by itself when the count is higher than what it has seen.
+#[test]
+fn the_count_of_questions_never_goes_back() {
+    let w = World::new();
+    let ask = || CalledOff::Ask {
+        tools: vec!["floor".into()],
+        may: false,
+    };
+    w.file("0.9.0", 1).unwrap();
+    w.click(&[]);
+    w.ends(Err(ask()));
+    assert_eq!(w.offer().unwrap().asked, 1);
+    w.click(&["floor"]);
+    let (tool, why) = ("floor".into(), "Floor: no".into());
+    w.ends(Err(CalledOff::Bad { tool, why }));
+    assert_eq!(w.waits(), None);
+    w.file("0.9.1", 2).unwrap();
+    w.click(&[]);
+    w.ends(Err(ask()));
+    assert_eq!(w.offer().unwrap().asked, 2);
 }
 
 #[test]

@@ -1193,7 +1193,7 @@ impl Run<'_> {
         (self.h.waits)(None);
         self.step("app runs");
         // Best effort. What is left is deleted before the next update.
-        if let (Some(p), false) = (&self.plan, left.keep) {
+        if let (Some(p), false) = (&self.plan, left.keep || self.waits_again()) {
             let _ = std::fs::remove_dir_all(&p.other);
         }
         forget(self.h.home);
@@ -1201,6 +1201,15 @@ impl Run<'_> {
         self.pen.insist(|p| p.clear())?;
         self.step("cleared");
         self.h.remove_me()
+    }
+
+    /// Whether the other app is the new version, and nothing was found to be wrong with it. Then the app offers it again: one
+    /// that came as a file would be gone otherwise. The app checks it before that. Read from the disk, because the helper can
+    /// have been started again since.
+    fn waits_again(&self) -> bool {
+        let fine = |r: Report| matches!(r.outcome, Outcome::Refused | Outcome::TryLater);
+        let new = |p: &Plan| App::at(&p.other).is_ok_and(|a| a.version == p.new.version);
+        self.written().is_some_and(fine) && self.plan.as_ref().is_some_and(new)
     }
 
     /// Why no app can run, unless the user has switched Millryte off.

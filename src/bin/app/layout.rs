@@ -27,7 +27,7 @@ pub enum Action {
     /// Quit, so that the user can replace this app in the Finder. Show the previous version there, if there is one.
     PutBackByHand(Box<Told>),
     /// Install the version that waits. The names are the tools that the question named, if there was one.
-    Install(Vec<String>, Option<Question>),
+    Install(String, Vec<String>, Option<Question>),
     /// Show these files in the Finder.
     Show(Vec<PathBuf>),
     /// The page of System Settings where macOS lets an app change other apps.
@@ -299,7 +299,7 @@ fn update(u: &Said) -> Vec<Entry> {
 /// The version that waits.
 fn offer(s: &Status, o: &Offer) -> Entry {
     let (label, below) = words::offer(o);
-    let install = Action::Install(o.ask.clone(), although(s));
+    let install = Action::Install(o.version.clone(), o.ask.clone(), although(s));
     // While an update is open, nothing can begin another.
     let action = (!o.trying && s.notice.is_none()).then_some(install);
     Entry {
@@ -744,12 +744,15 @@ mod tests {
             e.below,
             "The tools restart and accept no changes for about a minute"
         );
-        assert_eq!(e.action, Some(Action::Install(vec![], None)));
+        assert_eq!(
+            e.action,
+            Some(Action::Install("0.9.0".into(), vec![], None))
+        );
         assert!(s.text().contains("Install Millryte 0.9.0"));
         s.offer.as_mut().unwrap().ask = vec!["floor".into()];
         let e = last(&s);
         assert_eq!(e.label, "Install Millryte 0.9.0…");
-        let Some(Action::Install(tools, Some(q))) = e.action else {
+        let Some(Action::Install(_, tools, Some(q))) = e.action else {
             panic!()
         };
         assert_eq!(tools, ["floor"]);

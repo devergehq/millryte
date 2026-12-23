@@ -20,8 +20,10 @@ pub struct Fetch {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Why {
-    /// No connection, or it broke off. Trying later can help.
+    /// No connection. The server knows nothing of this request.
     Offline(String),
+    /// The server was reached, but gave no whole answer or none of use. Or this Mac could not take it.
+    Other(String),
     /// An address that is not at one of the hosts. Nothing was sent there.
     Elsewhere(String),
     /// The server said something other than 200.
@@ -34,7 +36,7 @@ pub enum Why {
 impl std::fmt::Display for Why {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Why::Offline(e) => f.write_str(e),
+            Why::Offline(e) | Why::Other(e) => f.write_str(e),
             Why::Elsewhere(at) => write!(f, "it leads to {at}, which is not one of the hosts"),
             Why::Status(s) => write!(f, "the server answered {s}"),
             Why::Circle => f.write_str("it leads from one address to the next and never ends"),
@@ -71,7 +73,7 @@ impl Fetch {
                     return match size {
                         Ok(n) if n <= most => Ok(()),
                         Ok(_) => Err(Why::TooBig),
-                        Err(e) => Err(Why::Offline(e.to_string())),
+                        Err(e) => Err(Why::Other(e.to_string())),
                     };
                 }
                 (300..=399, Some(next)) => url = next,
@@ -98,7 +100,7 @@ impl Fetch {
         let protocol = format!("={}", origin.split(':').next().unwrap_or("https"));
         let to = to
             .to_str()
-            .ok_or_else(|| Why::Offline("a path that is not UTF-8".into()))?;
+            .ok_or_else(|| Why::Other("a path that is not UTF-8".into()))?;
         let (most, seconds) = (most.to_string(), limit.as_secs().max(1).to_string());
         // `-q` first, or the user's own settings for curl count.
         #[rustfmt::skip]
@@ -116,11 +118,16 @@ impl Fetch {
                 Ok((status, (!next.is_empty()).then(|| next.to_owned())))
             }
             Some((Exit::Code(63), _)) => Err(Why::TooBig),
-            Some((e, _)) => Err(Why::Offline(format!(
+            // No address, no connection, too slow, or no HTTPS: a network that wants a login first answers in the host's place.
+            Some((e @ Exit::Code(6 | 7 | 28 | 35 | 60), _)) => Err(Why::Offline(format!(
                 "no connection to {}: curl: {e}",
                 host(url)
             ))),
-            None => Err(Why::Offline(format!("no answer from {}", host(url)))),
+            Some((e, _)) => Err(Why::Other(format!(
+                "no whole answer from {}: curl: {e}",
+                host(url)
+            ))),
+            None => Err(Why::Other(format!("no answer from {}", host(url)))),
         }
     }
 }
@@ -254,6 +261,8 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
                 "x".repeat(101)
             ),
+            // It hangs up.
+            "/cut" => String::new(),
             _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
         });
         let f = fetch(&[&at, "http://127.0.0.1:1"]);
@@ -261,6 +270,7 @@ mod tests {
         assert_eq!(get(format!("{at}/big")), Err(Why::TooBig));
         assert_eq!(get(format!("{at}/open")), Err(Why::TooBig));
         assert_eq!(get(format!("{at}/none")), Err(Why::Status(404)));
+        assert!(matches!(get(format!("{at}/cut")), Err(Why::Other(_))));
         assert!(matches!(
             get("http://127.0.0.1:1/".into()),
             Err(Why::Offline(_))
