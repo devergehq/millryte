@@ -66,6 +66,8 @@ struct World {
     stuck: Cell<bool>,
     /// The app in place does not say where the stores are.
     no_table: Cell<bool>,
+    /// So long the app stays down for the user.
+    by_hand: Cell<Duration>,
     /// At the next wait the user puts this version into Applications.
     put: Cell<Option<&'static str>>,
 }
@@ -192,6 +194,7 @@ impl World {
             waits: Cell::new(usize::MAX),
             stuck: Cell::new(false),
             no_table: Cell::new(false),
+            by_hand: Cell::new(MS(600)),
             put: Cell::new(None),
         }
     }
@@ -257,7 +260,7 @@ impl World {
                 healthy: MS(600),
                 between: MS(20),
                 again: MS(50),
-                by_hand: MS(600),
+                by_hand: self.by_hand.get(),
                 copying: MS(1500),
                 settled: MS(60),
             },
@@ -302,6 +305,29 @@ impl World {
 
     fn told(&self, what: &str) -> bool {
         self.said.borrow().iter().any(|t| t.text.contains(what))
+    }
+
+    /// Quit to replace it, as in the menu. A script that has only just started would die of the signal, and macOS would start it again.
+    fn quit(&self, t: &Told) {
+        assert!(matches!(self.jobs.find(APP), Found::There(Some(_))));
+        let runs = self.home().join("runs");
+        let _ = std::fs::remove_file(&runs);
+        self.jobs.restart(APP).unwrap();
+        while std::fs::read_to_string(&runs)
+            .unwrap_or_default()
+            .is_empty()
+        {
+            std::thread::sleep(MS(5));
+        }
+        let Found::There(Some(pid)) = self.jobs.find(APP) else {
+            panic!("no app runs");
+        };
+        helper::tell(&self.home(), Some(t));
+        t.answer(&self.home(), Answer::ByHand).unwrap();
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        while self.jobs.find(APP) != Found::There(None) {
+            std::thread::sleep(MS(5));
+        }
     }
 
     fn swaps(&self) -> u64 {
@@ -778,7 +804,7 @@ fn the_new_version_is_kept_only_if_the_user_says_so_and_it_is_whole() {
         // An answer to another update counts for nothing.
         Answer::Keep.write(&w.home(), "another", &[]).unwrap();
         let t = waits(5);
-        assert_eq!(t.answers, [Answer::Keep]);
+        assert_eq!(t.answers, [Answer::Keep, Answer::ByHand]);
         // Which tool it was, and the other way out.
         assert!(
             t.text.contains("Floor does not answer") && t.text.contains("Download Millryte 1.2.0")
@@ -786,13 +812,13 @@ fn the_new_version_is_kept_only_if_the_user_says_so_and_it_is_whole() {
         assert_eq!(t.bad.as_deref(), Some("Floor does not answer"));
         assert!(t.backup && t.other.is_none() && !t.refused);
         helper::tell(&w.home(), Some(&t));
-        assert!(t.answer(&w.home(), Answer::ByHand).is_err(), "not asked");
+        assert!(t.answer(&w.home(), Answer::GiveUp).is_err(), "not asked");
         // It is not whole: not offered, and an answer from before does not count.
         cut(&w.plan.at);
         // As the menu does it.
         helper::tell(&w.home(), Some(&t));
         t.answer(&w.home(), Answer::Keep).unwrap();
-        assert!(waits(5).answers.is_empty());
+        assert!(!waits(5).answers.contains(&Answer::Keep));
         std::fs::remove_dir_all(&w.plan.at).unwrap();
         bundle(&w.plan.at, "1.3.0");
         let before = w.swaps();
@@ -979,7 +1005,7 @@ fn any_millryte_that_the_user_puts_there_is_a_way_out() {
                         );
                         assert_eq!(
                             w.said.borrow().last().unwrap().answers,
-                            [Answer::Keep],
+                            [Answer::Keep, Answer::ByHand],
                             "{what}"
                         );
                         assert_eq!(now, version, "{what}");
@@ -1043,7 +1069,10 @@ fn a_damaged_old_app_is_not_put_in_place() {
         "the new one stays"
     );
     assert!(!w.ended_or_open("damaged") && w.told("Download Millryte 1.2.0"));
-    assert_eq!(w.said.borrow().last().unwrap().answers, [Answer::Keep]);
+    assert_eq!(
+        w.said.borrow().last().unwrap().answers,
+        [Answer::Keep, Answer::ByHand]
+    );
 }
 
 #[test]
@@ -1095,4 +1124,84 @@ fn a_disk_that_takes_nothing_only_makes_it_wait() {
         });
         assert_eq!(w.is_whole(after), version, "{after}");
     }
+}
+
+/// The old version is gone, so the text says to download one. The user quits for that, and nothing starts the app meanwhile.
+#[test]
+fn an_app_that_was_quit_to_replace_it_stays_down_until_then_or_for_a_while() {
+    for put in [Some("1.2.0"), Some("1.3.0"), Some("1.4.0"), None] {
+        let w = World::new(true, false);
+        assert!(w.run(w.first(), "going back", &swap::exchange).is_err());
+        std::fs::remove_dir_all(&w.plan.other).unwrap();
+        w.waits.set(8);
+        assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
+        let t = w.said.borrow().last().unwrap().clone();
+        assert_eq!(t.answers, [Answer::Keep, Answer::ByHand]);
+        assert!(t.text.contains("Download Millryte 1.2.0") && !t.by_hand);
+        w.said.borrow_mut().clear();
+        w.by_hand.set(MS(60_000));
+        w.quit(&t);
+        w.waits.set(5);
+        assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
+        assert_eq!(w.jobs.find(APP), Found::There(None), "{put:?}");
+        assert!(w
+            .said
+            .borrow()
+            .iter()
+            .all(|t| t.by_hand && t.answers.is_empty()));
+        w.said.borrow_mut().clear();
+        if put.is_none() {
+            w.by_hand.set(MS(600));
+        }
+        w.put.set(put);
+        w.waits.set(match put {
+            Some("1.2.0" | "1.4.0") => usize::MAX,
+            // The same one again: it says so at once.
+            Some(_) => 3,
+            None => 20,
+        });
+        let over = w.run(From::CutOff, 0, &swap::exchange).is_ok();
+        assert_eq!(over, w.ended_or_open(&format!("{put:?}")));
+        let now = App::at(&w.plan.at).unwrap().version;
+        match put {
+            Some("1.2.0") => assert_eq!(w.is_whole("replaced"), "1.2.0"),
+            Some("1.4.0") => assert!(over && now == "1.4.0" && store_is(&w.store()).0 == 5),
+            _ => {
+                assert!(!over && now == "1.3.0");
+                let said = w.said.borrow();
+                let last = said.last().unwrap();
+                assert!(!last.by_hand && last.answers == [Answer::Keep, Answer::ByHand]);
+                assert!(
+                    matches!(w.jobs.find(APP), Found::There(Some(_))),
+                    "it is back"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_app_that_does_not_say_where_the_data_are_can_be_quit_to_replace_it() {
+    let w = World::new(true, false);
+    assert!(w.run(w.first(), "not healthy", &swap::exchange).is_err());
+    lose_the_plan(&w);
+    w.no_table.set(true);
+    w.waits.set(3);
+    assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
+    let t = w.said.borrow().last().unwrap().clone();
+    assert_eq!(t.answers, [Answer::ByHand]);
+    w.by_hand.set(MS(60_000));
+    w.quit(&t);
+    w.said.borrow_mut().clear();
+    assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
+    assert_eq!(w.jobs.find(APP), Found::There(None), "also after a stop");
+    w.said.borrow_mut().clear();
+    // The same version, but one that says it.
+    w.put.set(Some("1.2.0"));
+    w.waits.set(usize::MAX);
+    w.run(From::CutOff, 0, &swap::exchange).unwrap();
+    // Without a plan the other app is only deleted before the next update.
+    assert!(w.ended_or_open("replaced"));
+    assert_eq!(App::at(&w.plan.at).unwrap().version, "1.2.0");
+    w.fits("replaced");
 }

@@ -3,7 +3,7 @@
 
 use millryte::status::{State, Status, ToolStatus};
 use millryte::supervisor::Act;
-use millryte::update::helper::{Answer, Told};
+use millryte::update::helper::{and, Answer, Told};
 use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -21,7 +21,7 @@ pub enum Action {
     RestartAll,
     /// Ask first, and then tell the helper of an update.
     Decide(Box<Told>, Answer, Question),
-    /// Show the previous version in the Finder, and quit for it.
+    /// Quit, so that the user can replace this app in the Finder. Show the previous version there, if there is one.
     PutBackByHand(Box<Told>),
     /// The page of System Settings where macOS lets an app change other apps.
     AllowInSettings,
@@ -135,7 +135,18 @@ fn keep(s: &Status, t: &Told) -> Question {
     }
 }
 
-fn give_up(tool: &str) -> Question {
+fn give_up(tools: &[String]) -> Question {
+    let [tool] = tools else {
+        let all = and(tools);
+        return Question {
+            title: format!("Go on without the backups of {all}?"),
+            text: format!(
+                "The backups of {all} from before the update cannot be used.\n\nIf you go on, these tools do not start until \
+                 there is a new version of Millryte. The others do. Nothing is deleted: the data of these tools stays as it is."
+            ),
+            yes: "Go On",
+        };
+    };
     Question {
         title: format!("Go on without the backup of {tool}?"),
         text: format!(
@@ -159,7 +170,9 @@ fn begin_empty(tool: &str) -> Question {
 
 /// What the user can do about an update that waits.
 fn answers(s: &Status, t: &Told) -> Vec<Entry> {
-    let tool = title(s, t.tool.as_deref().unwrap_or("this tool"));
+    let tools: Vec<String> = t.tools.iter().map(|t| title(s, t)).collect();
+    let tool = and(&tools);
+    let backups = if tools.len() > 1 { "Backups" } else { "Backup" };
     let ask = |label: &str, a, q| entry(label, Some(Action::Decide(Box::new(t.clone()), a, q)));
     let mut all = Vec::new();
     if t.refused {
@@ -169,22 +182,35 @@ fn answers(s: &Status, t: &Told) -> Vec<Entry> {
         all.extend(match a {
             Answer::Keep => Some(ask("Keep the New Version…", *a, keep(s, t))),
             Answer::GiveUp => Some(ask(
-                &format!("Go On without the Backup of {tool}…"),
+                &format!("Go On without the {backups} of {tool}…"),
                 *a,
-                give_up(&tool),
+                give_up(&tools),
             )),
             Answer::BeginEmpty => Some(ask(
                 &format!("Start {tool} with No Data…"),
                 *a,
                 begin_empty(&tool),
             )),
-            Answer::ByHand => t.other.as_ref().map(|_| Entry {
-                below: "Drag it into Applications. Millryte quits for that.".into(),
-                ..entry(
-                    "Show the Previous Version in the Finder",
-                    Some(Action::PutBackByHand(Box::new(t.clone()))),
-                )
-            }),
+            // The Finder does not replace an app that is open.
+            Answer::ByHand => {
+                let (label, below) = if t.other.is_some() {
+                    (
+                        "Show the Previous Version in the Finder",
+                        "Drag it into Applications. Millryte quits for that.",
+                    )
+                } else {
+                    (
+                        "Quit Millryte to Replace It",
+                        "Download first. It stays closed until you have replaced it, or for 10 minutes.",
+                    )
+                };
+                let below = below.into();
+                let put = Action::PutBackByHand(Box::new(t.clone()));
+                Some(Entry {
+                    below,
+                    ..entry(label, Some(put))
+                })
+            }
         });
     }
     all
@@ -552,6 +578,13 @@ mod tests {
         assert!(!m
             .iter()
             .any(|e| e.label.contains("Finder") || e.label.contains("Settings")));
+        // Without the old one it has to be downloaded, and this app must not be open then.
+        let replace = m.iter().find(|e| e.label == "Quit Millryte to Replace It");
+        assert!(matches!(
+            replace.unwrap().action,
+            Some(Action::PutBackByHand(_))
+        ));
+        assert!(m.last().unwrap().action.is_none(), "the usual one");
         // The tool by its title.
         for (a, label) in [
             (Answer::GiveUp, "Go On without the Backup of Floor…"),
@@ -559,11 +592,18 @@ mod tests {
         ] {
             let m = update_waits(Told {
                 answers: vec![a],
-                tool: Some("floor".into()),
+                tools: vec!["floor".into()],
                 ..Told::default()
             });
             assert!(asked(&m, label).title.contains("Floor"));
         }
+        let m = update_waits(Told {
+            answers: vec![Answer::GiveUp],
+            tools: vec!["floor".into(), "rulebook".into()],
+            ..Told::default()
+        });
+        let q = asked(&m, "Go On without the Backups of Floor and rulebook…");
+        assert!(q.title.contains("Floor and rulebook") && !q.text.contains("The other tools do"));
     }
 
     #[test]

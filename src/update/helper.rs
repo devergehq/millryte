@@ -56,7 +56,7 @@ pub enum Answer {
     GiveUp,
     /// These tools may begin with an empty store, because nothing is left of their data. A name in each line.
     BeginEmpty,
-    /// The user goes to put the previous version back by hand. Written before the app quits for that: the Finder does not
+    /// The user goes to put an app into Applications by hand: the previous version, or a downloaded one. Written before the app quits for that: the Finder does not
     /// replace an app that is open.
     ByHand,
 }
@@ -153,6 +153,21 @@ pub struct Report {
     pub why: Option<String>,
 }
 
+/// `floor`, `floor and rulebook`, `floor, rulebook and drafting-desk`.
+pub fn and(all: &[String]) -> String {
+    match all {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+/// Which folder it is. Another app at the same place is another one.
+fn which(app: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(app).map_or((0, 0), |m| (m.dev(), m.ino()))
+}
+
 fn waiting(home: &Path) -> PathBuf {
     folder(home).join("waiting.json")
 }
@@ -224,7 +239,7 @@ impl Default for Limits {
             healthy: super::healthy::LIMIT,
             between: s(1),
             again: s(10),
-            by_hand: s(300),
+            by_hand: s(600),
             copying: s(600),
             settled: s(3),
         }
@@ -265,9 +280,9 @@ pub struct Told {
     pub text: String,
     /// What the user can decide now.
     pub answers: Vec<Answer>,
-    /// The tool that `GiveUp` and `BeginEmpty` are about.
+    /// The tools that `GiveUp` and `BeginEmpty` are about.
     #[serde(default)]
-    pub tool: Option<String>,
+    pub tools: Vec<String>,
     /// Every store is whole, or there is a whole backup of it.
     pub safe: bool,
     /// The user is just putting an app into Applications.
@@ -290,14 +305,14 @@ pub struct Told {
 impl Told {
     /// The user has decided. An error if the helper does not ask that any more.
     pub fn answer(&self, home: &Path, a: Answer) -> Result<()> {
-        let now = told(home).filter(|t| t.update == self.update && t.tool == self.tool);
+        let now = told(home).filter(|t| t.update == self.update && t.tools == self.tools);
         let id = now
             .filter(|t| t.answers.contains(&a))
             .and_then(|t| t.update);
         let id = id.ok_or_else(|| Error::other("the update does not wait for that any more"))?;
         // Those that were agreed to before stay so: after a stop the helper asks for each of them again.
         let mut tools = a.read(home, Some(&id)).map_or(vec![], |(l, _)| l);
-        tools.extend(self.tool.clone());
+        tools.extend(self.tools.clone());
         let lines: Vec<&str> = tools.iter().map(String::as_str).collect();
         a.write(home, &id, &lines)
     }
@@ -521,10 +536,16 @@ impl Run<'_> {
                 return Ok(stores);
             }
             self.step("stores not known");
-            self.wait(&format!(
+            let mut answers = vec![];
+            if !self.by_hand() {
+                self.somebody_tells();
+                answers.push(Answer::ByHand);
+            }
+            let text = format!(
                 "The Millryte in Applications does not say where the tools' data is, so it could not be put back. {}",
                 self.download()
-            ));
+            );
+            self.h.waits_for(self.told(text, answers));
             // Another app: which data it gets is decided again.
             if version() != before {
                 return Err(Error::other("another Millryte was put in its place"));
@@ -662,21 +683,32 @@ impl Run<'_> {
         self.step("old app in place");
         // Also when an earlier try has done so already: it only has to differ.
         self.pen.insist(|p| p.swapped(State::GoingBack))?;
-        self.start_old();
+        // The user can have quit it to replace it, and it is still the one that does not say where the stores are.
+        let unknown = self.stores().is_empty() && !self.j.stores.is_empty();
+        if !(unknown && self.by_hand()) {
+            self.start_old();
+        }
         self.step("old app started");
         let stores = self.known_stores()?;
         let r = self.put_back(&stores);
         if !stores.is_empty() {
-            if let End::NoBackup { tool, why } = r.run()? {
+            if let End::NoBackup { tools, why } = r.run()? {
                 self.step("no backup");
                 while self.answer(Answer::GiveUp).is_none() {
-                    let text = format!(
-                        "The backup of {tool} cannot be used: {why}. If you give up on it, {tool} does not start until there \
-                         is a new version of Millryte. The other tools do, and nothing is deleted."
-                    );
+                    let text = match &tools[..] {
+                        [tool] => format!(
+                            "The backup of {tool} cannot be used: {why}. If you give up on it, {tool} does not start until \
+                             there is a new version of Millryte. The other tools do, and nothing is deleted."
+                        ),
+                        _ => format!(
+                            "The backups of {} cannot be used: {why}. If you give up on them, these tools do not start until \
+                             there is a new version of Millryte. The others do, and nothing is deleted.",
+                            and(&tools)
+                        ),
+                    };
                     let mut told = self.told(text, vec![Answer::GiveUp]);
                     told.safe = false;
-                    told.tool = Some(tool.clone());
+                    told.tools = tools.clone();
                     self.h.waits_for(told);
                 }
                 self.give_up(&r)?;
@@ -743,9 +775,15 @@ impl Run<'_> {
         let at = self.h.place;
         let mut nothing_before = false;
         let mut copy: Option<((u64, u64), Instant)> = None;
+        // The app that the user quit to replace it.
+        let mut quit: Option<(u64, u64)> = None;
         loop {
             let now = self.in_place()?;
-            let by_hand = self.by_hand();
+            let by_hand = self.by_hand() && {
+                // Once another one is there, that one is looked at like any other.
+                let is = which(at);
+                now != InPlace::New || is == *quit.get_or_insert(is)
+            };
             // Never put in what is not the old one, or not whole.
             let (other, old) = self.other();
             let refused = std::cell::Cell::new(false);
@@ -803,9 +841,8 @@ impl Run<'_> {
                 if whole {
                     answers.push(Answer::Keep);
                 }
-                if old {
-                    answers.push(Answer::ByHand);
-                }
+                // Also without the old one: the text then says to download it, and the Finder does not replace an app that is open.
+                answers.push(Answer::ByHand);
             }
             // First what was wrong with the new version, because that is what the user decides about.
             let bad = self.not_passed().filter(|_| whole);
@@ -820,6 +857,7 @@ impl Run<'_> {
             told.bad = bad;
             told.other = old.then(|| other.clone());
             told.refused = refused.get();
+            told.by_hand = by_hand;
             self.h.waits_for(told);
         }
     }
@@ -853,7 +891,11 @@ impl Run<'_> {
 
     fn by_hand(&self) -> bool {
         let asked = self.answer(Answer::ByHand);
-        asked.is_some_and(|(_, t)| t.elapsed().is_ok_and(|e| e < self.h.limits.by_hand))
+        asked.is_some_and(|(_, t)| {
+            // After a restart of the Mac, macOS has started the app already.
+            let since_start = SystemTime::now() - Time::now().all;
+            t > since_start && t.elapsed().is_ok_and(|e| e < self.h.limits.by_hand)
+        })
     }
 
     fn not_back(&self, e: &Error) -> String {
@@ -1149,7 +1191,7 @@ impl super::restore::Hears for Run<'_> {
         } = w
         {
             told.answers.push(Answer::BeginEmpty);
-            told.tool = Some(tool.clone());
+            told.tools = vec![tool.clone()];
             told.safe = false;
         }
         (self.h.waits)(Some(&told));

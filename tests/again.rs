@@ -2,7 +2,7 @@
 //! whole, from every step, is in `tests/program.rs`.
 
 use millryte::update::again::{Again, Seen, Went};
-use millryte::update::jobs::{Found, Job, Jobs};
+use millryte::update::jobs::{Found, Job, Jobs, Refused};
 use millryte::update::{begin, helper_job, no_helper};
 use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
@@ -17,7 +17,8 @@ const OPEN: &str = r#"{"format":1,"state":"swapped","owner":"helper","swaps":1,"
 struct Macos {
     jobs: Mutex<Vec<(Job, Option<i32>)>>,
     added: Mutex<usize>,
-    refuses: bool,
+    /// What it says to every job.
+    no: Option<fn() -> Error>,
     unknown: bool,
 }
 
@@ -32,7 +33,10 @@ impl Jobs for Macos {
     }
     fn add(&self, job: &Job) -> Result<()> {
         let mut all = self.jobs.lock().unwrap();
-        if self.refuses || all.iter().any(|(j, _)| j.label == job.label) {
+        if let Some(no) = &self.no {
+            return Err(no());
+        }
+        if all.iter().any(|(j, _)| j.label == job.label) {
             return Err(Error::from(ErrorKind::AlreadyExists));
         }
         all.push((job.clone(), None));
@@ -150,6 +154,8 @@ fn a_job_that_never_runs_is_renewed_once_and_then_the_user_is_told() {
     assert_eq!(a.look(), Went::Registered);
     assert_eq!(a.look(), Went::Fine);
     wait();
+    assert_eq!(a.look(), Went::Fine, "twice as long now");
+    wait();
     assert_eq!(a.look(), Went::Off);
     assert_eq!(a.look(), Went::Off, "it does not come and go");
     // Switched on.
@@ -190,8 +196,15 @@ fn a_job_is_left_alone_until_its_update_is_over_and_then_taken_away() {
 fn a_refusal_and_a_helper_that_is_not_whole_are_said() {
     let dir = home(OPEN);
     let place = dir.path().join("App.app");
+    // A file that cannot be written is not the user's switch.
     let macos = Macos {
-        refuses: true,
+        no: Some(|| Error::from(ErrorKind::StorageFull)),
+        ..Macos::default()
+    };
+    let failed = again(dir.path(), &place, &macos).look();
+    assert!(matches!(failed, Went::Failed(_)), "{failed:?}");
+    let macos = Macos {
+        no: Some(|| Error::other(Refused("no".into()))),
         ..Macos::default()
     };
     let off = again(dir.path(), &place, &macos).look();

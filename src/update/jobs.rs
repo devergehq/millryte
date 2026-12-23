@@ -81,16 +81,32 @@ fn launchctl(args: &[&str]) -> Option<(Exit, String)> {
     spawn::run(Path::new("/bin/launchctl"), args, PATIENCE, || {})
 }
 
+/// macOS itself said no. Anything else, such as a file that cannot be written, is another error.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+pub fn refused(e: &Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<Refused>())
+}
+
 fn asked(args: &[&str]) -> Result<()> {
     match launchctl(args) {
         Some((Exit::Code(0), _)) => Ok(()),
         Some((Exit::Code(NO_SUCH_JOB), _)) => {
             Err(Error::new(ErrorKind::NotFound, "macOS has no such job"))
         }
-        Some((e, _)) => Err(Error::other(format!(
+        Some((e, _)) => Err(Error::other(Refused(format!(
             "launchctl {} did not work: {e:?}",
             args[0]
-        ))),
+        )))),
         None => Err(Error::new(
             ErrorKind::TimedOut,
             format!("launchctl {} gave no answer", args[0]),

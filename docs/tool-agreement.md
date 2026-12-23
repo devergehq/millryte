@@ -263,6 +263,8 @@ gone: macOS also keeps a job whose program was deleted.
 - The program is the copy in `~/.millryte/update/helper` if its signature is good, or else the helper in the app's own
   bundle, copied there first. The job is always `<app identifier>.helper`, and macOS has only one job of a name, so
   there are never two.
+- **A helper goes on in the format that it finds,** for the journal and for `waiting.json`. The one in the bundle can be newer than the
+  app that is put back, and that app has to read both.
 - If macOS refuses the job, or never runs it, the app starts no tool and says that Millryte has to be turned on under Login
   Items. It keeps trying. In `done` it says nothing, because the update is decided and the tools run.
 - Once the journal is its own again, the app removes a job that was left behind, with its file.
@@ -374,7 +376,7 @@ The user's answer is a file beside it, with the update's name in its first line.
 | File | The user |
 |---|---|
 | `keep` | Keeps the new version |
-| `by-hand` | Puts the previous version back in the Finder |
+| `by-hand` | Puts an app into Applications in the Finder, which does not replace one that is open. The app quits for it, and the helper does not start it again until there is another one, or for 10 minutes |
 | `give-up` | Goes on without a backup that cannot be used. That tool refuses its store until there is a new version, and the others run |
 | `begin-empty` | Lets the tools named in the next lines begin with no data, because nothing is left of it |
 

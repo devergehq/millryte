@@ -27,9 +27,10 @@ pub enum Waits {
 #[derive(Debug, PartialEq, Eq)]
 pub enum End {
     Done,
-    /// The backup of this tool cannot be used. The journal still says `going_back`; the user can give the update up.
+    /// The backups of these tools cannot be used, and why the first one cannot. The journal still says `going_back`; the user can
+    /// give them up.
     NoBackup {
-        tool: String,
+        tools: Vec<String>,
         why: Problem,
     },
 }
@@ -60,12 +61,12 @@ impl Return<'_> {
             let mut quiet = self.quiet(lock, stores);
             (self.step)("nobody has them open");
             // The other tools get theirs all the same.
-            let mut bad = None;
+            let mut bad = End::Done;
             for (tool, store) in stores {
                 let backup = match store::backup_of(self.home, id) {
                     Ok(f) => f.join(format!("{tool}.db")),
                     Err(why) => {
-                        bad = bad.or_else(|| no_backup(tool, why));
+                        bad = no_backup(bad, tool, why);
                         continue;
                     }
                 };
@@ -81,7 +82,7 @@ impl Return<'_> {
                     match put {
                         Ok(()) => break,
                         Err(why @ Problem::NoBackup(_)) => {
-                            bad = bad.or_else(|| no_backup(tool, why));
+                            bad = no_backup(bad, tool, why);
                             break;
                         }
                         Err(why) => self.say(
@@ -98,7 +99,7 @@ impl Return<'_> {
                 }
                 (self.step)("put back");
             }
-            bad.unwrap_or(End::Done)
+            bad
         })
     }
 
@@ -197,7 +198,11 @@ impl Return<'_> {
     }
 }
 
-fn no_backup(tool: &str, why: Problem) -> Option<End> {
-    let tool = tool.into();
-    Some(End::NoBackup { tool, why })
+fn no_backup(before: End, tool: &str, why: Problem) -> End {
+    let (mut tools, why) = match before {
+        End::Done => (vec![], why),
+        End::NoBackup { tools, why } => (tools, why),
+    };
+    tools.push(tool.into());
+    End::NoBackup { tools, why }
 }

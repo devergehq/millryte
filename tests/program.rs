@@ -140,7 +140,7 @@ impl World {
         // Plays what macOS says of the battery: a line of `battery` each time, the last one from then on.
         let pmset = w.root().join("pmset");
         let script = format!(
-            "#!/bin/sh\ncd {}\necho >> asked\nn=$(wc -l < asked)\n\
+            "#!/bin/sh\n[ \"$1\" = warm ] && exit\ncd {}\necho >> asked\nn=$(wc -l < asked)\n\
              left=$(head -n $n battery | tail -n 1)\n\
              echo \"Now drawing from 'Battery Power'\"\n\
              echo \" -InternalBattery-0 (id=1)\t$left%; discharging; 1:00 remaining present: true\"\n",
@@ -150,6 +150,8 @@ impl World {
         std::fs::write(&pmset, script).unwrap();
         let may_run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         std::fs::set_permissions(&pmset, may_run).unwrap();
+        // macOS scans it before its first start.
+        sh(pmset.to_str().unwrap(), &["warm"]);
         w.table = old;
         let (user, killed) = (w.root().join("user"), w.root().join("killed"));
         let env = [
@@ -396,9 +398,26 @@ fn the_user_is_told_in_the_app_or_by_one_message_and_a_download_ends_it() {
         // What the menu gets.
         let notice = status().unwrap().notice.unwrap();
         assert!(notice.busy, "no Quit now");
-        let answers = notice.told.unwrap().answers;
-        assert_eq!(answers, [helper::Answer::Keep]);
+        let told = notice.told.unwrap();
+        assert_eq!(told.answers, [helper::Answer::Keep, helper::Answer::ByHand]);
         std::thread::sleep(S(10));
+        assert!(!message.exists(), "an app can tell it");
+        // The user quits to replace it, as the menu does it, but leaves it at that.
+        told.answer(&w.home(), helper::Answer::ByHand).unwrap();
+        let Found::There(Some(pid)) = w.jobs.find(APP) else {
+            panic!("no app runs");
+        };
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        w.soon("it has quit", S(10), || {
+            w.jobs.find(APP) == Found::There(None)
+        });
+        std::thread::sleep(S(1));
+        assert_eq!(
+            w.jobs.find(APP),
+            Found::There(None),
+            "the Finder can replace it"
+        );
+        w.soon("it comes back", S(30), || status().is_some());
         assert!(!message.exists(), "an app can tell it");
         // Now nobody can.
         std::fs::remove_dir_all(w.place()).unwrap();
@@ -847,5 +866,28 @@ fn real_tools_go_forward_and_back_with_every_post_and_rule() {
             .unwrap();
         assert_eq!(got, (posts, posts), "a post is lost or was made twice");
         println!("{version}: {posts} posts, stores {before:?} to {after:?}");
+    }
+}
+
+/// It can end with 0, after which macOS leaves it down, or stay without a word, as with a message on the screen.
+#[test]
+fn a_new_app_that_refuses_to_start_is_taken_back() {
+    for how in ["0", "1", "stays"] {
+        let w = World::new(GOOD, "");
+        let app = begin::new_app(&w.home());
+        std::fs::write(app.join("Contents/Resources/test-refuses"), how).unwrap();
+        sign(&app);
+        let written = w.while_an_agent_writes(|| {
+            w.go();
+            w.soon("a result", S(60), || w.report().is_some());
+            w.soon("it is over", S(60), || over(&w));
+        });
+        assert_eq!(
+            w.report().unwrap().outcome,
+            Outcome::Bad,
+            "{how}\n{}",
+            w.log()
+        );
+        w.is_whole("1.2.0", 1, written, how);
     }
 }

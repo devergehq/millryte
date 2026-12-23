@@ -62,7 +62,8 @@ impl Again<'_> {
             }
             Found::There(None) => {
                 let since = *self.seen.idle.get_or_insert_with(Instant::now);
-                if since.elapsed() < self.no_process {
+                // Longer each time that it was in vain: macOS may tell the user about each new job.
+                if since.elapsed() < self.no_process * (1 << self.seen.in_vain.min(5)) {
                     return self.unless_in_vain(Went::Fine);
                 }
                 self.seen.in_vain += 1;
@@ -126,10 +127,11 @@ impl Again<'_> {
         match self.jobs.add(&job(self.home, self.identifier, place)) {
             Ok(()) => self.unless_in_vain(Went::Registered),
             Err(_) if self.jobs.find(&helper_job(self.identifier)) != Found::Gone => Went::Fine,
-            Err(e) => {
+            Err(e) if jobs::refused(&e) => {
                 eprintln!("millryte: macOS does not take the helper's job: {e}");
                 Went::Off
             }
+            Err(e) => Went::Failed(e.to_string()),
         }
     }
 

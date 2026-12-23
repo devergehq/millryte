@@ -53,6 +53,16 @@ fn main() {
     };
     let load = |f: &str| Config::load(Path::new(f)).unwrap_or_else(|e| fail(e));
     let config = load(file);
+    // For tests: an app that refuses to start. It ends with this code, or stays and answers nobody, as with a message on the screen.
+    let refuses = Config::bundle().map(|b| b.join("Contents/Resources/test-refuses"));
+    if let Some(how) = refuses.ok().and_then(|f| std::fs::read_to_string(f).ok()) {
+        match how.parse() {
+            Ok(code) => std::process::exit(code),
+            Err(_) => loop {
+                std::thread::park();
+            },
+        }
+    }
     // For tests: macOS checks a new program at its first start, before it runs.
     let slow = Config::bundle().map(|b| b.join("Contents/Resources/test-slow"));
     if let Some(ms) = slow

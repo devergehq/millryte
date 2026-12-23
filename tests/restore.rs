@@ -251,7 +251,7 @@ fn with_a_damaged_backup_it_can_be_given_up_and_no_store_is_left_empty() {
         }
         let end = go_back(g.home(), &g.stores, &|_| {}, &|_| {}, |r| r.run()).unwrap();
         assert!(
-            matches!(&end, End::NoBackup { tool, why: Problem::NoBackup(_) } if tool == "floor"),
+            matches!(&end, End::NoBackup { tools, why: Problem::NoBackup(_) } if *tools == ["floor"]),
             "{how}: {end:?}"
         );
         assert_eq!(
@@ -425,4 +425,17 @@ fn it_looks_again_after_each_wait() {
     go_back(g.home(), &g.stores, &|_| {}, &waits, |r| r.run()).unwrap();
     assert_eq!(*saw.borrow(), ["could not", "open"]);
     g.all_back("after both");
+}
+
+/// The folder of the backups is gone, and so are all of them.
+#[test]
+fn every_tool_whose_backup_is_gone_is_named() {
+    let g = GoingBack::new();
+    std::fs::remove_dir_all(g.backup("floor").parent().unwrap()).unwrap();
+    let end = go_back(g.home(), &g.stores, &|_| {}, &|_| {}, |r| r.run()).unwrap();
+    let all: Vec<String> = g.stores.iter().map(|(t, _)| t.clone()).collect();
+    assert!(
+        all.len() > 1 && matches!(&end, End::NoBackup { tools, .. } if *tools == all),
+        "{end:?}"
+    );
 }

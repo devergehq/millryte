@@ -155,14 +155,13 @@ fn act(a: Action, i: &Inside) {
             });
         }
         Action::PutBackByHand(told) => {
-            let Some(at) = told.other.as_ref().and_then(|p| p.to_str()) else {
-                return;
-            };
             // Written first: the helper then leaves the app down.
             if answer(&tools, &told, Answer::ByHand) {
-                let u = NSURL::fileURLWithPath(&NSString::from_str(at));
-                NSWorkspace::sharedWorkspace()
-                    .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[u]));
+                if let Some(at) = told.other.as_ref().and_then(|p| p.to_str()) {
+                    let u = NSURL::fileURLWithPath(&NSString::from_str(at));
+                    NSWorkspace::sharedWorkspace()
+                        .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[u]));
+                }
                 quit(tools);
             }
         }

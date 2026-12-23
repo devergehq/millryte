@@ -54,7 +54,7 @@ impl std::fmt::Display for Problem {
             Problem::NothingLeft => {
                 f.write_str("its data is gone, from its own place and from the backup")
             }
-            Problem::NoBackup(s) => write!(f, "the backup cannot be used: {s}"),
+            Problem::NoBackup(s) => f.write_str(s),
         }
     }
 }
