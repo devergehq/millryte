@@ -27,15 +27,21 @@ pub struct Lock(File);
 
 impl Lock {
     /// Made if it is missing, and never replaced: a new file in its place would be a second lock.
+    ///
+    /// Open for reading only when writing is refused, as in an agent's sandbox. It locks just as well.
     pub fn open(home: &Path) -> Result<Lock> {
-        let f = OpenOptions::new()
+        let made = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .open(path(home))?;
-        Ok(Lock(f))
+            .open(path(home));
+        match made {
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => File::open(path(home)).or(Err(e)),
+            other => other,
+        }
+        .map(Lock)
     }
 
     fn flock(&self, how: i32) -> bool {
@@ -131,10 +137,19 @@ mod tests {
         let open = || Lock::open(d.path()).unwrap();
         let (a, b) = (open(), open());
         assert!(a.try_shared() && b.try_shared());
-        let c = open().try_alone().unwrap_err();
+        let mut c = open().try_alone();
+        assert!(c.is_err());
         a.unlock();
         drop(b);
-        let c = c.try_alone().unwrap();
+        // A process that another test is just starting has a copy of `b` for a moment.
+        for _ in 0..400 {
+            c = c.or_else(Lock::try_alone);
+            if c.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let c = c.unwrap();
         assert!(!a.try_shared());
         c.unlock();
         assert!(a.try_shared());

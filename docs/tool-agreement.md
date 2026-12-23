@@ -387,8 +387,14 @@ update helper start tools from the bundle, never through the launcher.
    just before that would go unnoticed.
 
 It exits with 69 and says what to do when there is no app, when the tool cannot be started, or when the lock file cannot be
-opened. **It never runs an older copy instead.** A tool that is not there is looked for again for one second, because the
-app may just be changing places.
+opened. **It never runs an older copy instead.** An app or a tool that is not there is looked for again for one second,
+because it may just be changing places. The `app` link is read again once the lock is held.
+
+**With another `HOME`** it looks in that folder, finds no app and ends with 69. The tool alone would have run there. For a
+scratch folder, start the tool by its full path.
+
+Where the folder cannot be written, as in an agent's sandbox, the lock file is opened for reading. It locks just as well.
+The app makes the file at its start, so that it is there.
 
 **The app writes the launcher and the `app` link** at its start. It does this once it holds `~/.millryte/app.lock`, which
 only one app of a folder can, and before it writes the journal. It does it only when they differ, but then also over a newer
@@ -402,7 +408,8 @@ place, and a launcher reads the format before its own too.
 **`~/.millryte/commands.json`** says which commands were taken over: `{"links":{"floor":"/full/path/of/the/link"}}`. For each
 one, the app looks every minute whether the first program of that name on the user's PATH is still the launcher. A later
 `cargo install` replaces the link without a word. The menu and `millryte status` then name the command and the file.
-Without this file, the app says nothing about commands.
+Without this file, or while the
+login shell has not said what the PATH is, the app says nothing about commands.
 
 ### The MCP process
 

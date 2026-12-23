@@ -433,14 +433,93 @@ fn with_no_app_it_says_what_to_do_and_runs_nothing_else() {
     std::fs::remove_file(&lock).unwrap();
     std::fs::create_dir(&lock).unwrap();
     stopped(&mut m.floor(""), 69, ".millryte/lock cannot be opened");
+    std::fs::remove_dir(&lock).unwrap();
     std::fs::rename(m.at("M.app"), m.at("moved")).unwrap();
     stopped(
         &mut m.floor(""),
         69,
         "M.app. Nothing was done. Open Millryte once, or install",
     );
+    std::fs::remove_file(&lock).unwrap();
     std::fs::remove_file(m.at(".millryte/app")).unwrap();
-    stopped(&mut m.floor(""), 69, "Open Millryte once");
+    let folder = format!(
+        "HOME is another folder here: nothing in {}",
+        m.at(".millryte").display()
+    );
+    stopped(&mut m.floor(""), 69, &folder);
+    assert!(!lock.exists(), "it left something behind");
+}
+
+#[test]
+fn an_app_that_is_just_changing_places_is_waited_for() {
+    let m = Mac::new();
+    std::fs::rename(m.at("M.app"), m.at("moved")).unwrap();
+    let mut c = m.floor("echo ran").spawn().unwrap();
+    assert!(waits(&mut c, MS(300)));
+    std::fs::rename(m.at("moved"), m.at("M.app")).unwrap();
+    assert_eq!(out(&c.wait_with_output().unwrap()), "ran");
+}
+
+#[test]
+fn after_a_wait_it_is_the_app_that_is_there_then() {
+    let m = Mac::new();
+    std::fs::create_dir_all(m.at("N.app/Contents/Helpers")).unwrap();
+    let tool = m.at("N.app/Contents/Helpers/floor");
+    std::fs::write(&tool, "#!/bin/sh\necho the other app\n").unwrap();
+    std::fs::set_permissions(&tool, PermissionsExt::from_mode(0o755)).unwrap();
+    m.says("ready", 1, true);
+    let mut c = m.floor("echo ran");
+    let mut c = c.env("LAUNCHER_PATIENCE_MS", "20000").spawn().unwrap();
+    assert!(waits(&mut c, MS(400)));
+    std::fs::remove_file(m.at(".millryte/app")).unwrap();
+    symlink(m.at("N.app"), m.at(".millryte/app")).unwrap();
+    m.says("done", 2, true);
+    assert_eq!(out(&c.wait_with_output().unwrap()), "the other app");
+}
+
+/// As an agent's sandbox may be: it can read this folder and not write to it. No tool starts without the lock.
+#[test]
+fn where_the_folder_cannot_be_written_the_lock_counts_as_much() {
+    let m = Mac::new();
+    let folder = m.at(".millryte").canonicalize().unwrap();
+    let rules = format!(
+        r#"(version 1)(allow default)(deny file-write* (subpath "{}"))"#,
+        folder.display()
+    );
+    let sandboxed = |script: &str| {
+        let inside = m.floor(script);
+        let mut c = Command::new("/usr/bin/sandbox-exec");
+        c.args(["-p", &rules]).arg(inside.get_program());
+        c.args(inside.get_args());
+        for (k, v) in inside.get_envs() {
+            match v {
+                Some(v) => c.env(k, v),
+                None => c.env_remove(k),
+            };
+        }
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
+        c
+    };
+    stopped(&mut sandboxed("echo ran"), 69, "lock cannot be opened");
+    drop(m.lock());
+
+    let mut c = sandboxed(r#": 2>/dev/null >"$HOME/.millryte/x" || echo runs; read x"#);
+    let mut c = c.stdin(Stdio::piped()).spawn().unwrap();
+    let mut said = [0; 5];
+    std::io::Read::read_exact(c.stdout.as_mut().unwrap(), &mut said).unwrap();
+    assert_eq!(&said, b"runs\n", "it could write");
+    assert!(m.lock().try_alone().is_err());
+    drop(c.stdin.take());
+    c.wait().unwrap();
+
+    let update = m.update().unwrap();
+    stopped(&mut sandboxed("echo ran"), 75, "being updated");
+    drop(update);
+    m.says("ready", 1, true);
+    stopped(&mut sandboxed("echo ran"), 75, "being updated");
+    m.says("done", 2, true);
+    let o = sandboxed("echo ran $MILLRYTE_SWAPS").output().unwrap();
+    assert_eq!(out(&o), "ran 2");
 }
 
 #[test]
@@ -567,6 +646,10 @@ fn an_app_writes_its_own_launcher_and_says_where_it_is() {
     let file = || std::fs::metadata(home.join("launcher")).unwrap().ino();
     write("A.app", b"one").unwrap();
     is("A.app", b"one");
+    assert!(
+        home.join("lock").exists(),
+        "a sandboxed command cannot make it"
+    );
     // The same content is left alone, and macOS has nothing new to look through.
     let before = file();
     write("moved/A.app", b"one").unwrap();
@@ -601,12 +684,21 @@ fn the_app_notices_a_command_that_was_replaced() {
             .env("MILLRYTE_HOME", &home);
         c.output().unwrap()
     };
+    let short = std::cell::Cell::new(false);
     let start = |links: &str| {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join("commands.json"), links).unwrap();
         let mut app = Command::new(env!("CARGO_BIN_EXE_headless"))
             .arg(&table)
-            .env("PATH", path(&m.at("bin")))
+            .env(
+                "PATH",
+                if short.get() {
+                    "/usr/bin:/bin".into()
+                } else {
+                    path(&m.at("bin"))
+                },
+            )
+            .env("SHELL", "/usr/bin/false")
             .env("HOME", m.0.path())
             .stderr(Stdio::null())
             .spawn()
@@ -656,6 +748,11 @@ fn the_app_notices_a_command_that_was_replaced() {
         assert!(said.contains(line), "{said}");
     }
     assert!(start("{").contains("commands.json cannot be read"));
+    // The shell does not say what the user's PATH is, so nobody knows.
+    short.set(true);
+    let said = start(links);
+    assert!(!said.contains("The command"), "{said}");
+    short.set(false);
     // Nothing was taken over yet, so nothing is wrong.
     assert!(!start(r#"{"links":{}}"#).contains("ommand"));
 }

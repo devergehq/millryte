@@ -40,19 +40,25 @@ fn main() {
         unsafe { File::from_raw_fd(fd.expect("it was just looked at")) }
     });
     let name = name();
-    let app = std::fs::read_link(home.join("app")).unwrap_or_else(|_| {
-        let why = "Millryte has not been opened yet. Nothing was done. Open Millryte once.";
-        fail(name, NO_APP, why)
-    });
-    if !app.is_dir() {
-        let at = app.display();
-        let why = format!(
-            "Millryte is not at {at}. Nothing was done. Open Millryte once, or install it again."
-        );
-        fail(name, NO_APP, &why)
+    // Then there is no update either, and nothing to wait for.
+    if app(&home).is_err() {
+        never_opened(name, &home)
     }
     let (lock, swaps) = wait(name, &home, handed);
-    become_it(name, &app, lock, swaps)
+    become_it(name, &home, lock, swaps)
+}
+
+/// Where the app is. It writes this link at its start.
+fn app(home: &Path) -> std::io::Result<PathBuf> {
+    std::fs::read_link(home.join("app"))
+}
+
+fn never_opened(name: &str, home: &Path) -> ! {
+    let why = format!(
+        "Millryte has not been opened yet, or HOME is another folder here: nothing in {}. Nothing was done. Open Millryte once.",
+        home.display()
+    );
+    fail(name, NO_APP, &why)
 }
 
 /// `MILLRYTE_HOME` moves the folder, in safe mode only.
@@ -147,18 +153,22 @@ fn known(home: &Path) -> Option<u64> {
     read.or_else(|| std::env::var("MILLRYTE_SWAPS").ok()?.parse().ok())
 }
 
-fn become_it(name: &str, app: &Path, lock: Lock, swaps: u64) -> ! {
-    let program = app.join("Contents/Helpers").join(name);
+fn become_it(name: &str, home: &Path, lock: Lock, swaps: u64) -> ! {
     let fd = lock.as_fd().as_raw_fd();
     std::env::set_var(lock::FD, fd.to_string());
     std::env::set_var("MILLRYTE_SWAPS", swaps.to_string());
     let text = |s: OsString| CString::new(s.into_vec()).expect("no NUL in what macOS gave");
-    let path = text(program.clone().into());
     let args: Vec<CString> = std::env::args_os().map(text).collect();
     let mut args: Vec<_> = args.iter().map(|a| a.as_ptr()).collect();
     args.push(std::ptr::null());
     let start = Instant::now();
     loop {
+        // Under the lock: another app may have been opened while this waited.
+        let Ok(app) = app(home) else {
+            never_opened(name, home)
+        };
+        let program = app.join("Contents/Helpers").join(name);
+        let path = text(program.clone().into());
         // One call with a full path, so it is wholly the one version or the other while the app is exchanged. Not
         // std's exec, which also changes which signals are blocked.
         let e = unsafe {
@@ -166,10 +176,15 @@ fn become_it(name: &str, app: &Path, lock: Lock, swaps: u64) -> ! {
             libc::execv(path.as_ptr(), args.as_ptr());
             Error::last_os_error()
         };
-        // A folder may just be changing places.
+        // The app may just be changing places.
         if e.kind() != ErrorKind::NotFound || start.elapsed() > Duration::from_secs(1) {
-            let at = program.display();
-            let why = format!("{at} cannot be started: {e}. Install Millryte again.");
+            let why = if app.is_dir() {
+                let at = program.display();
+                format!("{at} cannot be started: {e}. Install Millryte again.")
+            } else {
+                let at = app.display();
+                format!("Millryte is not at {at}. Nothing was done. Open Millryte once, or install it again.")
+            };
             fail(name, NO_APP, &why)
         }
         std::thread::sleep(Duration::from_millis(50));

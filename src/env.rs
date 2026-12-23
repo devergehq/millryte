@@ -99,17 +99,33 @@ struct Asked {
     waiting: Vec<Then>,
 }
 
+static ASKED: Mutex<Asked> = Mutex::new(Asked {
+    known: None,
+    asking: false,
+    waiting: Vec::new(),
+});
+
+/// The user's own `PATH`, if a shell has given it.
+pub fn known_path() -> Option<String> {
+    ASKED.lock().unwrap().known.clone()
+}
+
+/// The user's own `PATH` as it is now. Can take 10 seconds. `None` when the shell does not say.
+pub fn path_now() -> Option<String> {
+    let mine = std::env::var("PATH").unwrap_or_default();
+    if is_short(&mine, &stock()) {
+        ask(&shell(), Duration::from_secs(10))
+    } else {
+        Some(mine)
+    }
+}
+
 /// Give the user's own `PATH` to `then`, at once or on another thread: a shell can take long, and nobody may wait
 /// for it who has something else to do. Everyone who asks meanwhile gets the same answer.
 ///
 /// Asked for once, and again at the next start of a tool if there was no answer: right after a login the Mac is
 /// busy, and a tool started then must not stay without `gh` for good.
 pub fn user_path(then: impl FnOnce(String) + Send + 'static) {
-    static ASKED: Mutex<Asked> = Mutex::new(Asked {
-        known: None,
-        asking: false,
-        waiting: Vec::new(),
-    });
     let mut a = ASKED.lock().unwrap();
     let mine = std::env::var("PATH").unwrap_or_default();
     if a.known.is_none() && !is_short(&mine, &stock()) {
