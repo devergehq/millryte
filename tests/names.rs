@@ -1,5 +1,8 @@
 //! The local names against a proxy, a Docker and addresses that the test plays (D-63). Nothing here asks this Mac's own.
 
+mod budget;
+
+use budget::Budget;
 use millryte::config::{Config, Timing, ToolConfig};
 use millryte::http;
 use millryte::names::{self, Here, Look, Place};
@@ -115,6 +118,7 @@ struct Run {
     port: u16,
     socket: PathBuf,
     _dir: tempfile::TempDir,
+    _budget: Budget,
 }
 
 impl Drop for Run {
@@ -125,8 +129,9 @@ impl Drop for Run {
 
 impl Run {
     fn new(quiet: Duration, change: impl FnOnce(&mut World)) -> Run {
+        let budget = Budget::take(1);
         // Short, because the path of a socket has to be.
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir_in(budget::short()).unwrap();
         let closed = vec![
             address(V4, false, Does::Drops),
             address(V4, true, Does::Drops),
@@ -217,6 +222,7 @@ impl Run {
             port,
             socket,
             _dir: dir,
+            _budget: budget,
         }
     }
 

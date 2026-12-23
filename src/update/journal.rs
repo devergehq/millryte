@@ -2,7 +2,7 @@
 //! crash knows what to do. Commands read it to know whether they have to wait.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Error, ErrorKind, Result, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -123,13 +123,19 @@ pub fn commands(home: &Path) -> Commands {
     }
 }
 
-/// The folders whose app is quitting. Held for each change, so that none is made after the last one.
-static ENDED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+/// Whether the app of a folder is quitting. Held for each change there, so that none is made after the last one.
+/// The app has one folder. Tests have many at once, and those do not wait for each other.
+fn ended(home: &Path) -> &'static Mutex<bool> {
+    static ALL: Mutex<BTreeMap<PathBuf, &'static Mutex<bool>>> = Mutex::new(BTreeMap::new());
+    let mut all = ALL.lock().unwrap();
+    all.entry(home.into())
+        .or_insert_with(|| Box::leak(Box::default()))
+}
 
 /// Does not return once this app is quitting: whoever is in the middle of an update stops here.
-fn turn(home: &Path) -> MutexGuard<'static, BTreeSet<PathBuf>> {
-    let ended = ENDED.lock().unwrap();
-    if !ended.contains(home) {
+fn turn(home: &Path) -> MutexGuard<'static, bool> {
+    let ended = ended(home).lock().unwrap();
+    if !*ended {
         return ended;
     }
     drop(ended);
@@ -147,8 +153,8 @@ pub(super) fn before_the_end<T>(home: &Path, f: impl FnOnce() -> T) -> T {
 /// The app's last change, for when it quits. While the journal is still the app's, nothing real has changed, and macOS
 /// does not start an app again that ended with 0: so nobody else would clear it, and commands would wait.
 pub(super) fn end(home: &Path) -> Result<()> {
-    let mut ended = ENDED.lock().unwrap();
-    if !ended.insert(home.into()) {
+    let mut ended = ended(home).lock().unwrap();
+    if std::mem::replace(&mut *ended, true) {
         return Ok(());
     }
     let until = Instant::now() + Duration::from_secs(2);

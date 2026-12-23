@@ -1,7 +1,9 @@
 //! Finding a release, getting it and checking it, with a server on this Mac in place of GitHub.
 
+mod budget;
 mod github;
 
+use budget::Budget;
 use github::{mark, marked, server, sh, sum, zip, zipped};
 use millryte::seal;
 use millryte::update::fetch::Why;
@@ -20,6 +22,7 @@ fn check(files: &Files, release: Option<&str>) -> Result<String, Not> {
 
 #[test]
 fn a_file_is_accepted_only_if_everything_about_it_is_right() {
+    let _budget = Budget::take(1);
     let dir = |name: &str| {
         let d = tempfile::Builder::new().prefix(name).tempdir().unwrap();
         let at = d.path().to_owned();
@@ -88,6 +91,7 @@ fn a_file_is_accepted_only_if_everything_about_it_is_right() {
 /// With the mark, macOS would run the app from a temporary path.
 #[test]
 fn the_mark_of_a_download_is_taken_off_after_the_signature_was_checked() {
+    let _budget = Budget::take(1);
     let d = tempfile::tempdir().unwrap();
     let files = zipped(d.path(), "0.9.0", APP);
     mark(&files.zip);
@@ -113,6 +117,7 @@ fn the_mark_of_a_download_is_taken_off_after_the_signature_was_checked() {
 /// Through `..`, a whole path, or a link that is in the same file.
 #[test]
 fn a_file_cannot_write_outside_its_folder() {
+    let _budget = Budget::take(1);
     let d = tempfile::tempdir().unwrap();
     let out = d.path().join("out");
     std::fs::create_dir(&out).unwrap();
@@ -147,6 +152,7 @@ fn a_file_cannot_write_outside_its_folder() {
 
 #[test]
 fn the_newest_release_is_found_by_one_request() {
+    let _budget = Budget::take(1);
     let s = server();
     let page = |p: &str| format!("{}/o/r/releases{p}", s.at);
     for (to, want) in [
@@ -167,6 +173,7 @@ fn the_newest_release_is_found_by_one_request() {
 
 #[test]
 fn a_release_is_downloaded_from_the_second_host_and_checked() {
+    let _budget = Budget::take(1);
     let (github, assets) = (server(), server());
     let d = tempfile::tempdir().unwrap();
     let made = zipped(d.path(), "0.9.0", APP);

@@ -1,6 +1,9 @@
 //! Updates as far as they cannot change anything real, with the stand-in as every tool, on throwaway stores and free
 //! ports.
 
+mod budget;
+
+use budget::Budget;
 use millryte::config::{Config, StorePlace, Timing, ToolConfig};
 use millryte::status::State;
 use millryte::supervisor::{Act, Supervisor};
@@ -107,6 +110,7 @@ fn alone(home: &Path) -> Alone {
 #[test]
 fn a_program_with_a_store_open_is_found_and_apples_own_programs_stop_nothing() {
     let d = tempfile::tempdir().unwrap();
+    let _budget = Budget::take(2);
     let (a, b) = (d.path().join("a.db"), d.path().join("b.db"));
     make_store(&a, 1, 1);
     make_store(&b, 1, 1);
@@ -157,6 +161,7 @@ fn a_program_with_a_store_open_is_found_and_apples_own_programs_stop_nothing() {
 #[test]
 fn no_answer_is_never_taken_for_nobody() {
     let d = tempfile::tempdir().unwrap();
+    let _budget = Budget::take(2);
     let lock = alone(d.path());
     let look = |body: &str, limit| {
         let l = Looker::new(&fake(d.path(), body));
@@ -188,6 +193,7 @@ fn no_answer_is_never_taken_for_nobody() {
 #[test]
 fn one_that_did_not_answer_is_ended_and_does_not_get_the_lock() {
     let d = tempfile::tempdir().unwrap();
+    let _budget = Budget::take(2);
     let pid = d.path().join("pid");
     let body = format!("echo $$ > '{}'; echo ask 1; exec sleep 60", pid.display());
     let lock = alone(d.path());
@@ -223,6 +229,7 @@ fn one_that_did_not_answer_is_ended_and_does_not_get_the_lock() {
 #[test]
 fn a_copy_is_whole_private_and_leaves_the_store_as_it_was() {
     let d = tempfile::tempdir().unwrap();
+    let _budget = Budget::take(2);
     let (s, to) = (d.path().join("s.db"), d.path().join("copy.db"));
     make_store(&s, 4, 50);
     // In use, with rows that are only in the -wal.
@@ -270,6 +277,7 @@ fn cut_off(dir: &Path, at: &Path) -> usize {
 #[test]
 fn a_store_that_needs_recovery_is_only_touched_when_nobody_else_can() {
     let d = tempfile::tempdir().unwrap();
+    let _budget = Budget::take(2);
     let s = d.path().join("s.db");
     let whole = cut_off(d.path(), &s);
     let before = std::fs::read(&s).unwrap();
@@ -288,6 +296,7 @@ fn a_store_that_needs_recovery_is_only_touched_when_nobody_else_can() {
 #[test]
 fn the_last_five_backups_are_kept_for_the_user_only() {
     let d = tempfile::tempdir().unwrap();
+    let _budget = Budget::take(2);
     let home = d.path();
     let (s, other) = (home.join("s.db"), home.join("other.db"));
     make_store(&s, 4, 0);
@@ -359,6 +368,7 @@ fn the_last_five_backups_are_kept_for_the_user_only() {
 fn a_store_put_back_holds_what_the_backup_held_with_readers_connected() {
     for mode in ["WAL", "DELETE"] {
         let d = tempfile::tempdir().unwrap();
+        let _budget = Budget::take(2);
         let s = d.path().join("s.db");
         make_store(&s, 4, 300);
         let set = Connection::open(&s).unwrap();
@@ -481,6 +491,7 @@ fn a_store_that_sqlite_refuses_is_put_back_all_the_same() {
     for mode in ["WAL", "DELETE"] {
         for (what, harm) in &harms {
             let d = tempfile::tempdir().unwrap();
+            let _budget = Budget::take(2);
             let s = d.path().join("s.db");
             make_store(&s, 4, 3000);
             let c = Connection::open(&s).unwrap();
@@ -533,6 +544,7 @@ fn a_store_that_sqlite_refuses_is_put_back_all_the_same() {
 #[test]
 fn a_copy_is_kept_only_when_there_is_something_new_in_it() {
     let d = tempfile::tempdir().unwrap();
+    let _budget = Budget::take(2);
     let s = d.path().join("s.db");
     make_store(&s, 4, 300);
     let lock = alone(d.path());
@@ -571,6 +583,7 @@ fn a_copy_is_kept_only_when_there_is_something_new_in_it() {
 #[test]
 fn a_damaged_backup_leaves_the_store_alone() {
     let d = tempfile::tempdir().unwrap();
+    let _budget = Budget::take(2);
     let s = d.path().join("s.db");
     make_store(&s, 4, 300);
     let lock = alone(d.path());
@@ -591,6 +604,7 @@ fn a_damaged_backup_leaves_the_store_alone() {
 #[test]
 fn too_little_room_is_known_beforehand() {
     let d = tempfile::tempdir().unwrap();
+    let _budget = Budget::take(2);
     assert_eq!(store::room(d.path(), 1), Ok(()));
     let e = store::room(d.path(), 1 << 60).unwrap_err();
     assert!(matches!(e, Problem::NoSpace { .. }));
@@ -609,12 +623,14 @@ struct World {
     helper: PathBuf,
     /// Of made-up sessions. None, if a test makes none.
     records: PathBuf,
+    _budget: Budget,
 }
 
 impl World {
     /// The Floor and the rulebook, each with a store of version 1. The words are for the new Floor.
     fn new(words: &str) -> World {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let budget = Budget::take(3);
+        let dir = tempfile::tempdir_in(budget::short()).unwrap();
         let home = dir.path().join("home");
         std::fs::create_dir(&home).unwrap();
         let table = |words: &str| {
@@ -660,6 +676,7 @@ impl World {
             agreed: vec![],
             helper: HELPER.into(),
             records: home.join("records"),
+            _budget: budget,
         }
     }
 
@@ -1297,11 +1314,12 @@ struct App {
     child: Child,
     /// Kept open, or the app could not print any more.
     out: BufReader<ChildStdout>,
+    _budget: Budget,
 }
 
 impl App {
     fn dir() -> tempfile::TempDir {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir_in(budget::short()).unwrap();
         let ports = [free(), free()];
         for (file, words) in [("now.json", ""), ("new.json", "store=2")] {
             let tool = |i: usize, name: &str, words: &str| {
@@ -1322,6 +1340,7 @@ impl App {
     }
 
     fn start(dir: tempfile::TempDir, more: &[&str]) -> App {
+        let budget = Budget::take(3);
         let mut child = Command::new(env!("CARGO_BIN_EXE_headless"))
             .arg(dir.path().join("now.json"))
             .args(more)
@@ -1330,7 +1349,12 @@ impl App {
             .spawn()
             .unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
-        App { dir, child, out }
+        App {
+            dir,
+            child,
+            out,
+            _budget: budget,
+        }
     }
 
     fn trying(dir: tempfile::TempDir, stop_at: Option<&str>) -> App {

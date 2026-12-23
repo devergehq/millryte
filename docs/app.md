@@ -301,12 +301,23 @@ top of `src/bin/stand-in.rs`.
 ## Checks
 
 ```
-cargo fmt --check && cargo clippy --all-targets && cargo test
+cargo fmt --check && cargo clippy --all-targets && scripts/test.sh
 scripts/check-bundle.sh <folder with the four tools>
 scripts/check-release.sh
 cargo test --test links -- --ignored --test-threads 4
 scripts/check-launchd.sh
 ```
+
+**`scripts/test.sh` runs the same tests as `cargo test`, several files side by side.** Their folders are on a disk in memory, because an
+update forces each step onto the disk, and a Mac does only a few hundred of those in a second. GitHub runs `cargo test` on a real disk.
+While you work, `scripts/test.sh --changed` runs only what your changes can affect, and says what it left out.
+
+What keeps the tests quick, and has to stay so in new ones:
+
+- A test takes its processes from `tests/budget` before it starts them. No more than 40 run at once, whichever files run together.
+- macOS checks each new program file at its first start, which takes half a second or more, one after the other. So test apps are signed once, and
+  each test gets links to them. Never write into a program in a test app: replace the file.
+- Cases of one test run side by side with `each`.
 
 `check-release.sh` needs Node and pnpm. With `SIGN_ID=<fingerprint of the certificate>` it also checks the packing.
 The one with `--test links` has macOS run the app's link code under different signatures, with nothing on the screen. The last one signs a

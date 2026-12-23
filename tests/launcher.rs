@@ -2,6 +2,9 @@
 //! are written out here and not taken from the code: a launcher and an app can be one version apart, so these must not
 //! change without anyone noticing.
 
+mod budget;
+
+use budget::Budget;
 use millryte::config::Config;
 use millryte::update::lock::{Alone, Lock};
 use std::ffi::{CString, OsStr};
@@ -22,11 +25,16 @@ fn launcher() -> PathBuf {
 }
 
 /// The user's home folder, an app in it, and the four links in `bin`. Every tool is bash: a test says what it does.
-struct Mac(tempfile::TempDir);
+struct Mac(tempfile::TempDir, #[allow(dead_code)] Budget);
 
 impl Mac {
     fn new() -> Mac {
-        let m = Mac(tempfile::tempdir().unwrap());
+        Mac::with(2)
+    }
+
+    /// For a test that runs so many programs at once.
+    fn with(programs: usize) -> Mac {
+        let m = Mac(tempfile::tempdir().unwrap(), Budget::take(programs));
         for d in [".millryte", "bin", "M.app/Contents/Helpers"] {
             std::fs::create_dir_all(m.at(d)).unwrap();
         }
@@ -328,7 +336,7 @@ fn a_waiting_command_runs_the_version_that_is_there_afterwards() {
 
 #[test]
 fn waiting_commands_are_not_in_the_way_of_an_update() {
-    let m = Mac::new();
+    let m = Mac::with(8);
     m.says("holding", 4, true);
     let mut floor = m.floor("echo ran");
     let floor = floor.env("LAUNCHER_PATIENCE_MS", "20000");
@@ -595,7 +603,7 @@ fn a_waiting_command_ends_at_once_when_it_is_told_to() {
 
 #[test]
 fn a_command_finds_one_version_or_the_other_while_they_change_places() {
-    let m = Mac::new();
+    let m = Mac::with(4);
     std::fs::create_dir_all(m.at("other/Contents/Helpers")).unwrap();
     for (app, says) in [("M.app", "old"), ("other", "new")] {
         // A program of one file, as the tools are.

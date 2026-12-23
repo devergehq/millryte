@@ -1,5 +1,8 @@
 //! The supervisor against the stand-in tool, on free ports and in throwaway folders.
 
+mod budget;
+
+use budget::Budget;
 use millryte::config::{Config, Timing, ToolConfig};
 use millryte::http;
 use millryte::status::{State, ToolStatus};
@@ -60,6 +63,7 @@ struct Run {
     s: Supervisor,
     port: u16,
     dir: tempfile::TempDir,
+    _budget: Budget,
 }
 
 impl Run {
@@ -79,6 +83,7 @@ impl Run {
         timing: Timing,
         change: impl FnOnce(&mut ToolConfig),
     ) -> Run {
+        let budget = Budget::take(1);
         let dir = tempfile::tempdir().unwrap();
         let port = free();
         let mut t = ToolConfig {
@@ -108,6 +113,7 @@ impl Run {
             s: Supervisor::start(&config, timing).unwrap(),
             port,
             dir,
+            _budget: budget,
         }
     }
 

@@ -34,6 +34,7 @@
 //! | `two-links` | Sends two links for one ticket |
 //!
 //! `STAND_IN_DB` names its store: SQLite, in WAL mode, with one table of notes. It stays open while the tool runs.
+//! Without it, `STAND_IN_DEFAULT_DB` does, which begins with `~/`, as a real tool has a store of its own there.
 
 use millryte::http::{self, Message};
 use serde_json::{json, Value};
@@ -188,6 +189,11 @@ fn main() {
     if safe && db.is_none() {
         end(78, "stand-in: safe mode: name a store with STAND_IN_DB");
     }
+    let db = db.or_else(|| {
+        let at = set("STAND_IN_DEFAULT_DB")?;
+        let rest = at.strip_prefix("~/")?;
+        Some(format!("{}/{rest}", std::env::var("HOME").ok()?))
+    });
     let mut words: Vec<String> = set("STAND_IN")
         .unwrap_or_default()
         .split(',')

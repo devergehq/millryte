@@ -1,7 +1,9 @@
 //! Which version waits in the menu, and what a click does. The update itself is played; tests/program.rs has whole ones.
 
+mod budget;
 mod github;
 
+use budget::Budget;
 use github::{server, zipped, Server};
 use millryte::config::Config;
 use millryte::seal;
@@ -30,6 +32,7 @@ struct World {
     /// How the update that is being tried ends.
     ends: Sender<Result<(), CalledOff>>,
     left: Arc<AtomicUsize>,
+    budget: Budget,
 }
 
 fn offers(
@@ -64,10 +67,10 @@ fn offers(
 
 impl World {
     fn new() -> World {
-        World::at(tempfile::tempdir().unwrap(), server())
+        World::at(tempfile::tempdir().unwrap(), server(), Budget::take(1))
     }
 
-    fn at(dir: tempfile::TempDir, github: Server) -> World {
+    fn at(dir: tempfile::TempDir, github: Server, budget: Budget) -> World {
         let (begun, left) = (Arc::default(), Arc::default());
         let (tools, offers, ends) =
             offers(dir.path(), &github, Arc::clone(&begun), Arc::clone(&left));
@@ -79,12 +82,13 @@ impl World {
             begun,
             ends,
             left,
+            budget,
         }
     }
 
     /// The app is started again.
     fn restarted(self) -> World {
-        let w = World::at(self.dir, self.github);
+        let w = World::at(self.dir, self.github, self.budget);
         w.offers
             .clone()
             .run(Duration::from_secs(600), Duration::from_secs(600));

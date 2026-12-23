@@ -1,8 +1,10 @@
 //! The helper, stopped after every step and started again. The app is a small script, macOS's service manager is played, and
 //! the stores are throwaway ones.
 
+mod budget;
 mod service;
 
+use budget::Budget;
 use millryte::update::healthy::Seen;
 use millryte::update::helper::{self, Answer, From, Helper, Limits, Outcome, Plan, Report, Told};
 use millryte::update::jobs::{Found, Job, Jobs};
@@ -11,7 +13,7 @@ use millryte::update::lock::{Alone, Lock};
 use millryte::update::look::Looker;
 use millryte::update::swap::{self, App};
 use rusqlite::Connection;
-use service::Pretend;
+use service::{each, Pretend};
 use std::cell::{Cell, RefCell};
 use std::io::{Error, Result};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -24,6 +26,9 @@ const ME: &str = "test.millryte.app.helper";
 const MS: fn(u64) -> Duration = Duration::from_millis;
 
 struct Stopped;
+
+/// How many cases of one test may run at once, if there is room for them.
+const MANY: usize = 32;
 
 /// Plays the signature: whole if the last file is there.
 fn sealed(app: &Path) -> Option<String> {
@@ -85,6 +90,8 @@ struct World {
     /// Nobody may have a store open for so long before the backup.
     quiet: Cell<Duration>,
     puts: RefCell<Vec<(Outcome, State, bool)>>,
+    /// Free again after everything above has ended.
+    _budget: Budget,
 }
 
 struct Stuck<'a>(&'a Pretend);
@@ -225,6 +232,7 @@ fn store_is(at: &Path) -> (i64, String) {
 impl World {
     /// The app has just signed the journal over, and is still running.
     fn new(changes: bool, works: bool) -> World {
+        let budget = Budget::take(1);
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         std::fs::create_dir_all(helper::folder(&home)).unwrap();
@@ -308,6 +316,7 @@ impl World {
             fails: Cell::new(0),
             quiet: Cell::new(Duration::from_secs(20)),
             puts: RefCell::default(),
+            _budget: budget,
         }
     }
 
@@ -538,23 +547,24 @@ impl World {
 
 #[test]
 fn stopped_after_every_step_it_ends_whole() {
-    for (changes, works) in [(true, true), (true, false), (false, true), (false, false)] {
-        for stop in 1.. {
+    let kinds = [(true, true), (true, false), (false, true), (false, false)];
+    each(MANY, &kinds, |&(changes, works)| {
+        let w = World::new(changes, works);
+        let steps = w.run(w.first(), 0, &swap::exchange).unwrap();
+        println!("{changes} {works}: {steps:?}");
+        let v = w.is_whole("not stopped");
+        assert_eq!(v, if works { "1.3.0" } else { "1.2.0" });
+        let want = if works { Outcome::Worked } else { Outcome::Bad };
+        assert_eq!(w.report().outcome, want);
+        assert!(steps.len() >= 10);
+        drop(w);
+        let stops: Vec<usize> = (1..=steps.len()).collect();
+        each(MANY, &stops, |&stop| {
             let w = World::new(changes, works);
-            let what = match w.run(w.first(), stop, &swap::exchange) {
-                Ok(steps) => {
-                    println!("{changes} {works}: {steps:?}");
-                    let v = w.is_whole("not stopped");
-                    assert_eq!(v, if works { "1.3.0" } else { "1.2.0" });
-                    let want = if works { Outcome::Worked } else { Outcome::Bad };
-                    assert_eq!(w.report().outcome, want);
-                    assert!(steps.len() >= 10);
-                    break;
-                }
-                Err(step) => {
-                    format!("store changes {changes}, works {works}, stopped after {step}")
-                }
+            let Err(step) = w.run(w.first(), stop, &swap::exchange) else {
+                panic!("store changes {changes}, works {works}: not stopped at {stop}")
             };
+            let what = format!("store changes {changes}, works {works}, stopped after {step}");
             let was = w.state();
             if changes && !matches!(was, State::None | State::Done) {
                 assert_eq!(journal::commands(&w.home()), Commands::Wait, "{what}");
@@ -573,8 +583,8 @@ fn stopped_after_every_step_it_ends_whole() {
             if works && was == State::Swapped {
                 assert_eq!(v, "1.3.0", "{what}");
             }
-        }
-    }
+        });
+    });
 }
 
 fn no(_: &Path, _: &Path) -> Result<()> {
@@ -583,7 +593,7 @@ fn no(_: &Path, _: &Path) -> Result<()> {
 
 #[test]
 fn an_exchange_that_macos_refuses_ends_on_the_old_app() {
-    for changes in [true, false] {
+    each(MANY, &[true, false], |&changes| {
         let w = World::new(changes, true);
         w.run(w.first(), 0, &no).unwrap();
         assert_eq!(w.is_whole("refused"), "1.2.0");
@@ -591,12 +601,12 @@ fn an_exchange_that_macos_refuses_ends_on_the_old_app() {
         assert_eq!(r.outcome, Outcome::Refused);
         let why = r.why.unwrap();
         assert!(why.contains("version 1.2.0 is still in place") && why.contains("App Management"));
-    }
+    });
 }
 
 #[test]
 fn refused_on_the_way_back_it_waits_touches_no_store_and_goes_on_once_allowed() {
-    for changes in [true, false] {
+    each(MANY, &[true, false], |&changes| {
         let w = World::new(changes, false);
         let calls = AtomicUsize::new(0);
         // Allowed the first time, then refused, and allowed again after a while. The helper is stopped in between, too.
@@ -626,7 +636,7 @@ fn refused_on_the_way_back_it_waits_touches_no_store_and_goes_on_once_allowed() 
             Outcome::Bad,
             "why it went back is not forgotten"
         );
-    }
+    });
 }
 
 #[test]
@@ -649,11 +659,11 @@ fn an_exchange_that_was_made_although_it_failed_is_noticed() {
     let made = |a: &Path, b: &Path| {
         swap::exchange(a, b).and_then(|()| Err(Error::from_raw_os_error(libc::EIO)))
     };
-    for works in [true, false] {
+    each(MANY, &[true, false], |&works| {
         let w = World::new(true, works);
         w.run(w.first(), 0, &made).unwrap();
         assert_eq!(w.is_whole("made"), if works { "1.3.0" } else { "1.2.0" });
-    }
+    });
 }
 
 #[test]
@@ -714,7 +724,7 @@ fn refused_then(w: &World, changes: bool, then: &(dyn Fn(usize) + Sync)) {
 
 #[test]
 fn the_user_can_put_the_old_app_back_by_hand() {
-    for moved in [true, false] {
+    each(MANY, &[true, false], |&moved| {
         let w = World::new(true, false);
         let (at, other, home) = (w.plan.at.clone(), w.plan.other.clone(), w.home());
         let id = w.plan.id.clone();
@@ -739,7 +749,7 @@ fn the_user_can_put_the_old_app_back_by_hand() {
         assert_eq!(w.is_whole("by hand"), "1.2.0", "moved {moved}");
         assert_eq!(w.report().outcome, Outcome::Bad);
         assert_eq!(w.told("not whole"), !moved);
-    }
+    });
 }
 
 #[test]
@@ -841,39 +851,26 @@ fn it_ends_with_an_app_that_runs_or_stays_open_and_says_so() {
             }
         }
     }
-    let (next, ended, open) = (
-        AtomicUsize::new(0),
-        AtomicUsize::new(0),
-        AtomicUsize::new(0),
-    );
-    std::thread::scope(|s| {
-        for _ in 0..12 {
-            s.spawn(|| {
-                while let Some((works, stop, (harm, f), refused)) =
-                    all.get(next.fetch_add(1, SeqCst))
-                {
-                    let w = World::new(true, *works);
-                    let Err(step) = w.run(w.first(), *stop, &swap::exchange) else {
-                        panic!("only {stop} steps")
-                    };
-                    let what =
-                        format!("works {works}, stopped after {step}, {harm}, refused {refused}");
-                    if step == "cleared" {
-                        continue;
-                    }
-                    f(&w);
-                    w.said.borrow_mut().clear();
-                    w.waits.set(12);
-                    let exchange: &(dyn Fn(&Path, &Path) -> Result<()> + Sync) =
-                        if *refused { &no } else { &swap::exchange };
-                    let _ = w.run(From::CutOff, 0, exchange);
-                    let done = w.ended_or_open(&what);
-                    if done { &ended } else { &open }.fetch_add(1, SeqCst);
-                    let whole = *harm == "nothing" && !refused;
-                    assert!(done || !whole, "{what}: {:?}", w.said.borrow().last());
-                }
-            });
+    let (ended, open) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    each(MANY, &all, |(works, stop, (harm, f), refused)| {
+        let w = World::new(true, *works);
+        let Err(step) = w.run(w.first(), *stop, &swap::exchange) else {
+            panic!("only {stop} steps")
+        };
+        let what = format!("works {works}, stopped after {step}, {harm}, refused {refused}");
+        if step == "cleared" {
+            return;
         }
+        f(&w);
+        w.said.borrow_mut().clear();
+        w.waits.set(12);
+        let exchange: &(dyn Fn(&Path, &Path) -> Result<()> + Sync) =
+            if *refused { &no } else { &swap::exchange };
+        let _ = w.run(From::CutOff, 0, exchange);
+        let done = w.ended_or_open(&what);
+        if done { &ended } else { &open }.fetch_add(1, SeqCst);
+        let whole = *harm == "nothing" && !refused;
+        assert!(done || !whole, "{what}: {:?}", w.said.borrow().last());
     });
     let (ended, open) = (ended.into_inner(), open.into_inner());
     println!("{ended} ended with an app that runs, {open} stay open and say why");
@@ -907,7 +904,7 @@ fn lose_the_plan(w: &World) {
 
 #[test]
 fn without_its_plan_an_update_goes_back_by_itself() {
-    for (works, after) in [
+    let all = [
         (true, "ready"),
         (true, "exchanged"),
         (true, "swapped"),
@@ -916,7 +913,8 @@ fn without_its_plan_an_update_goes_back_by_itself() {
         (false, "old app started"),
         (false, "kept"),
         (false, "put back"),
-    ] {
+    ];
+    each(MANY, &all, |&(works, after)| {
         let w = World::new(true, works);
         w.copying.set(MS(1500));
         assert!(w.run(w.first(), after, &swap::exchange).is_err());
@@ -928,12 +926,12 @@ fn without_its_plan_an_update_goes_back_by_itself() {
         assert!(w.ended_or_open(after));
         assert_eq!(App::at(&w.plan.at).unwrap().version, "1.2.0", "{after}");
         w.fits(after);
-    }
+    });
 }
 
 #[test]
 fn the_new_version_is_kept_only_if_the_user_says_so_and_it_is_whole() {
-    for plan in [true, false] {
+    each(MANY, &[true, false], |&plan| {
         let w = World::new(true, false);
         assert!(w.run(w.first(), "going back", &swap::exchange).is_err());
         if !plan {
@@ -981,7 +979,7 @@ fn the_new_version_is_kept_only_if_the_user_says_so_and_it_is_whole() {
         let backup = millryte::update::store::backup_of(&w.home(), &w.plan.id).unwrap();
         assert!(backup.join("protected").exists());
         assert!(w.swaps() > before);
-    }
+    });
 }
 
 #[test]
@@ -1022,17 +1020,21 @@ fn stores_that_cannot_be_found_are_never_passed_over() {
 /// It waits because the app in place does not say where the data are. Then the user puts in another one, which does.
 #[test]
 fn an_app_put_in_while_the_stores_are_not_known_gets_the_data_that_it_can_read() {
-    for (version, data) in [("1.4.0", (5, "upgraded")), ("1.2.5", (4, "mine"))] {
-        let w = World::new(true, false);
-        assert!(w.run(w.first(), "not healthy", &swap::exchange).is_err());
-        lose_the_plan(&w);
-        w.no_table.set(true);
-        w.put.set(Some(version));
-        w.run(From::CutOff, 0, &swap::exchange).unwrap();
-        assert!(w.ended_or_open(version) && w.told("does not say where"));
-        assert_eq!(App::at(&w.plan.at).unwrap().version, version);
-        assert_eq!(store_is(&w.store()), (data.0, data.1.into()), "{version}");
-    }
+    each(
+        MANY,
+        &[("1.4.0", (5, "upgraded")), ("1.2.5", (4, "mine"))],
+        |&(version, data)| {
+            let w = World::new(true, false);
+            assert!(w.run(w.first(), "not healthy", &swap::exchange).is_err());
+            lose_the_plan(&w);
+            w.no_table.set(true);
+            w.put.set(Some(version));
+            w.run(From::CutOff, 0, &swap::exchange).unwrap();
+            assert!(w.ended_or_open(version) && w.told("does not say where"));
+            assert_eq!(App::at(&w.plan.at).unwrap().version, version);
+            assert_eq!(store_is(&w.store()), (data.0, data.1.into()), "{version}");
+        },
+    );
 }
 
 /// This test itself is the session.
@@ -1076,7 +1078,7 @@ fn a_session_with_a_store_open_before_the_backup_is_named_in_the_report() {
 
 #[test]
 fn the_names_are_not_forgotten_when_the_helper_is_stopped_after_done() {
-    for stop in ["done", "app runs", "cleared"] {
+    each(MANY, &["done", "app runs", "cleared"], |&stop| {
         let w = World::new(true, true);
         a_session(&w);
         w.quiet.set(MS(100));
@@ -1088,7 +1090,7 @@ fn the_names_are_not_forgotten_when_the_helper_is_stopped_after_done() {
         w.run(From::CutOff, 0, &swap::exchange).unwrap();
         let r = w.report();
         assert!(names_it(&r.open), "{stop}: {r:?}");
-    }
+    });
 }
 
 /// Word for word as version 0.11.0 writes them. A new app can find both.
@@ -1158,7 +1160,7 @@ fn what_was_not_the_new_versions_fault_is_not_said_of_one_that_is_kept() {
 
 #[test]
 fn an_older_backup_is_protected_until_an_update_has_worked() {
-    for works in [false, true] {
+    each(MANY, &[false, true], |&works| {
         let w = World::new(true, works);
         let old = w
             .home()
@@ -1167,7 +1169,7 @@ fn an_older_backup_is_protected_until_an_update_has_worked() {
         std::fs::write(old.join("protected"), "").unwrap();
         w.run(w.first(), 0, &swap::exchange).unwrap();
         assert_eq!(old.join("protected").exists(), !works);
-    }
+    });
 }
 
 #[test]
@@ -1209,67 +1211,58 @@ fn any_millryte_that_the_user_puts_there_is_a_way_out() {
             }
         }
     }
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..8 {
-            s.spawn(|| {
-                while let Some(&(works, after, version, plan, other)) =
-                    all.get(next.fetch_add(1, SeqCst))
-                {
-                    let what = format!("{after}, {version}, plan {plan}, other {other}");
-                    let w = World::new(true, works);
-                    w.copying.set(MS(1500));
-                    assert!(w.run(w.first(), after, &swap::exchange).is_err());
-                    if after == "swapped" {
-                        // As if the new version had run already.
-                        let c = Connection::open(w.store()).unwrap();
-                        c.execute_batch("PRAGMA user_version=5; UPDATE notes SET text='upgraded'")
-                            .unwrap();
-                    }
-                    if !plan {
-                        lose_the_plan(&w);
-                    }
-                    if !other {
-                        std::fs::remove_dir_all(&w.plan.other).unwrap();
-                    }
-                    let _ = std::fs::remove_dir_all(&w.plan.at);
-                    bundle(&w.plan.at, version);
-                    w.waits.set(6);
-                    let r = w.run(From::CutOff, 0, &swap::exchange);
-                    let done = w.ended_or_open(&what);
-                    assert_eq!(done, r.is_ok(), "{what}");
-                    let now = App::at(&w.plan.at).unwrap().version;
-                    if !done {
-                        // Only the new version again, and there is no old one any more: it was where this one is now, or it
-                        // was thrown away. It asks.
-                        let gone = !other || after == "ready" || after == "kept";
-                        assert!(
-                            version == "1.3.0" && gone,
-                            "{what}: {:?}",
-                            w.said.borrow().last()
-                        );
-                        assert_eq!(
-                            w.said.borrow().last().unwrap().answers,
-                            [Answer::Keep, Answer::ByHand],
-                            "{what}"
-                        );
-                        assert_eq!(now, version, "{what}");
-                    }
-                    if version != "1.3.0" {
-                        assert_eq!(now, version, "{what}");
-                    }
-                    // Before the new version ran, its data are still the old ones, whichever app that is.
-                    let (n, text) = store_is(&w.store());
-                    let old = (n, text.as_str()) == (4, "mine");
-                    let new = (n, text.as_str()) == (5, "upgraded");
-                    // In `ready` no new version has run.
-                    if after == "ready" || now.as_str() < "1.3.0" {
-                        assert!(old, "{what}: {n} {text}");
-                    } else {
-                        assert!(new, "{what}: {n} {text}");
-                    }
-                }
-            });
+    each(MANY, &all, |&(works, after, version, plan, other)| {
+        let what = format!("{after}, {version}, plan {plan}, other {other}");
+        let w = World::new(true, works);
+        w.copying.set(MS(1500));
+        assert!(w.run(w.first(), after, &swap::exchange).is_err());
+        if after == "swapped" {
+            // As if the new version had run already.
+            let c = Connection::open(w.store()).unwrap();
+            c.execute_batch("PRAGMA user_version=5; UPDATE notes SET text='upgraded'")
+                .unwrap();
+        }
+        if !plan {
+            lose_the_plan(&w);
+        }
+        if !other {
+            std::fs::remove_dir_all(&w.plan.other).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&w.plan.at);
+        bundle(&w.plan.at, version);
+        w.waits.set(6);
+        let r = w.run(From::CutOff, 0, &swap::exchange);
+        let done = w.ended_or_open(&what);
+        assert_eq!(done, r.is_ok(), "{what}");
+        let now = App::at(&w.plan.at).unwrap().version;
+        if !done {
+            // Only the new version again, and there is no old one any more: it was where this one is now, or it
+            // was thrown away. It asks.
+            let gone = !other || after == "ready" || after == "kept";
+            assert!(
+                version == "1.3.0" && gone,
+                "{what}: {:?}",
+                w.said.borrow().last()
+            );
+            assert_eq!(
+                w.said.borrow().last().unwrap().answers,
+                [Answer::Keep, Answer::ByHand],
+                "{what}"
+            );
+            assert_eq!(now, version, "{what}");
+        }
+        if version != "1.3.0" {
+            assert_eq!(now, version, "{what}");
+        }
+        // Before the new version ran, its data are still the old ones, whichever app that is.
+        let (n, text) = store_is(&w.store());
+        let old = (n, text.as_str()) == (4, "mine");
+        let new = (n, text.as_str()) == (5, "upgraded");
+        // In `ready` no new version has run.
+        if after == "ready" || now.as_str() < "1.3.0" {
+            assert!(old, "{what}: {n} {text}");
+        } else {
+            assert!(new, "{what}: {n} {text}");
         }
     });
 }
@@ -1290,60 +1283,68 @@ fn an_app_that_moves_itself_there_during_an_update_ends_it_and_touches_nothing_e
         found.sort();
         found
     }
+    let mut cases = vec![];
     for (works, after) in [(true, "ready"), (false, "going back")] {
         for version in ["1.1.0", "1.2.0", "1.2.5", "1.4.0"] {
-            let what = format!("{after}, {version}");
-            let w = World::new(true, works);
-            assert!(w.run(w.first(), after, &swap::exchange).is_err());
-            let _ = std::fs::remove_dir_all(&w.plan.at);
-            let download = w.dir.path().join("Downloads/Millryte.app");
-            bundle(&download, version);
-            let folder = [w.plan.at.parent().unwrap().to_owned()];
-            let before = all(&w.home());
-            let ours = |p: &Path| sealed(p).is_some();
-            let moved = place::move_in(&download, &folder, ours);
-            assert_eq!(moved, Moved::To(w.plan.at.clone()), "{what}");
-            assert!(all(&w.home()) == before, "{what}: the update's own files");
-            w.waits.set(6);
-            assert!(w.run(From::CutOff, 0, &swap::exchange).is_ok(), "{what}");
-            assert!(w.ended_or_open(&what), "{what}");
-            assert_eq!(App::at(&w.plan.at).unwrap().version, version, "{what}");
-            // Put back for one that is older than the new version. A later one may read either.
-            if version < "1.3.0" {
-                assert_eq!(store_is(&w.store()), (4, "mine".into()), "{what}");
-            }
-            // And the other way round: the move does not touch the app that the update has put there.
-            let again = place::move_in(&download, &folder, ours);
-            assert!(matches!(again, Moved::Not(_)), "{what}: {again:?}");
+            cases.push((works, after, version));
         }
     }
+    each(MANY, &cases, |&(works, after, version)| {
+        let what = format!("{after}, {version}");
+        let w = World::new(true, works);
+        assert!(w.run(w.first(), after, &swap::exchange).is_err());
+        let _ = std::fs::remove_dir_all(&w.plan.at);
+        let download = w.dir.path().join("Downloads/Millryte.app");
+        bundle(&download, version);
+        let folder = [w.plan.at.parent().unwrap().to_owned()];
+        let before = all(&w.home());
+        let ours = |p: &Path| sealed(p).is_some();
+        let moved = place::move_in(&download, &folder, ours);
+        assert_eq!(moved, Moved::To(w.plan.at.clone()), "{what}");
+        assert!(all(&w.home()) == before, "{what}: the update's own files");
+        w.waits.set(6);
+        assert!(w.run(From::CutOff, 0, &swap::exchange).is_ok(), "{what}");
+        assert!(w.ended_or_open(&what), "{what}");
+        assert_eq!(App::at(&w.plan.at).unwrap().version, version, "{what}");
+        // Put back for one that is older than the new version. A later one may read either.
+        if version < "1.3.0" {
+            assert_eq!(store_is(&w.store()), (4, "mine".into()), "{what}");
+        }
+        // And the other way round: the move does not touch the app that the update has put there.
+        let again = place::move_in(&download, &folder, ours);
+        assert!(matches!(again, Moved::Not(_)), "{what}: {again:?}");
+    });
 }
 
 #[test]
 fn the_new_app_is_never_put_in_as_the_old_one_and_a_download_ends_it() {
     // The old app is thrown away before the exchange, and separately after it.
-    for (works, after) in [(true, "ready"), (false, "going back")] {
-        let w = World::new(true, works);
-        assert!(w.run(w.first(), after, &swap::exchange).is_err());
-        let old = if after == "ready" {
-            &w.plan.at
-        } else {
-            &w.plan.other
-        };
-        std::fs::remove_dir_all(old).unwrap();
-        w.waits.set(8);
-        assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
-        assert!(!w.ended_or_open(after) && w.told("Download Millryte 1.2.0"));
-        if after == "ready" {
-            assert!(!w.plan.at.exists(), "the new one was not moved in");
-        }
-        // The user does.
-        let _ = std::fs::remove_dir_all(&w.plan.at);
-        bundle(&w.plan.at, "1.2.0");
-        w.waits.set(usize::MAX);
-        w.run(From::CutOff, 0, &swap::exchange).unwrap();
-        assert_eq!(w.is_whole(after), "1.2.0");
-    }
+    each(
+        MANY,
+        &[(true, "ready"), (false, "going back")],
+        |&(works, after)| {
+            let w = World::new(true, works);
+            assert!(w.run(w.first(), after, &swap::exchange).is_err());
+            let old = if after == "ready" {
+                &w.plan.at
+            } else {
+                &w.plan.other
+            };
+            std::fs::remove_dir_all(old).unwrap();
+            w.waits.set(8);
+            assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
+            assert!(!w.ended_or_open(after) && w.told("Download Millryte 1.2.0"));
+            if after == "ready" {
+                assert!(!w.plan.at.exists(), "the new one was not moved in");
+            }
+            // The user does.
+            let _ = std::fs::remove_dir_all(&w.plan.at);
+            bundle(&w.plan.at, "1.2.0");
+            w.waits.set(usize::MAX);
+            w.run(From::CutOff, 0, &swap::exchange).unwrap();
+            assert_eq!(w.is_whole(after), "1.2.0");
+        },
+    );
 }
 
 #[test]
@@ -1430,14 +1431,15 @@ fn a_disk_that_takes_nothing_only_makes_it_wait() {
     let may = |at: &Path, mode| {
         std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode)).unwrap();
     };
-    for (works, after, version) in [
+    let all = [
         (true, "swapped", "1.3.0"),
         (true, "reported", "1.3.0"),
         (true, "done", "1.3.0"),
         (false, "old app started", "1.2.0"),
         (false, "reported", "1.2.0"),
         (false, "done", "1.2.0"),
-    ] {
+    ];
+    each(MANY, &all, |&(works, after, version)| {
         let w = World::new(true, works);
         assert!(w.run(w.first(), after, &swap::exchange).is_err());
         let home = w.home();
@@ -1459,60 +1461,64 @@ fn a_disk_that_takes_nothing_only_makes_it_wait() {
             }
         });
         assert_eq!(w.is_whole(after), version, "{after}");
-    }
+    });
 }
 
 /// The old version is gone, so the text says to download one. The user quits for that, and nothing starts the app meanwhile.
 #[test]
 fn an_app_that_was_quit_to_replace_it_stays_down_until_then_or_for_a_while() {
-    for put in [Some("1.2.0"), Some("1.3.0"), Some("1.4.0"), None] {
-        let w = World::new(true, false);
-        assert!(w.run(w.first(), "going back", &swap::exchange).is_err());
-        std::fs::remove_dir_all(&w.plan.other).unwrap();
-        w.waits.set(8);
-        assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
-        let t = w.said.borrow().last().unwrap().clone();
-        assert_eq!(t.answers, [Answer::Keep, Answer::ByHand]);
-        assert!(t.text.contains("Download Millryte 1.2.0") && !t.by_hand);
-        w.said.borrow_mut().clear();
-        w.quit(&t);
-        w.waits.set(5);
-        assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
-        assert_eq!(w.jobs.find(APP), Found::There(None), "{put:?}");
-        assert!(w
-            .said
-            .borrow()
-            .iter()
-            .all(|t| t.by_hand && t.answers.is_empty()));
-        w.said.borrow_mut().clear();
-        if put.is_none() {
-            w.by_hand.set(MS(600));
-        }
-        w.put.set(put);
-        w.waits.set(match put {
-            Some("1.2.0" | "1.4.0") => usize::MAX,
-            // The same one again: it says so at once.
-            Some(_) => 3,
-            None => 20,
-        });
-        let over = w.run(From::CutOff, 0, &swap::exchange).is_ok();
-        assert_eq!(over, w.ended_or_open(&format!("{put:?}")));
-        let now = App::at(&w.plan.at).unwrap().version;
-        match put {
-            Some("1.2.0") => assert_eq!(w.is_whole("replaced"), "1.2.0"),
-            Some("1.4.0") => assert!(over && now == "1.4.0" && store_is(&w.store()).0 == 5),
-            _ => {
-                assert!(!over && now == "1.3.0");
-                let said = w.said.borrow();
-                let last = said.last().unwrap();
-                assert!(!last.by_hand && last.answers == [Answer::Keep, Answer::ByHand]);
-                assert!(
-                    matches!(w.jobs.find(APP), Found::There(Some(_))),
-                    "it is back"
-                );
+    each(
+        MANY,
+        &[Some("1.2.0"), Some("1.3.0"), Some("1.4.0"), None],
+        |&put| {
+            let w = World::new(true, false);
+            assert!(w.run(w.first(), "going back", &swap::exchange).is_err());
+            std::fs::remove_dir_all(&w.plan.other).unwrap();
+            w.waits.set(8);
+            assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
+            let t = w.said.borrow().last().unwrap().clone();
+            assert_eq!(t.answers, [Answer::Keep, Answer::ByHand]);
+            assert!(t.text.contains("Download Millryte 1.2.0") && !t.by_hand);
+            w.said.borrow_mut().clear();
+            w.quit(&t);
+            w.waits.set(5);
+            assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
+            assert_eq!(w.jobs.find(APP), Found::There(None), "{put:?}");
+            assert!(w
+                .said
+                .borrow()
+                .iter()
+                .all(|t| t.by_hand && t.answers.is_empty()));
+            w.said.borrow_mut().clear();
+            if put.is_none() {
+                w.by_hand.set(MS(600));
             }
-        }
-    }
+            w.put.set(put);
+            w.waits.set(match put {
+                Some("1.2.0" | "1.4.0") => usize::MAX,
+                // The same one again: it says so at once.
+                Some(_) => 3,
+                None => 20,
+            });
+            let over = w.run(From::CutOff, 0, &swap::exchange).is_ok();
+            assert_eq!(over, w.ended_or_open(&format!("{put:?}")));
+            let now = App::at(&w.plan.at).unwrap().version;
+            match put {
+                Some("1.2.0") => assert_eq!(w.is_whole("replaced"), "1.2.0"),
+                Some("1.4.0") => assert!(over && now == "1.4.0" && store_is(&w.store()).0 == 5),
+                _ => {
+                    assert!(!over && now == "1.3.0");
+                    let said = w.said.borrow();
+                    let last = said.last().unwrap();
+                    assert!(!last.by_hand && last.answers == [Answer::Keep, Answer::ByHand]);
+                    assert!(
+                        matches!(w.jobs.find(APP), Found::There(Some(_))),
+                        "it is back"
+                    );
+                }
+            }
+        },
+    );
 }
 
 #[test]
@@ -1678,52 +1684,65 @@ fn an_app_that_was_quit_to_replace_it_is_not_started_again() {
             "could not be finished yet",
         ),
     ];
-    for (what, until, first, says) in ways {
-        let mut tried = 0;
-        for n in 0.. {
-            let w = World::new(true, false);
-            assert!(w.run(w.first(), until, &swap::exchange).is_err());
-            first(&w);
-            match what {
-                "macOS refuses" => {}
-                "the data are not known" => lose_the_plan(&w),
-                _ => std::fs::remove_dir_all(&w.plan.other).unwrap(),
-            }
-            // What comes after the menu has offered it.
-            *w.acts.borrow_mut() = vec![Box::new(move |w: &World, _: &Told| {
-                if !w.between.quit.load(SeqCst) {
-                    w.between.ready();
-                }
-                if what == "it cannot look" {
-                    folder(w, 0o000);
-                }
-                true
-            })];
-            w.between.at.store(n, SeqCst);
-            // The helper reads it only when it begins. The app still shows what it was told before.
-            if what == "the journal is damaged" {
-                std::fs::write(w.home().join("journal.json"), "{").unwrap();
-                w.between.offered.store(true, SeqCst);
-            }
-            w.said.borrow_mut().clear();
-            w.waits.set(4);
-            let known = what != "the data are not known";
-            let exchange = if known { no } else { swap::exchange };
-            let open = w.run(From::CutOff, 0, &exchange).is_err();
-            folder(&w, 0o700);
-            assert!(open, "{what}: it ended after a click at {n}");
-            assert!(w.told(says), "{what}: {:?}", w.said.borrow());
+    // False if there was no such moment any more.
+    let click = |(what, until, first, says): Way, n: usize| {
+        let w = World::new(true, false);
+        assert!(w.run(w.first(), until, &swap::exchange).is_err());
+        first(&w);
+        match what {
+            "macOS refuses" => {}
+            "the data are not known" => lose_the_plan(&w),
+            _ => std::fs::remove_dir_all(&w.plan.other).unwrap(),
+        }
+        // What comes after the menu has offered it.
+        *w.acts.borrow_mut() = vec![Box::new(move |w: &World, _: &Told| {
             if !w.between.quit.load(SeqCst) {
+                w.between.ready();
+            }
+            if what == "it cannot look" {
+                folder(w, 0o000);
+            }
+            true
+        })];
+        w.between.at.store(n, SeqCst);
+        // The helper reads it only when it begins. The app still shows what it was told before.
+        if what == "the journal is damaged" {
+            std::fs::write(w.home().join("journal.json"), "{").unwrap();
+            w.between.offered.store(true, SeqCst);
+        }
+        w.said.borrow_mut().clear();
+        w.waits.set(4);
+        let known = what != "the data are not known";
+        let exchange = if known { no } else { swap::exchange };
+        let open = w.run(From::CutOff, 0, &exchange).is_err();
+        folder(&w, 0o700);
+        assert!(open, "{what}: it ended after a click at {n}");
+        assert!(w.told(says), "{what}: {:?}", w.said.borrow());
+        if !w.between.quit.load(SeqCst) {
+            return false;
+        }
+        let again = w.between.again.load(SeqCst);
+        assert!(!again, "{what}: it was started again after a click at {n}");
+        assert_eq!(w.jobs.find(APP), Found::There(None), "{what}, {n}");
+        true
+    };
+    each(MANY, &ways, |&way| {
+        // A few moments at once, until there are no more.
+        const ROW: usize = 4;
+        let (what, mut tried) = (way.0, 0);
+        loop {
+            let hit = [const { AtomicBool::new(false) }; ROW];
+            let row: Vec<usize> = (0..ROW).collect();
+            each(ROW, &row, |&i| hit[i].store(click(way, tried + i), SeqCst));
+            let n = hit.iter().take_while(|h| h.load(SeqCst)).count();
+            tried += n;
+            if n < ROW {
                 break;
             }
-            let again = w.between.again.load(SeqCst);
-            assert!(!again, "{what}: it was started again after a click at {n}");
-            assert_eq!(w.jobs.find(APP), Found::There(None), "{what}, {n}");
-            tried += 1;
         }
         println!("{what}: {tried} moments");
         assert!(tried > 3, "{what}: only {tried} moments");
-    }
+    });
 }
 
 /// Nobody else could say what is wrong.
