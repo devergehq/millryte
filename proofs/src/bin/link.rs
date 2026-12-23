@@ -255,6 +255,30 @@ fn sign(program: &Path, identity: &str, identifier: &str) {
     assert!(ok, "codesign: {out}");
 }
 
+/// A bundle with these programs in it, signed as a whole. The first one is the bundle's own.
+fn bundle(
+    dir: &Path,
+    name: &str,
+    programs: &[(&Path, &str)],
+    id: &str,
+    identifier: &str,
+) -> PathBuf {
+    let c = dir.join(name).join("Contents");
+    std::fs::create_dir_all(c.join("MacOS")).unwrap();
+    let info = format!(
+        "<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>{}</string>\
+         <key>CFBundleIdentifier</key><string>{identifier}</string>\
+         <key>CFBundlePackageType</key><string>APPL</string></dict></plist>",
+        programs[0].1
+    );
+    std::fs::write(c.join("Info.plist"), info).unwrap();
+    for (from, to) in programs {
+        std::fs::copy(from, c.join("MacOS").join(to)).unwrap();
+    }
+    sign(&dir.join(name), id, identifier);
+    c.join("MacOS")
+}
+
 /// A temporary launchd job that owns the service. Gone when this is dropped, also after a failed check.
 struct Job {
     label: String,
@@ -471,6 +495,26 @@ fn main() {
         c.that(
             &format!("refused: {what}"),
             heard && said == "refused: not the app" && !job.has_secret(),
+        );
+    }
+    // The same signed program, in its own bundle and in one that somebody else has signed.
+    let ours = bundle(&dir, "Ours.app", &[(&me, "app")], &company, APP).join("app");
+    let theirs = bundle(
+        &dir,
+        "Theirs.app",
+        &[(&me, "other"), (&ours, "app")],
+        "-",
+        "proof.somebody-else",
+    )
+    .join("app");
+    assert!(std::fs::read(&ours).unwrap() == std::fs::read(&theirs).unwrap());
+    for (name, program) in [("ours", &ours), ("theirs", &theirs)] {
+        run(program.to_str().unwrap(), &["scanned"]);
+        let job = Job::new(&dir, name, program, "any");
+        let said = ask(&job.label, "asked", "T1");
+        println!(
+            "{name}: the tool said {said:?}, the app has the link: {}",
+            job.has_secret()
         );
     }
     let job = Job::new(&dir, "told", &dir.join("launcher"), "any");
