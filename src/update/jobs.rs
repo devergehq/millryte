@@ -173,6 +173,16 @@ fn plist(job: &Job) -> Result<String> {
         .chain(job.args.iter().map(String::as_str))
         .map(|a| format!("<string>{}</string>", xml(a)))
         .collect();
+    // So that macOS lists the helper under the app's name.
+    let app = job
+        .label
+        .strip_suffix(".helper")
+        .map_or(String::new(), |a| {
+            format!(
+                "<key>AssociatedBundleIdentifiers</key><string>{}</string>\n",
+                xml(a)
+            )
+        });
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -182,7 +192,7 @@ fn plist(job: &Job) -> Result<String> {
 <key>RunAtLoad</key><true/>
 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 <key>ThrottleInterval</key><integer>1</integer>
-</dict></plist>
+{app}</dict></plist>
 "#,
         xml(&job.label)
     ))

@@ -25,6 +25,8 @@ pub enum Action {
     PutBackByHand(Box<Told>),
     /// The page of System Settings where macOS lets an app change other apps.
     AllowInSettings,
+    /// The page where the user switches Millryte on.
+    LoginItems,
     Quit,
 }
 
@@ -250,6 +252,12 @@ pub fn menu(s: &Status) -> Vec<Entry> {
     if let Some(n) = &s.notice {
         // No tool can be started, so there is nothing to click.
         all.extend(rows(&n.text));
+        if n.login_items {
+            all.push(entry(
+                "Open Login Items in System Settings",
+                Some(Action::LoginItems),
+            ));
+        }
         if let Some(t) = &n.told {
             all.extend(answers(s, t));
         }
@@ -507,6 +515,27 @@ mod tests {
             "This version did not pass its check: Floor does not answer.\n\nIf you keep it, it stays as it is, and Floor may \
              not work until there is a new version. Your data stays as this version has it. Nothing is put back or deleted, \
              and the backup from before the update is kept."
+        );
+    }
+
+    #[test]
+    fn a_helper_that_was_switched_off_leads_to_login_items() {
+        let mut s = status(State::Stopped, None);
+        s.notice = millryte::update::no_helper(&millryte::update::again::Went::Off);
+        let m = menu(&s);
+        let rows: Vec<_> = m
+            .iter()
+            .map(|e| (e.label.as_str(), e.action.clone()))
+            .collect();
+        assert!(rows.contains(&("An update was cut off.", None)));
+        assert!(rows.contains(&(
+            "Open Login Items in System Settings",
+            Some(Action::LoginItems)
+        )));
+        assert_eq!(
+            m.last().unwrap().action,
+            Some(Action::Quit),
+            "nobody is at work"
         );
     }
 

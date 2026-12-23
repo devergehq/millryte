@@ -7,10 +7,12 @@
 //! | `look`, `store` | The app and the helper |
 //! | `jobs`, `handover` | The app and the helper |
 //! | `started` | The app notes the tools that it starts, and the helper ends them |
+//! | `again` | The app, when an update is open and its helper is gone |
 //! | `helper`, `healthy`, `swap` | The helper. The app asks `swap` which one is in place |
 //! | `restore` | The helper, and the app in its place |
-//! | `trial`, `hold` | The app |
+//! | `trial`, `hold`, `power` | The app |
 
+pub mod again;
 pub mod begin;
 pub mod handover;
 pub mod healthy;
@@ -21,6 +23,7 @@ pub mod journal;
 pub mod lock;
 pub mod look;
 pub mod message;
+pub mod power;
 pub mod restore;
 pub mod started;
 pub mod store;
@@ -170,7 +173,7 @@ pub fn helper(identifier: &str) -> Helper {
 }
 
 /// Whether the helper has just put this version in place, and has not decided about it.
-fn checked(home: &Path) -> bool {
+pub fn checked(home: &Path) -> bool {
     journal::read(home).is_ok_and(|j| {
         j.owner == Owner::Helper
             && j.state == State::Swapped
@@ -309,12 +312,30 @@ pub fn ended(home: &Path) {
 
 const SAFE: &str = "No tool was started, so that no data is at risk.";
 
-fn finishing() -> Notice {
+pub fn finishing() -> Notice {
     let text = "An update is being finished. The tools start by themselves afterwards.".into();
     Notice {
         text,
         busy: true,
         ..Notice::default()
+    }
+}
+
+/// What the user has to know when the helper could not be given to macOS again.
+pub fn no_helper(went: &again::Went) -> Option<Notice> {
+    use again::Went;
+    match went {
+        Went::Fine | Went::Registered => None,
+        Went::Off => Some(Notice {
+            login_items: true,
+            ..wrong(
+                "An update was cut off. Turn Millryte on under Login Items in System Settings, and it finishes by itself."
+                    .into(),
+            )
+        }),
+        Went::Failed(e) => Some(wrong(format!(
+            "An update was cut off, and it could not be taken up again: {e}. {SAFE} Millryte keeps trying."
+        ))),
     }
 }
 
@@ -339,7 +360,7 @@ fn stay(home: &Path, helper: impl Fn() -> Helper) -> Option<Notice> {
     }
     let text = match why {
         None => format!(
-            "An update was cut off, and nothing is finishing it. {SAFE} Restart the Mac. If this stays, install the \
+            "An update was cut off, and nothing is finishing it. {SAFE} Millryte keeps trying. If this stays, install the \
              newest Millryte."
         ),
         Some(e) => format!(
@@ -397,7 +418,10 @@ mod tests {
             let Start::Stay(n) = start(false) else {
                 panic!("{state:?}")
             };
-            assert!(n.wrong && n.text.contains("Restart the Mac"), "{n:?}");
+            assert!(
+                n.wrong && n.text.contains("nothing is finishing it"),
+                "{n:?}"
+            );
             assert_eq!(std::fs::read(&file).unwrap(), before);
         }
         asked.set(0);

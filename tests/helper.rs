@@ -66,6 +66,8 @@ struct World {
     stuck: Cell<bool>,
     /// The app in place does not say where the stores are.
     no_table: Cell<bool>,
+    /// At the next wait the user puts this version into Applications.
+    put: Cell<Option<&'static str>>,
 }
 
 struct Stuck<'a>(&'a Pretend);
@@ -190,6 +192,7 @@ impl World {
             waits: Cell::new(usize::MAX),
             stuck: Cell::new(false),
             no_table: Cell::new(false),
+            put: Cell::new(None),
         }
     }
 
@@ -269,6 +272,11 @@ impl World {
             waits: &|w: Option<&Told>| {
                 let Some(t) = w else { return };
                 self.said.borrow_mut().push(t.clone());
+                if let Some(version) = self.put.take() {
+                    std::fs::remove_dir_all(&self.plan.at).unwrap();
+                    bundle(&self.plan.at, version);
+                    self.no_table.set(false);
+                }
                 if self.said.borrow().len() >= self.waits.get() {
                     std::panic::resume_unwind(Box::new(Stopped));
                 }
@@ -838,6 +846,58 @@ fn stores_that_cannot_be_found_are_never_passed_over() {
     w.run(From::CutOff, 0, &swap::exchange).unwrap();
     assert!(w.ended_or_open("no table"));
     w.fits("no table");
+}
+
+/// It waits because the app in place does not say where the data are. Then the user puts in another one, which does.
+#[test]
+fn an_app_put_in_while_the_stores_are_not_known_gets_the_data_that_it_can_read() {
+    for (version, data) in [("1.4.0", (5, "upgraded")), ("1.2.5", (4, "mine"))] {
+        let w = World::new(true, false);
+        assert!(w.run(w.first(), "not healthy", &swap::exchange).is_err());
+        lose_the_plan(&w);
+        w.no_table.set(true);
+        w.put.set(Some(version));
+        w.run(From::CutOff, 0, &swap::exchange).unwrap();
+        assert!(w.ended_or_open(version) && w.told("does not say where"));
+        assert_eq!(App::at(&w.plan.at).unwrap().version, version);
+        assert_eq!(store_is(&w.store()), (data.0, data.1.into()), "{version}");
+    }
+}
+
+#[test]
+fn what_was_not_the_new_versions_fault_is_not_said_of_one_that_is_kept() {
+    let w = World::new(true, false);
+    assert!(w.run(w.first(), "going back", &swap::exchange).is_err());
+    let r = Report {
+        outcome: Outcome::TryLater,
+        why: Some("The port was taken".into()),
+        ..w.report()
+    };
+    let text = serde_json::to_vec(&r).unwrap();
+    std::fs::write(helper::report_file(&w.home()), text).unwrap();
+    std::fs::remove_dir_all(&w.plan.other).unwrap();
+    Answer::Keep.write(&w.home(), &w.plan.id, &[]).unwrap();
+    w.run(From::CutOff, 0, &swap::exchange).unwrap();
+    assert_eq!(w.report().outcome, Outcome::Kept);
+    let why = w.report().why.unwrap();
+    assert!(
+        !why.contains("did not pass") && !why.contains("port"),
+        "{why}"
+    );
+}
+
+#[test]
+fn an_older_backup_is_protected_until_an_update_has_worked() {
+    for works in [false, true] {
+        let w = World::new(true, works);
+        let old = w
+            .home()
+            .join("backups/20200101T000000.000Z-0123456789abcdef");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("protected"), "").unwrap();
+        w.run(w.first(), 0, &swap::exchange).unwrap();
+        assert_eq!(old.join("protected").exists(), !works);
+    }
 }
 
 #[test]

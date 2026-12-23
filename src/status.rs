@@ -28,6 +28,9 @@ pub struct Notice {
     /// Quitting now would count as a new version that does not work, or leave nobody to say what an update waits for.
     #[serde(default)]
     pub busy: bool,
+    /// Millryte has to be switched on in System Settings.
+    #[serde(default)]
+    pub login_items: bool,
     /// What an update waits for, with what the user can decide.
     #[serde(default)]
     pub told: Option<Box<Told>>,
@@ -37,6 +40,7 @@ impl Notice {
     /// From the helper of an update.
     pub fn from_helper(t: Told) -> Notice {
         Notice {
+            login_items: false,
             text: t.text.clone(),
             wrong: true,
             busy: true,

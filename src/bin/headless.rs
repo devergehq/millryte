@@ -53,6 +53,14 @@ fn main() {
     };
     let load = |f: &str| Config::load(Path::new(f)).unwrap_or_else(|e| fail(e));
     let config = load(file);
+    // For tests: macOS checks a new program at its first start, before it runs.
+    let slow = Config::bundle().map(|b| b.join("Contents/Resources/test-slow"));
+    if let Some(ms) = slow
+        .ok()
+        .and_then(|f| std::fs::read_to_string(f).ok()?.parse().ok())
+    {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
     let app = millryte::app::start(&config, Timing::default()).unwrap_or_else(|e| fail(e));
     let tools = app.tools.clone();
     millryte::signals::on_stop(move || {
@@ -103,6 +111,18 @@ fn healthy(tools: &Supervisor) -> Vec<String> {
     }
 }
 
+/// For tests: the user quits, or the Mac shuts down, just when the update is at this step. `MILLRYTE_TEST_KILL` is then
+/// `app-quits:<step>`. The update goes on meanwhile, as it would.
+fn quit_here(step: &str) {
+    let at = std::env::var("MILLRYTE_TEST_KILL").unwrap_or_default();
+    let Some(done) = std::env::var_os("MILLRYTE_TEST_KILLED") else {
+        return;
+    };
+    if at == format!("app-quits:{step}") && std::fs::File::create_new(done).is_ok() {
+        unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+    }
+}
+
 fn really(config: &Config, tools: &Supervisor) -> Result<(), CalledOff> {
     let place = Config::bundle().map_err(|e| CalledOff::Later(e.to_string()))?;
     Begin {
@@ -115,7 +135,10 @@ fn really(config: &Config, tools: &Supervisor) -> Result<(), CalledOff> {
         },
         sealed: &|p| millryte::seal::sealed(p).ok(),
         patience: Patience::default(),
-        step: &|s| millryte::kill_here("app", s, || {}),
+        step: &|s| {
+            millryte::kill_here("app", s, || {});
+            quit_here(s);
+        },
     }
     .run()
 }

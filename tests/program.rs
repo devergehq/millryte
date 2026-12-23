@@ -73,9 +73,14 @@ fn bundle(at: &Path, version: &str, table: &str) {
             );
         }
     }
+    sign(at);
+}
+
+fn sign(app: &Path) {
+    let id = std::env::var("MILLRYTE_TEST_SIGN").unwrap_or("-".into());
     sh(
         "/usr/bin/codesign",
-        &["--force", "--sign", &id, at.to_str().unwrap()],
+        &["--force", "--sign", &id, app.to_str().unwrap()],
     );
 }
 
@@ -91,6 +96,11 @@ struct World {
 impl World {
     /// `words` are the stand-in's, for `floor` in the new version. `kill` is where a program is killed.
     fn new(words: &str, kill: &str) -> World {
+        World::with(words, kill, 0)
+    }
+
+    /// The new app takes `slow` milliseconds before it does anything. If it does, every wait is as in a release.
+    fn with(words: &str, kill: &str, slow: u64) -> World {
         let dir = tempfile::Builder::new()
             .prefix("m")
             .tempdir_in("/tmp")
@@ -121,15 +131,40 @@ impl World {
         let (old, new) = (table("store=1"), table(words));
         bundle(&w.place(), "1.2.0", &old);
         bundle(&begin::new_app(&w.home()), "1.3.0", &new);
+        if slow > 0 {
+            let app = begin::new_app(&w.home());
+            let file = app.join("Contents/Resources/test-slow");
+            std::fs::write(file, slow.to_string()).unwrap();
+            sign(&app);
+        }
+        // Plays what macOS says of the battery: a line of `battery` each time, the last one from then on.
+        let pmset = w.root().join("pmset");
+        let script = format!(
+            "#!/bin/sh\ncd {}\necho >> asked\nn=$(wc -l < asked)\n\
+             left=$(head -n $n battery | tail -n 1)\n\
+             echo \"Now drawing from 'Battery Power'\"\n\
+             echo \" -InternalBattery-0 (id=1)\t$left%; discharging; 1:00 remaining present: true\"\n",
+            w.root().display()
+        );
+        std::fs::write(w.root().join("battery"), "20\n").unwrap();
+        std::fs::write(&pmset, script).unwrap();
+        let may_run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&pmset, may_run).unwrap();
         w.table = old;
         let (user, killed) = (w.root().join("user"), w.root().join("killed"));
         let env = [
-            ("HOME", user.to_str().unwrap()),
-            ("SHELL", "/bin/sh"),
             ("MILLRYTE_TEST_FAST", "1"),
             ("MILLRYTE_TEST_KILL", kill),
             ("MILLRYTE_TEST_KILLED", killed.to_str().unwrap()),
+            ("MILLRYTE_TEST_PMSET", pmset.to_str().unwrap()),
         ];
+        // Without the first one for a slow app.
+        let env = &env[usize::from(slow > 0)..];
+        let env = [
+            &[("HOME", user.to_str().unwrap()), ("SHELL", "/bin/sh")],
+            env,
+        ]
+        .concat();
         w.jobs.open(&w.root(), &env);
         let text = |p: PathBuf| p.to_str().unwrap().to_owned();
         let table = w.place().join("Contents/Resources/millryte.json");
@@ -236,8 +271,9 @@ impl World {
             );
         }
         let files = self.root().join("user/Library/LaunchAgents");
-        let jobs = std::fs::read_dir(files).map_or(0, Iterator::count);
-        assert_eq!(jobs, 0, "{what}: the job's file is left");
+        self.soon(&format!("{what}: the job's file is gone"), S(10), || {
+            std::fs::read_dir(&files).map_or(0, Iterator::count) == 0
+        });
         // Asked of the tool itself: a request to change something is refused for other reasons, too.
         self.soon(&format!("{what}: changes are accepted"), S(5), || {
             self.takes_changes(store) == Some(true)
@@ -452,6 +488,192 @@ fn killed_at_every_step_it_ends_whole() {
                         assert_eq!(now, "1.2.0", "{kill}\n{}", w.log());
                     }
                     println!("{words} {kill}: {now}, {written} notes");
+                }
+            });
+        }
+    });
+}
+
+/// How a helper is gone for good.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Lost {
+    /// Its job and its program.
+    Files,
+    /// Only the program. macOS keeps the job, and never gets it to run.
+    Program,
+    /// Switched off in System Settings, and on again once the app has asked for it.
+    Off,
+}
+
+#[test]
+fn without_a_helper_at_any_step_the_app_brings_it_back() {
+    let mut all: Vec<(&str, String, Lost)> = vec![];
+    let mut all_steps = 0;
+    for words in [GOOD, BAD] {
+        let first = ["handed", "taken"].map(str::to_owned);
+        for step in first.into_iter().chain(steps(words)) {
+            let every = std::env::var_os("MILLRYTE_TEST_ALL").is_some();
+            for (i, lost) in [Lost::Files, Lost::Program, Lost::Off]
+                .into_iter()
+                .enumerate()
+            {
+                // All three at every step take eight minutes.
+                if every || i == all_steps % 3 {
+                    all.push((words, step.clone(), lost));
+                }
+            }
+            all_steps += 1;
+        }
+    }
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while let Some((words, step, lost)) = all.get(next.fetch_add(1, SeqCst)) {
+                    without_a_helper(words, step, *lost);
+                }
+            });
+        }
+    });
+}
+
+fn without_a_helper(words: &str, step: &str, lost: Lost) {
+    let what = format!("{words} {step} {lost:?}");
+    let w = World::new(words, &format!("helper:{step}"));
+    let me = helper_job(APP);
+    let mut asked = false;
+    let written = w.while_an_agent_writes(|| {
+        w.go();
+        let killed = w.root().join("killed");
+        w.soon(&format!("{what}: killed"), S(60), || killed.exists());
+        // Before macOS starts it again, which takes a second.
+        let _ = std::fs::remove_file(begin::helper_copy(&w.home()));
+        match lost {
+            Lost::Files => w.jobs.remove(&me).unwrap(),
+            Lost::Program => {}
+            Lost::Off => w.jobs.switch(&me, false),
+        }
+        // Once it is decided, the tools run, and there is nothing to ask for.
+        let open = || {
+            journal::read(&w.home())
+                .is_ok_and(|j| j.owner == Owner::Helper && j.state != State::Done)
+        };
+        // Nobody starts the app if the helper had just ended it. Then the user does, or the next login.
+        std::thread::sleep(S(2));
+        if w.jobs.find(APP) == Found::There(None) {
+            w.jobs.restart(APP).unwrap();
+        }
+        if lost == Lost::Off && open() {
+            w.soon(&format!("{what}: the app asks for it"), S(30), || {
+                let s = ask(&w.home(), &Ask::Status);
+                s.is_ok_and(|s| s.notice.is_some_and(|n| n.login_items))
+            });
+            asked = true;
+            assert!(open(), "{what}: the app itself finishes nothing");
+        }
+        if !open() {
+            w.soon(&format!("{what}: the tools run"), S(30), || {
+                w.runs().is_some()
+            });
+        }
+        w.jobs.switch(&me, true);
+        w.soon(&format!("{what}: over"), S(60), || over(&w));
+    });
+    let now = w.runs().unwrap_or_default();
+    let store = if now == "1.3.0" { 2 } else { 1 };
+    w.is_whole(&now, store, written, &what);
+    if words == BAD {
+        assert_eq!(now, "1.2.0", "{what}\n{}", w.log());
+    }
+    println!("{what}: {now}, {written} notes, asked {asked}");
+}
+
+#[test]
+fn an_app_that_needs_half_a_minute_to_start_is_not_a_bad_one() {
+    let w = World::with(GOOD, "", 30_000);
+    let begun = Instant::now();
+    let written = w.while_an_agent_writes(|| {
+        w.go();
+        w.soon("a result", S(150), || w.report().is_some());
+        w.soon("it is over", S(90), || over(&w));
+    });
+    assert!(begun.elapsed() > S(30), "{:?}", begun.elapsed());
+    assert_eq!(w.report().unwrap().outcome, Outcome::Worked, "{}", w.log());
+    w.is_whole("1.3.0", 2, written, "slow");
+}
+
+#[test]
+fn no_update_goes_on_with_a_battery_that_is_nearly_empty() {
+    // Before the trial, and after it.
+    for battery in ["19\n", "20\n19\n"] {
+        let w = World::new(GOOD, "");
+        std::fs::write(w.root().join("battery"), battery).unwrap();
+        let why = w.root().join("go.why");
+        let written = w.while_an_agent_writes(|| {
+            w.go();
+            w.soon("it is called off", S(60), || why.exists());
+            w.soon("why", S(5), || {
+                std::fs::read_to_string(&why)
+                    .unwrap()
+                    .contains("The battery is at 19%")
+            });
+        });
+        let asked = std::fs::read_to_string(w.root().join("asked")).unwrap();
+        assert_eq!(asked.lines().count(), battery.lines().count());
+        assert!(
+            !helper::folder(&w.home()).join("helper").exists(),
+            "no helper yet"
+        );
+        assert!(!w.home().join("trial").exists(), "the copies are deleted");
+        w.is_whole("1.2.0", 1, written, battery);
+    }
+}
+
+#[test]
+fn the_app_can_quit_at_every_moment_of_the_hand_over() {
+    let all = [
+        "trying",
+        "copies deleted",
+        "helper registered",
+        "helper connected",
+        "holding",
+        "tools stopped",
+        "locked",
+        "nobody has them open",
+        "helper ready",
+        "signed over",
+    ];
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                while let Some(step) = all.get(next.fetch_add(1, SeqCst)) {
+                    let w = World::new(GOOD, &format!("app-quits:{step}"));
+                    let mut signed = false;
+                    let written = w.while_an_agent_writes(|| {
+                        w.go();
+                        let quit = w.root().join("killed");
+                        w.soon(&format!("{step}: quits"), S(60), || quit.exists());
+                        let j = || journal::read(&w.home()).unwrap();
+                        w.soon(&format!("{step}: decided"), S(30), || {
+                            j().owner == Owner::Helper || w.jobs.find(APP) == Found::There(None)
+                        });
+                        signed = j().owner == Owner::Helper;
+                        if !signed {
+                            assert_eq!(j().state, State::None, "{step}: the journal is clear");
+                            // It ended as the user wished, so only the user opens it again.
+                            std::thread::sleep(S(2));
+                            assert_eq!(w.jobs.find(APP), Found::There(None), "{step}");
+                            w.jobs.restart(APP).unwrap();
+                        }
+                        w.soon(&format!("{step}: over"), S(60), || over(&w));
+                    });
+                    if *step == "signed over" {
+                        assert!(signed);
+                    }
+                    let (now, store) = if signed { ("1.3.0", 2) } else { ("1.2.0", 1) };
+                    w.is_whole(now, store, written, step);
+                    println!("quit at {step}: {now}, {written} notes");
                 }
             });
         }

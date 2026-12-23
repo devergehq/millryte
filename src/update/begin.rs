@@ -5,6 +5,7 @@ use super::helper::{self, Plan};
 use super::hold;
 use super::jobs::{self, Job, Jobs};
 use super::look::Looker;
+use super::power;
 use super::swap::{App, Sealed};
 use super::trial::{self, Attempt, Tried};
 use super::{helper_job, store, CalledOff, Patience, Step};
@@ -46,6 +47,13 @@ pub fn new_app(home: &Path) -> PathBuf {
 /// that it comes from is moved.
 pub fn helper_copy(home: &Path) -> PathBuf {
     helper::folder(home).join("helper")
+}
+
+/// Copy it out of this app. Never over a file that may still run.
+pub(super) fn put_helper(app: &Path, home: &Path) -> Result<()> {
+    let new = helper::folder(home).join("helper.new");
+    std::fs::copy(app.join("Contents/Helpers/millryte-helper"), &new)?;
+    std::fs::rename(new, helper_copy(home))
 }
 
 /// The job that finishes an update. It needs nothing but this to begin again.
@@ -91,6 +99,9 @@ impl Begin<'_> {
     }
 
     fn with(&self, me: &str) -> std::result::Result<(), CalledOff> {
+        if let Some(why) = power::too_little() {
+            return Err(CalledOff::Later(why));
+        }
         let home = &self.now.home;
         let new_at = new_app(home);
         let first = "The update could not start";
@@ -113,6 +124,11 @@ impl Begin<'_> {
             patience: self.patience,
             step: self.step,
         })?;
+        // A trial can take minutes.
+        if let Some(why) = power::too_little() {
+            tried.end();
+            return Err(CalledOff::Later(why));
+        }
         let plan = Plan {
             id: tried.id.clone(),
             at: self.place.into(),
@@ -162,10 +178,7 @@ impl Begin<'_> {
     fn call(&self, plan: &Plan, me: &str) -> Result<super::handover::Met> {
         let home = &self.now.home;
         plan.write(home)?;
-        let (to, new) = (helper_copy(home), helper::folder(home).join("helper.new"));
-        // Never over a file that may still run.
-        std::fs::copy(self.place.join("Contents/Helpers/millryte-helper"), &new)?;
-        std::fs::rename(new, to)?;
+        put_helper(self.place, home)?;
         store::folder(&helper::folder(home))?;
         let door = Door::open(home)?;
         self.jobs

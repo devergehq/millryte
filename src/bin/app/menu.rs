@@ -167,6 +167,9 @@ fn act(a: Action, i: &Inside) {
             }
         }
         Action::AllowInSettings => open_in_browser(ALLOW),
+        Action::LoginItems => unsafe {
+            objc2_service_management::SMAppService::openSystemSettingsLoginItems();
+        },
         Action::Quit => quit(tools),
     }
 }
