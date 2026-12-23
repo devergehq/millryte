@@ -297,7 +297,7 @@ bundle; the real identifier has to be asked for with `--real`, because opening t
 ## Making a release
 
 `resources/tools.json` names the version and the commit of each tool, and the Node and pnpm that build its dashboard. Rust is the
-one in `rust-toolchain.toml`, for all of them. **The four on the list are the four that were tested together.**
+one in `rust-toolchain.toml`, for all of them. **The four on the list have to be tested together before a release.**
 
 | Step | What it does |
 |---|---|
@@ -311,7 +311,7 @@ one in `rust-toolchain.toml`, for all of them. **The four on the list are the fo
 Each step stops instead of guessing:
 
 - **A tool's commit** has to be on the main branch of its repository, so a proposal that nobody has agreed to cannot get in.
-  Millryte's own has to be on main when it is packed.
+  Millryte's own has to be on main at GitHub when it is packed, whatever `origin` is.
 - **No program is taken from outside.** A tool can also be built without its dashboard and say nothing, so every file of the
   dashboard is looked for in the finished program.
 - **Nothing of the Mac gets in:** no variables, no settings of cargo, git or npm. Only the npm packages that a tool allows run a

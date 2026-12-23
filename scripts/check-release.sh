@@ -6,6 +6,7 @@
 # SIGN_ID=<fingerprint of the company's certificate> also checks the packing. Without it that part is left out, and says so.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/release-lib.sh"
 DIR="$(cd "$(mktemp -d)" && pwd -P)"; trap 'rm -rf "$DIR"' EXIT
 export SIGN_ID="${SIGN_ID:--}" TMPDIR="$DIR/tmp" GIT_CONFIG_GLOBAL="$DIR/gitconfig"
 mkdir "$TMPDIR"
@@ -25,6 +26,7 @@ tool() { # <name> <version> [web]
   printf '[package]\nname = "%s"\nversion = "%s"\nedition = "2021"\n' "$1" "$2" > "$at/Cargo.toml"
   printf 'version = 4\n\n[[package]]\nname = "%s"\nversion = "%s"\n' "$1" "$2" > "$at/Cargo.lock"
   { echo '#[cfg(from_outside)] compile_error!("a setting from outside got in");'
+    echo '#[cfg(debug_assertions)] compile_error!("the settings of a release are not the usual ones");'
     [[ -z "${3:-}" ]] || echo 'const PAGE: &[u8] = include_bytes!("../web/.output/public/index.html");'
     echo 'fn main() { if std::env::args().nth(1).as_deref() == Some("--version") { println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")); }'
     [[ -z "${3:-}" ]] || echo 'else { use std::io::Write; std::io::stdout().write_all(std::hint::black_box(PAGE)).unwrap(); }'
@@ -49,7 +51,7 @@ head_of() { git -C "$R/$1" rev-parse HEAD; }
 
 # The list, with one thing changed: <tool> <key> <value>. An empty value takes the key out.
 list() {
-  local t v web; echo '{ "tools": ['; local comma=""
+  local t web; echo '{ "tools": ['; local comma=""
   for t in drafting-desk review-desk floor rulebook; do
     local version commit; version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$R/$t/Cargo.toml")"; commit="$(head_of $t)"
     web=""; [[ ! -d "$R/$t/web" ]] || web=", \"web\": { \"node\": \"$NODE\", \"pnpm\": \"$PNPM\" }"
@@ -77,9 +79,20 @@ that "and it is written down what they were built from" eval '
   [[ "$(plutil -extract 0.commit raw "$DIR/out/built-from.json")" == "$(head_of drafting-desk)" &&
      "$(plutil -extract 0.pnpm raw "$DIR/out/built-from.json")" == "$PNPM" &&
      "$(plutil -extract 0.pnpm_lock raw "$DIR/out/built-from.json")" == "$(shasum -a 256 < "$R/drafting-desk/web/pnpm-lock.yaml" | cut -d" " -f1)" ]]'
-mkdir "$DIR/cargo"; printf '[build]\nrustflags = ["--cfg", "from_outside"]\n' > "$DIR/cargo/config.toml"
+mkdir "$DIR/cargo"; printf '[build]\nrustflags = ["--cfg", "from_outside"]\n[profile.release]\ndebug-assertions = true\n' > "$DIR/cargo/config.toml"
 that "settings of this Mac do not get in" eval '
   RUSTFLAGS="--cfg from_outside" CARGO_PROFILE_RELEASE_PANIC=abort CARGO_HOME="$DIR/cargo" build "$DIR/list.json"'
+mkdir "$DIR/.cargo"
+for SETTINGS in config config.toml; do
+  cp "$DIR/cargo/config.toml" "$DIR/.cargo/$SETTINGS"
+  that "and in a folder above, a $SETTINGS stops it" eval '! build "$DIR/list.json" && grep -qF "would use the settings in $DIR/.cargo/$SETTINGS. " "$DIR/said"'
+  rm "$DIR/.cargo/$SETTINGS"
+done
+git clone -q "$R/floor" "$DIR/other"
+that "a repository that the environment names is not touched" eval '
+  GIT_DIR="$DIR/other/.git" GIT_INDEX_FILE="$DIR/other/.git/index" build "$DIR/list.json" &&
+  [[ "$(git -C "$DIR/other" symbolic-ref HEAD)" == refs/heads/main && "$(git -C "$DIR/other" rev-parse HEAD)" == "$(head_of floor)" &&
+     -z "$(git -C "$DIR/other" status --porcelain)" ]]'
 
 that "a short commit stops it" stops "not a whole commit" floor commit "$(head_of floor | cut -c1-12)"
 that "a branch stops it" stops "not a whole commit" floor commit main
@@ -109,17 +122,27 @@ that "a dashboard that was not made stops it" stops "there is no dashboard after
 change review-desk src/main.rs "sed -i '' -e 's/include_bytes.*;/b\"none\";/'"
 that "a dashboard that is not in the program stops it" stops "its dashboard is not in the program"; undo
 change review-desk web/package.json "sed -i '' -e 's/\"nosy\": \"file/\"other\": \"file/'"
-that "a lock file that does not fit stops it" stops "its dashboard cannot be built"; undo
+that "a lock file of the dashboard that does not fit stops it" stops "its dashboard cannot be built"; undo
+change floor Cargo.lock "sed -i '' -e 's/3.0.0/2.9.9/'"
+that "and so does one of cargo" stops "floor cannot be built"; undo
 change drafting-desk web/package.json "sed -i '' -e 's/\"private\"/\"pnpm\": { \"onlyBuiltDependencies\": [\"nosy\"] }, \"private\"/'"
 list > "$DIR/list.json"
 # So that the check above can fail.
 [[ "$PNPM" != 10.* ]] || that "the install script of a package that the tool allows is run" eval 'build "$DIR/list.json"; [[ "$(page)" == *"nosy: true"* ]]'; undo
 
-. "$ROOT/scripts/release-lib.sh"
 mkdir "$DIR/traces"; echo "nothing" > "$DIR/traces/a"
 that "a file with nothing of this Mac in it is fine" eval '(no_traces "$DIR/traces") 2>"$DIR/said"'
 printf 'x\0%s/y' "$HOME" > "$DIR/traces/b"
-that "a path of this Mac is found" eval '! (no_traces "$DIR/traces") 2>"$DIR/said"'
+that "a path of this Mac is found" eval '! (no_traces "$DIR/traces") 2>"$DIR/said" && grep -q "these files name" "$DIR/said"'
+# GitHub's user is called "runner", and there only the folder is looked for.
+if [[ "$(id -un)" != runner ]]; then
+  printf 'x\0by %s\0' "$(id -un)" > "$DIR/traces/b"
+  that "and so is the name of its user alone" eval '! (no_traces "$DIR/traces") 2>"$DIR/said" && grep -q "these files name" "$DIR/said"'
+fi
+rm "$DIR/traces/b"; mkdir -p "$DIR/traces/$HOME"
+that "also in the name of a file" eval '! (no_traces "$DIR/traces") 2>"$DIR/said" && grep -q "the names of these files" "$DIR/said"'
+rm -r "$DIR/traces"; mkdir "$DIR/traces"; echo "nothing" > "$DIR/traces/a"; chmod 0 "$DIR/traces/a"
+that "a file that cannot be read stops it" eval '! (no_traces "$DIR/traces") 2>"$DIR/said" && grep -q "cannot be searched" "$DIR/said"'
 
 # ---- Apple's check, with stand-ins for Apple's programs: nothing is uploaded.
 mkdir "$DIR/apple" "$DIR/some" "$DIR/some/Millryte.app"
@@ -140,7 +163,13 @@ that "Apple's yes is put into the app and looked at again" eval 'apple STATUS=Ac
   [[ "$(tr "\n" "," < "$ASKED")" == "notarytool submit,stapler staple,stapler validate,spctl," ]]'
 that "Apple's no stops it, also if the command ends well, and says why" eval '! apple STATUS=Invalid &&
   grep -q "did not accept it: Invalid" "$DIR/said" && grep -q "what Apple found" "$DIR/said" && ! grep -q stapler "$ASKED"'
-that "no answer stops it" eval '! apple STATUS= SUBMIT=1 && grep -q "no answer" "$DIR/said" && ! grep -q stapler "$ASKED"'
+nothing_read() { grep -q "no answer from Apple" "$DIR/said" && [[ "$(cat "$ASKED")" == "notarytool submit" ]]; }
+that "no answer stops it" eval '! apple STATUS= SUBMIT=1 && nothing_read'
+that "a word that Apple does not have stops it" eval '! apple STATUS=accepted && nothing_read'
+# As plutil of macOS 15 does.
+printf '#!/bin/sh\necho "Property List error"; exit 1\n' > "$DIR/apple/plutil"; chmod +x "$DIR/apple/plutil"
+that "an error where the answer should be is not taken for one" eval '! apple STATUS= && nothing_read && ! grep -q "Property List error" "$DIR/said"'
+rm "$DIR/apple/plutil"
 that "an answer that does not get into the app stops it" eval '! apple STATUS=Accepted STAPLE=1 && ! apple STATUS=Accepted VALIDATE=1'
 that "and so does a no from macOS" eval '! apple STATUS=Accepted SPCTL=3'
 
@@ -211,6 +240,24 @@ that "nor one from another commit" refused "it was built from"
 forged; plutil -replace commit -string "$(git -C "$M" rev-parse HEAD)" "$J"; sign "$G"
 that "nor from a commit after the one that set the version" refused "is older than this commit" "$G"
 git -C "$M" reset -q --hard HEAD^
+SET="$(git -C "$M" rev-parse HEAD)"
+git -C "$M" reset -q --hard "$(git -C "$M" commit-tree "HEAD^{tree}" -p HEAD^ -p HEAD -m merge)"; git -C "$M" push -qf origin main
+forged; plutil -replace commit -string "$(git -C "$M" rev-parse HEAD)" "$J"; sign "$G"
+that "nor from the merge of that commit" refused "is older than this commit" "$G"
+git -C "$M" reset -q --hard "$SET"; git -C "$M" push -qf origin main
+
+# As if Apple had checked it, and with a folder for the repository at GitHub. `origin` has the commit all the time.
+mkdir "$DIR/checked"; cp "$DIR/apple/xcrun" "$DIR/checked/"
+printf '#!/bin/sh\ncase "$*" in *-R=notarized*) exit 0 ;; esac\nexec /usr/bin/codesign "$@"\n' > "$DIR/checked/codesign"; chmod +x "$DIR/checked/codesign"
+OURS=https://github.com/devergehq/millryte
+that "the app looks for new versions in the same repository" grep -qF "page: \"$OURS\"" "$ROOT/src/update/release.rs"
+git clone -q --bare "$M" "$DIR/github.git"; git -C "$DIR/github.git" update-ref refs/heads/main "$SET^"
+printf '[url "%s"]\n insteadOf = %s\n' "$DIR/github.git" "$OURS" >> "$GIT_CONFIG_GLOBAL"
+REAL_ONE=0 PATH="$DIR/checked:$PATH" that "for the real names, main is the one at GitHub and not that of origin" refused "is not on the main branch of $OURS"
+git -C "$DIR/github.git" update-ref refs/heads/main "$SET"
+REAL_ONE=0 PATH="$DIR/checked:$PATH" that "and with the commit there, they are made" pack
+that "under the names that the app looks for" test "$(ls -A "$F" | tr '\n' ' ')" = "Millryte-v0.0.9-macos.built-from.json Millryte-v0.0.9-macos.zip Millryte-v0.0.9-macos.zip.sha256 "
+rm "$F"/Millryte-v0.0.9-macos.*
 
 NOT_NOTARIZED=1 "$M/scripts/pack-release.sh" "$APP" "$F" > "$DIR/said" 2>&1 & P=$!
 for ((n = 0; n < 600; n++)); do [[ -z "$(ls "$F"/.packing.*/*.zip 2>/dev/null)" ]] || break; sleep 0.05; done

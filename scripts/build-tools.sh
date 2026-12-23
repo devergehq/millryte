@@ -13,6 +13,7 @@ set -euo pipefail
 [[ $# == 4 ]] || fail "see the top of this file"
 LIST="$1" RUST_IS="$2" W="$(cd "$3" && pwd -P)" OUT="$(cd "$4" && pwd -P)"
 [[ -z "$(ls -A "$W")" ]] || fail "$W is not empty"
+no_settings_above "$W"
 RUST="$(rust_folder "$RUST_IS")"
 
 # Shows the end of the log if it goes wrong.

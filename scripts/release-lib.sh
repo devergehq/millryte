@@ -1,10 +1,15 @@
 # shellcheck shell=bash
 # For the scripts that make a release: bundle-mac.sh --release, build-tools.sh, notarize.sh and pack-release.sh. Not run by itself.
 
+# Git sets these for its hooks, for one. With GIT_DIR, every git here would work on that repository.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+
 fail() { echo "${0##*/}: $*" >&2; exit 64; }
 # macOS's own `mktemp -d` does not look at TMPDIR.
 new_folder() { local at; at="$(mktemp -d "${TMPDIR:-/tmp}/millryte.XXXXXX")" && (cd "$at" && pwd -P); }
-field() { plutil -extract "$2" raw "$1" 2>/dev/null; } # <file> <path>. Fails if it is not there
+# Fails if it is not there, and says nothing then: plutil of macOS 15 writes what went wrong where the answer would be.
+field() { local is; is="$(plutil -extract "$2" raw "$1" 2>/dev/null)" && printf '%s\n' "$is"; } # <file> <path>
 sum_of() { shasum -a 256 "$1" | cut -d' ' -f1; }
 rust_version() { sed -n 's/^channel = "\(.*\)"/\1/p' "$1/rust-toolchain.toml"; }
 # Of the package itself, never of a dependency. Reads Cargo.toml from its input.
@@ -22,6 +27,17 @@ one_commit() { # <folder of Millryte>
 on_main() { # <folder> <repository> <commit>
   GIT_TERMINAL_PROMPT=0 git -C "$1" fetch -q --no-tags "$2" HEAD || fail "$2 cannot be read"
   git -C "$1" merge-base --is-ancestor "$3" FETCH_HEAD 2>/dev/null || fail "$3 is not on the main branch of $2"
+}
+
+# Cargo also reads the settings in every folder above the one it builds in, and nothing turns that off.
+no_settings_above() { # <folder>
+  local at="$1" f
+  while [[ "$at" != / ]]; do
+    at="$(dirname "$at")"
+    for f in "${at%/}/.cargo/config" "${at%/}/.cargo/config.toml"; do
+      [[ ! -e "$f" ]] || fail "cargo would use the settings in $f. Set TMPDIR to a folder that is not below it"
+    done
+  done
 }
 
 # Runs a build with nothing of this Mac's settings: no variables, no configuration of cargo or npm. <folder> is new, and what the
@@ -44,12 +60,17 @@ rust_folder() { # <version>
   echo "$at"
 }
 
-# No path of this Mac and no name of its user in anything that is given out.
-no_traces() { # <file or folder> [<work folder>]
-  local what who; who="$(id -un)"
+# No path of this Mac and no name of its user in anything that is given out, or in the name of a file.
+no_traces() { # <folder> [<work folder>]
+  local what who names found; who="$(id -un)"
+  names="$(cd "$1" && find .)" || fail "$1 cannot be searched"
   # The user of GitHub's Macs has a name that is also a word.
   [[ "$who" != runner ]] || who="/Users/runner"
   for what in "$HOME" "$who" ${2:+"$2"}; do
-    if LC_ALL=C grep -rlaiF -- "$what" "$1" >&2; then fail "these files name a folder or the user of this Mac"; fi
+    found=0; LC_ALL=C grep -rlaiF -- "$what" "$1" >&2 || found=$?
+    [[ $found != 0 ]] || fail "these files name a folder or the user of this Mac"
+    # 1 is "nothing found". Anything else is a file that it could not read.
+    [[ $found == 1 ]] || fail "$1 cannot be searched"
+    ! LC_ALL=C grep -iF -- "$what" <<< "$names" >&2 || fail "the names of these files have a folder or the user of this Mac in them"
   done
 }

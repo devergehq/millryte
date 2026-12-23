@@ -22,7 +22,7 @@ The tools it will run:
 | The rulebook | Rules agents follow, which only a person can make active |
 
 Each tool keeps its own repository. This one holds the app, and [the list](resources/tools.json) of tool
-versions that were tested together. A release [builds exactly those](docs/app.md#making-a-release).
+versions that belong together. A release [builds exactly those](docs/app.md#making-a-release).
 
 ## Building it yourself
 

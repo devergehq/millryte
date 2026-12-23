@@ -48,7 +48,7 @@ case "$MODE" in
   *) fail "see the top of this file" ;;
 esac
 [[ "$ID" =~ ^[A-Za-z0-9.-]+$ ]] || fail "not an identifier: $ID"
-[[ "$(plutil -extract identifier raw "$TABLE")" == "$ID" ]] || fail "$TABLE is for another identifier"
+[[ "$(field "$TABLE" identifier)" == "$ID" ]] || fail "$TABLE is for another identifier"
 
 [[ -z "${UPDATES:-}" ]] || fail "UPDATES is no longer used: only --release makes an app that updates itself"
 [[ -d "$OUT" ]] || fail "no folder $OUT"
@@ -75,9 +75,10 @@ if [[ "$MODE" == --release ]]; then
   "$ROOT/scripts/build-tools.sh" "$ROOT/resources/tools.json" "$RUST_IS" "$WORK/build" "$TOOLS"
 fi
 
-N="$(plutil -extract tools raw "$TABLE")"
+N="$(field "$TABLE" tools)" || fail "$TABLE has no tools"
 for ((i = 0; i < N; i++)); do
-  P="$(basename "$(plutil -extract "tools.$i.program" raw "$TABLE")")"
+  P="$(field "$TABLE" "tools.$i.program")" && field "$TABLE" "tools.$i.name" >/dev/null || fail "tool $i in $TABLE needs a program and a name"
+  P="${P##*/}"
   [[ -f "$TOOLS/$P" ]] || fail "no $P in $TOOLS"
 done
 
@@ -103,8 +104,8 @@ cp "$ROOT/resources/$ICON.icns" "$C/Resources/Millryte.icns"
 SIGN=(codesign --force --options runtime --sign "${SIGN_ID:-Developer ID Application}")
 if [[ "$PROFILE" == release && "${SIGN_ID:-}" != "-" ]]; then SIGN+=(--timestamp); else SIGN+=(--timestamp=none); fi
 for ((i = 0; i < N; i++)); do
-  P="$(plutil -extract "tools.$i.program" raw "$TABLE")"
-  NAME="$(plutil -extract "tools.$i.name" raw "$TABLE")"
+  P="$(field "$TABLE" "tools.$i.program")"
+  NAME="$(field "$TABLE" "tools.$i.name")"
   cp "$TOOLS/$(basename "$P")" "$C/$P"
   "${SIGN[@]}" --identifier "$ID.tool.$NAME" "$C/$P"
   # Such as "floor 0.4.3". Asked in an empty home folder, so that it can reach nobody's data.
