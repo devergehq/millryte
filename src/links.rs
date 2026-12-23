@@ -294,6 +294,62 @@ mod tests {
     }
 
     #[test]
+    fn a_link_to_the_local_name_is_opened_only_while_the_tool_has_that_name() {
+        let d = tempfile::tempdir().unwrap();
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        // Never healthy, which does not matter here.
+        let program = d.path().join("tool");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let table = serde_json::json!({ "identifier": "test", "home": d.path(), "tools": [
+            { "name": "floor", "title": "Floor", "port": port, "program": program }] });
+        let file = d.path().join("table.json");
+        std::fs::write(&file, table.to_string()).unwrap();
+        let config = crate::config::Config::load(&file).unwrap();
+        let tools = Arc::new(Supervisor::start(&config, Default::default()).unwrap());
+        let (tx, opened) = std::sync::mpsc::channel();
+        let links = Links(Arc::new(Inside {
+            tools: tools.clone(),
+            tickets: Mutex::default(),
+            open: Box::new(move |a| tx.send(a.to_string()).unwrap()),
+        }));
+        let at_name = "https://app.floor.local/#sign-in=A".to_string();
+        let own = format!("http://floor.localhost:{port}/#sign-in=A");
+        let is_opened = |link: &String| {
+            links.0.tickets.lock().unwrap().give("floor", "a", now());
+            links.arrived("floor", "a", link);
+            opened.try_recv().ok().as_ref() == Some(link)
+        };
+        let has = |name: Option<&str>| {
+            tools.name("floor", name.map(Into::into));
+            let until = std::time::Instant::now() + 20 * S;
+            let is = || {
+                let t = tools.tool("floor").unwrap();
+                t.pid.is_some() && t.hostname.as_deref() == name
+            };
+            while !is() {
+                assert!(std::time::Instant::now() < until);
+                std::thread::sleep(S / 100);
+            }
+        };
+        has(None);
+        assert!(!is_opened(&at_name) && is_opened(&own));
+        has(Some("app.floor.local"));
+        assert!(is_opened(&at_name) && is_opened(&own));
+        assert!(!is_opened(&"https://app.rulebook.local/#sign-in=A".into()));
+        has(None);
+        assert!(!is_opened(&at_name));
+        tools.quit();
+    }
+
+    #[test]
     fn tickets_are_long_and_never_the_same() {
         let (a, b) = (new_ticket().unwrap(), new_ticket().unwrap());
         assert_eq!(a.len(), 32);

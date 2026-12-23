@@ -226,6 +226,10 @@ fn main() {
             "stand-in: this store is version 10, and I read up to 9. Nothing was changed.",
         );
     }
+    if number("crash=") == Some(0) {
+        // Here and not in a thread, which could come too late: after the first healthy answer.
+        end(1, "stand-in: crashing, as I was told to");
+    }
     if let Some(ms) = number("crash=") {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(ms));

@@ -104,6 +104,34 @@ of [part 7 of the agreement](tool-agreement.md#7-the-sign-in-link).
 
 The app never changes a page that is already open. The browser decides which tab a link opens in.
 
+## The local names
+
+A tool's page has two addresses: its own, such as `http://floor.localhost:4777`, and a local name behind the proxy, such as
+`https://app.floor.local`. The name is on **only while no other device can reach the proxy** (`src/names.rs`, D-63). Its own
+address works in any case, also with Docker or the proxy stopped.
+
+**Two signs, and both must say closed.** The app only looks. It never changes the proxy, Docker or the Mac's settings.
+
+| | What Docker says | What answers at this Mac's addresses |
+|---|---|---|
+| It asks | Docker's list of running containers | Ports 80 and 443 at every address but loopback, IPv6 and VPN too |
+| Closed | Every port of the proxy is on loopback | Every connection is refused, never made, or dropped without an answer |
+| Open | Any other address | Any answer: a page, an error page, a refused handshake |
+| Not clear | Docker does not run or cannot be read, or nothing publishes both ports | Connected, and silent for 5 seconds. Also any other error, such as "no route" |
+
+- **It looks at the start and every 30 seconds.** Open turns the names off at once. Not clear is tried once more, then they go
+  off too. So they are off within a minute, also when a tool is slow to stop.
+- **They come on only at a quiet moment:** no page was used for ten minutes, and there is no unsent text from the last day.
+  Turning them on or off starts the tools again.
+- **A name comes on only if it leads to its tool's page:** the proxy sends `http://<name>/` on to `https://<name>/`, and the
+  name is found on this Mac only. Otherwise Open would show an error page.
+- **The menu and `millryte status` say why** the names are off, and how to close the proxy.
+- **Never in a test copy.** The proxy sends these names to the real tools.
+
+With OrbStack's "expose ports to LAN" off, Docker can report a port as open while it is closed. The names then stay off, which
+is the safe mistake. To see what the app sees on this Mac, without changing anything:
+`cargo test --lib names -- --ignored --nocapture`.
+
 ## Test copies
 
 Only the table that ships, in a bundle, makes the real app. With any other identifier, folder, port, program or setting, or
@@ -158,6 +186,29 @@ git worktree add ../previous <previous tag>
 LAUNCHER=<new Millryte.app>/Contents/Helpers/launcher cargo test --manifest-path ../previous/Cargo.toml --test launcher
 ```
 
+### From a second device
+
+What this Mac asks itself never leaves it, so this needs a phone or another computer. It takes five minutes.
+
+1. On the Mac, check that the names are on: `millryte status` shows `https://app.floor.local`.
+2. On the Mac, run `ipconfig getifaddr en0`. That is its address, called `<mac>` here. If it prints nothing, use `en1`.
+3. **See that the device can reach the Mac at all.** Without this, a guest network would pass the test. On the Mac:
+   `cd "$(mktemp -d)" && python3 -m http.server 8765`. On the device, on the same Wi-Fi and with mobile data off, open
+   `http://<mac>:8765`. An empty list must appear. Then stop it on the Mac with Ctrl-C.
+4. On the device, open `http://<mac>` and then `https://<mac>`. **Neither may show anything from the Mac:** no page, no
+   error page of the proxy such as "404 page not found", and no warning about a certificate. "Cannot connect" is right.
+5. On another computer, also ask by name. Each line must end with an error, and none may print a page:
+
+   ```
+   for t in drafting-desk review-desk floor rulebook; do
+     curl -m 8 -k --resolve app.$t.local:443:<mac> https://app.$t.local/
+     curl -m 8 --resolve app.$t.local:80:<mac> http://app.$t.local/
+   done
+   ```
+
+Write down the date, the device and what step 4 showed. If anything was shown, the names must not stay on: say so before
+the release.
+
 ## Not built yet
 
-Swapping the app, going back, downloading, putting the commands on PATH, the MCP process and local names.
+Swapping the app, going back, downloading, putting the commands on PATH and the MCP process.

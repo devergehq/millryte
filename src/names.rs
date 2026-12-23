@@ -17,6 +17,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 const HTTP: u16 = 80;
 const HTTPS: u16 = 443;
+/// For what is done around the questions themselves.
+const SPARE: Duration = Duration::from_secs(1);
 const DAY: i64 = 24 * 60 * 60;
 /// More containers than anybody runs.
 const LONGEST: u64 = 8 * 1024 * 1024;
@@ -112,7 +114,7 @@ impl Look {
             });
         }
         // One that gets stuck must not keep the names on.
-        let until = Instant::now() + limit + Duration::from_secs(1);
+        let until = Instant::now() + limit + SPARE;
         let mut unclear = None;
         for _ in 0..all {
             let left = until.saturating_duration_since(Instant::now());
@@ -209,12 +211,20 @@ fn published(containers: &serde_json::Value) -> Sign {
     }
 }
 
+/// Setting a time limit fails on macOS once the other side is gone. Nothing blocks then, so it does not matter.
+fn limited(set: Result<()>) -> Result<()> {
+    match set {
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        other => other,
+    }
+}
+
 /// The running containers. Read here and not with `http::read`: the list is long, and it comes in chunks.
 fn containers(socket: &PathBuf, limit: Duration) -> Result<serde_json::Value> {
     let bad = |what: &str| Error::new(ErrorKind::InvalidData, what.to_string());
     let until = Instant::now() + limit;
     let mut c = UnixStream::connect(socket)?;
-    c.set_write_timeout(Some(limit))?;
+    limited(c.set_write_timeout(Some(limit)))?;
     c.write_all(b"GET /containers/json HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")?;
     let mut all = Vec::new();
     let mut some = [0u8; 16 * 1024];
@@ -223,7 +233,7 @@ fn containers(socket: &PathBuf, limit: Duration) -> Result<serde_json::Value> {
         if left.is_zero() || all.len() as u64 > LONGEST {
             return Err(ErrorKind::TimedOut.into());
         }
-        c.set_read_timeout(Some(left))?;
+        limited(c.set_read_timeout(Some(left)))?;
         match c.read(&mut some) {
             Ok(0) => break,
             Ok(n) => all.extend_from_slice(&some[..n]),
@@ -292,9 +302,7 @@ fn knock(p: &Place, name: &str, connect: Duration, silence: Duration) -> Sign {
         format!("GET / HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n").into_bytes()
     };
     let until = Instant::now() + silence;
-    let sent = c
-        .set_write_timeout(Some(silence))
-        .and_then(|()| c.write_all(&ask));
+    let sent = limited(c.set_write_timeout(Some(silence))).and_then(|()| c.write_all(&ask));
     if let Err(e) = sent {
         return if none(&e) { Sign::Closed } else { unclear(&e) };
     }
@@ -303,7 +311,9 @@ fn knock(p: &Place, name: &str, connect: Duration, silence: Duration) -> Sign {
         if left.is_zero() {
             return unclear(&"it took the connection and said nothing");
         }
-        let _ = c.set_read_timeout(Some(left));
+        if let Err(e) = limited(c.set_read_timeout(Some(left))) {
+            return unclear(&e);
+        }
         match c.read(&mut [0]) {
             Ok(0) => return Sign::Closed,
             Ok(_) => {
@@ -610,6 +620,33 @@ mod tests {
     }
 
     #[test]
+    fn one_that_is_gone_before_it_is_asked_is_a_dropped_connection() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = Place {
+            at: l.local_addr().unwrap(),
+            secure: true,
+        };
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                // With a reset, as OrbStack does.
+                let on = libc::linger {
+                    l_onoff: 1,
+                    l_linger: 0,
+                };
+                let c = c.unwrap();
+                let fd = std::os::fd::AsRawFd::as_raw_fd(&c);
+                let size = std::mem::size_of_val(&on) as u32;
+                let at = (&raw const on).cast();
+                unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_LINGER, at, size) };
+            }
+        });
+        let s = Duration::from_secs(5);
+        for _ in 0..500 {
+            assert_eq!(knock(&p, "app.floor.local", s, s), Sign::Closed);
+        }
+    }
+
+    #[test]
     fn every_address_of_this_mac_is_asked_but_its_loopback() {
         let all = places().unwrap();
         assert!(all.iter().all(|p| !p.at.ip().is_loopback()));
@@ -620,6 +657,15 @@ mod tests {
             let mine = s.local_addr().unwrap().ip();
             assert_eq!(all.iter().filter(|p| p.at.ip() == mine).count(), 2);
         }
+    }
+
+    #[test]
+    fn names_are_off_within_a_minute_of_the_proxy_being_opened() {
+        let (l, t) = (Look::default(), crate::config::Timing::default());
+        let try_once = l.connect + l.silence + SPARE;
+        // Opened just after it was asked. Then two tries that take as long as they may, and a tool that is killed.
+        let worst = l.every + try_once * 2 + l.pause + t.stop_term + t.stop_kill;
+        assert!(worst < Duration::from_secs(60), "{worst:?}");
     }
 
     #[test]
