@@ -206,10 +206,15 @@ fn one_that_did_not_answer_is_ended_and_does_not_get_the_lock() {
     // While one hangs, letting go of the lock is enough for the others.
     std::fs::write(d.path().join("asker"), "#!/bin/sh\nexec sleep 60\n").unwrap();
     std::thread::scope(|s| {
-        s.spawn(|| l.who(&[], S(4)));
+        s.spawn(|| l.who(&[], S(8)));
         std::thread::sleep(S(1));
         drop(lock);
-        assert!(Lock::open(d.path()).unwrap().try_shared());
+        // A program that another test is starting can hold a copy for a moment. Well before the one that hangs is ended.
+        let end = Instant::now() + S(4);
+        while !Lock::open(d.path()).unwrap().try_shared() {
+            assert!(Instant::now() < end, "the one that hangs has the lock");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     });
 }
 
