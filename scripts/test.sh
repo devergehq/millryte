@@ -86,10 +86,11 @@ export ONLY="$only" MILLRYTE_TEST_DIR="$dir" TMPDIR="$dir/t/" LOGS="$logs"
 # The longest first, six at a time. In Perl, because it is one process where a shell takes one for each file. Not with `&`, which would
 # make the tests deaf to Ctrl-C.
 sort -k1,1 target/test-programs | perl -e '
-  my %first = ("tests/program.rs" => 0, "tests/helper.rs" => 1, "tests/update.rs" => 2);
+  # First, and alone: src/lib.rs takes no share of the budget for the shells that it starts. It needs a few seconds.
+  my %first = ("src/lib.rs" => -1, "tests/program.rs" => 0, "tests/helper.rs" => 1, "tests/update.rs" => 2);
   my @all = map { [split] } <STDIN>;
   @all = sort { ($first{$a->[0]} // 9) <=> ($first{$b->[0]} // 9) } @all;
-  my %runs; my $failed = 0;
+  my %runs; my $failed = 0; my $alone = 0;
   my $only = $ENV{ONLY};
   # Whole updates, one of each kind. Those that are killed at every step take minutes.
   my @few = qw(a_good_version_stays after_a_bad_version an_app_that_is_not_ours no_update_goes_on);
@@ -105,7 +106,7 @@ sort -k1,1 target/test-programs | perl -e '
   while (@all || %runs) {
     # The script was killed, and its disk is gone.
     if (getppid != $script) { kill "KILL", keys %runs; exit 1 }
-    while (@all && keys %runs < 6) {
+    while (@all && keys %runs < 6 && !$runs{$alone}) {
       my ($name, $program) = @{shift @all};
       $name =~ s/\.rs$//; $name =~ s{^tests/}{}; $name =~ s{/}{-}g;
       my $pid = fork // die "fork: $!";
@@ -115,6 +116,7 @@ sort -k1,1 target/test-programs | perl -e '
         exec $program, @args or die "$program: $!";
       }
       $runs{$pid} = [$name, time];
+      $alone = $pid if $name eq "src-lib";
     }
     my $pid = waitpid -1, 1;
     if ($pid <= 0) { select undef, undef, undef, 0.1; next }
