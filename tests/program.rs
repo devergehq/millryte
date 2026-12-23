@@ -666,10 +666,11 @@ fn no_update_goes_on_with_a_battery_that_is_nearly_empty() {
         });
         let asked = std::fs::read_to_string(w.root().join("asked")).unwrap();
         assert_eq!(asked.lines().count(), battery.lines().count());
-        assert!(
-            !helper::folder(&w.home()).join("helper").exists(),
-            "no helper yet"
-        );
+        // Its program is there only if the app has looked whether macOS runs it, and that comes after the first question.
+        let program = begin::helper_copy(&w.home());
+        assert_eq!(program.exists(), battery != "19\n", "{battery}");
+        assert_eq!(w.jobs.find(&helper_job(APP)), Found::Gone, "no helper");
+        assert!(w.report().is_none(), "no update was begun");
         assert!(!w.home().join("trial").exists(), "the copies are deleted");
         w.is_whole("1.2.0", 1, written, battery);
     }
