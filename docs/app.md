@@ -105,7 +105,8 @@ one, and loses the helper for good at each one, while an agent writes.
 - **A store that cannot be copied does stop it.** The menu names the tool, and nothing was changed. This is a limit of the
   first release.
 - **How it ended** is in `~/.millryte/update-result.json`. The app reads it at its start and after the check. It can be
-  missing, and then the menu says nothing. That a version is installed and a tool was not checked is said for a day.
+  missing, and then the menu says nothing. That a tool was not checked is said until it runs, and
+  for a day at most.
 - **What a store held before its backup was put back** is kept beside the backup. The menu shows it in the Finder, and
   `helper.log` and `millryte status` give the path.
 - **Whether macOS lists Millryte as switched off** comes from `launchctl print-disabled`. It is not known yet whether the

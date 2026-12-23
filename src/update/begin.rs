@@ -25,6 +25,14 @@ const READY: Duration = Duration::from_secs(10);
 /// Until macOS has started the helper once, to see that it does. Much longer than it takes on a busy Mac: a program that macOS
 /// checks first has a process by then.
 const RUNS: Duration = Duration::from_secs(120);
+
+fn runs() -> Duration {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MILLRYTE_TEST_FAST").is_some() {
+        return Duration::from_secs(10);
+    }
+    RUNS
+}
 /// How long the helper waits at the other end, while the tools stop and the stores become quiet.
 pub const HANDED: Duration = Duration::from_secs(120);
 
@@ -186,7 +194,7 @@ impl Begin<'_> {
             true => why(format!("macOS did not take Millryte's helper: {e}")),
             false => later(cannot)(e),
         })?;
-        let until = Instant::now() + RUNS;
+        let until = Instant::now() + runs();
         let ran = loop {
             match self.jobs.find(me) {
                 Found::There(Some(_)) | Found::Gone => break true,

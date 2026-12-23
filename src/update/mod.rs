@@ -142,16 +142,12 @@ impl std::fmt::Display for CalledOff {
 pub fn last(home: &Path, title: impl Fn(&str) -> String) -> Option<words::Said> {
     let r = helper::Report::read(home)?;
     let (now, to) = (crate::version(), r.to.clone()?);
-    let of_use = if helper::newer(&to, &now) {
-        // It is not in place, and nobody has put a later one there.
-        true
-    } else {
-        // What works needs no line for ever.
-        let day = Duration::from_secs(24 * 60 * 60);
-        let at = std::fs::metadata(helper::report_file(home)).and_then(|m| m.modified());
-        to == now && at.is_ok_and(|t| t.elapsed().map_or(true, |e| e < day))
-    };
-    words::ended(&r, title).filter(|_| of_use)
+    let at = std::fs::metadata(helper::report_file(home)).and_then(|m| m.modified());
+    // What works needs no line for ever.
+    let until = at.ok()? + Duration::from_secs(24 * 60 * 60);
+    // If it is not in place, nobody has put a later one there either.
+    let of_use = helper::newer(&to, &now) || to == now;
+    words::ended(&r, until, title).filter(|_| of_use)
 }
 
 /// Whether this version is known not to work here. It is not offered again.

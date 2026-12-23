@@ -673,6 +673,7 @@ mod tests {
             refused: true,
             login_items: true,
             kept: vec!["/b/floor.db".into()],
+            unchecked: None,
         });
         let m = menu(&s);
         let labels: Vec<_> = m.iter().map(|e| e.label.as_str()).collect();

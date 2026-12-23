@@ -1069,14 +1069,16 @@ fn a_tool_that_was_broken_before_is_repaired_or_named_after_the_update() {
                 let status = ask(&w.home(), &Ask::Status).unwrap();
                 assert_eq!(status.version, "1.3.0");
                 assert_eq!(status.tools[1].state, Tool::Running);
-                // Also of one that works now: nobody has waited for it.
+                // Also of one that works now: the update has not waited for it. But then the menu need not say so.
                 assert_eq!(r.unchecked, ["floor"]);
-                let text = "Millryte 1.3.0 is installed. Not checked: floor.";
-                w.soon("the menu says it", S(10), || {
-                    said(&w).is_some_and(|s| s.text == text)
-                });
                 if works {
                     w.is_whole("1.3.0", 2, 0, words);
+                    assert_eq!(said(&w), None, "it is repaired");
+                } else {
+                    let text = "Millryte 1.3.0 is installed. Not checked: floor.";
+                    w.soon("the menu says it", S(10), || {
+                        said(&w).is_some_and(|s| s.text == text)
+                    });
                 }
             });
         }
@@ -1114,22 +1116,25 @@ fn after_a_bad_version_the_menu_says_so_and_where_the_newer_data_is() {
     assert!(!millryte::update::is_bad(&w.home(), "1.3.1"));
 }
 
+/// A line of a script that sees each call of `launchctl` first.
+fn in_front_of_launchctl(w: &World, line: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let file = |name: &str| w.root().join(name);
+    std::fs::rename(file("launchctl"), file("launchctl.real")).unwrap();
+    let real = file("launchctl.real");
+    let script = format!("#!/bin/sh\n{line}\nexec {} \"$@\"\n", real.display());
+    std::fs::write(file("launchctl.new"), script).unwrap();
+    std::fs::set_permissions(file("launchctl.new"), PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::rename(file("launchctl.new"), file("launchctl")).unwrap();
+}
+
 /// macOS may not list everything that is switched off. Then nobody claims that it is.
 #[test]
 fn with_the_helper_switched_off_no_update_begins_and_the_menu_says_why() {
     for listed in [true, false] {
         let w = World::new(GOOD, "");
         if !listed {
-            use std::os::unix::fs::PermissionsExt;
-            let (ctl, real) = (w.root().join("launchctl"), w.root().join("launchctl.real"));
-            std::fs::rename(&ctl, &real).unwrap();
-            let real = real.display();
-            let script =
-                format!("#!/bin/sh\n[ \"$1\" = print-disabled ] && exit 0\nexec {real} \"$@\"\n");
-            let new = w.root().join("launchctl.new");
-            std::fs::write(&new, script).unwrap();
-            std::fs::set_permissions(&new, PermissionsExt::from_mode(0o755)).unwrap();
-            std::fs::rename(&new, &ctl).unwrap();
+            in_front_of_launchctl(&w, "[ \"$1\" = print-disabled ] && exit 0");
         }
         w.jobs.switch(&helper_job(APP), false);
         w.go();
@@ -1152,4 +1157,30 @@ fn with_the_helper_switched_off_no_update_begins_and_the_menu_says_why() {
         w.soon("a result", S(60), || w.report().is_some());
         w.is_whole("1.3.0", 2, 0, "switched on again");
     }
+}
+
+/// macOS keeps a job whose program is gone, and never gets it to run.
+#[test]
+fn a_helper_that_macos_takes_and_never_runs_stops_the_update_before_it_begins() {
+    let w = World::new(GOOD, "");
+    let program = begin::helper_copy(&w.home());
+    let away = format!(
+        "[ \"$1\" = bootstrap ] && mv {0} {0}.away",
+        program.display()
+    );
+    in_front_of_launchctl(&w, &away);
+    let written = w.while_an_agent_writes(|| {
+        w.go();
+        w.soon("it was called off", S(60), || {
+            w.root().join("go.why").exists() && said(&w).is_some()
+        });
+    });
+    let s = said(&w).unwrap();
+    assert_eq!(
+        s.text,
+        "Millryte the new version was not installed. macOS did not start Millryte's helper within two minutes. Check that \
+         Millryte is switched on under Login Items, then install again. Nothing was changed."
+    );
+    assert!(s.login_items && w.report().is_none());
+    w.is_whole("1.2.0", 1, written, "never run");
 }

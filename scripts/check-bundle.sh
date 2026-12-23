@@ -57,6 +57,11 @@ that "and its icon says TEST" cmp -s "$(icon "$DIR/test/Millryte.app")" "$ROOT/r
 mkdir "$DIR/pictures"
 SAYS="$("$DIR/test/Millryte.app/Contents/MacOS/Millryte" --draw-windows "$DIR/pictures")"
 that "and its windows find the icon in the bundle" grep -q "^icon: yes$" <<<"$SAYS"
+# The hooks for tests can shorten the updater's limits and replace launchctl.
+hooks() { LC_ALL=C grep -aq "$1" "$DIR/out/Millryte.app/Contents/MacOS/Millryte"; }
+that "a debug build has the hooks for tests, so the next check can fail" hooks MILLRYTE_TEST_FAST
+that "a release build is made" eval 'PROFILE=release bundle'
+that "and has none of them" eval '! hooks MILLRYTE_TEST'
 
 printf '#!/bin/sh\necho floor 98.7.6\n' > "$DIR/tools/floor"; chmod +x "$DIR/tools/floor"
 that "a bundle with another version of a tool is made" bundle

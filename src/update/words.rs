@@ -5,6 +5,7 @@ use super::helper::{and, Outcome, Report};
 use super::CalledOff;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 /// What the user should know about an update that is over, or was not begun.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,14 +21,47 @@ pub struct Said {
     /// What stores held before they were put back.
     #[serde(default)]
     pub kept: Vec<PathBuf>,
+    /// Only for the app itself, to know when this need not be said any more.
+    #[serde(skip)]
+    pub unchecked: Option<Box<Unchecked>>,
+}
+
+/// A version that is installed, and the tools that were broken before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unchecked {
+    pub to: String,
+    pub tools: Vec<String>,
+    pub until: SystemTime,
+}
+
+fn installed(to: &str, tools: &[String], title: &impl Fn(&str) -> String) -> String {
+    let tools: Vec<_> = tools.iter().map(|n| title(n)).collect();
+    format!("Millryte {to} is installed. Not checked: {}.", and(&tools))
+}
+
+/// Leaves out a tool for good once it `works` with the new version, and says nothing when none is left or it is too late.
+pub fn still(
+    said: &mut Option<Said>,
+    now: SystemTime,
+    works: impl Fn(&str) -> bool,
+    title: impl Fn(&str) -> String,
+) {
+    let Some(s) = said else { return };
+    let Some(u) = &mut s.unchecked else { return };
+    u.tools.retain(|t| !works(t));
+    if u.tools.is_empty() || now >= u.until {
+        *said = None;
+    } else {
+        s.text = installed(&u.to, &u.tools, &title);
+    }
 }
 
 fn stop(s: &str) -> String {
     format!("{}.", s.trim_end().trim_end_matches('.'))
 }
 
-/// How the last update ended. `None` if there is nothing to say.
-pub fn ended(r: &Report, title: impl Fn(&str) -> String) -> Option<Said> {
+/// How the last update ended. `None` if there is nothing to say. That one is installed is said `until` then.
+pub fn ended(r: &Report, until: SystemTime, title: impl Fn(&str) -> String) -> Option<Said> {
     let to = r.to.as_deref()?;
     let why = r.why.as_deref().map(|w| format!(" {}", stop(w)));
     let why = why.unwrap_or_default();
@@ -46,8 +80,12 @@ pub fn ended(r: &Report, title: impl Fn(&str) -> String) -> Option<Said> {
             "macOS did not let Millryte replace itself.".into()
         }
         Outcome::Worked if !r.unchecked.is_empty() => {
-            let tools = and(&all(&r.unchecked));
-            format!("Millryte {to} is installed. Not checked: {tools}.")
+            said.unchecked = Some(Box::new(Unchecked {
+                to: to.into(),
+                tools: r.unchecked.clone(),
+                until,
+            }));
+            installed(to, &r.unchecked, &title)
         }
         Outcome::Worked | Outcome::Kept => return None,
     };
@@ -74,7 +112,7 @@ pub fn called_off(to: &str, why: &CalledOff, title: impl Fn(&str) -> String) -> 
     match why {
         CalledOff::Bad { why, .. } => {
             let r = Report::not_begun(to, why);
-            ended(&r, title).unwrap_or_default()
+            ended(&r, SystemTime::now(), title).unwrap_or_default()
         }
         CalledOff::SwitchedOff => Said {
             text: format!("{not} {} Nothing was changed.", stop(&why.to_string())),
@@ -120,7 +158,7 @@ mod tests {
     }
 
     fn text(r: &Report) -> String {
-        ended(r, title).unwrap().text
+        ended(r, SystemTime::now(), title).unwrap().text
     }
 
     /// The texts that the user has agreed to.
@@ -140,11 +178,11 @@ mod tests {
             text(&report(Outcome::TryLater)),
             "Millryte 0.9.0 was not installed. Floor: it does not answer."
         );
-        let refused = ended(&report(Outcome::Refused), title).unwrap();
+        let refused = ended(&report(Outcome::Refused), SystemTime::now(), title).unwrap();
         assert_eq!(refused.text, "macOS did not let Millryte replace itself.");
         assert!(refused.refused);
         for o in [Outcome::Worked, Outcome::Kept] {
-            assert_eq!(ended(&report(o), title), None);
+            assert_eq!(ended(&report(o), SystemTime::now(), title), None);
         }
         let mut r = report(Outcome::Worked);
         r.unchecked = vec!["floor".into(), "rulebook".into()];
@@ -155,11 +193,42 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_that_was_not_checked_is_named_until_it_works_or_a_day_is_over() {
+        let mut r = report(Outcome::Worked);
+        r.unchecked = vec!["floor".into(), "rulebook".into()];
+        let now = SystemTime::now();
+        let until = now + std::time::Duration::from_secs(60);
+        let first = ended(&r, until, title);
+        let mut said = first.clone();
+        still(&mut said, now, |_| false, title);
+        assert_eq!(said, first);
+        still(&mut said, now, |t| t == "floor", title);
+        let text = |s: &Option<Said>| s.as_ref().map(|s| s.text.clone());
+        let left = Some("Millryte 0.9.0 is installed. Not checked: Rulebook.".to_owned());
+        assert_eq!(text(&said), left);
+        still(&mut said, now, |_| false, title);
+        assert_eq!(
+            text(&said),
+            left,
+            "it is not named again if it breaks later"
+        );
+        still(&mut said, now, |t| t == "rulebook", title);
+        assert_eq!(said, None);
+        let mut said = first;
+        still(&mut said, until, |_| false, title);
+        assert_eq!(said, None);
+        // Anything else stays.
+        let mut said = ended(&report(Outcome::Bad), now, title);
+        still(&mut said, until, |_| true, title);
+        assert!(said.is_some());
+    }
+
+    #[test]
     fn what_was_kept_is_said_with_its_place() {
         let mut r = report(Outcome::Bad);
         r.why = None;
         r.kept = vec![("floor".into(), "/b/floor.db".into())];
-        let said = ended(&r, title).unwrap();
+        let said = ended(&r, SystemTime::now(), title).unwrap();
         assert_eq!(
             said.text,
             "Millryte 0.9.0 did not work, so you have the version from before. It is not offered again. Floor has its data \
