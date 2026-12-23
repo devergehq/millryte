@@ -434,7 +434,8 @@ For each request, `initialize` and `tools/list` included, one after the other an
 |---|---|
 | Commands still wait 45 seconds after the call **arrived** | "Millryte is being updated. Nothing was done. Try again in a minute." |
 | The call stood behind another for 45 seconds | "The Floor is still busy with an earlier call. Nothing was done. Try again in a minute." |
-| The server ends before step 4, or gives no answer to `initialize` in 10 seconds | "Nothing was done. Try again." |
+| The server gives no answer to `initialize` in 10 seconds | "Nothing was done. Try again." |
+| The server ends before step 4 | The same, and "If it happens again, run `floor brief`: it says why." The store may not open |
 | The server ends after that | "The Floor ended during this call. It may have been done. Look for it with floor_search before you repeat it." |
 | There is no app, or the tool cannot be started | What the launcher says. It looks again at each call |
 | The journal cannot be read | As the launcher says, and "ask the user to reconnect with /mcp": this process can be many versions older than the app |
@@ -445,6 +446,8 @@ after that is done twice.
 
 - **A cancelled call** that was not passed on never runs. One that was passed on may finish, for up to 45 seconds more, and
   its answer is dropped.
+- **Nothing waits for a pipe.** A session that was stopped does not read, and neither does a server that hangs. The limits
+  above and the server's end hold then too, so neither can hold up an update for good.
 - **When the session ends,** a call that still waits for an update is not done. The process ends with 0.
 - **It answers itself:** `ping`, and `server/discover` with "no such method", because without an `initialize` from the session
   it could not do step 3. A list of requests on one line is refused.
@@ -460,7 +463,9 @@ that session lives. So whenever a server answers `tools/list`, the process keeps
 session has a kept one, it asks a server for the list, and sends `notifications/tools/list_changed` only when it differs.
 
 *Example.* An agent posts to the Floor while an update changes its store. The call waits, the new version makes the post, and
-the agent sees only a slow answer. A second later its session knows the new version's tools.
+the agent sees only a slow answer. A second later its session knows the new version's tools, and Claude uses them from the
+user's next message on. In the turn that was waiting it does not see them yet. This was seen with Claude Code; Codex was not
+tried.
 
 *Test.* `tests/mcp.rs` covers each row and rule. In a tool: `initialize` and one call must be answered in the same way
 whether the server is new or has answered others before, so **nothing may live only in its memory**.
@@ -705,7 +710,8 @@ standard input closed, and it stays up.
 - **The check on the app's signature is only as good as the signing key.** On a Mac where the company's Developer ID key can
   be used without asking, any program running as the user, an agent included, can sign one with the app's identifier and
   so get a link. Users' Macs do not have the key.
-- **An open session keeps the arguments of a tool it has loaded,** also when it is told of a change. New tools work at once.
+- **An open session keeps the arguments of a tool it has loaded,** also when it is told of a change. New tools
+  work from the user's next message on, not in a turn that is still going on. Seen with Claude Code. Codex was not tried.
 - **The first session ever, opened while a store is being changed,** has no tools of that tool until the update is over.
 - **A command started by its full path**, not through the launcher, holds no lock. The updater finds it only if it has the
   store open at that moment.

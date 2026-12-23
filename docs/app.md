@@ -92,7 +92,7 @@ What Claude Code did in headless sessions (2.1.357), which decided the design:
 
 | The server | The session |
 |---|---|
-| Has a new tool and says that its list changed | Can use it at once |
+| Has a new tool and says that its list changed | Can use it from the next message on, not in a turn that is going on |
 | Has changed a tool | Goes on with the arguments it knows. An error that names what is needed now is enough for it to correct itself |
 | Ends between calls | Starts it again at the next call. If that takes more than 30 seconds, the tool is lost to it |
 | Ends in a call | Does not send the call again |

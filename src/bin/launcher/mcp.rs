@@ -4,6 +4,9 @@
 //!
 //! **A call is passed on once and never sent again**, whatever happens to its server. Until then it can be cancelled, and
 //! every answer that says no also says that nothing was done.
+//!
+//! **The thread that has a server never waits for a pipe to take something.** A session that was stopped does not read,
+//! and neither does a server that hangs. Each has a thread that writes to it, so the limits hold in any case.
 
 use super::journal::{self, Commands};
 use super::lock::{self, Lock};
@@ -16,9 +19,9 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 const LIST_CHANGED: &str = "notifications/tools/list_changed";
@@ -69,20 +72,51 @@ fn with<T>(f: impl FnOnce(&mut Session) -> T) -> T {
     f(s.get_or_insert_default())
 }
 
-/// One line to the session.
+enum Out {
+    Line(Vec<u8>),
+    /// Answer once everything before it is written.
+    Done(Sender<()>),
+}
+
+static OUT: OnceLock<Sender<Out>> = OnceLock::new();
+
+/// One line to the session. Does not wait for the session to read it.
 fn say(line: &[u8]) {
-    let mut out = std::io::stdout().lock();
-    let sent = out
-        .write_all(line)
-        .and_then(|()| out.write_all(b"\n"))
-        .and_then(|()| out.flush());
-    if sent.is_err() {
-        // Nobody is there to read an answer, so nothing more is done for them.
-        with(|s| {
-            s.waiting.clear();
-            s.closed.get_or_insert_with(Instant::now);
-        });
+    let line = [line, b"\n"].concat();
+    if let Some(out) = OUT.get() {
+        let _ = out.send(Out::Line(line));
     }
+}
+
+fn write_out(lines: Receiver<Out>) {
+    let mut out = std::io::stdout().lock();
+    for l in lines {
+        let sent = match l {
+            Out::Line(l) => out.write_all(&l).and_then(|()| out.flush()),
+            Out::Done(heard) => {
+                let _ = heard.send(());
+                Ok(())
+            }
+        };
+        if sent.is_err() {
+            // Nobody is there to read an answer, so nothing more is done for them.
+            with(|s| {
+                s.waiting.clear();
+                s.closed.get_or_insert_with(Instant::now);
+            });
+            NEWS.notify_all();
+            return;
+        }
+    }
+}
+
+/// The session has ended. It may still read what it asked for.
+fn leave() -> ! {
+    let (tx, written) = channel();
+    if OUT.get().is_some_and(|o| o.send(Out::Done(tx)).is_ok()) {
+        let _ = written.recv_timeout(limit());
+    }
+    std::process::exit(0)
 }
 
 fn tell(v: Value) {
@@ -175,8 +209,10 @@ struct Answer {
 
 struct Server {
     child: Child,
-    to: Option<ChildStdin>,
-    from: Receiver<Vec<u8>>,
+    /// Lines on their way to its input, which is closed after the last one.
+    to: Option<Sender<Vec<u8>>>,
+    /// Its lines, and `None` when it can no longer be talked to.
+    from: Receiver<Option<Vec<u8>>>,
     swaps: u64,
 }
 
@@ -189,6 +225,9 @@ struct Mcp {
 }
 
 pub fn serve(name: &'static str, home: PathBuf) -> ! {
+    let (out, lines) = channel();
+    let _ = OUT.set(out);
+    std::thread::spawn(|| write_out(lines));
     std::thread::spawn(listen);
     let mut me = Mcp {
         name,
@@ -199,7 +238,7 @@ pub fn serve(name: &'static str, home: PathBuf) -> ! {
     loop {
         match next() {
             Some(r) => me.answer(r),
-            None if with(|s| s.closed.is_some()) => std::process::exit(0),
+            None if with(|s| s.closed.is_some()) => leave(),
             None => me.look_for_new_tools(),
         }
     }
@@ -250,13 +289,23 @@ impl Mcp {
         let s = server.insert(self.start(r)?);
         let who = self.title();
         let not_yet = |what| No::Because(format!("{who} {what}. Nothing was done. Try again."));
+        // The most likely reason is its store. The tool says so on standard error, which an agent does not see.
+        let ended_early = || {
+            let look = match self.name {
+                "floor" => "floor brief",
+                _ => "rulebook list",
+            };
+            No::Because(format!(
+                "{who} ended before this request reached it. Nothing was done. Try again. If it happens again, run \
+                 `{look}`: it says why."
+            ))
+        };
         let mut hello = None;
         if r.method != "initialize" {
             if let Some(line) = with(|s| s.hello.clone()) {
                 let id = serde_json::from_slice::<Value>(&line).unwrap_or_default()["id"].take();
                 let until = r.until().min(Instant::now() + limit() * 2 / 9);
-                let end = "ended before this request reached it";
-                s.send(&line).map_err(|_| not_yet(end))?;
+                s.send(&line);
                 loop {
                     match self.hear(s, Some(until)) {
                         Heard::Line(_, m) if m["id"] == id && m["method"].is_null() => {
@@ -264,14 +313,13 @@ impl Mcp {
                             break;
                         }
                         Heard::Line(..) => {}
-                        Heard::Ended => return Err(not_yet(end)),
+                        Heard::Ended => return Err(ended_early()),
                         Heard::Late => return Err(not_yet("did not answer in time")),
                         Heard::Unwanted => return Err(No::Unwanted),
                     }
                 }
                 let ready = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-                s.send(ready.to_string().as_bytes())
-                    .map_err(|_| not_yet(end))?;
+                s.send(ready.to_string().as_bytes());
             }
         }
         // From here on it counts as done.
@@ -290,7 +338,7 @@ impl Mcp {
                 }
             ))
         };
-        s.send(&r.line).map_err(|_| ended())?;
+        s.send(&r.line);
         loop {
             match self.hear(s, r.opens().then(|| r.until())) {
                 Heard::Line(line, mut m) if m["method"].is_null() => {
@@ -306,7 +354,7 @@ impl Mcp {
                 Heard::Line(_, m) if !m["id"].is_null() => {
                     let no = json!({ "code": -32601, "message": "not passed on" });
                     let no = json!({ "jsonrpc": "2.0", "id": m["id"], "error": no });
-                    let _ = s.send(no.to_string().as_bytes());
+                    s.send(no.to_string().as_bytes());
                 }
                 // This process says so itself, once, when it is true for the session.
                 Heard::Line(_, m) if m["method"] == LIST_CHANGED => {}
@@ -320,14 +368,7 @@ impl Mcp {
     fn hear(&self, s: &Server, until: Option<Instant>) -> Heard {
         let passed_on = until.is_none();
         loop {
-            match s.from.recv_timeout(Duration::from_millis(50)) {
-                Ok(line) => match serde_json::from_slice(&line) {
-                    Ok(m) => return Heard::Line(line, m),
-                    Err(_) => continue,
-                },
-                Err(RecvTimeoutError::Disconnected) => return Heard::Ended,
-                Err(RecvTimeoutError::Timeout) => {}
-            }
+            // Each time, and not only when it is silent: a server can go on talking.
             self.expire();
             let (cancelled, closed) = with(|s| (s.cancelled, s.closed));
             if cancelled.is_some() && !passed_on {
@@ -340,6 +381,15 @@ impl Mcp {
                 || gone.is_some_and(|g| g.elapsed() >= limit())
             {
                 return Heard::Late;
+            }
+            match s.from.recv_timeout(Duration::from_millis(50)) {
+                Ok(Some(line)) => {
+                    if let Ok(m) = serde_json::from_slice(&line) {
+                        return Heard::Line(line, m);
+                    }
+                }
+                Ok(None) | Err(RecvTimeoutError::Disconnected) => return Heard::Ended,
+                Err(RecvTimeoutError::Timeout) => {}
             }
         }
     }
@@ -409,17 +459,27 @@ impl Mcp {
             match c.spawn() {
                 Ok(mut child) => {
                     let mut out = BufReader::new(child.stdout.take().expect("it is a pipe"));
-                    let (tx, from) = std::sync::mpsc::channel();
+                    let mut input = child.stdin.take().expect("it is a pipe");
+                    let (tx, from) = channel();
+                    let (to, lines) = channel::<Vec<u8>>();
+                    let gone = tx.clone();
+                    std::thread::spawn(move || {
+                        // One that hangs is killed in the end, and then this fails.
+                        if lines.iter().any(|l| input.write_all(&l).is_err()) {
+                            let _ = gone.send(None);
+                        }
+                    });
                     std::thread::spawn(move || loop {
                         let mut line = vec![];
                         let read = out.read_until(b'\n', &mut line);
                         // Half a line is no answer.
-                        if read.is_err() || line.pop() != Some(b'\n') || tx.send(line).is_err() {
+                        let whole = read.is_ok() && line.pop() == Some(b'\n');
+                        if tx.send(whole.then_some(line)).is_err() || !whole {
                             return;
                         }
                     });
                     return Ok(Server {
-                        to: child.stdin.take(),
+                        to: Some(to),
                         child,
                         from,
                         swaps,
@@ -594,9 +654,11 @@ enum Heard {
 }
 
 impl Server {
-    fn send(&mut self, line: &[u8]) -> std::io::Result<()> {
-        let to = self.to.as_mut().expect("open until it is stopped");
-        to.write_all(&[line, b"\n"].concat())
+    /// Does not wait for the server to read it. If it cannot be written, `from` says that the server is gone.
+    fn send(&mut self, line: &[u8]) {
+        if let Some(to) = &self.to {
+            let _ = to.send([line, b"\n"].concat());
+        }
     }
 }
 

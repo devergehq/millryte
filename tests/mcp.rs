@@ -32,7 +32,7 @@ while IFS= read -r line; do
   id=${line#*\"id\":}; id=${id%%,*}
   case $line in
     *'"initialize"'*) say '{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"floor","version":"VERSION"},"instructions":"Version VERSION"}' ;;
-    *notifications/initialized*) echo ready >> "$HOME/log" ;;
+    *notifications/initialized*) echo ready >> "$HOME/log"; run on-ready ;;
     *'"tools/list"'*) say '{"tools":[TOOLS]}' ;;
     *'"tools/call"'*)
       echo "call $id VERSION" >> "$HOME/log"
@@ -73,6 +73,12 @@ impl Mac {
 
     /// Put an app of this version in place.
     fn app(&self, version: &str, tools: &[&str]) {
+        self.make(version, tools);
+        self.place(version);
+    }
+
+    /// Takes seconds on a busy Mac, so not while a call waits.
+    fn make(&self, version: &str, tools: &[&str]) {
         let helpers = self.at(&format!("{version}.app/Contents/Helpers"));
         std::fs::create_dir_all(&helpers).unwrap();
         let tools: Vec<String> = tools
@@ -90,6 +96,9 @@ impl Mac {
             first.env("HOME", "/nowhere").stdin(Stdio::null());
             first.stderr(Stdio::null()).status().unwrap();
         }
+    }
+
+    fn place(&self, version: &str) {
         let link = self.at("link");
         symlink(self.at(&format!("{version}.app")), &link).unwrap();
         std::fs::rename(link, self.at(".millryte/app")).unwrap();
@@ -147,6 +156,16 @@ impl Mac {
         let mut s = self.connect();
         s.open();
         s
+    }
+}
+
+/// Ended with the test, also when that fails.
+struct Ends(Child);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -331,6 +350,7 @@ fn a_session_from_before_an_update_gets_the_new_version_and_is_told_once() {
 #[test]
 fn a_call_in_progress_finishes_once_on_the_version_it_began_on() {
     let m = Mac::new();
+    m.make("two", &["read"]);
     let mut s = m.session();
     m.write("on-call", r#"wait_for go"#);
     let first = s.call();
@@ -341,7 +361,7 @@ fn a_call_in_progress_finishes_once_on_the_version_it_began_on() {
     m.write("go", "");
     assert!(s.text(first).starts_with("one 1 "));
     soon("the update gets the lock", || m.free());
-    m.app("two", &["read"]);
+    m.place("two");
     m.says("swapped", 2, true);
     s.quiet(MS(300));
     m.says("done", 2, true);
@@ -453,15 +473,19 @@ fn a_server_that_does_not_get_to_the_call_has_done_nothing() {
     let m = Mac::new();
     let mut s = m.session();
     for (does, why) in [
-        ("exit 1", "ended before this request reached it"),
-        ("exec sleep 60", "did not answer in time"),
+        (
+            "exit 1",
+            "ended before this request reached it. Nothing was done. Try again. If it happens again, run `floor brief`: \
+             it says why.",
+        ),
+        (
+            "exec sleep 60",
+            "did not answer in time. Nothing was done. Try again.",
+        ),
     ] {
         m.write("on-start", does);
         let id = s.call();
-        assert_eq!(
-            s.text(id),
-            format!("NO: The Floor {why}. Nothing was done. Try again.")
-        );
+        assert_eq!(s.text(id), format!("NO: The Floor {why}"));
     }
     m.write("on-start", "");
     let id = s.call();
@@ -470,8 +494,120 @@ fn a_server_that_does_not_get_to_the_call_has_done_nothing() {
 }
 
 #[test]
+fn a_session_that_does_not_read_does_not_hold_up_an_update() {
+    let m = Mac::new();
+    // Many times what a pipe takes: once as one answer, and once as news during a call.
+    let long = "text=$(printf '%0400000d' 0)";
+    let news =
+        r#"printf '{"jsonrpc":"2.0","method":"notifications/message","params":"%s"}\n' "$text""#;
+    for on_call in [long.to_string(), format!("{long}; {news}; text=short")] {
+        m.write("on-call", &on_call);
+        let before = m.calls().len();
+        let mut c = m.command();
+        let p = c.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn();
+        let mut p = Ends(p.unwrap());
+        let to = p.0.stdin.as_mut().unwrap();
+        let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        let call = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {} });
+        std::io::Write::write_all(to, format!("{hello}\n{call}\n").as_bytes()).unwrap();
+        soon("the call runs", || m.calls().len() > before);
+        let began = Instant::now();
+        soon("the lock is free", || m.free());
+        assert!(began.elapsed() < Duration::from_secs(5), "it was killed");
+        // It reads again, after it has closed its end, and has lost nothing.
+        drop(p.0.stdin.take());
+        let mut all = String::new();
+        std::io::Read::read_to_string(p.0.stdout.as_mut().unwrap(), &mut all).unwrap();
+        let last: Value = serde_json::from_str(all.lines().last().unwrap()).unwrap();
+        assert_eq!(last["id"], 2);
+        assert!(all.len() > 400_000 && p.0.wait().unwrap().success());
+    }
+}
+
+#[test]
+fn a_server_that_hangs_and_does_not_read_is_ended_after_the_call_is_cancelled() {
+    let m = Mac::new();
+    let mut s = m.session();
+    m.write("on-ready", "wait_for never");
+    let big = json!({ "name": "read", "arguments": { "text": "x".repeat(400_000) } });
+    let first = s.ask("tools/call", big);
+    let second = s.call();
+    let began = Instant::now();
+    let said = s.text(second);
+    assert!(said.contains("busy with an earlier call. Nothing was done"));
+    assert!(began.elapsed() < patience() + Duration::from_secs(2));
+    assert!(!m.free());
+    s.tell("notifications/cancelled", json!({ "requestId": first }));
+    soon("the lock is free", || m.free());
+    std::fs::remove_file(m.at("on-ready")).unwrap();
+    let id = s.call();
+    assert!(s.text(id).starts_with("one 1 ann "));
+}
+
+#[test]
+fn a_server_that_goes_on_talking_does_not_make_others_wait_longer() {
+    let m = Mac::new();
+    let mut s = m.session();
+    let news = r#"while [ -d "$HOME" ] && [ ! -f "$HOME/go" ]; do printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/progress"}'; sleep 0.01; done"#;
+    m.write("on-call", news);
+    let first = s.call();
+    let second = s.call();
+    let began = Instant::now();
+    let answer = || loop {
+        let v = s.next();
+        if !v["id"].is_null() {
+            return v;
+        }
+    };
+    assert_eq!(answer()["id"], second);
+    assert!(began.elapsed() < patience() + Duration::from_secs(1));
+    m.write("go", "");
+    assert_eq!(answer()["id"], first);
+}
+
+#[test]
+fn an_update_that_begins_just_before_the_lock_is_taken_is_seen_under_it() {
+    let m = Mac::new();
+    let mut s = m.connect();
+    // Without a list it does not read the journal between requests, so only the call does.
+    s.hello();
+    soon("the first server ends", || m.log().ends_with("end\n"));
+    let journal = m.at(".millryte/journal.json");
+    let says = |state: &str, swaps: u64| {
+        m.says(state, swaps, true);
+        std::fs::read(&journal).unwrap()
+    };
+    let (before, during) = (says("none", 1), says("holding", 1));
+    // A pipe in place of the file: each read waits here until the test has said what it reads.
+    let pipe = || {
+        let p = m.at("pipe");
+        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        std::fs::rename(p, &journal).unwrap();
+    };
+    let open = || std::fs::File::options().write(true).open(&journal).unwrap();
+    pipe();
+    let id = s.call();
+    let mut first = open();
+    pipe();
+    std::io::Write::write_all(&mut first, &before).unwrap();
+    drop(first);
+    let mut second = open();
+    assert!(!m.free(), "this read is under the lock");
+    says("holding", 1);
+    std::io::Write::write_all(&mut second, &during).unwrap();
+    drop(second);
+    soon("the update gets the lock", || m.free());
+    std::thread::sleep(MS(300));
+    assert_eq!(m.log().matches("start").count(), 1, "no server came in");
+    says("done", 2);
+    assert!(s.text(id).starts_with("one 2 ann "));
+}
+
+#[test]
 fn a_session_that_opens_during_an_update_has_the_last_versions_tools_at_once() {
     let m = Mac::new();
+    m.make("two", &["read", "write"]);
     let first = m.session();
     let file = m.at(".millryte/mcp/floor.json");
     // The session has its answer before the list is kept.
@@ -500,7 +636,7 @@ fn a_session_that_opens_during_an_update_has_the_last_versions_tools_at_once() {
     let id = s.call();
     s.quiet(MS(300));
     assert_eq!(m.log(), before, "no server starts during an update");
-    m.app("two", &["read", "write"]);
+    m.place("two");
     m.says("done", 2, true);
     assert!(s.text(id).starts_with("two 2 "));
     s.is_told_of_new_tools();
