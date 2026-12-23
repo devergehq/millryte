@@ -72,7 +72,7 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
     match start {
         // The update is over but for its helper, which only has to go away.
         Start::Go => {
-            tools.update(update::last(&home, |t| tools.title(t)));
+            say_the_end(&home, &tools);
             begin_names(real, &home, &tools);
             if let Some(w) = watch {
                 std::thread::spawn(move || {
@@ -101,7 +101,7 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
                     tools.say(Some(Notice::from_helper(t)));
                 });
                 tools.accept_changes();
-                tools.update(update::last(&home, |t| tools.title(t)));
+                say_the_end(&home, &tools);
                 // Not before: a tool is started again when it gets its name, and the helper would find it down.
                 begin_names(real, &home, &tools);
             });
@@ -195,6 +195,29 @@ pub fn offers(
             std::process::exit(0);
         }),
     })
+}
+
+/// How the last update ended. The helper can write that late, up to when it closes the update, and before that nobody can begin
+/// another one.
+fn say_the_end(home: &Path, tools: &Arc<Supervisor>) {
+    let last = |home: &Path, tools: &Supervisor| {
+        // Asked first: what is there after the end stays.
+        let open = journal::read(home).is_ok_and(|j| j.owner == Owner::Helper);
+        let said = update::last(home, |t| tools.title(t));
+        let wait = open && said.is_none();
+        if !wait {
+            tools.update(said);
+        }
+        wait
+    };
+    if last(home, tools) {
+        let (home, tools) = (home.to_owned(), tools.clone());
+        std::thread::spawn(move || {
+            while last(&home, &tools) {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+    }
 }
 
 fn begin_names(real: bool, home: &Path, tools: &Arc<Supervisor>) {

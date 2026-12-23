@@ -106,8 +106,9 @@ one, and loses the helper for good at each one, while an agent writes.
   the copy either, because then nobody knows. Going back puts such a store back only if its version has changed.
 - **A store that cannot be copied does stop it.** The menu names the tool, and nothing was changed. This is a limit of the
   first release.
-- **How it ended** is in `~/.millryte/update-result.json`. The app reads it at its start and after the check. It can be
-  missing, and then the menu says nothing. That a tool was not checked is said until it runs, and
+- **How it ended** is in `~/.millryte/update-result.json`. The app reads it at its start and after the check, and
+  once more when the helper has closed the update. Nothing waits for this file: if it cannot be written, the helper tries again
+  for ten seconds once the app and the tools run. It can be missing, and then the menu says nothing. That a tool was not checked is said until it runs, and
   for a day at most.
 - **What a store held before its backup was put back** is kept beside the backup. The menu shows it in the Finder, and
   `helper.log` and `millryte status` give the path.
