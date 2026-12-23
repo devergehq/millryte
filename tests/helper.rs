@@ -74,7 +74,9 @@ struct World {
     /// At the next wait the user opens the app.
     opens: Cell<bool>,
     /// So long the app stays down for the user.
+    /// Both long, because a busy Mac is slow. A test of one of them makes it short.
     by_hand: Cell<Duration>,
+    copying: Cell<Duration>,
     /// At the next wait the user puts this version into Applications.
     put: Cell<Option<&'static str>>,
 }
@@ -292,7 +294,8 @@ impl World {
             acts: RefCell::new(vec![]),
             between,
             opens: Cell::new(false),
-            by_hand: Cell::new(MS(600)),
+            by_hand: Cell::new(MS(60_000)),
+            copying: Cell::new(MS(60_000)),
             put: Cell::new(None),
         }
     }
@@ -367,7 +370,7 @@ impl World {
                 between: MS(20),
                 again: MS(50),
                 by_hand: self.by_hand.get(),
-                copying: MS(1500),
+                copying: self.copying.get(),
                 settled: MS(60),
             },
             foreign: &|p| {
@@ -881,6 +884,7 @@ fn without_its_plan_an_update_goes_back_by_itself() {
         (false, "put back"),
     ] {
         let w = World::new(true, works);
+        w.copying.set(MS(1500));
         assert!(w.run(w.first(), after, &swap::exchange).is_err());
         lose_the_plan(&w);
         if after == "kept" {
@@ -1081,6 +1085,7 @@ fn any_millryte_that_the_user_puts_there_is_a_way_out() {
                 {
                     let what = format!("{after}, {version}, plan {plan}, other {other}");
                     let w = World::new(true, works);
+                    w.copying.set(MS(1500));
                     assert!(w.run(w.first(), after, &swap::exchange).is_err());
                     if after == "swapped" {
                         // As if the new version had run already.
@@ -1185,6 +1190,7 @@ fn a_damaged_old_app_is_not_put_in_place() {
 #[test]
 fn a_copy_that_breaks_off_is_replaced_in_the_end() {
     let w = World::new(true, false);
+    w.copying.set(MS(1500));
     assert!(w.run(w.first(), "going back", &swap::exchange).is_err());
     std::fs::remove_dir_all(&w.plan.at).unwrap();
     bundle(&w.plan.at, "1.2.0");
@@ -1246,7 +1252,6 @@ fn an_app_that_was_quit_to_replace_it_stays_down_until_then_or_for_a_while() {
         assert_eq!(t.answers, [Answer::Keep, Answer::ByHand]);
         assert!(t.text.contains("Download Millryte 1.2.0") && !t.by_hand);
         w.said.borrow_mut().clear();
-        w.by_hand.set(MS(60_000));
         w.quit(&t);
         w.waits.set(5);
         assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
@@ -1297,7 +1302,6 @@ fn an_app_that_does_not_say_where_the_data_are_can_be_quit_to_replace_it() {
     assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
     let t = w.said.borrow().last().unwrap().clone();
     assert_eq!(t.answers, [Answer::ByHand]);
-    w.by_hand.set(MS(60_000));
     w.quit(&t);
     w.said.borrow_mut().clear();
     assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
@@ -1325,7 +1329,6 @@ fn an_app_that_is_opened_again_before_it_is_replaced_offers_the_same_again() {
     let w = World::new(true, false);
     assert!(w.run(w.first(), "going back", &swap::exchange).is_err());
     std::fs::remove_dir_all(&w.plan.other).unwrap();
-    w.by_hand.set(MS(60_000));
     let told = || {
         w.said.borrow_mut().clear();
         w.waits.set(4);
@@ -1381,7 +1384,6 @@ fn a_second_quit_is_about_the_copy_that_is_there_then() {
     let w = World::new(true, false);
     assert!(w.run(w.first(), "going back", &swap::exchange).is_err());
     std::fs::remove_dir_all(&w.plan.other).unwrap();
-    w.by_hand.set(MS(60_000));
     let quits = |w: &World, t: &Told| {
         let offered = !t.by_hand && t.answers.contains(&Answer::ByHand);
         if offered {
@@ -1474,7 +1476,6 @@ fn an_app_that_was_quit_to_replace_it_is_not_started_again() {
                 }
                 true
             })];
-            w.by_hand.set(MS(60_000));
             w.between.at.store(n, SeqCst);
             // The helper reads it only when it begins. The app still shows what it was told before.
             if what == "the journal is damaged" {
