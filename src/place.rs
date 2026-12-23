@@ -43,6 +43,19 @@ pub enum Moved {
     Not(There),
     /// Why it did not work. Nothing is left of it.
     Failed(String),
+    /// The copy is not as we signed it. Nothing is left of it either.
+    Damaged,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Opened {
+    Yes,
+    /// There is no good one any more. Nothing was started.
+    Gone,
+    /// macOS would run it from a temporary path, and it would only ask the same again. Nothing was started.
+    Marked,
+    /// macOS did not start it.
+    Failed,
 }
 
 /// The one for everybody, where a move goes to, and the user's own.
@@ -56,7 +69,10 @@ pub fn applications() -> Vec<PathBuf> {
 /// `ours` says whether a bundle is signed by us and whole.
 pub fn there(folders: &[PathBuf], ours: impl Fn(&Path) -> bool) -> There {
     let mut all = folders.iter().map(|f| f.join(NAME));
-    if let Some(p) = all.clone().find(|p| ours(p)) {
+    // One that `can_stay` would send here again is no way out: a link to one elsewhere, or a disk that is read-only.
+    let stays =
+        |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_dir()) && read_only(p).is_ok_and(|r| !r);
+    if let Some(p) = all.clone().find(|p| stays(p) && ours(p)) {
         return There::Installed(p);
     }
     // Also a link that leads nowhere. In the user's own folder it is in nobody's way.
@@ -78,10 +94,12 @@ pub fn move_in(bundle: &Path, folders: &[PathBuf], ours: impl Fn(&Path) -> bool)
     };
     clean_up(folder);
     let copy = folder.join(format!("{UNFINISHED}{}.app", std::process::id()));
+    let mut damaged = false;
     let done = copy_to(bundle, &copy).and_then(|()| {
         // Looked at after it was copied, so that this is what will run.
-        if !ours(&copy) {
-            return Err(Error::other("it is not as we signed it. Download it again"));
+        damaged = !ours(&copy);
+        if damaged {
+            return Err(Error::other("damaged"));
         }
         let to = folder.join(NAME);
         rename_to_new(&copy, &to).map(|()| to)
@@ -91,6 +109,7 @@ pub fn move_in(bundle: &Path, folders: &[PathBuf], ours: impl Fn(&Path) -> bool)
     }
     match done {
         Ok(to) => Moved::To(to),
+        Err(_) if damaged => Moved::Damaged,
         Err(e) if e.kind() == ErrorKind::AlreadyExists => Moved::Not(there(folders, ours)),
         // Not for EPERM: then it is macOS that does not allow it, whatever the account may do.
         Err(e) if e.raw_os_error() == Some(libc::EACCES) => Moved::Failed(NOT_ALLOWED.into()),
@@ -102,6 +121,20 @@ pub fn move_in(bundle: &Path, folders: &[PathBuf], ours: impl Fn(&Path) -> bool)
     }
 }
 
+/// Starts the installed one, if it is good now: the question about it can have been open for hours.
+pub fn open_installed(
+    folders: &[PathBuf],
+    ours: impl Fn(&Path) -> bool,
+    start: impl Fn(&Path) -> bool,
+) -> Opened {
+    match there(folders, ours) {
+        There::Installed(p) if !runs_here(&p) => Opened::Marked,
+        There::Installed(p) if start(&p) => Opened::Yes,
+        There::Installed(_) => Opened::Failed,
+        _ => Opened::Gone,
+    }
+}
+
 /// What is left of a move that was cut off.
 fn clean_up(folder: &Path) {
     for f in std::fs::read_dir(folder).into_iter().flatten().flatten() {
@@ -110,7 +143,12 @@ fn clean_up(folder: &Path) {
             let pid = n.strip_prefix(UNFINISHED)?.strip_suffix(".app")?;
             pid.parse::<i32>().ok().filter(|p| *p > 0)
         });
-        if pid.is_some_and(|p| unsafe { libc::kill(p, 0) } != 0) {
+        // Another account's program may not be asked, but it runs.
+        let gone = |p| {
+            let r = unsafe { libc::kill(p, 0) };
+            r != 0 && Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        };
+        if pid.is_some_and(gone) {
             let _ = std::fs::remove_dir_all(f.path());
         }
     }
@@ -127,8 +165,58 @@ fn copy_to(bundle: &Path, to: &Path) -> Result<()> {
     // checked afterwards, so nothing that matters can be lost with the others.
     let args = ["--noextattr", "--noqtn", from, into];
     crate::spawn::output(Path::new("/usr/bin/ditto"), &args, Duration::from_secs(120))
-        .map(|_| ())
-        .ok_or_else(|| Error::other("it could not be copied"))
+        .ok_or_else(|| Error::other("it could not be copied"))?;
+    // `ditto` leaves a folder that is there as it is, and other accounts have to be able to open the app.
+    std::fs::set_permissions(to, std::fs::metadata(bundle)?.permissions())
+}
+
+const MARK: &std::ffi::CStr = c"com.apple.quarantine";
+
+/// See to it that macOS runs this app from where it is. With the mark of a download it uses a temporary path, unless the
+/// app was moved in Finder: also when `mv` has put it in Applications. False if the mark cannot be taken off.
+fn runs_here(app: &Path) -> bool {
+    if runs_elsewhere(app) {
+        take_off(app);
+    }
+    !runs_elsewhere(app)
+}
+
+fn runs_elsewhere(app: &Path) -> bool {
+    // After a move in Finder. Measured with `SecTranslocateURLShouldRunTranslocated` (macOS 26).
+    const MOVED: u32 = 0x0100;
+    mark(app).is_some_and(|m| {
+        let flags = m.split(';').next().unwrap_or_default();
+        u32::from_str_radix(flags, 16).map_or(true, |f| f & MOVED == 0)
+    })
+}
+
+fn mark(at: &Path) -> Option<String> {
+    let path = CString::new(at.as_os_str().as_bytes()).ok()?;
+    let mut b = [0u8; 1024];
+    let (to, room) = (b.as_mut_ptr().cast(), b.len());
+    let n = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            MARK.as_ptr(),
+            to,
+            room,
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    (n >= 0).then(|| String::from_utf8_lossy(&b[..n as usize]).into_owned())
+}
+
+/// Best effort, with all that is inside. The app itself comes last: while it has the mark, this is not done.
+fn take_off(at: &Path) {
+    if at.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        for f in std::fs::read_dir(at).into_iter().flatten().flatten() {
+            take_off(&f.path());
+        }
+    }
+    if let Ok(path) = CString::new(at.as_os_str().as_bytes()) {
+        unsafe { libc::removexattr(path.as_ptr(), MARK.as_ptr(), libc::XATTR_NOFOLLOW) };
+    }
 }
 
 /// Fails with `AlreadyExists` when anything has that name.
@@ -242,6 +330,12 @@ mod tests {
             let can_stay = can_stay(&disk.0.join("Millryte.app"), false).unwrap();
             let can_write = std::fs::write(disk.0.join("x"), "").is_ok();
             assert_eq!(can_stay, can_write);
+            // As in an Applications folder on such a disk: opening it would only ask again.
+            let installed = matches!(
+                there(std::slice::from_ref(&disk.0), |_| true),
+                There::Installed(_)
+            );
+            assert_eq!(installed, can_write);
             !can_stay
         });
         assert!(refused, "none of the images was read-only");
@@ -343,6 +437,108 @@ mod tests {
     }
 
     #[test]
+    fn what_would_send_the_user_here_again_does_not_count_as_installed() {
+        let m = Mac::new();
+        let link = m.0.path().join("all/Millryte.app");
+        std::os::unix::fs::symlink(m.0.path().join("Downloads/Millryte.app"), &link).unwrap();
+        assert!(ours(&link), "what it leads to is ours");
+        assert_eq!(m.go(), Moved::Not(There::Other(link)));
+        // The same in the user's own folder is in nobody's way.
+        let m = Mac::new();
+        let link = m.0.path().join("own/Millryte.app");
+        std::os::unix::fs::symlink(m.0.path().join("Downloads/Millryte.app"), &link).unwrap();
+        assert!(matches!(m.go(), Moved::To(_)));
+    }
+
+    #[test]
+    fn a_move_of_another_account_is_left_alone() {
+        let m = Mac::new();
+        // Process 1 runs, and may not be asked.
+        let theirs = format!("{UNFINISHED}1.app");
+        m.put(&format!("all/{theirs}"), "");
+        assert!(matches!(m.go(), Moved::To(_)));
+        assert!(m.names("all").contains(&theirs));
+    }
+
+    #[test]
+    fn the_copy_can_be_opened_by_whom_the_original_can() {
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o755, 0o700, 0o775] {
+            let m = Mac::new();
+            let from = m.0.path().join("Downloads/Millryte.app");
+            std::fs::set_permissions(&from, PermissionsExt::from_mode(mode)).unwrap();
+            let Moved::To(to) = m.go() else { panic!() };
+            let is = to.metadata().unwrap().permissions().mode() & 0o7777;
+            assert_eq!(is, mode, "{is:o}");
+        }
+    }
+
+    #[test]
+    fn the_mark_of_a_download_is_taken_off_an_installed_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = Mac::new();
+        let p = m.put("all/Millryte.app", "yes");
+        std::fs::create_dir(p.join("Contents")).unwrap();
+        std::os::unix::fs::symlink("signed", p.join("link")).unwrap();
+        let put = |flags: &str| {
+            let v = format!("{flags};6b2b6b41;Safari;");
+            let mut c = Command::new("/usr/bin/xattr");
+            c.args(["-w", "-r", "com.apple.quarantine", &v]).arg(&p);
+            assert!(c.status().unwrap().success());
+        };
+        assert!(runs_here(&p), "without a mark");
+        for flags in ["0081", "0083", "00c1", "what"] {
+            put(flags);
+            assert!(runs_elsewhere(&p), "{flags}");
+            assert!(runs_here(&p), "{flags}");
+            let all = [p.clone(), p.join("Contents"), p.join("signed")];
+            assert!(all.iter().all(|f| mark(f).is_none()), "{flags}");
+        }
+        // Moved in Finder: it runs from there, and nothing is changed.
+        put("01c1");
+        assert!(runs_here(&p));
+        assert!(mark(&p).unwrap().starts_with("01c1"));
+        // Not allowed: for the owner that is a file without the right to write.
+        put("0083");
+        let mode = |m| std::fs::set_permissions(&p, PermissionsExt::from_mode(m)).unwrap();
+        mode(0o500);
+        assert!(!runs_here(&p));
+        mode(0o700);
+        assert!(runs_here(&p));
+    }
+
+    #[test]
+    fn the_installed_one_is_started_only_when_it_will_not_ask_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = Mac::new();
+        let folders = [m.0.path().join("all"), m.0.path().join("own")];
+        let started = std::cell::RefCell::new(vec![]);
+        let open = |works| {
+            open_installed(&folders, ours, |p| {
+                assert!(!runs_elsewhere(p));
+                started.borrow_mut().push(p.to_owned());
+                works
+            })
+        };
+        assert_eq!(open(true), Opened::Gone);
+        let p = m.put("all/Millryte.app", "no");
+        assert_eq!(open(true), Opened::Gone, "changed since");
+        std::fs::remove_dir_all(&p).unwrap();
+        m.put("all/Millryte.app", "yes");
+        let mode = |m| std::fs::set_permissions(&p, PermissionsExt::from_mode(m)).unwrap();
+        let mut c = Command::new("/usr/bin/xattr");
+        c.args(["-w", "com.apple.quarantine", "0083;6b2b6b41;Safari;"]);
+        assert!(c.arg(&p).status().unwrap().success());
+        mode(0o500);
+        assert_eq!(open(true), Opened::Marked);
+        assert!(started.borrow().is_empty());
+        mode(0o700);
+        assert_eq!(open(true), Opened::Yes);
+        assert_eq!(open(false), Opened::Failed);
+        assert_eq!(*started.borrow(), [p.clone(), p]);
+    }
+
+    #[test]
     fn one_that_appears_during_the_move_stays() {
         for signed in ["yes", "no"] {
             let m = Mac::new();
@@ -374,7 +570,7 @@ mod tests {
         };
         let m = Mac::new();
         m.put("Downloads/Millryte.app", "changed");
-        assert!(why(&m).contains("not as we signed it"));
+        assert_eq!(m.go(), Moved::Damaged);
         assert!(m.names("all").is_empty());
 
         let m = Mac::new();

@@ -45,8 +45,7 @@ fn main() {
     match place::can_stay(&bundle, config.real) {
         Ok(true) => {}
         Ok(false) if config.real => {
-            eprintln!("millryte: {}", place::MOVE_IT);
-            return ask::ask(&bundle, |b| seal::check(b, &rule).is_ok());
+            return ask::ask(&bundle, |b| seal::check(b, &rule));
         }
         Ok(false) => fail(place::MOVE_IT),
         Err(e) => fail(&format!("cannot tell where it is: {e}")),
@@ -56,7 +55,7 @@ fn main() {
         // For a person at a terminal, and then for the log.
         eprintln!("millryte: {e}");
         log_to_file(&config);
-        fail(&e);
+        fail(&e.to_string());
     }
     if !service::is_job(&config.identifier) {
         match service::hand_over(&config.identifier) {

@@ -1,6 +1,7 @@
 //! The window of an app that was opened from anywhere but Applications. See src/place.rs.
 
-use millryte::place::{self, Moved, There};
+use millryte::place::{self, Moved, Opened, There};
+use millryte::seal::Bad;
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
@@ -14,6 +15,7 @@ use std::time::Duration;
 const MOVE: &str = "Move to Applications";
 const OPEN: &str = "Open the Installed One";
 const QUIT: &str = "Quit";
+const NOT_MOVED: &str = "Millryte could not be moved.";
 
 struct Window {
     says: &'static str,
@@ -39,47 +41,96 @@ fn window(there: &There) -> Window {
     }
 }
 
-fn failed(why: &str) -> Window {
+fn says(says: &'static str, more: &str) -> Window {
     Window {
-        says: "Millryte could not be moved.",
-        more: format!(
-            "The reason: {why}.\n\nYou can drag it to your Applications folder yourself."
-        ),
+        says,
+        more: more.into(),
         buttons: &[QUIT],
     }
 }
 
-/// Asks until there is nothing left to ask. Everything that it opens is in Applications.
-pub fn ask(bundle: &Path, ours: impl Fn(&Path) -> bool) {
+fn failed(why: &str) -> Window {
+    let more =
+        format!("The reason: {why}.\n\nYou can drag it to your Applications folder yourself.");
+    says(NOT_MOVED, &more)
+}
+
+/// Without the advice to drag it there: the copy is not good.
+fn damaged() -> Window {
+    let more = "The reason: it is not as we signed it. Download it again.";
+    says(NOT_MOVED, more)
+}
+
+/// The opened one itself is not good, so it is not offered to move it.
+fn refused(bad: &Bad) -> Window {
+    if bad.foreign {
+        says(
+            "This copy of Millryte is not from Deverge.",
+            "Download Millryte again and install it. If you built it yourself, see \"Building it yourself\" in the README.",
+        )
+    } else {
+        says(
+            "Millryte cannot start.",
+            "The app was changed or damaged after it was installed. Download Millryte again and install it. Your data \
+             stays as it is.",
+        )
+    }
+}
+
+fn not_opened(more: &str) -> Window {
+    says("The installed Millryte could not be opened.", more)
+}
+
+const MARKED: &str =
+    "macOS still treats it as a download. In Finder, drag it out of your Applications folder and \
+    back in. Then open it there.";
+const NOT_STARTED: &str = "macOS did not start it. Open it from your Applications folder.";
+
+/// Asks until there is nothing left to ask. Everything that it opens is in Applications and will not ask the same again.
+pub fn ask(bundle: &Path, check: impl Fn(&Path) -> Result<(), Bad>) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
+    if let Err(e) = check(bundle) {
+        eprintln!("millryte: {e}");
+        show(&refused(&e), mtm);
+        return;
+    }
+    eprintln!("millryte: {}", place::MOVE_IT);
+    let ours = |b: &Path| check(b).is_ok();
     let folders = place::applications();
     loop {
-        let there = place::there(&folders, &ours);
+        let there = place::there(&folders, ours);
         if !show(&window(&there), mtm) {
             return;
         }
-        match there {
-            There::Installed(p) => return open(&p),
-            There::Other(_) => return,
-            There::Nothing => match place::move_in(bundle, &folders, &ours) {
-                Moved::To(p) => return open(&p),
-                // One has appeared since. Ask about that one.
-                Moved::Not(_) => {}
-                Moved::Failed(why) => {
-                    show(&failed(&why), mtm);
-                    return;
-                }
+        let wrong = match there {
+            There::Installed(_) => match place::open_installed(&folders, ours, open) {
+                Opened::Yes => return,
+                // Ask about what is there now.
+                Opened::Gone => continue,
+                Opened::Marked => not_opened(MARKED),
+                Opened::Failed => not_opened(NOT_STARTED),
             },
-        }
+            There::Other(_) => return,
+            There::Nothing => match place::move_in(bundle, &folders, ours) {
+                Moved::To(p) if open(&p) => return,
+                Moved::To(_) => not_opened(NOT_STARTED),
+                // One has appeared since. Ask about that one.
+                Moved::Not(_) => continue,
+                Moved::Failed(why) => failed(&why),
+                Moved::Damaged => damaged(),
+            },
+        };
+        show(&wrong, mtm);
+        return;
     }
 }
 
 /// `-n`, or macOS takes this program, which still runs, for the one to open.
-fn open(app: &Path) {
+fn open(app: &Path) -> bool {
     let args = ["-n", app.to_str().unwrap_or_default()];
-    let _ = millryte::spawn::output(Path::new("/usr/bin/open"), &args, Duration::from_secs(30));
+    millryte::spawn::output(Path::new("/usr/bin/open"), &args, Duration::from_secs(30)).is_some()
 }
 
 fn alert(w: &Window, mtm: MainThreadMarker) -> Retained<NSAlert> {
@@ -123,6 +174,11 @@ pub fn draw(folder: Option<String>) {
         ("installed", window(&There::Installed(p()))),
         ("other", window(&There::Other(p()))),
         ("failed", failed(place::NOT_ALLOWED)),
+        ("damaged", damaged()),
+        ("refused-foreign", refused(&Bad::new(true, ""))),
+        ("refused-changed", refused(&Bad::new(false, ""))),
+        ("not-opened-marked", not_opened(MARKED)),
+        ("not-opened", not_opened(NOT_STARTED)),
     ] {
         let file = format!("{folder}/window-{name}.png");
         let done = png(&w, mtm).is_some_and(|b| std::fs::write(&file, b).is_ok());
@@ -193,5 +249,24 @@ mod tests {
         assert_eq!(w.buttons, ["Open the Installed One", "Quit"]);
         assert_eq!(window(&There::Other("/a".into())).buttons, ["Quit"]);
         assert_eq!(failed("x").buttons, ["Quit"]);
+        // One that is not good is not to be put there by hand either.
+        assert!(failed("x").more.contains("drag it"));
+        assert!(!damaged().more.contains("drag it"));
+        let w = refused(&Bad::new(true, ""));
+        assert_eq!(w.says, "This copy of Millryte is not from Deverge.");
+        let w = refused(&Bad::new(false, ""));
+        assert_eq!(w.says, "Millryte cannot start.");
+        assert_eq!(w.buttons, ["Quit"]);
+        let w = not_opened(MARKED);
+        assert_eq!(w.says, "The installed Millryte could not be opened.");
+        assert_eq!(
+            w.more,
+            "macOS still treats it as a download. In Finder, drag it out of your Applications folder and back in. Then open it there."
+        );
+        assert_eq!(w.buttons, ["Quit"]);
+        assert_eq!(
+            not_opened(NOT_STARTED).more,
+            "macOS did not start it. Open it from your Applications folder."
+        );
     }
 }

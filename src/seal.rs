@@ -26,6 +26,7 @@ const FLAGS: u32 = 1 | 1 << 3 | 1 << 4 | 1 << 7;
 
 /// Whole, but its signature is not the one that was asked for.
 const NOT_THE_RULE: i32 = -67050;
+const NOT_SIGNED: i32 = -67062;
 const UTF8: u32 = 0x0800_0100;
 
 /// The requirement in the agreement, for an app with this identifier.
@@ -38,13 +39,54 @@ pub fn requirement(app: &str) -> String {
     )
 }
 
-/// `rule` is what its signature has to be. `Err` says what is wrong, for a log.
-pub fn check(bundle: &Path, rule: &str) -> Result<(), String> {
+/// Why a bundle does not run. Its text is for a log.
+#[derive(Debug)]
+pub struct Bad {
+    /// It is somebody else's, and not one of ours that was changed.
+    pub foreign: bool,
+    says: String,
+}
+
+impl Bad {
+    pub fn new(foreign: bool, says: impl Into<String>) -> Self {
+        let says = says.into();
+        Self { foreign, says }
+    }
+}
+
+impl std::fmt::Display for Bad {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.says)
+    }
+}
+
+/// `rule` is what its signature has to be.
+pub fn check(bundle: &Path, rule: &str) -> Result<(), Bad> {
+    let status = status(bundle, rule).map_err(|e| Bad::new(false, e))?;
+    let at = bundle.display();
+    match status {
+        0 => Ok(()),
+        NOT_THE_RULE | NOT_SIGNED => Err(Bad::new(
+            true,
+            format!(
+                "{at} is not signed by Deverge, so it does not run. If you built it yourself, use `headless`: see \
+                 \"Building it yourself\" in README.md. If not, install Millryte again"
+            ),
+        )),
+        _ => Err(Bad::new(
+            false,
+            format!("{at} is not as it was signed (macOS error {status}). Install Millryte again"),
+        )),
+    }
+}
+
+/// What macOS says about it. 0 is good.
+fn status(bundle: &Path, rule: &str) -> Result<i32, String> {
     use std::os::unix::ffi::OsStrExt;
     let bytes = bundle.as_os_str().as_bytes();
     let path = CString::new(bytes).map_err(|e| e.to_string())?;
     let text = CString::new(rule).map_err(|e| e.to_string())?;
-    let status = unsafe {
+    unsafe {
         let mut rule = std::ptr::null();
         let string = CFStringCreateWithCString(std::ptr::null(), text.as_ptr(), UTF8);
         if string.is_null() {
@@ -76,18 +118,7 @@ pub fn check(bundle: &Path, rule: &str) -> Result<(), String> {
             CFRelease(code);
         }
         CFRelease(rule);
-        status
-    };
-    let at = bundle.display();
-    match status {
-        0 => Ok(()),
-        NOT_THE_RULE => Err(format!(
-            "{at} is not signed by Deverge, so it does not run. If you built it yourself, use `headless`: see \
-             \"Building it yourself\" in README.md. If not, install Millryte again"
-        )),
-        _ => Err(format!(
-            "{at} is not as it was signed (macOS error {status}). Install Millryte again"
-        )),
+        Ok(status)
     }
 }
 
@@ -144,7 +175,7 @@ mod tests {
     const RULE: &str = "identifier \"test.seal\"";
 
     fn check(app: &Path) -> Result<(), String> {
-        super::check(app, RULE)
+        super::check(app, RULE).map_err(|e| e.to_string())
     }
 
     #[test]
@@ -153,7 +184,14 @@ mod tests {
         let app = d.path().join("A.app");
         let at = |p: &str| app.join("Contents").join(p);
         bundle(&app);
-        assert!(check(&app).is_err(), "not signed as a bundle yet");
+        let foreign = |rule: &str| super::check(&app, rule).unwrap_err().foreign;
+        assert!(foreign(RULE), "not signed as a bundle yet");
+        let program = std::fs::read_dir(at("MacOS")).unwrap().next().unwrap();
+        let program = program.unwrap().path();
+        let was = std::fs::read(&program).unwrap();
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        assert!(foreign(RULE), "nothing is signed");
+        std::fs::write(&program, was).unwrap();
         sign(&at("Helpers/tool"));
         sign(&app);
         assert_eq!(check(&app), Ok(()));
@@ -166,7 +204,8 @@ mod tests {
             assert!(super::check(&app, other).is_err(), "{other}");
         }
         let said = super::check(&app, &requirement("test.seal")).unwrap_err();
-        assert!(said.contains("use `headless`"), "{said}");
+        assert!(said.to_string().contains("use `headless`"), "{said}");
+        assert!(said.foreign);
 
         for p in ["Resources/millryte.json", "Helpers/tool", "Info.plist"] {
             let was = std::fs::read(at(p)).unwrap();
@@ -175,6 +214,7 @@ mod tests {
             std::fs::write(at(p), now).unwrap();
             let said = check(&app).unwrap_err();
             assert!(said.contains("not as it was signed"), "{p}: {said}");
+            assert!(!foreign(RULE), "{p}");
             std::fs::write(at(p), was).unwrap();
             assert_eq!(check(&app), Ok(()), "{p} is back");
         }

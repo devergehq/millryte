@@ -27,13 +27,17 @@ tool, registers nothing, and writes no file before the user says so, not even a 
 |---|---|---|
 | No Millryte | Millryte needs to be in your Applications folder. | Move to Applications, Quit |
 | One that is signed by us and whole, of any version | Millryte is already in your Applications folder. | Open the Installed One, Quit |
-| Something else called `Millryte.app` in `/Applications` | Something else in your Applications folder is called Millryte. | Quit |
+| Something else called `Millryte.app` in `/Applications`, also a link or one on a read-only disk | Something else in your Applications folder is called Millryte. | Quit |
 
 - **It never replaces what is there.** That is the work of the updates, which know the rules for the data. If one appears
   between the question and the click, the window asks again, about that one.
 - **It moves a copy**, checks its signature, and only then gives it its name. If anything fails, the window says why, and
   nothing is left in Applications. **The copy that was downloaded stays in Downloads**, because macOS may not say
   where the opened one is. Opening it again only shows the second window, and it can be thrown away.
+- **It never leads back to the same window.** Before it opens the installed one, it checks that one again and takes the mark
+  of a download off it. With that mark macOS runs an app from the temporary path, also in Applications, unless the
+  Finder has moved it there. If that is not possible, or macOS does not start it, a window says what helps.
+- **A copy that is not signed by us, or was changed, is not moved.** A window says so before anything else.
 - `Millryte --draw-windows <folder>` in the bundle makes pictures of the windows without showing them.
 
 **Why:** macOS may run an app that was downloaded and not moved from a temporary, read-only path. Its start at login and the
