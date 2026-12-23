@@ -78,6 +78,7 @@ the app, its helper and the tools is in [part 4 of the agreement](tool-agreement
 
 | Step | What happens | If it fails |
 |---|---|---|
+| Look | macOS must run the helper: it is started once, with nothing to do, and takes its job away. Before anything is copied | Says that Millryte is switched off, if macOS lists it as off. Otherwise says what macOS answered. Both lead to Login Items |
 | Try | Copies each store into `~/.millryte/trial`, runs the current version of each tool on its copy, then the new one. Safe mode, spare ports. Each must answer, and count the same rows | The copies are deleted. Says whether the new version is bad, or to try again later |
 | Hold, only if a store changes version | Commands wait, the tools stop, the app takes the lock, and looks until nobody has these stores open. 30 seconds in all | Lets everything go, starts the tools again, and names the program that was in the way |
 | Hand over | The helper says that it is ready, the app signs the journal over and quits | As above, and the helper's job is removed |
@@ -96,7 +97,19 @@ one, and loses the helper for good at each one, while an agent writes.
 | `again.rs` | Gives macOS the helper's job again when it is gone |
 | `message.rs` | The helper's one message, for when no app can say what is in the way |
 | `power.rs` | No update on battery power below 20% |
+| `words.rs` | What the menu and `millryte status` say about an update that is over, or could not begin |
 
+- **A tool that does not work already** does not stop an update. If its current version does not run on its copy, only the
+  new one is tried, on a fresh copy, and it need not work. Afterwards the menu names the tool as not checked. If the update
+  changes how that tool's data is stored, the user has to agree first.
+- **A store that cannot be copied does stop it.** The menu names the tool, and nothing was changed. This is a limit of the
+  first release.
+- **How it ended** is in `~/.millryte/update-result.json`. The app reads it at its start and after the check. It can be
+  missing, and then the menu says nothing. That a version is installed and a tool was not checked is said for a day.
+- **What a store held before its backup was put back** is kept beside the backup. The menu shows it in the Finder, and
+  `helper.log` and `millryte status` give the path.
+- **Whether macOS lists Millryte as switched off** comes from `launchctl print-disabled`. It is not known yet whether the
+  switch under Login Items is in that list.
 
 - In a trial, a new program gets two minutes for its first answer. macOS checks it at its first start, which has taken
   tens of seconds.
