@@ -74,6 +74,10 @@ fn domain() -> String {
 }
 
 fn launchctl(args: &[&str]) -> Option<(Exit, String)> {
+    #[cfg(debug_assertions)]
+    if let Some(played) = std::env::var_os("MILLRYTE_TEST_LAUNCHCTL") {
+        return spawn::run(Path::new(&played), args, PATIENCE, || {});
+    }
     spawn::run(Path::new("/bin/launchctl"), args, PATIENCE, || {})
 }
 

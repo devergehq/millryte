@@ -11,6 +11,7 @@
 //! | `restore` | The helper, and the app in its place |
 //! | `trial`, `hold` | The app |
 
+pub mod begin;
 pub mod handover;
 pub mod healthy;
 pub mod helper;
@@ -26,7 +27,7 @@ pub mod swap;
 pub mod trial;
 
 use crate::config::{Config, ToolConfig};
-use crate::spawn::{self, Exit};
+
 use crate::status::Notice;
 use journal::{Journal, Owner, Pen, State};
 use look::{NotQuiet, Program};
@@ -141,6 +142,8 @@ pub fn helper_job(identifier: &str) -> String {
 pub enum Start {
     /// As usual. What an earlier update left behind is gone.
     Go,
+    /// This is the new version, and the helper is checking it: run the tools, but let them accept no change until `verdict`.
+    Check,
     /// Hold no port, start no tool, change nothing, and say this.
     Stay(Notice),
 }
@@ -156,17 +159,31 @@ pub enum Helper {
 }
 
 pub fn helper(identifier: &str) -> Helper {
-    let job = format!(
-        "gui/{}/{}",
-        unsafe { libc::getuid() },
-        helper_job(identifier)
-    );
-    let ctl = Path::new("/bin/launchctl");
-    match spawn::run(ctl, &["print", &job], Duration::from_secs(5), || {}) {
-        Some((Exit::Code(0), _)) => Helper::There,
-        // "Could not find specified service". It has other codes for what it could not find out.
-        Some((Exit::Code(113), _)) => Helper::Gone,
-        _ => Helper::Unknown,
+    // Only asked, so it needs no folder.
+    let macos = jobs::Launchd { files: "/".into() };
+    match jobs::Jobs::find(&macos, &helper_job(identifier)) {
+        jobs::Found::There(_) => Helper::There,
+        jobs::Found::Gone => Helper::Gone,
+        jobs::Found::Unknown => Helper::Unknown,
+    }
+}
+
+/// Whether the helper has just put this version in place, and has not decided about it.
+fn checked(home: &Path) -> bool {
+    journal::read(home).is_ok_and(|j| {
+        j.owner == Owner::Helper
+            && j.state == State::Swapped
+            && j.to.as_deref() == Some(crate::version().as_str())
+    })
+}
+
+/// Returns once the helper has decided for this version. If it decides against it, it ends this app.
+pub fn verdict(home: &Path) {
+    loop {
+        match journal::read(home) {
+            Ok(j) if matches!(j.state, State::Done | State::None) => return,
+            _ => std::thread::sleep(Duration::from_millis(500)),
+        }
     }
 }
 
@@ -176,6 +193,9 @@ pub fn at_start(
     helper: impl Fn() -> Helper,
     leftovers: impl Fn(),
 ) -> std::io::Result<Start> {
+    if checked(home) && helper() != Helper::Gone {
+        return Ok(Start::Check);
+    }
     if let Some(why) = stay(home, &helper) {
         return Ok(Start::Stay(why));
     }

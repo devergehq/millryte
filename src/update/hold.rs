@@ -17,7 +17,8 @@ const AGAIN: Duration = Duration::from_millis(200);
 /// Everything is still. The app hands this over to the helper, or lets it go.
 #[must_use]
 pub struct Held<'a> {
-    pub lock: Alone,
+    /// Only if a store changes version. Otherwise nobody but the tools has to stop.
+    pub lock: Option<Alone>,
     pub pen: Pen,
     pub id: String,
     pub changes: Vec<Change>,
@@ -28,7 +29,7 @@ pub struct Held<'a> {
 impl Held<'_> {
     /// Call the update off: commands go on, and the tools start again.
     pub fn let_go(self) {
-        let_go(&self.pen, Some(self.lock), self.tools);
+        let_go(&self.pen, self.lock, self.tools);
     }
 }
 
@@ -87,10 +88,20 @@ pub fn hold<'a>(
         return Err(CalledOff::Later("A tool could not be stopped".into()));
     }
     step("tools stopped");
+    if changes.is_empty() {
+        return Ok(Held {
+            lock: None,
+            pen,
+            id,
+            changes,
+            stores,
+            tools,
+        });
+    }
     let until = Instant::now() + patience.hold;
     match still(lock, &paths, looker, until, step) {
         Ok(lock) => Ok(Held {
-            lock,
+            lock: Some(lock),
             pen,
             id,
             changes,

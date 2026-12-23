@@ -13,6 +13,10 @@ description = "A menu-bar app that runs a set of local developer tools and keeps
 name = "millryte-app"
 path = "src/bin/app/main.rs"
 
+[[bin]]
+name = "millryte-helper"
+path = "src/bin/helper.rs"
+
 [dependencies]
 libc = "0.2.192"
 # SQLite is built in, as in the four tools, so that a store is read the way they read it.

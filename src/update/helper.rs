@@ -32,6 +32,8 @@ pub struct Plan {
     pub new: App,
     /// The stores that change version.
     pub stores: Vec<(String, PathBuf)>,
+    /// The tools that were healthy before, and must be again.
+    pub tools: Vec<String>,
 }
 
 pub fn folder(home: &Path) -> PathBuf {
@@ -92,7 +94,7 @@ impl Plan {
     }
 
     /// `None` if there is none for this update, or if it cannot be understood.
-    fn read(home: &Path, id: Option<&str>) -> Option<Plan> {
+    pub fn read(home: &Path, id: Option<&str>) -> Option<Plan> {
         let text = std::fs::read(plan_file(home)).ok()?;
         let plan: Plan = serde_json::from_slice(&text).ok()?;
         // The other app is deleted at the end, so it must be where updates are kept.
@@ -137,6 +139,23 @@ pub struct Report {
     pub to: Option<String>,
     /// Sentences.
     pub why: Option<String>,
+}
+
+fn waiting(home: &Path) -> PathBuf {
+    folder(home).join("waiting")
+}
+
+/// For the app in place, which shows it. `None` when the helper goes on.
+pub fn tell(home: &Path, told: Option<&Told>) {
+    let _ = match told {
+        Some(t) => rename_in(&waiting(home), t.text.as_bytes()),
+        None => std::fs::remove_file(waiting(home)),
+    };
+}
+
+/// What the helper waits for.
+pub fn told(home: &Path) -> Option<String> {
+    std::fs::read_to_string(waiting(home)).ok()
 }
 
 pub fn report_file(home: &Path) -> PathBuf {

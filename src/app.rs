@@ -2,6 +2,7 @@
 
 use crate::config::{Config, Timing};
 use crate::control;
+use crate::status::Notice;
 use crate::supervisor::Supervisor;
 use crate::update::{self, Start};
 use std::fs::File;
@@ -42,20 +43,36 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
     let id = config.identifier.clone();
     let helper = move || update::helper(&id);
     let leftovers = || update::end_leftovers(config);
-    let tools = Arc::new(match update::at_start(&config.home, &helper, leftovers)? {
+    let start = update::at_start(&config.home, &helper, leftovers)?;
+    let tools = Arc::new(match &start {
         Start::Go => Supervisor::start(config, timing)?,
+        Start::Check => Supervisor::checking(config, timing)?,
+        Start::Stay(why) => Supervisor::idle(config, why.clone()),
+    });
+    let home = config.home.clone();
+    match start {
+        Start::Go => {}
+        Start::Check => {
+            let tools = tools.clone();
+            std::thread::spawn(move || {
+                update::verdict(&home);
+                tools.accept_changes();
+            });
+        }
         Start::Stay(why) => {
-            let home = config.home.clone();
+            let tools = tools.clone();
             // Once nothing is in the way any more, end with 1, and macOS starts the app afresh.
             std::thread::spawn(move || loop {
                 std::thread::sleep(Duration::from_secs(1));
                 if !update::in_the_way(&home, &helper) {
                     std::process::exit(1);
                 }
+                // What the helper waits for says more than that it is there.
+                let told = update::helper::told(&home).map(|text| Notice { text, wrong: true });
+                tools.say(Some(told.unwrap_or_else(|| why.clone())));
             });
-            Supervisor::idle(config, why)
         }
-    });
+    }
     match control::serve(&config.home, tools.clone()) {
         // The tools and the menu do not need it. Only the `millryte` command has to wait for room.
         Err(e) if e.kind() == ErrorKind::StorageFull => {

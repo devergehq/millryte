@@ -32,6 +32,8 @@ pub enum Msg {
     /// there is no process.
     Hold(Sender<()>),
     Release,
+    /// Whether the tool accepts changes, from now on and after every start.
+    Changes(bool),
     Quit,
     /// Send a sign-in link for this ticket. The sender hears whether the tool was told.
     Open(String, Sender<bool>),
@@ -150,6 +152,8 @@ pub struct Runner {
     pub shared: Arc<Mutex<Shared>>,
     pub tx: Sender<Msg>,
     pub rx: Receiver<Msg>,
+    /// False while a new version is being checked.
+    pub changes: bool,
 }
 
 struct Machine {
@@ -210,6 +214,11 @@ impl Runner {
                 }
                 Some(Msg::Release) => {
                     m.release();
+                    false
+                }
+                Some(Msg::Changes(yes)) => {
+                    m.r.changes = yes;
+                    m.tell(&serde_json::json!({ "changes": yes }));
                     false
                 }
                 Some(Msg::Open(ticket, told)) => {
@@ -526,10 +535,10 @@ impl Machine {
         })?;
         update::started::add(&self.r.home, pid);
         drop(read);
-        // Local names and updates change these three values later (DEV-1651, DEV-1647).
+        // Local names and closing sign-ins change two of these values later (DEV-1651, DEV-1647).
         let line = serde_json::json!({
             "agreement": AGREEMENT, "ports": [3, 4], "address": t.address(),
-            "hostname": null, "changes": true, "end_sign_ins": false,
+            "hostname": null, "changes": self.r.changes, "end_sign_ins": false,
         });
         // If it has ended already this fails, and the news of its end says why.
         let _ = write.write_all(format!("{line}\n").as_bytes());

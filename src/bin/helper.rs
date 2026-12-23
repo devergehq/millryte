@@ -1,0 +1,204 @@
+//! `millryte-helper --home <folder> --app <identifier> --place <Millryte.app>`: the job that finishes an update, or takes it
+//! back. macOS starts it. What it does is in `update::helper`; here is how it gets the update, and what is real.
+
+use millryte::config::Config;
+use millryte::control::{ask, Ask};
+use millryte::health;
+use millryte::status::State as Tool;
+use millryte::update::begin::HANDED;
+use millryte::update::handover::receive;
+use millryte::update::healthy::Seen;
+use millryte::update::helper::{self, From, Helper, Limits, Plan, Told};
+use millryte::update::jobs::{Found, Jobs, Launchd};
+use millryte::update::journal::{self, Owner, State};
+use millryte::update::lock::Alone;
+use millryte::update::look::{self, Looker};
+use millryte::update::{helper_job, started, swap};
+use std::io::{Error, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn main() {
+    // A thread that panics would leave the update with nobody. macOS starts a program that crashed again.
+    millryte::app::end_on_panic();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args[..] {
+        ["--home", home, "--app", app, "--place", place] => {
+            update(Path::new(home), app, Path::new(place))
+        }
+        // It asks macOS who has a store open with a program of its own, as the app does.
+        ["store-holders", ..] => {
+            let stores: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
+            if look::store_holders(&stores, &mut std::io::stdout()).is_err() {
+                std::process::exit(1);
+            }
+        }
+        // 0, or macOS would start it again and again.
+        _ => eprintln!("millryte-helper: this program is only for Millryte itself"),
+    }
+}
+
+fn update(home: &Path, app: &str, place: &Path) {
+    let me = helper_job(app);
+    let jobs = Launchd {
+        files: millryte::env::home().join("Library/LaunchAgents"),
+    };
+    let program = std::env::current_exe().unwrap_or_else(|_| "/nowhere".into());
+    let looker = Looker::new(&program);
+    let table = place.join("Contents/Resources/millryte.json");
+    let last = std::cell::RefCell::new(None);
+    let helper = Helper {
+        home,
+        app,
+        me: &me,
+        jobs: &jobs,
+        exchange: &swap::exchange,
+        sealed: &|p| millryte::seal::sealed(p).ok(),
+        seen: &|plan, pid| seen(home, &table, plan, pid),
+        end_tools: &|| {
+            if !started::end(home, Duration::from_secs(7)) {
+                log(home, "a tool of the new version could not be ended");
+            }
+        },
+        looker: &looker,
+        limits: limits(),
+        place,
+        stores: &|| stores(&table),
+        waits: &|told: Option<&Told>| {
+            helper::tell(home, told);
+            if *last.borrow() != told.cloned() {
+                log(home, told.map_or("it goes on", |t| &t.text));
+                last.replace(told.cloned());
+            }
+        },
+        step: &|s| {
+            log(home, s);
+            millryte::kill_here("helper", s, || {});
+            millryte::kill_here("both", s, || {
+                if let Found::There(Some(pid)) = jobs.find(app) {
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            });
+        },
+    };
+    let from = taken(home);
+    if let Err(e) = helper.run(from) {
+        log(home, &format!("it ends with an error: {e}"));
+        std::process::exit(1);
+    }
+}
+
+/// Wait until the update is the helper's, or is none any more. While the journal is the app's, only the app changes anything.
+fn taken(home: &Path) -> From {
+    let mut lock: Option<Option<Alone>> = None;
+    loop {
+        match journal::read(home) {
+            Ok(j) if j.owner == Owner::Helper || j.state == State::None => {
+                return match lock {
+                    Some(l) if j.owner == Owner::Helper => {
+                        millryte::kill_here("helper", "taken", || {});
+                        From::App(l)
+                    }
+                    _ => From::CutOff,
+                };
+            }
+            Ok(j) if lock.is_none() => {
+                let id = j.update.unwrap_or_default();
+                let fine = |l: Option<&Alone>| {
+                    millryte::kill_here("helper", "handed", || {});
+                    match Plan::read(home, Some(&id)) {
+                        Some(p) if l.is_some() != p.stores.is_empty() => Ok(()),
+                        _ => Err(Error::other("the plan does not fit what the app sent")),
+                    }
+                };
+                // Also fails while the app is not ready for it, or is gone. Then the journal says how it goes on.
+                lock = receive(home, &id, HANDED, fine).ok();
+            }
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// How the new version is. Asked about once a second.
+fn seen(home: &Path, table: &Path, plan: &Plan, pid: i32) -> Seen {
+    let status = match ask(home, &Ask::Status) {
+        Ok(s) => s,
+        Err(e) => return Seen::Bad(format!("The new version does not answer: {e}")),
+    };
+    if status.version != plan.new.version {
+        return Seen::Bad(format!("Version {} runs instead", status.version));
+    }
+    let (config, journal) = match (Config::load(table), journal::read(home)) {
+        (Ok(c), Ok(j)) => (c, j),
+        (Err(e), _) | (_, Err(e)) => return Seen::Later(format!("A file cannot be read: {e}")),
+    };
+    for name in &plan.tools {
+        let shown = status.tools.iter().find(|t| &t.name == name);
+        let tool = config.tools.iter().find(|t| &t.name == name);
+        let (Some(shown), Some(tool)) = (shown, tool) else {
+            return Seen::Bad(format!("The new version has no {name}"));
+        };
+        if shown.state == Tool::PortTaken {
+            return Seen::Later(format!("{}: {}", shown.title, shown.summary));
+        }
+        if shown.state != Tool::Running {
+            let why = shown.reason.as_ref().map(|r| format!(": {r}"));
+            let why = why.unwrap_or_default();
+            return Seen::Bad(format!("{}: {}{why}", shown.title, shown.summary));
+        }
+        let health = match health::check(tool, Duration::from_secs(5)) {
+            Ok(h) => h,
+            Err(why) => return Seen::Bad(format!("{}: {why}", shown.title)),
+        };
+        let change = journal.stores.iter().find(|c| &c.tool == name);
+        let version = health.store.map(|s| s.version);
+        if change.is_some_and(|c| version != Some(c.to)) {
+            return Seen::Bad(format!(
+                "{}: its store has another version than in the trial",
+                shown.title
+            ));
+        }
+    }
+    Seen::Good(pid)
+}
+
+fn stores(table: &Path) -> Vec<(String, PathBuf)> {
+    let tools = Config::load(table).map(|c| c.tools).unwrap_or_default();
+    let place = |t: &millryte::config::ToolConfig| Some((t.name.clone(), t.store_path().ok()?));
+    tools.iter().filter_map(place).collect()
+}
+
+fn limits() -> Limits {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MILLRYTE_TEST_FAST").is_some() {
+        let ms = Duration::from_millis;
+        return Limits {
+            quit: ms(8000),
+            term: ms(4000),
+            quiet: ms(3000),
+            whole: ms(1500),
+            healthy: ms(12000),
+            between: ms(200),
+            again: ms(300),
+            by_hand: ms(3000),
+            copying: ms(3000),
+            settled: ms(500),
+        };
+    }
+    Limits::default()
+}
+
+/// macOS keeps nothing of what a job like this one prints.
+fn log(home: &Path, what: &str) {
+    let mut now: libc::timeval = unsafe { std::mem::zeroed() };
+    unsafe { libc::gettimeofday(&mut now, std::ptr::null_mut()) };
+    let logs = home.join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    let f = std::fs::File::options()
+        .append(true)
+        .create(true)
+        .open(logs.join("helper.log"));
+    let _ = f.and_then(|mut f| writeln!(f, "{} {what}", now.tv_sec));
+}
