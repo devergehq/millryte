@@ -10,6 +10,8 @@ mod journal;
 #[allow(dead_code)]
 #[path = "../update/lock.rs"]
 mod lock;
+#[path = "launcher/mcp.rs"]
+mod mcp;
 
 use journal::Commands;
 use lock::Lock;
@@ -40,9 +42,14 @@ fn main() {
         unsafe { File::from_raw_fd(fd.expect("it was just looked at")) }
     });
     let name = name();
+    if is_mcp(name) {
+        // Closed and never unlocked. Open for as long as the session lives, it would keep every update out.
+        drop(handed);
+        mcp::serve(name, home)
+    }
     // Then there is no update either, and nothing to wait for.
     if app(&home).is_err() {
-        never_opened(name, &home)
+        fail(name, NO_APP, &never_opened(&home))
     }
     let (lock, swaps) = wait(name, &home, handed);
     become_it(name, &home, lock, swaps)
@@ -62,12 +69,48 @@ fn app(home: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-fn never_opened(name: &str, home: &Path) -> ! {
-    let why = format!(
+/// An agent's connection to a tool, which lives as long as its session.
+fn is_mcp(name: &str) -> bool {
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    // Every other option goes to the server. Help would not be an answer that a session can read.
+    ["floor", "rulebook"].contains(&name)
+        && first.is_some_and(|a| a == "mcp")
+        && !args.any(|a| a == "--help" || a == "-h")
+}
+
+fn never_opened(home: &Path) -> String {
+    format!(
         "Millryte has not been opened yet, or HOME is another folder here: nothing in {}. Nothing was done. Open Millryte once.",
         home.display()
-    );
-    fail(name, NO_APP, &why)
+    )
+}
+
+fn lock_cannot_be_opened(home: &Path, e: &Error) -> String {
+    let at = home.join("lock");
+    let at = at.display();
+    format!("{at} cannot be opened: {e}. Nothing was done.")
+}
+
+/// Why commands still had to wait when the time was up.
+fn waited(home: &Path) -> String {
+    match journal::read(home) {
+        Ok(_) => "Millryte is being updated. Nothing was done. Try again in a minute.",
+        Err(_) => "Millryte cannot tell whether an update is running. Nothing was done. Open Millryte: its menu says what to do.",
+    }
+    .into()
+}
+
+fn cannot_be_started(app: &Path, program: &Path, e: &Error) -> String {
+    if app.is_dir() {
+        let at = program.display();
+        format!("{at} cannot be started: {e}. Nothing was done. Install Millryte again.")
+    } else {
+        let at = app.display();
+        format!(
+            "Millryte is not at {at}. Nothing was done. Open Millryte once, or install it again."
+        )
+    }
 }
 
 /// `MILLRYTE_HOME` moves the folder, in safe mode only.
@@ -96,7 +139,7 @@ fn name() -> &'static str {
     }
 }
 
-fn patience() -> Duration {
+fn patience(seconds: u64) -> Duration {
     // Shorter in a test. Not in the program that ships.
     if cfg!(debug_assertions) {
         if let Some(ms) = std::env::var("LAUNCHER_PATIENCE_MS")
@@ -106,16 +149,13 @@ fn patience() -> Duration {
             return Duration::from_millis(ms);
         }
     }
-    Duration::from_secs(60)
+    Duration::from_secs(seconds)
 }
 
 /// The shared lock, and how often the app had been swapped when it was taken.
 fn wait(name: &str, home: &Path, mut handed: Option<File>) -> (Lock, u64) {
-    let lock = Lock::open(home).unwrap_or_else(|e| {
-        let at = home.join("lock");
-        let why = format!("{} cannot be opened: {e}. Nothing was done.", at.display());
-        fail(name, NO_APP, &why)
-    });
+    let lock =
+        Lock::open(home).unwrap_or_else(|e| fail(name, NO_APP, &lock_cannot_be_opened(home, &e)));
     // Time that the Mac sleeps does not count.
     let start = Instant::now();
     let mut told = !std::io::stderr().is_terminal();
@@ -140,12 +180,8 @@ fn wait(name: &str, home: &Path, mut handed: Option<File>) -> (Lock, u64) {
                 lock.unlock();
             }
         }
-        if start.elapsed() >= patience() {
-            let why = match journal::read(home) {
-                Ok(_) => "Millryte is being updated. Nothing was done. Try again in a minute.",
-                Err(_) => "Millryte cannot tell whether an update is running. Nothing was done. Open Millryte: its menu says what to do.",
-            };
-            fail(name, TRY_AGAIN, why)
+        if start.elapsed() >= patience(60) {
+            fail(name, TRY_AGAIN, &waited(home))
         }
         if !told && start.elapsed() >= Duration::from_secs(1) {
             // For a person only. An agent often reads both outputs as one, and expects JSON.
@@ -174,7 +210,7 @@ fn become_it(name: &str, home: &Path, lock: Lock, swaps: u64) -> ! {
     loop {
         // Under the lock: another app may have been opened while this waited.
         let Ok(app) = app(home) else {
-            never_opened(name, home)
+            fail(name, NO_APP, &never_opened(home))
         };
         let program = app.join("Contents/Helpers").join(name);
         let path = text(program.clone().into());
@@ -187,14 +223,7 @@ fn become_it(name: &str, home: &Path, lock: Lock, swaps: u64) -> ! {
         };
         // The app may just be changing places.
         if e.kind() != ErrorKind::NotFound || start.elapsed() > Duration::from_secs(1) {
-            let why = if app.is_dir() {
-                let at = program.display();
-                format!("{at} cannot be started: {e}. Install Millryte again.")
-            } else {
-                let at = app.display();
-                format!("Millryte is not at {at}. Nothing was done. Open Millryte once, or install it again.")
-            };
-            fail(name, NO_APP, &why)
+            fail(name, NO_APP, &cannot_be_started(&app, &program, &e))
         }
         std::thread::sleep(Duration::from_millis(50));
     }

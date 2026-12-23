@@ -31,6 +31,10 @@ impl Mac {
             std::fs::create_dir_all(m.at(d)).unwrap();
         }
         std::fs::copy(launcher(), m.at(".millryte/launcher")).unwrap();
+        // macOS checks a new program at its first start, which can take longer than a test waits. By its own name it only
+        // says that it is no tool.
+        let first = Command::new(m.at(".millryte/launcher")).output().unwrap();
+        assert_eq!(first.status.code(), Some(64));
         symlink(m.at("M.app"), m.at(".millryte/app")).unwrap();
         for t in ["drafting-desk", "review-desk", "floor", "rulebook"] {
             symlink("/bin/bash", m.at("M.app/Contents/Helpers").join(t)).unwrap();

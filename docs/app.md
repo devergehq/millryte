@@ -83,6 +83,21 @@ the link to the app, and notices a command that was replaced. Nothing puts the c
 - One start costs about 2 ms more. A new launcher file costs more than 100 ms once, because macOS checks it at its first
   start. So the app writes it only when it has changed.
 
+### An agent's connection
+
+`src/bin/launcher/mcp.rs` is what `floor mcp` and `rulebook mcp` start: a process that stays with an agent's session, and
+starts the tool in the app anew for each request. See [part 4 of the agreement](tool-agreement.md#the-mcp-process).
+
+What Claude Code did in headless sessions (2.1.357), which decided the design:
+
+| The server | The session |
+|---|---|
+| Has a new tool and says that its list changed | Can use it from the next message on, not in a turn that is going on |
+| Has changed a tool | Goes on with the arguments it knows. An error that names what is needed now is enough for it to correct itself |
+| Ends between calls | Starts it again at the next call. If that takes more than 30 seconds, the tool is lost to it |
+| Ends in a call | Does not send the call again |
+| Has no tools at first | A short `claude -p` run is over before it hears of any |
+
 ## The menu
 
 `src/bin/app/layout.rs` says what is in the menu, `menu.rs` shows it, and `icon.rs` draws the icon. The menu and
@@ -175,18 +190,7 @@ test app with an identifier of its own, has macOS run it, kills it, quits it, op
 Both need a "Developer ID Application" certificate, so they do not run in CI. `scripts/bundle-mac.sh` makes the
 bundle; the real identifier has to be asked for with `--real`, because opening that bundle adds it to your login items.
 
-## At each release, from the second one on
-
-The launcher of one release has to work with the app of the next, and the other way round. Run the test of each with the
-launcher of the other. It takes a few minutes, because a released launcher waits a full minute:
-
-```
-LAUNCHER=<previous Millryte.app>/Contents/Helpers/launcher cargo test --test launcher
-git worktree add ../previous <previous tag>
-LAUNCHER=<new Millryte.app>/Contents/Helpers/launcher cargo test --manifest-path ../previous/Cargo.toml --test launcher
-```
-
-### From a second device
+## At each release, the first one too: from a second device
 
 What this Mac asks itself never leaves it, so this needs a phone or another computer. It takes five minutes.
 
@@ -209,6 +213,17 @@ What this Mac asks itself never leaves it, so this needs a phone or another comp
 Write down the date, the device and what step 4 showed. If anything was shown, the names must not stay on: say so before
 the release.
 
+## At each release, from the second one on
+
+The launcher of one release has to work with the app of the next, and the other way round. Run the test of each with the
+launcher of the other. It takes several minutes, because a released launcher waits a full minute:
+
+```
+LAUNCHER=<previous Millryte.app>/Contents/Helpers/launcher cargo test --test launcher --test mcp
+git worktree add ../previous <previous tag>
+LAUNCHER=<new Millryte.app>/Contents/Helpers/launcher cargo test --manifest-path ../previous/Cargo.toml --test launcher --test mcp
+```
+
 ## Not built yet
 
-Swapping the app, going back, downloading, putting the commands on PATH and the MCP process.
+Swapping the app, going back, downloading, and putting the commands on PATH.
