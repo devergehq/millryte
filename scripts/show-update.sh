@@ -4,11 +4,12 @@
 #   scripts/show-update.sh build    make three versions and check them. Shows nothing
 #   scripts/show-update.sh show     VISIBLE: puts the TEST copy into the menu bar. Version 1.1.0 is there as a release
 #   scripts/show-update.sh next     1.2.0 is there too, which does not work
+#   scripts/show-update.sh click [tool]   as a click on the version that waits, and yes to the question about this tool
 #   scripts/show-update.sh end      take everything away again
 #
 # 1.0.0  Floor does not work. The others do.
 # 1.1.0  Floor still does not work, and its data would change: Millryte asks first. Afterwards: "Not checked: Floor".
-# 1.2.0  Rulebook works on the copy and crashes after the exchange, so 1.1.0 comes back, and what 1.2.0 left is kept.
+# 1.2.0  Floor works again, so nothing is asked. Rulebook works on the copy and crashes after the exchange, so 1.1.0 comes back, and what 1.2.0 left is kept.
 #
 # The tools are stand-ins. The identifier, the ports and the folder are the test's own. It needs the signing identity.
 set -euo pipefail
@@ -69,7 +70,7 @@ case "${1:-}" in
     sqlite3 "$DIR/data/floor.db" "PRAGMA journal_mode=WAL; CREATE TABLE notes(text TEXT); INSERT INTO notes VALUES ('a post'); PRAGMA user_version=1;" >/dev/null
     version 1.0.0 store=1,exit=78 store=1
     version 1.1.0 store=2,exit=78 store=1
-    version 1.2.0 store=2,exit=78 store=2,outside,crash=300
+    version 1.2.0 store=2 store=2,outside,crash=300
     ditto "$DIR/1.0.0/Millryte.app" "$APP"
     cat > "$DIR/server.py" <<'P'
 import http.server, os, sys
@@ -97,6 +98,9 @@ P
     nohup python3 -I "$DIR/server.py" "$DIR" "$PORT" > "$DIR/server.log" 2>&1 &
     echo $! > "$DIR/server.pid"
     "$APP/Contents/MacOS/Millryte" ;;
+  click)
+    printf '%s\n' "${@:2}" | sed '/^$/d' > "$DIR/home/test-click.new"
+    mv "$DIR/home/test-click.new" "$DIR/home/test-click" ;;
   next) echo 1.2.0 > "$DIR/latest" ;;
   end)
     # Each step on its own, because `show` can have stopped anywhere.
@@ -122,5 +126,5 @@ P
     gone "folder" "$(ls -d "$DIR" 2>/dev/null || true)"
     gone "file of a job" "$(ls "$HOME/Library/LaunchAgents" 2>/dev/null | grep "^\.*$ID" || true)"
     exit $BAD ;;
-  *) sed -n '2,8p' "$0"; exit 64 ;;
+  *) sed -n '2,9p' "$0"; exit 64 ;;
 esac

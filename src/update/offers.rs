@@ -24,8 +24,11 @@ pub struct Offer {
     pub version: String,
     /// The user has clicked, and it is being tried.
     pub trying: bool,
-    /// These tools do not work now, and their data would change. The user has to agree to that first.
+    /// These tools do not work now, and their data would change, or may. The user has to agree to that first.
     pub ask: Vec<String>,
+    /// Of one of them, nobody knows whether it would.
+    #[serde(default)]
+    pub may: bool,
     /// How many times that was found out. Each time the menu asks by itself, because the user has just clicked.
     pub asked: u32,
 }
@@ -151,8 +154,8 @@ impl Offers {
         let Some(o) = &mut now.offer else { return };
         o.trying = false;
         match e {
-            CalledOff::Ask(names) => {
-                o.ask = names.clone();
+            CalledOff::Ask { tools, may } => {
+                (o.ask, o.may) = (tools.clone(), *may);
                 o.asked += 1;
             }
             _ => {

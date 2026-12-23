@@ -30,6 +30,18 @@ fn releases(config: &Config, _bundle: &std::path::Path) -> Option<(Releases, Dur
     (UPDATES && config.real).then(|| (Releases::real(), offers::FIRST, offers::EVERY))
 }
 
+/// In a test copy, this file is a click on the version that waits. Its lines are the tools for which the user has agreed.
+#[cfg(debug_assertions)]
+fn click_by_file(offers: std::sync::Arc<offers::Offers>, file: std::path::PathBuf) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let agreed = std::fs::read_to_string(&file).unwrap_or_default();
+        if std::fs::remove_file(&file).is_ok() {
+            offers.install(agreed.lines().map(str::to_owned).collect());
+        }
+    });
+}
+
 fn fail(why: &str) -> ! {
     eprintln!("millryte: {why}");
     // Not 0: macOS then tries again, at most every 10 seconds.
@@ -96,6 +108,10 @@ fn main() {
     let offers = releases(&config, &bundle).map(|(releases, first, every)| {
         let offers = millryte::app::offers(&config, &bundle, &app.tools, releases, |_| {});
         offers.clone().run(first, every);
+        #[cfg(debug_assertions)]
+        if !config.real {
+            click_by_file(offers.clone(), config.home.join("test-click"));
+        }
         offers
     });
     menu::run(app.tools.clone(), offers, links)

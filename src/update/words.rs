@@ -92,8 +92,10 @@ pub fn offer(o: &Offer) -> (String, &'static str) {
 }
 
 /// Before the data of tools changes that do not work already: the title and the text. `tools` are what the menu calls them.
-pub fn although(version: &str, tools: &[String]) -> (String, String) {
+/// `may`: nobody knows whether all of it would change.
+pub fn although(version: &str, tools: &[String], may: bool) -> (String, String) {
     let all = and(tools);
+    let changes = if may { "may change" } else { "changes" };
     let (does, them, still) = match tools {
         [one] => ("does", "it", format!("{one} still does")),
         _ => ("do", "them", "they still do".into()),
@@ -102,7 +104,7 @@ pub fn although(version: &str, tools: &[String]) -> (String, String) {
         format!("Install Millryte {version} although {all} {does} not work?"),
         format!(
             "{all} {does} not work with the version you have now, so the update cannot be checked for {them}.\n\nThis update \
-             changes how the data of {all} is stored. A backup is made first. If {still} not work afterwards, the new \
+             {changes} how the data of {all} is stored. A backup is made first. If {still} not work afterwards, the new \
              version stays."
         ),
     )
@@ -305,7 +307,7 @@ mod tests {
         assert_eq!(offer(&o).0, "Install Millryte 0.9.0…");
         o.trying = true;
         assert_eq!(offer(&o).0, "Trying Millryte 0.9.0 on a copy of your data");
-        let (t, text) = although("0.9.0", &["Floor".into()]);
+        let (t, text) = although("0.9.0", &["Floor".into()], false);
         assert_eq!(t, "Install Millryte 0.9.0 although Floor does not work?");
         assert_eq!(
             text,
@@ -313,11 +315,13 @@ mod tests {
              how the data of Floor is stored. A backup is made first. If Floor still does not work afterwards, the new \
              version stays."
         );
-        let (t, text) = although("0.9.0", &["Floor".into(), "Rulebook".into()]);
+        let (t, text) = although("0.9.0", &["Floor".into(), "Rulebook".into()], true);
         assert_eq!(
             t,
             "Install Millryte 0.9.0 although Floor and Rulebook do not work?"
         );
+        let may = "\n\nThis update may change how the data of Floor and Rulebook is stored. A backup is made first. If";
+        assert!(text.contains(may), "{text}");
         assert!(text.contains("checked for them") && text.contains("If they still do not work"));
     }
 

@@ -312,7 +312,7 @@ fn offer(s: &Status, o: &Offer) -> Entry {
 pub fn although(s: &Status) -> Option<Question> {
     let o = s.offer.as_ref().filter(|o| !o.ask.is_empty())?;
     let tools: Vec<String> = o.ask.iter().map(|t| title(s, t)).collect();
-    let (title, text) = words::although(&o.version, &tools);
+    let (title, text) = words::although(&o.version, &tools, o.may);
     let yes = "Install";
     Some(Question { title, text, yes })
 }

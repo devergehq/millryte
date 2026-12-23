@@ -320,8 +320,10 @@ fn the_user_is_asked_once_for_each_click_about_tools_that_do_not_work() {
     w.file("0.9.0", 1).unwrap();
     for n in 1..3 {
         w.click(&[]);
-        w.ends(Err(CalledOff::Ask(vec!["floor".into()])));
+        let (tools, may) = (vec!["floor".into()], n == 2);
+        w.ends(Err(CalledOff::Ask { tools, may }));
         let o = w.offer().unwrap();
+        assert_eq!(o.may, may);
         assert_eq!((o.ask, o.asked), (vec!["floor".to_owned()], n));
         assert_eq!(w.said(), "");
     }
