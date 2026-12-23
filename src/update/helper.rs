@@ -1335,6 +1335,10 @@ impl super::restore::Hears for Run<'_> {
             "{tool}'s data as the new version left it is in {at}"
         ));
     }
+
+    fn before_done(&self) {
+        self.report(&self.last_report(), self.were_kept());
+    }
 }
 
 fn sentence(w: &Waits) -> String {

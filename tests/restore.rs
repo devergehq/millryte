@@ -147,6 +147,15 @@ impl GoingBack {
         drop(alone(self.home()));
     }
 
+    /// The rows, but not the version and the list of tables.
+    fn damage_rows(&self, tool: usize) {
+        let store = &self.stores[tool].1;
+        assert!(std::fs::metadata(store).unwrap().len() >= 8192);
+        let f = std::fs::File::options().write(true).open(store).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&f, &[0xA5; 4096], 4096).unwrap();
+        assert!(store::about(store).is_ok(), "that alone does not show it");
+    }
+
     fn damage(&self, tool: usize) {
         let f = std::fs::File::options()
             .write(true)
@@ -312,6 +321,18 @@ fn a_store_that_only_may_have_changed_is_put_back_only_if_it_has() {
     g.damage(1);
     run(&g);
     g.all_back("gone, and damaged");
+
+    // One at the same version whose rows cannot be read.
+    let g = GoingBack::to(4);
+    for (_, s) in &g.stores {
+        let c = Connection::open(s).unwrap();
+        c.execute_batch("PRAGMA user_version=4").unwrap();
+    }
+    g.damage_rows(0);
+    run(&g);
+    assert_eq!(notes(&g.stores[0].1), g.had[0], "the backup is better");
+    assert!(kept(&g, "floor").is_some(), "the damaged one is kept");
+    assert_eq!(notes(&g.stores[1].1), vec!["changed"; 200], "still whole");
 }
 
 #[test]

@@ -40,6 +40,8 @@ pub trait Hears {
     fn waits(&self, w: &Waits);
     /// Where a store was kept that held something new.
     fn kept(&self, tool: &str, at: &Path);
+    /// Before `done` is written. An app that waits for it starts at once, so what it reads then has to be there.
+    fn before_done(&self) {}
 }
 
 pub struct Return<'a> {
@@ -178,6 +180,7 @@ impl Return<'_> {
             f(&id, &stores, &lock, &may)
         };
         if end == End::Done {
+            self.waits.before_done();
             pen.insist(|p| p.write(State::Done))?;
             (self.step)("done");
         }

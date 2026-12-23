@@ -117,13 +117,15 @@ fn nothing_in(c: &Connection) -> Result<bool> {
 }
 
 /// Whether a store that an update may have changed is still at this version. Then it keeps what was written since. One that
-/// a return has emptied is not, and neither is one that cannot be read.
+/// a return has emptied is not, and neither is one that cannot be read or is damaged, because its backup is whole.
 pub fn is_still(store: &Path, version: i64, quiet: &Quiet) -> Result<bool> {
     quiet.covers(store)?;
     if !store.exists() || recover(store).is_err() || is_empty(store) {
         return Ok(false);
     }
-    Ok(about(store).is_ok_and(|(v, _)| v == version))
+    // The version and the names of the tables can be read while the rows cannot.
+    let whole = || check(&open(store, OpenFlags::SQLITE_OPEN_READ_ONLY)?);
+    Ok(about(store).is_ok_and(|(v, _)| v == version) && whole().is_ok())
 }
 
 /// Whether the disk of this folder has room for copies of this many bytes. Twice that is asked for: a tool that upgrades
