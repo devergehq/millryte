@@ -24,7 +24,9 @@ finish() {
   if [[ -x "$APP/Contents/MacOS/Millryte" ]]; then "$APP/Contents/MacOS/Millryte" --unregister; fi
   soon 15 gone || launchctl bootout "$JOB"
   that "removed: macOS has no such job" gone
+  # Both copies, while their files are still there.
   "$LSREGISTER" -u "$APP" 2>/dev/null
+  "$LSREGISTER" -u "$DIR/changed/Millryte.app" 2>/dev/null
   if [[ "$DIR" == /tmp/millryte-check.* ]]; then rm -rf "$DIR"; fi
   [[ $FAILED == 0 ]] && echo "all passed" || echo "some failed"
   exit $FAILED

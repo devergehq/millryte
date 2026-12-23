@@ -147,6 +147,10 @@ pub fn menu(s: &Status) -> Vec<Entry> {
         all.push(line());
         all.extend(s.commands.iter().map(|c| entry(&short(c), None)));
     }
+    if !s.names.is_empty() {
+        all.push(line());
+        all.extend(s.names.iter().map(|n| entry(&short(n), None)));
+    }
     all.extend([
         line(),
         Entry {
@@ -234,6 +238,7 @@ mod tests {
             name: "floor".into(),
             title: "Floor".into(),
             address: "http://floor.localhost:4777".into(),
+            hostname: None,
             state,
             summary: "a summary".into(),
             reason: reason.map(Into::into),
@@ -251,6 +256,7 @@ mod tests {
             test_copy: false,
             notice: None,
             commands: vec![],
+            names: vec![],
             tools: vec![tool],
         }
     }
@@ -335,6 +341,22 @@ mod tests {
         assert_eq!(now.len(), before.len() + 2);
         let said = now.iter().find(|e| e.label == s.commands[0]).unwrap();
         assert!(said.action.is_none());
+    }
+
+    #[test]
+    fn why_the_local_names_are_off_is_said_and_is_no_alarm() {
+        let mut s = status(State::Running, None);
+        s.names = vec!["Local names are off".into(), "To close it".into()];
+        assert!(!s.needs_attention() && s.text().contains("To close it"));
+        let labels: Vec<_> = menu(&s).into_iter().map(|e| e.label).collect();
+        let end = [
+            "",
+            "Local names are off",
+            "To close it",
+            "",
+            "Quit Millryte",
+        ];
+        assert!(labels.ends_with(&end.map(String::from)), "{labels:?}");
     }
 
     #[test]

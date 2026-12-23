@@ -74,7 +74,6 @@ impl Tickets {
 }
 
 /// Only the tool's own address, `/`, and a short fragment. Otherwise a tool could have any page opened.
-/// DEV-1651 adds the tool's local name.
 fn is_own(link: &str, address: &str) -> bool {
     let Some(rest) = link.strip_prefix(address).and_then(|r| r.strip_prefix('/')) else {
         return false;
@@ -117,7 +116,9 @@ impl Links {
     }
 
     fn order(&self, tool: &str) {
-        let Some(address) = self.0.tools.address(tool) else {
+        // Asked again after the wait: the local names may have gone on or off by then.
+        let page = || self.0.tools.tool(tool).map(|t| t.page());
+        let Some(now_at) = page() else {
             return;
         };
         let ticket = match new_ticket() {
@@ -125,7 +126,7 @@ impl Links {
             Err(e) => {
                 eprintln!("millryte: {tool}: no ticket for a sign-in link: {e}");
                 self.0.tools.note(tool, Some(UNSIGNED));
-                return (self.0.open)(&address);
+                return (self.0.open)(&now_at);
             }
         };
         self.0.tickets.lock().unwrap().give(tool, &ticket, now());
@@ -139,7 +140,7 @@ impl Links {
                 "millryte: {tool}: no sign-in link {why}, so its page was opened without one"
             );
             self.0.tools.note(tool, Some(UNSIGNED));
-            (self.0.open)(&address);
+            (self.0.open)(&page().unwrap_or(now_at));
         }
     }
 
@@ -148,7 +149,11 @@ impl Links {
     }
 
     fn arrived(&self, tool: &str, ticket: &str, link: &str) {
-        let own = self.0.tools.address(tool).is_some_and(|a| is_own(link, &a));
+        let own = self
+            .0
+            .tools
+            .tool(tool)
+            .is_some_and(|t| is_own(link, &t.address) || is_own(link, &t.page()));
         if !own {
             // `order` opens the plain page once it has waited long enough.
             eprintln!("millryte: {tool}: it sent a link that is not to its own page, which was not opened");
@@ -271,7 +276,7 @@ mod tests {
         let note = || tools.status().tools[0].note.clone();
         assert_eq!(note(), None);
 
-        let address = tools.address("floor").unwrap();
+        let address = tools.tool("floor").unwrap().address;
         links.order("floor");
         assert_eq!(opened.try_recv().unwrap(), address);
         assert_eq!(note().as_deref(), Some(UNSIGNED));

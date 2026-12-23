@@ -302,10 +302,14 @@ fn send_link(t: &Tool, ticket: &str) {
         Ok(a) if !safe => a,
         _ => return eprintln!("stand-in: no link was sent"),
     };
+    let own = match &t.hostname {
+        Some(h) => format!("https://{h}"),
+        None => t.address.clone(),
+    };
     let base = if t.is("elsewhere") {
         "http://elsewhere.localhost:1"
     } else {
-        &t.address
+        &own
     };
     for n in 0..if t.is("two-links") { 2 } else { 1 } {
         let link = format!("{base}/#sign-in=MADE-UP-{n}");

@@ -31,6 +31,8 @@ pub enum Msg {
     /// there is no process.
     Hold(Sender<()>),
     Release,
+    /// The local name to run with, or none.
+    Name(Option<String>),
     Quit,
     /// Send a sign-in link for this ticket. The sender hears whether the tool was told.
     Open(String, Sender<bool>),
@@ -56,6 +58,7 @@ impl Shared {
                 name: t.name.clone(),
                 title: t.title.clone(),
                 address: t.address(),
+                hostname: None,
                 state: State::Starting,
                 summary: "Starting".into(),
                 reason: None,
@@ -166,6 +169,8 @@ struct Machine {
     /// Counts processes, so that news of an earlier one is not taken for news of this one.
     run: u64,
     held: bool,
+    /// The local name for the next start.
+    hostname: Option<String>,
     /// Who waits for the process to be gone, during a hold.
     still: Option<Sender<()>>,
     /// Whether a start was put off by a hold.
@@ -209,6 +214,10 @@ impl Runner {
                 }
                 Some(Msg::Release) => {
                     m.release();
+                    false
+                }
+                Some(Msg::Name(n)) => {
+                    m.rename(n);
                     false
                 }
                 Some(Msg::Open(ticket, told)) => {
@@ -258,6 +267,7 @@ impl Machine {
             answer_due: false,
             run: 0,
             held: false,
+            hostname: None,
             still: None,
             put_off: false,
             logged: RefCell::default(),
@@ -359,6 +369,15 @@ impl Machine {
         self.still = None;
         if std::mem::take(&mut self.put_off) && self.wanted && matches!(self.phase, Phase::Down) {
             self.launch();
+        }
+    }
+
+    fn rename(&mut self, hostname: Option<String>) {
+        if self.hostname != hostname {
+            self.hostname = hostname;
+            if matches!(self.phase, Phase::Up(_)) {
+                self.stop(Then::Start);
+            }
         }
     }
 
@@ -490,7 +509,10 @@ impl Machine {
         match self.start(path) {
             Ok(child) => {
                 self.set(State::Starting, "Starting", None);
-                self.shared(|s| s.status.pid = Some(child.pid));
+                self.shared(|s| {
+                    s.status.pid = Some(child.pid);
+                    s.status.hostname = self.hostname.clone();
+                });
                 self.phase = Phase::Up(child);
             }
             Err(e) => {
@@ -524,10 +546,10 @@ impl Machine {
             ],
         })?;
         drop(read);
-        // Local names and updates change these three values later (DEV-1651, DEV-1647).
+        // Updates change the last two values later (DEV-1647).
         let line = serde_json::json!({
             "agreement": AGREEMENT, "ports": [3, 4], "address": t.address(),
-            "hostname": null, "changes": true, "end_sign_ins": false,
+            "hostname": self.hostname, "changes": true, "end_sign_ins": false,
         });
         // If it has ended already this fails, and the news of its end says why.
         let _ = write.write_all(format!("{line}\n").as_bytes());
@@ -573,6 +595,7 @@ impl Machine {
                     signal: libc::SIGTERM,
                     next,
                 };
+                self.shared(|s| s.status.hostname = None);
                 self.set(State::Stopping, "Stopping", None);
             }
             other => self.phase = other,
@@ -590,7 +613,10 @@ impl Machine {
             }
         };
         let exit = spawn::reap(child.pid);
-        self.shared(|s| s.status.pid = None);
+        self.shared(|s| {
+            s.status.pid = None;
+            s.status.hostname = None;
+        });
         if matches!(then, Some(Then::Quit)) {
             return true;
         }
