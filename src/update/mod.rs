@@ -15,6 +15,7 @@
 
 pub mod again;
 pub mod begin;
+pub mod fetch;
 pub mod handover;
 pub mod healthy;
 pub mod helper;
