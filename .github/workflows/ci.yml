@@ -46,6 +46,24 @@ jobs:
           SIGN_ID=- scripts/bundle-mac.sh --real target/tools target
           scripts/check-bundle.sh target/tools
 
+  waits:
+    name: waits for the maintainer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          # The merge, and before it main.
+          fetch-depth: 2
+      # It only says so. It cannot stop a merge, and a change to the check itself would get past it: see "Which changes wait" in docs/app.md.
+      - run: |
+          CODE=0; perl scripts/waits.pl HEAD^1 HEAD > waits.txt || CODE=$?
+          cat waits.txt; { echo '```'; cat waits.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          [[ $CODE != 10 ]] || echo "::warning title=This waits for the maintainer's yes::$(tail -n +2 waits.txt | paste -sd, -)"
+          [[ $CODE == 0 || $CODE == 10 ]]
+
   release:
     name: release scripts
     runs-on: macos-15
@@ -59,3 +77,4 @@ jobs:
       - run: |
           corepack prepare pnpm@10.17.1
           PNPM=10.17.1 scripts/check-release.sh
+      - run: scripts/check-waits.sh

@@ -304,6 +304,7 @@ top of `src/bin/stand-in.rs`.
 cargo fmt --check && cargo clippy --all-targets && scripts/test.sh
 scripts/check-bundle.sh <folder with the four tools>
 scripts/check-release.sh
+scripts/check-waits.sh
 cargo test --test links -- --ignored --test-threads 4
 cargo test --test full -- --ignored
 scripts/check-launchd.sh
@@ -326,6 +327,22 @@ test app with an identifier of its own, has macOS run it, kills it, quits it, op
 Both need a "Developer ID Application" certificate, so they do not run in CI. With one,
 `MILLRYTE_TEST_SIGN="Developer ID Application" cargo test --test program` runs whole updates that ask for the real signature. `scripts/bundle-mac.sh` makes the
 bundle; the real identifier has to be asked for with `--real`, because opening that bundle adds it to your login items.
+
+## Which changes wait
+
+`.github/waits.txt` lists the files whose changes wait for the maintainer's yes, however small they are: signing in, the updater, signing,
+releases, libraries and what else touches security. Which files changed decides it, not the reviewer. **Anything new waits as well,
+whatever file it is in**, and that no program can see.
+
+`scripts/waits.pl` says it for your branch, and GitHub says it on each pull request. It only says so: it stops nothing. A new version
+of a tool in `resources/tools.json` waits if a file on that tool's own list changed, and always if the tool has no list or its changes
+cannot be seen. GitHub cannot see two of the tools, which are private, so there each new version of them waits.
+
+A pull request could change the check itself. So whoever merges runs the one that is on main:
+
+```
+git show origin/main:scripts/waits.pl | perl - "$(git merge-base origin/main <commit>)" <commit>
+```
 
 ## Making a release
 
