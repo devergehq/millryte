@@ -227,7 +227,7 @@ file ends, however it ends. `MILLRYTE_HOME` moves the folder, and is obeyed in s
 ### The journal
 
 ```json
-{"format":1,"state":"holding","owner":"app","swaps":12,"from":"1.2.0","to":"1.3.0","stores":[{"tool":"floor","from":4,"to":5}]}
+{"format":1,"state":"holding","owner":"app","update":"8d853003a0395ca2","swaps":12,"from":"1.2.0","to":"1.3.0","stores":[{"tool":"floor","from":4,"to":5}]}
 ```
 
 - **`swaps` goes up by one each time the app in place changes, in either direction.** An update that is put back raises it
@@ -235,6 +235,8 @@ file ends, however it ends. `MILLRYTE_HOME` moves the folder, and is obeyed in s
   cannot know whether a swap was counted, so it raises it as well. One too many only makes a command start again.
 - `owner` is `app` or `helper`: the only one that may write the journal, and the one that clears it.
 - `stores` lists only the stores whose version changes.
+- `update` is a new random name for each update. Its plan, its backup and the user's answers carry it, so that nothing of an
+  earlier update is taken for this one. Tools and commands do not need it.
 - **Clearing** means writing `none`, with `owner` back to `app` and `swaps` kept. The file is never deleted.
 
 | `state` | In the design's table | Commands, if `stores` is empty | Commands, if it is not |
@@ -253,8 +255,17 @@ file ends, however it ends. `MILLRYTE_HOME` moves the folder, and is obeyed in s
 | `holding` to `going_back` | `helper` | The helper, which macOS starts again | What the design's table says (S-2). The app stays down ([next part](#keeping-the-app-down)) |
 | `done` | `helper` | The helper | Clears the journal and removes itself |
 
-If the app finds `owner` is `helper` and macOS has no such job, it registers the helper again and leaves the journal to it.
-The app never clears a journal the helper owns.
+**If the helper is gone,** because the user switched it off or its files were deleted, the app gives macOS its job again and
+leaves the journal to it. The app never clears a journal the helper owns, and never finishes an update in its place. It looks
+at every start and every 10 seconds while `owner` is `helper`. A job that has had no process for 10 seconds counts as
+gone: macOS also keeps a job whose program was deleted.
+
+- The program is the copy in `~/.millryte/update/helper` if its signature is good, or else the helper in the app's own
+  bundle, copied there first. The job is always `<app identifier>.helper`, and macOS has only one job of a name, so
+  there are never two.
+- If macOS refuses the job, or never runs it, the app starts no tool and says that Millryte has to be turned on under Login
+  Items. It keeps trying. In `done` it says nothing, because the update is decided and the tools run.
+- Once the journal is its own again, the app removes a job that was left behind, with its file.
 
 **If the app cannot clear its own journal**, on a full disk for example, it keeps trying, and commands wait until then. It
 starts the tools meanwhile only if macOS says that the helper's job does not exist. Without that answer it starts none and
@@ -288,14 +299,17 @@ with `SuccessfulExit` set to false: **after exit code 0 it stays down**, and aft
 
 | `state` | The app |
 |---|---|
-| `swapped`, and its own version is `to` | Runs, and starts the tools with `changes` false |
-| `going_back`, and its own version is `from` | Runs with no tools and holds no ports. The menu says what it is waiting for |
+| `swapped`, its own version is `to`, and macOS has the helper's job | Runs, and starts the tools with `changes` false |
 | `done` | Runs as usual |
-| Anything else | Exits with 0 at once. If macOS has no helper job, it registers the helper first |
+| Anything else | Runs with no tools, holds no ports and changes nothing. The menu says what is being waited for |
+
+- Once nothing is in the way any more, such an app ends with 1, and macOS starts it afresh.
 
 - Just before it swaps, in either direction, the helper asks macOS that the app's job has no process, and stops one if it
-  has. An app that starts in between only reads the journal and exits.
-- The helper starts the app through the service manager after each swap, and whenever it clears the journal without one.
+  has. An app that starts in between starts no tool.
+- The helper starts the app through the service manager after each swap, and whenever it ends an update without one.
+- **The helper ends only when an app runs, or it stays and somebody can see why.** Normally the app's menu says it. If no app
+  can, the helper shows one message by itself, once for each update.
 
 ### Who holds the lock
 
@@ -318,13 +332,15 @@ with `SuccessfulExit` set to false: **after exit code 0 it stays down**, and aft
 
 **Handing over.** macOS starts the helper, so it is not the app's child and inherits nothing.
 
-1. The app registers the helper, still as `owner`, and sends it the open lock file over a Unix socket (`SCM_RIGHTS`). When
-   no store changes there is no lock to send, and the rest is the same.
-2. The helper writes `"owner":"helper"`, and then answers. The app exits with 0. The helper does nothing else until
-   macOS says the app's job has no process.
-3. With no answer after 10 seconds, the app removes the helper's job, waits until macOS says it has ended, and reads the
-   journal. Whatever it says, nothing has been swapped yet, so the app takes `owner` back, clears it and starts the tools.
-   This is the only time it writes over the helper.
+1. The app registers the helper before it holds anything, and waits up to 60 seconds for it to connect to a Unix socket. It
+   makes sure that the one who connects is the process that macOS names for this job.
+2. The app writes `holding`, and takes the lock if a store changes. It sends the helper the open lock file (`SCM_RIGHTS`).
+   When no store changes there is no lock to send, and the rest is the same.
+3. The helper checks the lock and the update's plan, and answers "ready" within 10 seconds. It writes nothing yet.
+4. **The app writes `"owner":"helper"` itself**, as its last write, stops its tools and exits with 0. So there is never
+   a moment with two who may write. The helper does nothing until it reads that, and until macOS says the app's job has
+   no process.
+5. If anything fails before step 4, the app clears its journal, starts the tools, and removes the helper's job.
 
 If the helper dies the lock is free until macOS starts it again and it takes it back. The journal keeps commands out
 meanwhile, which is why both are needed.
@@ -332,6 +348,37 @@ meanwhile, which is why both are needed.
 **Before a store is put back**, the helper must hold the lock, and look again and again until no program has that store
 open. It has no time limit: data written by an open program would be lost (R-22). The old app is already back by then. It
 starts no tools until Done. It looks too, only to name the program in its menu.
+
+### How an update ends
+
+| Ends as | App in place | Changed stores |
+|---|---|---|
+| Worked | The new one | As the new version made them |
+| Went back | The old one | The backup from before the update |
+| Kept, because the user chose it when going back did not succeed | The new one | As the new version made them |
+| Another app was put in place by hand | That one | Older than `to`: the backup. Otherwise as they are |
+
+- **Every ending goes through `done`.** The helper writes the result and `done`, starts the app, writes `none` with
+  `owner` back to `app`, and removes itself. After `done` nothing is undone.
+- **The rule for the data:** an app older than `to` gets the data from before the update, and `to` itself keeps the data
+  that it has. An older version never has to read what a newer one wrote.
+- **What the new version wrote is kept.** Before a backup is put back, the store as it is goes beside that backup, as
+  `<tool>.before-going-back-<n>.db`.
+- The backup of an update that was kept without passing its check is not deleted until a later update has worked.
+- **An app with its own `NSUpdateSecurityPolicy` is not installed.** It could keep the helper from taking it back.
+- On battery power below 20% no update starts. The app looks before the trial and again before the hand-over.
+
+**What the helper waits for** is in `~/.millryte/update/waiting.json`, which only the helper writes and the app shows.
+The user's answer is a file beside it, with the update's name in its first line. The helper takes no other answer:
+
+| File | The user |
+|---|---|
+| `keep` | Keeps the new version |
+| `by-hand` | Puts the previous version back in the Finder |
+| `give-up` | Goes on without a backup that cannot be used. That tool refuses its store until there is a new version, and the others run |
+| `begin-empty` | Lets the tools named in the next lines begin with no data, because nothing is left of it |
+
+**If macOS does not let the helper replace the app,** the helper waits, says how to allow it, and tries again by itself.
 
 ### Who has a store open
 
@@ -466,6 +513,11 @@ session has a kept one, it asks a server for the list, and sends `notifications/
 the agent sees only a slow answer. A second later its session knows the new version's tools, and Claude uses them from the
 user's next message on. In the turn that was waiting it does not see them yet. This was seen with Claude Code; Codex was not
 tried.
+
+**Calls of the release before.** A session that is open during an update keeps the old arguments of a tool that it has
+loaded. So each MCP tool still takes the calls of the release before, or refuses them with an error that names what is
+needed now and says that nothing was done. A tool that is gone says what to use instead. An argument that a tool does
+not know is always refused, never ignored. Each tool has a test that makes the calls of the release before.
 
 *Test.* `tests/mcp.rs` covers each row and rule. In a tool: `initialize` and one call must be answered in the same way
 whether the server is new or has answered others before, so **nothing may live only in its memory**.

@@ -679,3 +679,173 @@ fn the_app_can_quit_at_every_moment_of_the_hand_over() {
         }
     });
 }
+
+/// The real Floor and the real rulebook, on made-up stores, with posts made through the launcher. `MILLRYTE_TEST_REAL` is a folder
+/// with `old/floor`, `old/rulebook`, `new/floor` and `new/rulebook`, where the new ones raise the version of their stores, and with
+/// `rulebook.db`, made by the old one, with an active rule. To go back, a third tool passes its trial and then crashes.
+#[test]
+#[ignore = "needs real tools: see MILLRYTE_TEST_REAL"]
+fn real_tools_go_forward_and_back_with_every_post_and_rule() {
+    let real = PathBuf::from(std::env::var("MILLRYTE_TEST_REAL").unwrap());
+    for (words, version) in [("store=1", "1.3.0"), ("store=1,outside,crash=300", "1.2.0")] {
+        let dir = tempfile::Builder::new()
+            .prefix("m")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let mut w = World {
+            table: String::new(),
+            jobs: Pretend::new(),
+            port: free(),
+            dir,
+        };
+        let (user, root) = (w.root().join("user"), w.root());
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(w.home()).unwrap();
+        // Where the launcher looks.
+        std::os::unix::fs::symlink(w.home(), user.join(".millryte")).unwrap();
+        std::fs::copy(real.join("rulebook.db"), root.join("rulebook.db")).unwrap();
+        let tool = |name: &str, var: &str, program: &str, words: &str| {
+            let store = root.join(format!("{name}.db"));
+            let port = if name == "floor" { w.port } else { free() };
+            serde_json::json!({
+                "name": name, "title": name, "port": port, "program": format!("Helpers/{program}"),
+                "store": { "variable": var, "path": store }, "env": { var: store, "STAND_IN": words },
+            })
+        };
+        let table = |words: &str| {
+            let tools = [
+                tool("floor", "FLOOR_DB", "floor", ""),
+                tool("rulebook", "RULEBOOK_DB", "rulebook", ""),
+                tool("review-desk", "STAND_IN_DB", "stand-in", words),
+            ];
+            serde_json::json!({ "identifier": APP, "home": w.home(), "tools": tools }).to_string()
+        };
+        // Ports stay the same in both.
+        let old = table("store=1");
+        let new = old.replace("\"store=1\"", &format!("\"{words}\""));
+        for (app, v, table, set) in [
+            (w.place(), "1.2.0", &old, "old"),
+            (begin::new_app(&w.home()), "1.3.0", &new, "new"),
+        ] {
+            bundle(&app, v, table);
+            let helpers = app.join("Contents/Helpers");
+            for name in ["floor", "rulebook"] {
+                std::fs::copy(real.join(set).join(name), helpers.join(name)).unwrap();
+                sign(&helpers.join(name));
+            }
+            std::fs::copy(env!("CARGO_BIN_EXE_launcher"), helpers.join("launcher")).unwrap();
+            sign(&helpers.join("launcher"));
+            sign(&app);
+        }
+        w.table = old;
+        let killed = root.join("killed");
+        w.jobs.open(
+            &root,
+            &[
+                ("HOME", user.to_str().unwrap()),
+                ("SHELL", "/bin/sh"),
+                ("MILLRYTE_TEST_FAST", "1"),
+                ("MILLRYTE_TEST_KILLED", killed.to_str().unwrap()),
+            ],
+        );
+        let text = |p: PathBuf| p.to_str().unwrap().to_owned();
+        let app = Job {
+            label: APP.into(),
+            program: w.place().join("Contents/MacOS/Millryte"),
+            args: vec![
+                text(w.place().join("Contents/Resources/millryte.json")),
+                "--update-when".into(),
+                text(root.join("go")),
+            ],
+        };
+        w.jobs.add(&app).unwrap();
+        w.soon("the app runs", S(60), || w.runs() == Some("1.2.0".into()));
+
+        let run = |name: &str, args: &[&str]| {
+            let link = root.join(name);
+            let _ = std::os::unix::fs::symlink(user.join(".millryte/launcher"), &link);
+            let out = Command::new(&link)
+                .args(args)
+                .current_dir(&user)
+                .env("HOME", &user)
+                .env("FLOOR_DB", root.join("floor.db"))
+                .env("RULEBOOK_DB", root.join("rulebook.db"))
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{name} {args:?}: {out:?}\n{}",
+                w.log()
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        run(
+            "floor",
+            &["join", "--project", "made-up", "--area", "agent"],
+        );
+        let rules = run("rulebook", &["--json", "list"]);
+        assert!(rules.contains("\"state\":\"active\""), "{rules}");
+        let at = |name: &str| {
+            let c = rusqlite::Connection::open(root.join(format!("{name}.db"))).unwrap();
+            c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = (at("floor"), at("rulebook"));
+
+        let stop = AtomicBool::new(false);
+        let posts = std::thread::scope(|s| {
+            let agent = s.spawn(|| {
+                let mut n = 0;
+                while !stop.load(SeqCst) {
+                    run("floor", &["say", &format!("post number {n}")]);
+                    n += 1;
+                }
+                n
+            });
+            w.go();
+            let end = Instant::now() + S(120);
+            while w.report().is_none() || !over(&w) {
+                if agent.is_finished() || Instant::now() > end {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            std::thread::sleep(S(1));
+            stop.store(true, SeqCst);
+            agent.join().unwrap()
+        });
+        assert!(over(&w), "{:?}\n{}", journal::read(&w.home()), w.log());
+        assert_eq!(w.runs().as_deref(), Some(version), "{}", w.log());
+        let after = (at("floor"), at("rulebook"));
+        if version == "1.2.0" {
+            assert_eq!(after, before);
+            // They had been upgraded, and that is kept.
+            let backups = std::fs::read_dir(w.home().join("backups")).unwrap();
+            let kept = |name: &str| format!("{name}.before-going-back-1.db");
+            let folder = backups.last().unwrap().unwrap().path();
+            for (name, was) in [("floor", before.0), ("rulebook", before.1)] {
+                let c = rusqlite::Connection::open(folder.join(kept(name))).unwrap();
+                let v: i64 = c
+                    .query_row("PRAGMA user_version", [], |r| r.get(0))
+                    .unwrap();
+                assert!(v > was, "{name} had not been upgraded");
+            }
+        } else {
+            assert!(
+                after.0 > before.0 && after.1 > before.1,
+                "{before:?} {after:?}"
+            );
+        }
+        assert_eq!(run("rulebook", &["--json", "list"]), rules, "the rules");
+        let c = rusqlite::Connection::open(root.join("floor.db")).unwrap();
+        let got: (i64, i64) = c
+            .query_row(
+                "SELECT count(DISTINCT body), count(*) FROM entries WHERE body LIKE 'post number %'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(got, (posts, posts), "a post is lost or was made twice");
+        println!("{version}: {posts} posts, stores {before:?} to {after:?}");
+    }
+}

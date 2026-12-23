@@ -1057,3 +1057,42 @@ fn a_copy_that_breaks_off_is_replaced_in_the_end() {
     assert!(w.told("not whole"));
     assert_eq!(w.is_whole("broken off"), "1.2.0");
 }
+
+/// As with a full disk: nothing can be made in the app's folder for a while. It waits, and nothing is decided anew.
+#[test]
+fn a_disk_that_takes_nothing_only_makes_it_wait() {
+    use std::os::unix::fs::PermissionsExt;
+    let may = |at: &Path, mode| {
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for (works, after, version) in [
+        (true, "swapped", "1.3.0"),
+        (true, "reported", "1.3.0"),
+        (true, "done", "1.3.0"),
+        (false, "old app started", "1.2.0"),
+        (false, "reported", "1.2.0"),
+        (false, "done", "1.2.0"),
+    ] {
+        let w = World::new(true, works);
+        assert!(w.run(w.first(), after, &swap::exchange).is_err());
+        let home = w.home();
+        may(&home, 0o500);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(MS(700));
+                let still = journal::read(&home).unwrap().state;
+                may(&home, 0o700);
+                assert_ne!(still, State::None, "{after}");
+            });
+            // macOS starts it again if it ends with an error.
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            while catch_unwind(AssertUnwindSafe(|| w.run(From::CutOff, 0, &swap::exchange)))
+                .is_err()
+            {
+                assert!(std::time::Instant::now() < end, "{after}");
+                std::thread::sleep(MS(50));
+            }
+        });
+        assert_eq!(w.is_whole(after), version, "{after}");
+    }
+}
