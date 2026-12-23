@@ -3,7 +3,7 @@
 
 use super::journal::{Change, Pen};
 use super::lock::{self, Alone, Lock};
-use super::look::{Looker, NotQuiet, LIMIT};
+use super::look::{Looker, Named, NotQuiet, LIMIT};
 use super::store;
 use super::trial::Tried;
 use super::{CalledOff, Patience, Step};
@@ -137,6 +137,7 @@ fn still(
     step("locked");
     // The last answer to a look that had its full time.
     let mut last = None;
+    let mut named = Named::default();
     loop {
         let limit = LIMIT.min(left());
         let answer = looker.look(&alone, stores, limit).map(|_| ());
@@ -146,7 +147,7 @@ fn still(
                 step("nobody has them open");
                 return Ok(alone);
             }
-            Err(e) if !cut_short || last.is_none() => last = Some(e),
+            Err(e) if !cut_short || last.is_none() => last = named.of(&e).or(Some(e)),
             Err(_) => {}
         }
         if left() <= AGAIN {

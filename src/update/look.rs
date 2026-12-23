@@ -42,6 +42,31 @@ pub enum NotQuiet {
     NoAnswer(Option<Program>),
 }
 
+/// Whom to name while one look follows the other. A program that is just starting has for a moment all that its parent has
+/// open, so one that the look before did not find is left out. **Only for the text:** for the check, each one counts.
+#[derive(Debug, Default)]
+pub(super) struct Named {
+    before: Option<Vec<(Program, PathBuf)>>,
+}
+
+impl Named {
+    /// `None` after the first look that found one: nobody can say yet which of them stay. If all are new, all are named.
+    pub(super) fn of(&mut self, e: &NotQuiet) -> Option<NotQuiet> {
+        let NotQuiet::Open(now) = e else {
+            return Some(e.clone());
+        };
+        let before = self.before.replace(now.clone())?;
+        let there = |p: &Program| before.iter().any(|(b, _)| b.pid == p.pid);
+        let mut stay = now.clone();
+        stay.retain(|(p, _)| there(p));
+        Some(if stay.is_empty() {
+            e.clone()
+        } else {
+            NotQuiet::Open(stay)
+        })
+    }
+}
+
 /// The proof that a look found these stores closed, while the lock was held alone. It ends when the lock is let go of.
 #[derive(Debug)]
 pub struct Quiet<'a> {
@@ -341,6 +366,31 @@ fn has_open(pid: i32, files: &[((u32, u64), usize)]) -> Result<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_that_only_one_look_found_is_not_named() {
+        let open = |pids: &[i32]| {
+            let name = String::new();
+            let p = |&pid| {
+                (
+                    Program {
+                        pid,
+                        name: name.clone(),
+                    },
+                    "/s".into(),
+                )
+            };
+            NotQuiet::Open(pids.iter().map(p).collect())
+        };
+        let mut n = Named::default();
+        assert_eq!(n.of(&open(&[1, 7])), None, "one look is not enough");
+        assert_eq!(n.of(&open(&[2, 7])), Some(open(&[7])));
+        let none = NotQuiet::NoAnswer(None);
+        assert_eq!(n.of(&none), Some(none.clone()));
+        assert_eq!(n.of(&open(&[2, 7])), Some(open(&[2, 7])), "both stay");
+        // Somebody has it open, so somebody is named.
+        assert_eq!(n.of(&open(&[8, 9])), Some(open(&[8, 9])));
+    }
 
     #[test]
     fn the_table_of_errors() {
