@@ -1141,6 +1141,51 @@ fn any_millryte_that_the_user_puts_there_is_a_way_out() {
     });
 }
 
+/// Applications is empty in the middle of an update, and somebody opens a download, which offers to be moved there.
+#[test]
+fn an_app_that_moves_itself_there_during_an_update_ends_it_and_touches_nothing_else() {
+    use millryte::place::{self, Moved};
+    fn all(at: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut found = vec![];
+        for f in std::fs::read_dir(at).unwrap().map(|f| f.unwrap().path()) {
+            if f.is_dir() {
+                found.extend(all(&f));
+            } else {
+                found.push((f.clone(), std::fs::read(&f).unwrap()));
+            }
+        }
+        found.sort();
+        found
+    }
+    for (works, after) in [(true, "ready"), (false, "going back")] {
+        for version in ["1.1.0", "1.2.0", "1.2.5", "1.4.0"] {
+            let what = format!("{after}, {version}");
+            let w = World::new(true, works);
+            assert!(w.run(w.first(), after, &swap::exchange).is_err());
+            let _ = std::fs::remove_dir_all(&w.plan.at);
+            let download = w.dir.path().join("Downloads/Millryte.app");
+            bundle(&download, version);
+            let folder = [w.plan.at.parent().unwrap().to_owned()];
+            let before = all(&w.home());
+            let ours = |p: &Path| sealed(p).is_some();
+            let moved = place::move_in(&download, &folder, ours);
+            assert_eq!(moved, Moved::To(w.plan.at.clone()), "{what}");
+            assert!(all(&w.home()) == before, "{what}: the update's own files");
+            w.waits.set(6);
+            assert!(w.run(From::CutOff, 0, &swap::exchange).is_ok(), "{what}");
+            assert!(w.ended_or_open(&what), "{what}");
+            assert_eq!(App::at(&w.plan.at).unwrap().version, version, "{what}");
+            // Put back for one that is older than the new version. A later one may read either.
+            if version < "1.3.0" {
+                assert_eq!(store_is(&w.store()), (4, "mine".into()), "{what}");
+            }
+            // And the other way round: the move does not touch the app that the update has put there.
+            let again = place::move_in(&download, &folder, ours);
+            assert!(matches!(again, Moved::Not(_)), "{what}: {again:?}");
+        }
+    }
+}
+
 #[test]
 fn the_new_app_is_never_put_in_as_the_old_one_and_a_download_ends_it() {
     // The old app is thrown away before the exchange, and separately after it.

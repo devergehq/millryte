@@ -1,0 +1,283 @@
+//! The window of an app that was opened from anywhere but Applications. See src/place.rs.
+
+use millryte::place::{self, Moved, Opened, There};
+use millryte::seal::Bad;
+use objc2::rc::Retained;
+use objc2::MainThreadMarker;
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy,
+    NSBitmapImageFileType, NSBitmapImageRep, NSImage,
+};
+use objc2_foundation::{NSDictionary, NSString};
+use std::path::Path;
+use std::time::Duration;
+
+const MOVE: &str = "Move to Applications";
+const OPEN: &str = "Open the Installed One";
+const QUIT: &str = "Quit";
+const NOT_MOVED: &str = "Millryte could not be moved.";
+
+struct Window {
+    says: &'static str,
+    more: String,
+    /// The first one is what Return does.
+    buttons: &'static [&'static str],
+}
+
+fn window(there: &There) -> Window {
+    let (says, more, buttons): (_, _, &[_]) = match there {
+        There::Nothing => (place::MOVE_IT, "", &[MOVE, QUIT]),
+        There::Installed(_) => (place::IS_THERE, "", &[OPEN, QUIT]),
+        There::Other(_) => (
+            "Something else in your Applications folder is called Millryte.",
+            "Rename it or take it out, then open this one again. Nothing was changed.",
+            &[QUIT],
+        ),
+    };
+    Window {
+        says,
+        more: more.into(),
+        buttons,
+    }
+}
+
+fn says(says: &'static str, more: &str) -> Window {
+    Window {
+        says,
+        more: more.into(),
+        buttons: &[QUIT],
+    }
+}
+
+fn failed(why: &str) -> Window {
+    let more =
+        format!("The reason: {why}.\n\nYou can drag it to your Applications folder yourself.");
+    says(NOT_MOVED, &more)
+}
+
+/// Without the advice to drag it there: the copy is not good.
+fn damaged() -> Window {
+    let more = "The reason: it is not as we signed it. Download it again.";
+    says(NOT_MOVED, more)
+}
+
+/// The opened one itself is not good, so it is not offered to move it.
+fn refused(bad: &Bad) -> Window {
+    if bad.foreign {
+        says(
+            "This copy of Millryte is not from Deverge.",
+            "Download Millryte again and install it. If you built it yourself, see \"Building it yourself\" in the README.",
+        )
+    } else {
+        says(
+            "Millryte cannot start.",
+            "The app was changed or damaged after it was installed. Download Millryte again and install it. Your data \
+             stays as it is.",
+        )
+    }
+}
+
+fn not_opened(more: &str) -> Window {
+    says("The installed Millryte could not be opened.", more)
+}
+
+const MARKED: &str =
+    "macOS still treats it as a download. In Finder, drag it out of your Applications folder and \
+    back in. Then open it there.";
+const NOT_STARTED: &str = "macOS did not start it. Open it from your Applications folder.";
+
+/// Asks until there is nothing left to ask. Everything that it opens is in Applications and will not ask the same again.
+pub fn ask(bundle: &Path, check: impl Fn(&Path) -> Result<(), Bad>) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    if let Err(e) = check(bundle) {
+        eprintln!("millryte: {e}");
+        show(&refused(&e), mtm);
+        return;
+    }
+    eprintln!("millryte: {}", place::MOVE_IT);
+    let ours = |b: &Path| check(b).is_ok();
+    let folders = place::applications();
+    loop {
+        let there = place::there(&folders, ours);
+        if !show(&window(&there), mtm) {
+            return;
+        }
+        let wrong = match there {
+            There::Installed(_) => match place::open_installed(&folders, ours, open) {
+                Opened::Yes => return,
+                // Ask about what is there now.
+                Opened::Gone => continue,
+                Opened::Marked => not_opened(MARKED),
+                Opened::Failed => not_opened(NOT_STARTED),
+            },
+            There::Other(_) => return,
+            There::Nothing => match place::move_in(bundle, &folders, ours) {
+                Moved::To(p) if open(&p) => return,
+                Moved::To(_) => not_opened(NOT_STARTED),
+                // One has appeared since. Ask about that one.
+                Moved::Not(_) => continue,
+                Moved::Failed(why) => failed(&why),
+                Moved::Damaged => damaged(),
+            },
+        };
+        show(&wrong, mtm);
+        return;
+    }
+}
+
+/// `-n`, or macOS takes this program, which still runs, for the one to open.
+fn open(app: &Path) -> bool {
+    let args = ["-n", app.to_str().unwrap_or_default()];
+    millryte::spawn::output(Path::new("/usr/bin/open"), &args, Duration::from_secs(30)).is_some()
+}
+
+/// From the bundle, at once. macOS loads the icon of an app that it has not seen before only after the first window is
+/// there, which then has an empty frame.
+fn icon() -> Option<Retained<NSImage>> {
+    NSImage::imageNamed(&NSString::from_str("Millryte"))
+}
+
+fn alert(w: &Window, mtm: MainThreadMarker) -> Retained<NSAlert> {
+    let a = NSAlert::new(mtm);
+    a.setMessageText(&NSString::from_str(w.says));
+    a.setInformativeText(&NSString::from_str(&w.more));
+    if let Some(icon) = icon() {
+        unsafe { a.setIcon(Some(&icon)) };
+    }
+    for b in w.buttons {
+        let b = a.addButtonWithTitle(&NSString::from_str(b));
+        if b.title().to_string() == QUIT {
+            b.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+        }
+    }
+    a
+}
+
+/// `main` blocks these signals, and a window can stay open for hours. Nothing runs yet that has to be stopped first.
+fn end_when_asked() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| millryte::signals::on_stop(|| std::process::exit(0)));
+}
+
+/// Whether the first of two buttons was clicked.
+fn show(w: &Window, mtm: MainThreadMarker) -> bool {
+    end_when_asked();
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    alert(w, mtm).runModal() == NSAlertFirstButtonReturn && w.buttons.len() > 1
+}
+
+/// For looking at the windows without showing them: a picture of each, in this folder.
+pub fn draw(folder: Option<String>) {
+    let folder = folder.unwrap_or_else(|| ".".into());
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    // For scripts/check-bundle.sh: only a bundle has one.
+    println!("icon: {}", if icon().is_some() { "yes" } else { "no" });
+    let p = || "/Applications/Millryte.app".into();
+    for (name, w) in [
+        ("move", window(&There::Nothing)),
+        ("installed", window(&There::Installed(p()))),
+        ("other", window(&There::Other(p()))),
+        ("failed", failed(place::NOT_ALLOWED)),
+        ("damaged", damaged()),
+        ("refused-foreign", refused(&Bad::new(true, ""))),
+        ("refused-changed", refused(&Bad::new(false, ""))),
+        ("not-opened-marked", not_opened(MARKED)),
+        ("not-opened", not_opened(NOT_STARTED)),
+    ] {
+        let file = format!("{folder}/window-{name}.png");
+        let done = png(&w, mtm).is_some_and(|b| std::fs::write(&file, b).is_ok());
+        println!("{file}: {}", if done { "written" } else { "failed" });
+    }
+}
+
+fn png(w: &Window, mtm: MainThreadMarker) -> Option<Vec<u8>> {
+    let a = alert(w, mtm);
+    a.layout();
+    let view = a.window().contentView()?;
+    let rep: Retained<NSBitmapImageRep> =
+        view.bitmapImageRepForCachingDisplayInRect(view.bounds())?;
+    view.cacheDisplayInRect_toBitmapImageRep(view.bounds(), &rep);
+    let none = NSDictionary::new();
+    let data = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &none) };
+    Some(data?.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Not a test: the process that the next one stops.
+    #[test]
+    #[ignore = "the other process of a_window_does_not_keep_the_app_from_being_stopped"]
+    fn waits_as_with_a_window() {
+        std::thread::spawn(|| {
+            millryte::signals::block();
+            end_when_asked();
+            println!("waits");
+            std::thread::sleep(Duration::from_secs(20));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_window_does_not_keep_the_app_from_being_stopped() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        c.args(["--ignored", "--nocapture", "waits_as_with_a_window"]);
+        c.stdout(std::process::Stdio::piped());
+        // As in `main`: blocked before there is any thread.
+        unsafe {
+            c.pre_exec(|| {
+                millryte::signals::block();
+                Ok(())
+            })
+        };
+        let mut child = c.spawn().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(lines.any(|l| l.unwrap().contains("waits")));
+        let asked = std::time::Instant::now();
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        assert_eq!(child.wait().unwrap().code(), Some(0));
+        assert!(asked.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_windows_say_what_was_agreed_and_never_offer_to_replace() {
+        let w = window(&There::Nothing);
+        assert_eq!(w.says, "Millryte needs to be in your Applications folder.");
+        assert_eq!(w.buttons, ["Move to Applications", "Quit"]);
+        let w = window(&There::Installed("/a".into()));
+        assert_eq!(w.says, "Millryte is already in your Applications folder.");
+        assert_eq!(w.buttons, ["Open the Installed One", "Quit"]);
+        assert_eq!(window(&There::Other("/a".into())).buttons, ["Quit"]);
+        assert_eq!(failed("x").buttons, ["Quit"]);
+        // One that is not good is not to be put there by hand either.
+        assert!(failed("x").more.contains("drag it"));
+        assert!(!damaged().more.contains("drag it"));
+        let w = refused(&Bad::new(true, ""));
+        assert_eq!(w.says, "This copy of Millryte is not from Deverge.");
+        let w = refused(&Bad::new(false, ""));
+        assert_eq!(w.says, "Millryte cannot start.");
+        assert_eq!(w.buttons, ["Quit"]);
+        let w = not_opened(MARKED);
+        assert_eq!(w.says, "The installed Millryte could not be opened.");
+        assert_eq!(
+            w.more,
+            "macOS still treats it as a download. In Finder, drag it out of your Applications folder and back in. Then open it there."
+        );
+        assert_eq!(w.buttons, ["Quit"]);
+        assert_eq!(
+            not_opened(NOT_STARTED).more,
+            "macOS did not start it. Open it from your Applications folder."
+        );
+    }
+}
