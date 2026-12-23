@@ -13,6 +13,8 @@ use std::time::Duration;
 /// What is said to the user.
 pub const MOVE_IT: &str = "Millryte needs to be in your Applications folder.";
 pub const IS_THERE: &str = "Millryte is already in your Applications folder.";
+/// Why a move failed, for an account that is not an administrator's.
+pub const NOT_ALLOWED: &str = "your account may not change the Applications folder";
 
 const NAME: &str = "Millryte.app";
 /// A copy that is not finished. The number of the process that makes it follows, and then `.app`.
@@ -90,7 +92,9 @@ pub fn move_in(bundle: &Path, folders: &[PathBuf], ours: impl Fn(&Path) -> bool)
     match done {
         Ok(to) => Moved::To(to),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => Moved::Not(there(folders, ours)),
-        // Without "(os error 13)".
+        // Not for EPERM: then it is macOS that does not allow it, whatever the account may do.
+        Err(e) if e.raw_os_error() == Some(libc::EACCES) => Moved::Failed(NOT_ALLOWED.into()),
+        // Without "(os error 28)".
         Err(e) => {
             let why = e.to_string();
             Moved::Failed(why.split(" (os error").next().unwrap_or(&why).into())
@@ -387,7 +391,7 @@ mod tests {
 
         let m = Mac::new();
         std::fs::set_permissions(&m.1[0], PermissionsExt::from_mode(0o500)).unwrap();
-        assert_eq!(why(&m), "Permission denied");
+        assert_eq!(why(&m), NOT_ALLOWED);
         std::fs::set_permissions(&m.1[0], PermissionsExt::from_mode(0o700)).unwrap();
         assert!(m.names("all").is_empty());
 

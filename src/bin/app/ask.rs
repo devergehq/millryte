@@ -115,7 +115,7 @@ pub fn draw(folder: Option<String>) {
         ("move", window(&There::Nothing)),
         ("installed", window(&There::Installed(p()))),
         ("other", window(&There::Other(p()))),
-        ("failed", failed("Permission denied")),
+        ("failed", failed(place::NOT_ALLOWED)),
     ] {
         let file = format!("{folder}/window-{name}.png");
         let done = png(&w, mtm).is_some_and(|b| std::fs::write(&file, b).is_ok());

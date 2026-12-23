@@ -32,7 +32,8 @@ tool, registers nothing, and writes no file before the user says so, not even a 
 - **It never replaces what is there.** That is the work of the updates, which know the rules for the data. If one appears
   between the question and the click, the window asks again, about that one.
 - **It moves a copy**, checks its signature, and only then gives it its name. If anything fails, the window says why, and
-  nothing is left in Applications. What was opened stays where it is, because macOS may not say where that is.
+  nothing is left in Applications. **The copy that was downloaded stays in Downloads**, because macOS may not say
+  where the opened one is. Opening it again only shows the second window, and it can be thrown away.
 - `Millryte --draw-windows <folder>` in the bundle makes pictures of the windows without showing them.
 
 **Why:** macOS may run an app that was downloaded and not moved from a temporary, read-only path. Its start at login and the
