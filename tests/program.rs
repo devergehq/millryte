@@ -1,0 +1,1027 @@
+//! A whole update with real processes: the app without its menu in a signed bundle, the helper's own program, and the
+//! stand-in as every tool. Only macOS's service manager is played. An agent writes to a store all the time, and the programs
+//! are killed with SIGKILL at every step.
+
+mod service;
+
+use millryte::config::Config;
+use millryte::control::{ask, Ask};
+use millryte::status::State as Tool;
+use millryte::update::helper::{self, Outcome, Report};
+use millryte::update::jobs::{Found, Job, Jobs};
+use millryte::update::journal::{self, Commands, Owner, State};
+use millryte::update::lock::Lock;
+use millryte::update::{begin, helper_job};
+use service::Pretend;
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::time::{Duration, Instant};
+
+const APP: &str = "test.millryte.program";
+const S: fn(u64) -> Duration = Duration::from_secs;
+
+fn free() -> u16 {
+    loop {
+        let a = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = a.local_addr().unwrap().port();
+        if TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+fn sh(program: &str, args: &[&str]) {
+    let done = Command::new(program).args(args).output().unwrap();
+    assert!(done.status.success(), "{program} {args:?}: {done:?}");
+}
+
+/// `floor` changes the version of its store with the app's; `rulebook` does not.
+fn bundle(at: &Path, version: &str, table: &str) {
+    let c = at.join("Contents");
+    for d in ["MacOS", "Helpers", "Resources"] {
+        std::fs::create_dir_all(c.join(d)).unwrap();
+    }
+    std::fs::write(c.join("Resources/millryte.json"), table).unwrap();
+    std::fs::write(c.join("Resources/test-version"), version).unwrap();
+    let list = format!(
+        "<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>Millryte</string>\
+         <key>CFBundleIdentifier</key><string>{APP}</string>\
+         <key>CFBundlePackageType</key><string>APPL</string>\
+         <key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>"
+    );
+    std::fs::write(c.join("Info.plist"), list).unwrap();
+    for (from, to) in [
+        (env!("CARGO_BIN_EXE_headless"), "MacOS/Millryte"),
+        (env!("CARGO_BIN_EXE_millryte"), "Helpers/millryte"),
+        (
+            env!("CARGO_BIN_EXE_millryte-helper"),
+            "Helpers/millryte-helper",
+        ),
+        (env!("CARGO_BIN_EXE_stand-in"), "Helpers/stand-in"),
+    ] {
+        let to = c.join(to);
+        // A clone, which takes no room.
+        sh("/bin/cp", &["-c", from, to.to_str().unwrap()]);
+        if to.parent().unwrap().ends_with("Helpers") {
+            let name = to.file_name().unwrap().to_str().unwrap();
+            let name = name.trim_start_matches("millryte-");
+            sign_as(&to, &format!("{APP}.{name}"));
+        }
+    }
+    sign(at);
+}
+
+/// A real one can be named, such as "Developer ID Application". Then the programs ask for the company's signature, too.
+fn signer() -> Option<String> {
+    std::env::var("MILLRYTE_TEST_SIGN").ok()
+}
+
+fn sign(app: &Path) {
+    sign_as(app, APP);
+}
+
+fn sign_as(what: &Path, identifier: &str) {
+    let who = signer().unwrap_or("-".into());
+    let what = what.to_str().unwrap();
+    sh(
+        "/usr/bin/codesign",
+        &[
+            "--force",
+            "--timestamp=none",
+            "--sign",
+            &who,
+            "--identifier",
+            identifier,
+            what,
+        ],
+    );
+}
+
+/// For the programs. Without a certificate they only ask for the identifiers.
+fn no_certificate() -> &'static [(&'static str, &'static str)] {
+    match signer() {
+        Some(_) => &[],
+        None => &[("MILLRYTE_TEST_NO_CERTIFICATE", "1")],
+    }
+}
+
+struct World {
+    /// A short path: a socket's may only have 104 characters.
+    dir: tempfile::TempDir,
+    jobs: Pretend,
+    port: u16,
+    /// Of version 1.2.0.
+    table: String,
+}
+
+impl World {
+    /// `words` are the stand-in's, for `floor` in the new version. `kill` is where a program is killed.
+    fn new(words: &str, kill: &str) -> World {
+        World::with(words, kill, 0)
+    }
+
+    /// The new app takes `slow` milliseconds before it does anything. If it does, every wait is as in a release.
+    fn with(words: &str, kill: &str, slow: u64) -> World {
+        let dir = tempfile::Builder::new()
+            .prefix("m")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let mut w = World {
+            table: String::new(),
+            jobs: Pretend::new(),
+            port: free(),
+            dir,
+        };
+        let other = free();
+        let table = |words: &str| {
+            let tool = |name: &str, port: u16, words: &str| {
+                let store = w.root().join(format!("{name}.db"));
+                serde_json::json!({
+                    "name": name, "title": name, "port": port, "program": "Helpers/stand-in",
+                    "store": { "variable": "STAND_IN_DB", "path": store },
+                    "env": { "STAND_IN_DB": store, "STAND_IN": words },
+                })
+            };
+            let tools = [
+                tool("floor", w.port, words),
+                tool("rulebook", other, "store=1"),
+            ];
+            serde_json::json!({ "identifier": APP, "home": w.home(), "tools": tools }).to_string()
+        };
+        std::fs::create_dir_all(w.root().join("user")).unwrap();
+        let (old, new) = (table("store=1"), table(words));
+        bundle(&w.place(), "1.2.0", &old);
+        bundle(&begin::new_app(&w.home()), "1.3.0", &new);
+        if slow > 0 {
+            let app = begin::new_app(&w.home());
+            let file = app.join("Contents/Resources/test-slow");
+            std::fs::write(file, slow.to_string()).unwrap();
+            sign(&app);
+        }
+        // Plays what macOS says of the battery: a line of `battery` each time, the last one from then on.
+        let pmset = w.root().join("pmset");
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = warm ] && exit\ncd {}\necho >> asked\nn=$(wc -l < asked)\n\
+             left=$(head -n $n battery | tail -n 1)\n\
+             echo \"Now drawing from 'Battery Power'\"\n\
+             echo \" -InternalBattery-0 (id=1)\t$left%; discharging; 1:00 remaining present: true\"\n",
+            w.root().display()
+        );
+        std::fs::write(w.root().join("battery"), "20\n").unwrap();
+        std::fs::write(&pmset, script).unwrap();
+        let may_run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&pmset, may_run).unwrap();
+        // macOS scans it before its first start.
+        sh(pmset.to_str().unwrap(), &["warm"]);
+        w.table = old;
+        let (user, killed) = (w.root().join("user"), w.root().join("killed"));
+        let names = w.root().join("names");
+        let env = [
+            ("MILLRYTE_TEST_FAST", "1"),
+            ("MILLRYTE_TEST_KILL", kill),
+            ("MILLRYTE_TEST_KILLED", killed.to_str().unwrap()),
+            ("MILLRYTE_TEST_PMSET", pmset.to_str().unwrap()),
+            ("MILLRYTE_TEST_NAMES", names.to_str().unwrap()),
+        ];
+        // Without the first one for a slow app.
+        let env = &env[usize::from(slow > 0)..];
+        let env = [
+            &[("HOME", user.to_str().unwrap()), ("SHELL", "/bin/sh")],
+            env,
+            no_certificate(),
+        ]
+        .concat();
+        w.jobs.open(&w.root(), &env);
+        let text = |p: PathBuf| p.to_str().unwrap().to_owned();
+        let table = w.place().join("Contents/Resources/millryte.json");
+        let app = Job {
+            label: APP.into(),
+            program: w.place().join("Contents/MacOS/Millryte"),
+            args: vec![
+                text(table),
+                "--update-when".into(),
+                text(w.root().join("go")),
+            ],
+        };
+        w.jobs.add(&app).unwrap();
+        w.soon("the app runs", S(30), || w.runs() == Some("1.2.0".into()));
+        w
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.path().to_owned()
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root().join("h")
+    }
+
+    fn place(&self) -> PathBuf {
+        self.root().join("Applications/Millryte.app")
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.home().join("logs/helper.log")).unwrap_or_default()
+    }
+
+    fn soon(&self, what: &str, limit: Duration, f: impl Fn() -> bool) {
+        let end = Instant::now() + limit;
+        while !f() {
+            if Instant::now() > end {
+                let why = std::fs::read_to_string(self.root().join("go.why"));
+                panic!(
+                    "not so: {what}\n{:?}\nhelper {:?}, app {:?}, {why:?}\n{:?}\n{}",
+                    journal::read(&self.home()),
+                    self.jobs.find(&helper_job(APP)),
+                    self.jobs.find(APP),
+                    ask(&self.home(), &Ask::Status).map(|s| s.text()),
+                    self.log()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The version that runs, if all its tools do.
+    fn runs(&self) -> Option<String> {
+        let s = ask(&self.home(), &Ask::Status).ok()?;
+        let all = s.notice.is_none() && s.tools.iter().all(|t| t.state == Tool::Running);
+        all.then_some(s.version)
+    }
+
+    fn go(&self) {
+        std::fs::write(self.root().join("go"), "").unwrap();
+    }
+
+    fn report(&self) -> Option<Report> {
+        serde_json::from_slice(&std::fs::read(helper::report_file(&self.home())).ok()?).ok()
+    }
+
+    /// Nothing is left of an update, and this version runs with a store of this version that has every note.
+    fn is_whole(&self, version: &str, store: i64, written: usize, what: &str) {
+        let home = self.home();
+        let over = || {
+            journal::read(&home).is_ok_and(|j| j.state == State::None && j.owner == Owner::App)
+                && self.jobs.find(&helper_job(APP)) == Found::Gone
+                && self.runs().as_deref() == Some(version)
+        };
+        self.soon(&format!("{what}: whole, with {version}"), S(60), over);
+        let table = Config::load(&self.place().join("Contents/Resources/millryte.json"));
+        assert_eq!(table.unwrap().tools.len(), 2, "{what}");
+        let c = rusqlite::Connection::open(self.root().join("floor.db")).unwrap();
+        let got: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(got, store, "{what}\n{}", self.log());
+        let sum: (i64, i64) = c
+            .query_row(
+                "SELECT count(DISTINCT text), count(*) FROM notes WHERE text LIKE 'agent %'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            sum,
+            (written as i64, written as i64),
+            "{what}: a write is lost\n{}",
+            self.log()
+        );
+        let ok: String = c
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok", "{what}");
+        for f in ["plan.json", "hand", "waiting.json", "message", "keep"] {
+            assert!(
+                !helper::folder(&home).join(f).exists(),
+                "{what}: {f} is left"
+            );
+        }
+        let files = self.root().join("user/Library/LaunchAgents");
+        self.soon(&format!("{what}: the job's file is gone"), S(10), || {
+            std::fs::read_dir(&files).map_or(0, Iterator::count) == 0
+        });
+        // Asked of the tool itself: a request to change something is refused for other reasons, too.
+        self.soon(&format!("{what}: changes are accepted"), S(5), || {
+            self.takes_changes(store) == Some(true)
+        });
+    }
+
+    /// Whether floor takes changes, as it says itself, if it runs and its store has this version.
+    fn takes_changes(&self, store: i64) -> Option<bool> {
+        let at = (Ipv4Addr::LOCALHOST, self.port).into();
+        let host = format!("floor.localhost:{}", self.port);
+        let m = millryte::http::get(at, &host, "/health", S(2)).ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&m.body).ok()?;
+        (v["store"]["version"] == store).then(|| v["changes"].as_bool())?
+    }
+
+    /// Writes as a command does: shares the lock, asks the journal, and counts only what was stored.
+    fn agent(&self, stop: &AtomicBool) -> usize {
+        let mut n = 0;
+        while !stop.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(15));
+            let lock = Lock::open(&self.home()).unwrap();
+            if !lock.try_shared() || !matches!(journal::commands(&self.home()), Commands::Run(_)) {
+                continue;
+            }
+            let c = rusqlite::Connection::open(self.root().join("floor.db")).unwrap();
+            c.busy_timeout(S(5)).unwrap();
+            c.execute("INSERT INTO notes VALUES (?)", [format!("agent {n}")])
+                .unwrap();
+            n += 1;
+        }
+        n
+    }
+
+    /// Run `f` while the agent writes, and give what it wrote.
+    fn while_an_agent_writes(&self, f: impl FnOnce()) -> usize {
+        let stop = AtomicBool::new(false);
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, SeqCst);
+            }
+        }
+        std::thread::scope(|s| {
+            let agent = s.spawn(|| self.agent(&stop));
+            {
+                let _stop = Stop(&stop);
+                f();
+                // And a little after it.
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            agent.join().unwrap()
+        })
+    }
+}
+
+const GOOD: &str = "store=2";
+/// Passes the trial, upgrades the store, and then crashes.
+const BAD: &str = "store=2,outside,crash=300";
+
+/// The update is over: decided, or called off.
+fn over(w: &World) -> bool {
+    let quiet = journal::read(&w.home()).is_ok_and(|j| j.state == State::None);
+    quiet && w.jobs.find(&helper_job(APP)) == Found::Gone && w.runs().is_some()
+}
+
+#[test]
+fn a_good_version_stays_and_a_bad_one_is_taken_back_while_an_agent_writes() {
+    std::thread::scope(|s| {
+        for (words, version, store, outcome) in [
+            (GOOD, "1.3.0", 2, Outcome::Worked),
+            (BAD, "1.2.0", 1, Outcome::Bad),
+            // No store changes.
+            ("store=1", "1.3.0", 1, Outcome::Worked),
+            ("store=1,outside,crash=300", "1.2.0", 1, Outcome::Bad),
+        ] {
+            s.spawn(move || {
+                let w = World::new(words, "");
+                let written = w.while_an_agent_writes(|| {
+                    w.go();
+                    if words == GOOD {
+                        w.soon("the new version is checked", S(60), || {
+                            w.takes_changes(2).is_some()
+                        });
+                        let state = journal::read(&w.home()).unwrap().state;
+                        assert_eq!(state, State::Swapped);
+                        assert_eq!(w.takes_changes(2), Some(false), "not decided yet");
+                    }
+                    w.soon("a result", S(60), || w.report().is_some());
+                    w.soon("it is over", S(60), || over(&w));
+                });
+                w.is_whole(version, store, written, words);
+                assert_eq!(w.report().unwrap().outcome, outcome, "{words}\n{}", w.log());
+                assert!(written > 20, "{written}");
+                println!("{words}: {written} notes\n{}", w.log());
+            });
+        }
+    });
+}
+
+#[test]
+fn the_user_is_told_in_the_app_or_by_one_message_and_a_download_ends_it() {
+    let w = World::new(GOOD, "helper:new app started");
+    let message = w.home().join("logs/message.log");
+    let status = || ask(&w.home(), &Ask::Status).ok();
+    let written = w.while_an_agent_writes(|| {
+        w.go();
+        w.soon("killed", S(60), || w.root().join("killed").exists());
+        // Before macOS starts the helper again: the files that it needs are gone, and the old app, too.
+        std::fs::remove_file(helper::folder(&w.home()).join("plan.json")).unwrap();
+        std::fs::remove_dir_all(begin::new_app(&w.home())).unwrap();
+        // The new version is in place. Its tools take no changes, and it says why.
+        w.soon("the new version tells", S(30), || {
+            status().is_some_and(|s| {
+                let said = s
+                    .notice
+                    .is_some_and(|n| n.wrong && n.text.contains("Download Millryte 1.2.0"));
+                said && s.version == "1.3.0"
+            })
+        });
+        // What the menu gets.
+        let notice = status().unwrap().notice.unwrap();
+        assert!(notice.busy, "no Quit now");
+        let told = notice.told.unwrap();
+        assert_eq!(told.answers, [helper::Answer::Keep, helper::Answer::ByHand]);
+        std::thread::sleep(S(10));
+        assert!(!message.exists(), "an app can tell it");
+        // The user quits to replace it, as the menu does it, but leaves it at that.
+        told.answer(&w.home(), helper::Answer::ByHand).unwrap();
+        let Found::There(Some(pid)) = w.jobs.find(APP) else {
+            panic!("no app runs");
+        };
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        w.soon("it has quit", S(10), || {
+            w.jobs.find(APP) == Found::There(None)
+        });
+        std::thread::sleep(S(1));
+        assert_eq!(
+            w.jobs.find(APP),
+            Found::There(None),
+            "the Finder can replace it\n{}",
+            w.log()
+        );
+        w.soon("it comes back", S(30), || status().is_some());
+        assert!(!message.exists(), "an app can tell it");
+        // Now nobody can.
+        std::fs::remove_dir_all(w.place()).unwrap();
+        w.jobs.restart(APP).unwrap();
+        w.soon("the message", S(30), || message.exists());
+        let text = std::fs::read_to_string(&message).unwrap();
+        assert!(
+            text.contains("Millryte 1.2.0") && text.contains("Your data is safe"),
+            "{text}"
+        );
+        std::fs::remove_file(&message).unwrap();
+        std::thread::sleep(S(10));
+        assert!(!message.exists(), "only once");
+        // Whole, as the Finder does it. In an app that macOS has started, it does not let every program change something.
+        let download = w.root().join("Millryte.app");
+        bundle(&download, "1.2.0", &w.table);
+        std::fs::rename(&download, w.place()).unwrap();
+        w.soon("it is over", S(60), || over(&w));
+    });
+    w.is_whole("1.2.0", 1, written, "downloaded");
+    println!("{written} notes\n{}", w.log());
+}
+
+/// The steps that the helper of one run writes to its log.
+fn steps(words: &str) -> Vec<String> {
+    let w = World::new(words, "");
+    w.go();
+    w.soon("a result", S(60), || w.report().is_some());
+    w.soon("it is over", S(60), || over(&w));
+    let log = w.log();
+    let mut all: Vec<String> = log
+        .lines()
+        .map(|l| l.split_once(' ').unwrap().1.to_owned())
+        .filter(|l| !l.contains('.') && l != "it goes on")
+        .collect();
+    all.dedup();
+    all
+}
+
+#[test]
+fn killed_at_every_step_it_ends_whole() {
+    let mut all: Vec<(&str, String)> = vec![];
+    for words in [GOOD, BAD] {
+        for step in ["handed", "taken"]
+            .map(str::to_owned)
+            .into_iter()
+            .chain(steps(words))
+        {
+            all.push((words, format!("helper:{step}")));
+            all.push((words, format!("both:{step}")));
+        }
+    }
+    for step in [
+        "trying",
+        "copies deleted",
+        "helper registered",
+        "helper connected",
+        "holding",
+        "tools stopped",
+        "locked",
+        "nobody has them open",
+        "helper ready",
+        "signed over",
+    ] {
+        all.push((GOOD, format!("app:{step}")));
+    }
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while let Some((words, kill)) = all.get(next.fetch_add(1, SeqCst)) {
+                    let w = World::new(words, kill);
+                    let killed = || w.root().join("killed").exists();
+                    let written = w.while_an_agent_writes(|| {
+                        w.go();
+                        // "handed" and "taken" are not known to both.
+                        let none = kill == "both:handed" || kill == "both:taken";
+                        w.soon(&format!("{kill} is reached"), S(60), || none || killed());
+                        std::thread::sleep(Duration::from_millis(500));
+                        w.soon(&format!("{words} {kill}: over"), S(60), || over(&w));
+                    });
+                    let now = w.runs().unwrap_or_default();
+                    // Which one it is depends on the step. What counts is that all of it is of one version.
+                    let store = if now == "1.3.0" { 2 } else { 1 };
+                    w.is_whole(&now, store, written, &format!("{words} {kill}"));
+                    if *words == BAD {
+                        assert_eq!(now, "1.2.0", "{kill}\n{}", w.log());
+                    }
+                    println!("{words} {kill}: {now}, {written} notes");
+                }
+            });
+        }
+    });
+}
+
+/// How a helper is gone for good.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Lost {
+    /// Its job and its program.
+    Files,
+    /// Only the program. macOS keeps the job, and never gets it to run.
+    Program,
+    /// Switched off in System Settings, and on again once the app has asked for it.
+    Off,
+}
+
+#[test]
+fn without_a_helper_at_any_step_the_app_brings_it_back() {
+    let mut all: Vec<(&str, String, Lost)> = vec![];
+    let mut all_steps = 0;
+    for words in [GOOD, BAD] {
+        let first = ["handed", "taken"].map(str::to_owned);
+        for step in first.into_iter().chain(steps(words)) {
+            let every = std::env::var_os("MILLRYTE_TEST_ALL").is_some();
+            for (i, lost) in [Lost::Files, Lost::Program, Lost::Off]
+                .into_iter()
+                .enumerate()
+            {
+                // All three at every step take eight minutes.
+                if every || i == all_steps % 3 {
+                    all.push((words, step.clone(), lost));
+                }
+            }
+            all_steps += 1;
+        }
+    }
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while let Some((words, step, lost)) = all.get(next.fetch_add(1, SeqCst)) {
+                    without_a_helper(words, step, *lost);
+                }
+            });
+        }
+    });
+}
+
+fn without_a_helper(words: &str, step: &str, lost: Lost) {
+    let what = format!("{words} {step} {lost:?}");
+    let w = World::new(words, &format!("helper:{step}"));
+    let me = helper_job(APP);
+    let mut asked = false;
+    let written = w.while_an_agent_writes(|| {
+        w.go();
+        let killed = w.root().join("killed");
+        w.soon(&format!("{what}: killed"), S(60), || killed.exists());
+        // Before macOS starts it again, which takes a second.
+        let _ = std::fs::remove_file(begin::helper_copy(&w.home()));
+        match lost {
+            Lost::Files => w.jobs.remove(&me).unwrap(),
+            Lost::Program => {}
+            Lost::Off => w.jobs.switch(&me, false),
+        }
+        // Once it is decided, the tools run, and there is nothing to ask for.
+        let open = || {
+            journal::read(&w.home())
+                .is_ok_and(|j| j.owner == Owner::Helper && j.state != State::Done)
+        };
+        // Nobody starts the app if the helper had just ended it. Then the user does, or the next login.
+        std::thread::sleep(S(2));
+        if w.jobs.find(APP) == Found::There(None) {
+            w.jobs.restart(APP).unwrap();
+        }
+        if lost == Lost::Off && open() {
+            w.soon(&format!("{what}: the app asks for it"), S(30), || {
+                let s = ask(&w.home(), &Ask::Status);
+                s.is_ok_and(|s| s.notice.is_some_and(|n| n.login_items))
+            });
+            asked = true;
+            assert!(open(), "{what}: the app itself finishes nothing");
+        }
+        if !open() {
+            w.soon(&format!("{what}: the tools run"), S(30), || {
+                w.runs().is_some()
+            });
+        }
+        w.jobs.switch(&me, true);
+        w.soon(&format!("{what}: over"), S(60), || over(&w));
+    });
+    let now = w.runs().unwrap_or_default();
+    let store = if now == "1.3.0" { 2 } else { 1 };
+    w.is_whole(&now, store, written, &what);
+    if words == BAD {
+        assert_eq!(now, "1.2.0", "{what}\n{}", w.log());
+    }
+    println!("{what}: {now}, {written} notes, asked {asked}");
+}
+
+#[test]
+fn an_app_that_needs_half_a_minute_to_start_is_not_a_bad_one() {
+    let w = World::with(GOOD, "", 30_000);
+    let begun = Instant::now();
+    let written = w.while_an_agent_writes(|| {
+        w.go();
+        w.soon("a result", S(150), || w.report().is_some());
+        w.soon("it is over", S(90), || over(&w));
+    });
+    assert!(begun.elapsed() > S(30), "{:?}", begun.elapsed());
+    assert_eq!(w.report().unwrap().outcome, Outcome::Worked, "{}", w.log());
+    w.is_whole("1.3.0", 2, written, "slow");
+}
+
+#[test]
+fn no_update_goes_on_with_a_battery_that_is_nearly_empty() {
+    // Before the trial, and after it.
+    for battery in ["19\n", "20\n19\n"] {
+        let w = World::new(GOOD, "");
+        std::fs::write(w.root().join("battery"), battery).unwrap();
+        let why = w.root().join("go.why");
+        let written = w.while_an_agent_writes(|| {
+            w.go();
+            w.soon("it is called off", S(60), || why.exists());
+            w.soon("why", S(5), || {
+                std::fs::read_to_string(&why)
+                    .unwrap()
+                    .contains("The battery is at 19%")
+            });
+        });
+        let asked = std::fs::read_to_string(w.root().join("asked")).unwrap();
+        assert_eq!(asked.lines().count(), battery.lines().count());
+        assert!(
+            !helper::folder(&w.home()).join("helper").exists(),
+            "no helper yet"
+        );
+        assert!(!w.home().join("trial").exists(), "the copies are deleted");
+        w.is_whole("1.2.0", 1, written, battery);
+    }
+}
+
+#[test]
+fn the_app_can_quit_at_every_moment_of_the_hand_over() {
+    let all = [
+        "trying",
+        "copies deleted",
+        "helper registered",
+        "helper connected",
+        "holding",
+        "tools stopped",
+        "locked",
+        "nobody has them open",
+        "helper ready",
+        "signed over",
+    ];
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                while let Some(step) = all.get(next.fetch_add(1, SeqCst)) {
+                    let w = World::new(GOOD, &format!("app-quits:{step}"));
+                    let mut signed = false;
+                    let written = w.while_an_agent_writes(|| {
+                        w.go();
+                        let quit = w.root().join("killed");
+                        w.soon(&format!("{step}: quits"), S(60), || quit.exists());
+                        let j = || journal::read(&w.home()).unwrap();
+                        w.soon(&format!("{step}: decided"), S(30), || {
+                            j().owner == Owner::Helper || w.jobs.find(APP) == Found::There(None)
+                        });
+                        signed = j().owner == Owner::Helper;
+                        if !signed {
+                            assert_eq!(j().state, State::None, "{step}: the journal is clear");
+                            // It ended as the user wished, so only the user opens it again.
+                            std::thread::sleep(S(2));
+                            assert_eq!(w.jobs.find(APP), Found::There(None), "{step}");
+                            w.jobs.restart(APP).unwrap();
+                        }
+                        w.soon(&format!("{step}: over"), S(60), || over(&w));
+                    });
+                    if *step == "signed over" {
+                        assert!(signed);
+                    }
+                    let (now, store) = if signed { ("1.3.0", 2) } else { ("1.2.0", 1) };
+                    w.is_whole(now, store, written, step);
+                    println!("quit at {step}: {now}, {written} notes");
+                }
+            });
+        }
+    });
+}
+
+/// The real Floor and the real rulebook, on made-up stores, with posts made through the launcher. `MILLRYTE_TEST_REAL` is a folder
+/// with `old/floor`, `old/rulebook`, `new/floor` and `new/rulebook`, where the new ones raise the version of their stores, and with
+/// `rulebook.db`, made by the old one, with an active rule. To go back, a third tool passes its trial and then crashes.
+#[test]
+#[ignore = "needs real tools: see MILLRYTE_TEST_REAL"]
+fn real_tools_go_forward_and_back_with_every_post_and_rule() {
+    let real = PathBuf::from(std::env::var("MILLRYTE_TEST_REAL").unwrap());
+    for (words, version) in [("store=1", "1.3.0"), ("store=1,outside,crash=300", "1.2.0")] {
+        let dir = tempfile::Builder::new()
+            .prefix("m")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let mut w = World {
+            table: String::new(),
+            jobs: Pretend::new(),
+            port: free(),
+            dir,
+        };
+        let (user, root) = (w.root().join("user"), w.root());
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(w.home()).unwrap();
+        // Where the launcher looks.
+        std::os::unix::fs::symlink(w.home(), user.join(".millryte")).unwrap();
+        std::fs::copy(real.join("rulebook.db"), root.join("rulebook.db")).unwrap();
+        let tool = |name: &str, var: &str, program: &str, words: &str| {
+            let store = root.join(format!("{name}.db"));
+            let port = if name == "floor" { w.port } else { free() };
+            serde_json::json!({
+                "name": name, "title": name, "port": port, "program": format!("Helpers/{program}"),
+                "store": { "variable": var, "path": store }, "env": { var: store, "STAND_IN": words },
+            })
+        };
+        let table = |words: &str| {
+            let tools = [
+                tool("floor", "FLOOR_DB", "floor", ""),
+                tool("rulebook", "RULEBOOK_DB", "rulebook", ""),
+                tool("review-desk", "STAND_IN_DB", "stand-in", words),
+            ];
+            serde_json::json!({ "identifier": APP, "home": w.home(), "tools": tools }).to_string()
+        };
+        // Ports stay the same in both.
+        let old = table("store=1");
+        let new = old.replace("\"store=1\"", &format!("\"{words}\""));
+        for (app, v, table, set) in [
+            (w.place(), "1.2.0", &old, "old"),
+            (begin::new_app(&w.home()), "1.3.0", &new, "new"),
+        ] {
+            bundle(&app, v, table);
+            let helpers = app.join("Contents/Helpers");
+            for name in ["floor", "rulebook"] {
+                std::fs::copy(real.join(set).join(name), helpers.join(name)).unwrap();
+                sign(&helpers.join(name));
+            }
+            std::fs::copy(env!("CARGO_BIN_EXE_launcher"), helpers.join("launcher")).unwrap();
+            sign(&helpers.join("launcher"));
+            sign(&app);
+        }
+        w.table = old;
+        let killed = root.join("killed");
+        w.jobs.open(
+            &root,
+            &[
+                &[
+                    ("HOME", user.to_str().unwrap()),
+                    ("SHELL", "/bin/sh"),
+                    ("MILLRYTE_TEST_FAST", "1"),
+                    ("MILLRYTE_TEST_KILLED", killed.to_str().unwrap()),
+                ][..],
+                no_certificate(),
+            ]
+            .concat(),
+        );
+        let text = |p: PathBuf| p.to_str().unwrap().to_owned();
+        let app = Job {
+            label: APP.into(),
+            program: w.place().join("Contents/MacOS/Millryte"),
+            args: vec![
+                text(w.place().join("Contents/Resources/millryte.json")),
+                "--update-when".into(),
+                text(root.join("go")),
+            ],
+        };
+        w.jobs.add(&app).unwrap();
+        w.soon("the app runs", S(60), || w.runs() == Some("1.2.0".into()));
+
+        let run = |name: &str, args: &[&str]| {
+            let link = root.join(name);
+            let _ = std::os::unix::fs::symlink(user.join(".millryte/launcher"), &link);
+            let out = Command::new(&link)
+                .args(args)
+                .current_dir(&user)
+                .env("HOME", &user)
+                .env("FLOOR_DB", root.join("floor.db"))
+                .env("RULEBOOK_DB", root.join("rulebook.db"))
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{name} {args:?}: {out:?}\n{}",
+                w.log()
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        run(
+            "floor",
+            &["join", "--project", "made-up", "--area", "agent"],
+        );
+        let rules = run("rulebook", &["--json", "list"]);
+        assert!(rules.contains("\"state\":\"active\""), "{rules}");
+        let at = |name: &str| {
+            let c = rusqlite::Connection::open(root.join(format!("{name}.db"))).unwrap();
+            c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = (at("floor"), at("rulebook"));
+
+        let stop = AtomicBool::new(false);
+        let posts = std::thread::scope(|s| {
+            let agent = s.spawn(|| {
+                let mut n = 0;
+                while !stop.load(SeqCst) {
+                    run("floor", &["say", &format!("post number {n}")]);
+                    n += 1;
+                }
+                n
+            });
+            w.go();
+            let end = Instant::now() + S(120);
+            while w.report().is_none() || !over(&w) {
+                if agent.is_finished() || Instant::now() > end {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            std::thread::sleep(S(1));
+            stop.store(true, SeqCst);
+            agent.join().unwrap()
+        });
+        assert!(over(&w), "{:?}\n{}", journal::read(&w.home()), w.log());
+        assert_eq!(w.runs().as_deref(), Some(version), "{}", w.log());
+        let after = (at("floor"), at("rulebook"));
+        if version == "1.2.0" {
+            assert_eq!(after, before);
+            // They had been upgraded, and that is kept.
+            let backups = std::fs::read_dir(w.home().join("backups")).unwrap();
+            let kept = |name: &str| format!("{name}.before-going-back-1.db");
+            let folder = backups.last().unwrap().unwrap().path();
+            for (name, was) in [("floor", before.0), ("rulebook", before.1)] {
+                let c = rusqlite::Connection::open(folder.join(kept(name))).unwrap();
+                let v: i64 = c
+                    .query_row("PRAGMA user_version", [], |r| r.get(0))
+                    .unwrap();
+                assert!(v > was, "{name} had not been upgraded");
+            }
+        } else {
+            assert!(
+                after.0 > before.0 && after.1 > before.1,
+                "{before:?} {after:?}"
+            );
+        }
+        assert_eq!(run("rulebook", &["--json", "list"]), rules, "the rules");
+        let c = rusqlite::Connection::open(root.join("floor.db")).unwrap();
+        let got: (i64, i64) = c
+            .query_row(
+                "SELECT count(DISTINCT body), count(*) FROM entries WHERE body LIKE 'post number %'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(got, (posts, posts), "a post is lost or was made twice");
+        println!("{version}: {posts} posts, stores {before:?} to {after:?}");
+    }
+}
+
+/// It can end with 0, after which macOS leaves it down, or stay without a word, as with a message on the screen.
+#[test]
+fn a_new_app_that_refuses_to_start_is_taken_back() {
+    for how in ["0", "1", "stays"] {
+        let w = World::new(GOOD, "");
+        let app = begin::new_app(&w.home());
+        std::fs::write(app.join("Contents/Resources/test-refuses"), how).unwrap();
+        sign(&app);
+        let written = w.while_an_agent_writes(|| {
+            w.go();
+            w.soon("a result", S(60), || w.report().is_some());
+            w.soon("it is over", S(60), || over(&w));
+        });
+        assert_eq!(
+            w.report().unwrap().outcome,
+            Outcome::Bad,
+            "{how}\n{}",
+            w.log()
+        );
+        w.is_whole("1.2.0", 1, written, how);
+    }
+}
+
+/// The table is part of each app: with the new version comes the new one, and with the old version the old one.
+#[test]
+fn a_new_table_comes_and_goes_with_its_app() {
+    for good in [true, false] {
+        let w = World::new(if good { GOOD } else { BAD }, "");
+        let app = begin::new_app(&w.home());
+        let file = app.join("Contents/Resources/millryte.json");
+        let mut table: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let was = table["tools"][1]["port"].as_u64().unwrap() as u16;
+        let new = free();
+        table["tools"][1]["port"] = new.into();
+        std::fs::write(&file, table.to_string()).unwrap();
+        sign(&app);
+        let answers = |port: u16| {
+            let host = format!("rulebook.localhost:{port}");
+            millryte::http::get((Ipv4Addr::LOCALHOST, port).into(), &host, "/health", S(2)).is_ok()
+        };
+        assert!(answers(was) && !answers(new));
+        let written = w.while_an_agent_writes(|| {
+            w.go();
+            w.soon("a result", S(60), || w.report().is_some());
+            w.soon("it is over", S(60), || over(&w));
+        });
+        if good {
+            w.is_whole("1.3.0", 2, written, "a new table");
+            assert!(answers(new) && !answers(was));
+        } else {
+            w.is_whole("1.2.0", 1, written, "the old table");
+            assert!(answers(was) && !answers(new));
+        }
+    }
+}
+
+/// A tool is started again when it gets its local name. While a version is checked, that would count against it.
+#[test]
+fn local_names_begin_at_a_start_and_after_a_check_but_never_during_one() {
+    for (words, last) in [(GOOD, "1.3.0"), (BAD, "1.2.0")] {
+        let w = World::new(words, "");
+        w.go();
+        w.soon("a result", S(60), || w.report().is_some());
+        w.soon("it is over", S(60), || over(&w));
+        let began = || std::fs::read_to_string(w.root().join("names")).unwrap_or_default();
+        w.soon("names begin in both", S(10), || {
+            began().lines().count() >= 2
+        });
+        let all = began();
+        let all: Vec<&str> = all.lines().collect();
+        assert_eq!(all[0], "1.2.0 Ok(None)");
+        assert!(all[1].starts_with(last), "{all:?}");
+        assert!(
+            matches!(all[1], s if s.ends_with("Ok(None)") || s.ends_with("Ok(Done)")),
+            "{all:?}"
+        );
+        assert_eq!(all.len(), 2, "{all:?}");
+    }
+}
+
+/// Whole, but signed by somebody else or as another program: it is never put in place.
+#[test]
+fn an_app_that_is_not_ours_is_not_installed() {
+    let w = World::new(GOOD, "");
+    sign_as(&begin::new_app(&w.home()), "test.millryte.other");
+    let written = w.while_an_agent_writes(|| {
+        w.go();
+        w.soon("why not", S(30), || w.root().join("go.why").exists());
+    });
+    let why = std::fs::read_to_string(w.root().join("go.why")).unwrap();
+    assert!(why.contains("not as it was signed"), "{why}");
+    w.is_whole("1.2.0", 1, written, "not ours");
+}
+
+/// In the middle of an update somebody puts an app in place that is whole but not ours. Its table names other data.
+#[test]
+fn an_app_that_is_not_ours_is_named_so_and_its_table_is_not_believed() {
+    let w = World::new(BAD, "helper:going back");
+    let (other, decoy) = (w.root().join("Other.app"), w.root().join("decoy.db"));
+    let table =
+        std::fs::read_to_string(begin::new_app(&w.home()).join("Contents/Resources/millryte.json"));
+    let real = w.root().join("floor.db").display().to_string();
+    let table = table.unwrap().replace(&real, decoy.to_str().unwrap());
+    bundle(&other, "1.2.0", &table);
+    sign_as(&other, "test.millryte.other");
+    std::fs::write(&decoy, "somebody else's").unwrap();
+    let written = w.while_an_agent_writes(|| {
+        w.go();
+        w.soon("the helper is killed", S(60), || {
+            w.root().join("killed").exists()
+        });
+        std::fs::rename(w.place(), w.root().join("Aside.app")).unwrap();
+        std::fs::rename(&other, w.place()).unwrap();
+        std::fs::remove_file(helper::folder(&w.home()).join("plan.json")).unwrap();
+        w.soon("it says so", S(30), || {
+            w.log()
+                .contains("This copy of Millryte is not from Deverge.")
+        });
+        w.soon("it is over", S(60), || over(&w));
+    });
+    assert!(!w.log().contains("not whole"), "{}", w.log());
+    assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "somebody else's");
+    w.is_whole("1.2.0", 1, written, "not ours");
+}

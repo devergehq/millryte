@@ -1,21 +1,23 @@
 //! Shows `layout::menu` in the menu bar and does what is clicked.
 
 use crate::icon;
-use crate::layout::{self, Action, Entry, Mark};
+use crate::layout::{self, Action, Entry, Mark, Question};
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use millryte::links::Links;
 use millryte::supervisor::{Act, Supervisor};
+use millryte::update::helper::{Answer, Told};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSCellImagePosition, NSColor, NSImage, NSImageSymbolConfiguration,
-    NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
+    NSAlert, NSAlertSecondButtonReturn, NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDelegate, NSApplicationTerminateReply, NSCellImagePosition, NSColor, NSImage,
+    NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength, NSWorkspace,
 };
 use objc2_foundation::{
-    NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, NSURL,
+    NSArray, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, NSURL,
 };
 use std::cell::RefCell;
 use std::ptr::NonNull;
@@ -76,6 +78,9 @@ define_class!(
     }
 );
 
+/// Privacy & Security, App Management.
+const ALLOW: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles";
+
 /// Through macOS and not the `open` command, whose arguments other programs can read. From any thread.
 pub fn open_in_browser(address: &str) {
     let address = address.to_string();
@@ -93,6 +98,30 @@ fn quit(tools: Arc<Supervisor>) {
         // 0: macOS leaves the app down until the next login, or until it is opened.
         std::process::exit(0);
     });
+}
+
+/// Two buttons. Return means no.
+fn ask(q: &Question, mtm: MainThreadMarker) -> bool {
+    let text = NSString::from_str;
+    let a = NSAlert::new(mtm);
+    a.setMessageText(&text(&q.title));
+    a.setInformativeText(&text(&q.text));
+    let no = a.addButtonWithTitle(&text("Not Now"));
+    no.setKeyEquivalent(&text("\r"));
+    a.addButtonWithTitle(&text(q.yes));
+    // The app has no window, and another app is in front.
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    a.runModal() == NSAlertSecondButtonReturn
+}
+
+/// The helper looks for it. If it does not ask any more, the menu says by now how it went on.
+fn answer(tools: &Supervisor, told: &Told, a: Answer) -> bool {
+    let done = tools.answer(told, a);
+    if let Err(e) = &done {
+        eprintln!("millryte: the answer to an update was not written: {e}");
+    }
+    done.is_ok()
 }
 
 fn act(a: Action, i: &Inside) {
@@ -116,6 +145,30 @@ fn act(a: Action, i: &Inside) {
                 }
             });
         }
+        Action::Decide(told, a, q) => {
+            // Not while the menu is still closing, and `clicked` must have ended: the timer goes on while the question is open.
+            DispatchQueue::main().exec_async(move || {
+                let mtm = MainThreadMarker::new().expect("main thread");
+                if ask(&q, mtm) {
+                    answer(&tools, &told, a);
+                }
+            });
+        }
+        Action::PutBackByHand(told) => {
+            // Written first: the helper then leaves the app down.
+            if answer(&tools, &told, Answer::ByHand) {
+                if let Some(at) = told.other.as_ref().and_then(|p| p.to_str()) {
+                    let u = NSURL::fileURLWithPath(&NSString::from_str(at));
+                    NSWorkspace::sharedWorkspace()
+                        .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[u]));
+                }
+                quit(tools);
+            }
+        }
+        Action::AllowInSettings => open_in_browser(ALLOW),
+        Action::LoginItems => unsafe {
+            objc2_service_management::SMAppService::openSystemSettingsLoginItems();
+        },
         Action::Quit => quit(tools),
     }
 }

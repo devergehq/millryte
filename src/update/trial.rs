@@ -43,6 +43,7 @@ impl Trials {
 }
 
 fn started(home: &Path, pid: i32) {
+    super::started::add(home, pid);
     let mut t = TRIALS.lock().unwrap();
     t.running.push((home.into(), pid));
     if t.quitting.iter().any(|h| h == home) {
@@ -130,6 +131,8 @@ pub struct Attempt<'a> {
 #[derive(Debug)]
 pub struct Tried {
     pub(super) pen: Pen,
+    /// Of this update, also in the journal.
+    pub id: String,
     /// The stores that the new version takes to another version.
     pub changes: Vec<Change>,
     /// Those stores, by the tool's name.
@@ -147,7 +150,7 @@ pub fn run(a: &Attempt) -> Result<Tried, CalledOff> {
     let home = &a.now.home;
     let later = |e: std::io::Error| CalledOff::Later(format!("The update could not start: {e}"));
     let pen = Pen::take(home, Owner::App).map_err(later)?;
-    pen.begin(a.from, a.to).map_err(later)?;
+    let id = pen.begin(a.from, a.to).map_err(later)?;
     (a.step)("trying");
     let tried = all(a);
     // Before the journal is cleared, or a crash in between would leave them.
@@ -158,6 +161,7 @@ pub fn run(a: &Attempt) -> Result<Tried, CalledOff> {
     match tried {
         Ok((changes, stores)) => Ok(Tried {
             pen,
+            id,
             changes,
             stores,
         }),

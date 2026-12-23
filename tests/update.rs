@@ -76,13 +76,30 @@ fn mode(p: &Path) -> u32 {
 /// A script in place of `millryte store-holders`.
 fn fake(dir: &Path, body: &str) -> PathBuf {
     let f = dir.join("asker");
-    std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::write(
+        &f,
+        format!("#!/bin/sh\n[ \"$1\" = warm ] && exit\n{body}\n"),
+    )
+    .unwrap();
     std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // macOS scans a new program before its first start, which takes seconds on a busy Mac.
+    assert!(Command::new(&f).arg("warm").status().unwrap().success());
     f
 }
 
+/// A process that starts at the same moment has a copy of every open file until it becomes its own program. So a lock that
+/// was closed can be held a moment longer.
 fn alone(home: &Path) -> Alone {
-    Lock::open(home).unwrap().try_alone().unwrap()
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let mut lock = Lock::open(home).unwrap();
+    loop {
+        match lock.try_alone() {
+            Ok(a) => return a,
+            Err(l) => lock = l,
+        }
+        assert!(std::time::Instant::now() < end, "the lock is held");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 // ---------------------------------------------------------------- who has a store open
@@ -95,12 +112,10 @@ fn a_program_with_a_store_open_is_found_and_apples_own_programs_stop_nothing() {
     make_store(&b, 1, 1);
     let stores = [a.clone(), b.clone()];
     let l = Looker::new(Path::new(HELPER));
-    // Every program of this Mac is asked about, and none may count as "no answer".
-    assert_eq!(l.who(&stores, S(60)), Ok(vec![]));
-
     let me = std::process::id() as i32;
-    let found = || {
-        let all = l.who(&stores, S(60)).unwrap();
+    // Every program of this Mac is asked about, and none may count as "no answer".
+    let look = |stores: &[PathBuf]| {
+        let all = l.who(stores, S(60)).unwrap();
         all.into_iter()
             .map(|(p, s)| {
                 assert!(!p.name.is_empty());
@@ -108,12 +123,26 @@ fn a_program_with_a_store_open_is_found_and_apples_own_programs_stop_nothing() {
             })
             .collect::<Vec<_>>()
     };
+    // A program that another test is starting has a copy of every open file until its own code runs. So one more can be found
+    // for a moment, and rightly. The app looks again, too.
+    let finds = |stores: &[PathBuf], want: &[(i32, PathBuf)], what: &str| {
+        let end = Instant::now() + S(20);
+        loop {
+            let found = look(stores);
+            if found == want {
+                return;
+            }
+            assert!(Instant::now() < end, "{what}: {found:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    finds(&stores, &[], "nobody");
     let open = File::open(&b).unwrap();
-    assert_eq!(found(), [(me, b.clone())]);
+    finds(&stores, &[(me, b.clone())], "the store");
     drop(open);
     for end in ["-wal", "-shm"] {
         let open = File::create(beside(&a, end)).unwrap();
-        assert_eq!(found(), [(me, a.clone())], "{end}");
+        finds(&stores, &[(me, a.clone())], end);
         drop(open);
         std::fs::remove_file(beside(&a, end)).unwrap();
     }
@@ -121,8 +150,7 @@ fn a_program_with_a_store_open_is_found_and_apples_own_programs_stop_nothing() {
     let link = d.path().join("link.db");
     std::os::unix::fs::symlink(&a, &link).unwrap();
     let open = File::create(beside(&a, "-wal")).unwrap();
-    let who = l.who(std::slice::from_ref(&link), S(60)).unwrap();
-    assert_eq!((who.len(), who[0].0.pid), (1, me));
+    finds(std::slice::from_ref(&link), &[(me, link.clone())], "a link");
     drop(open);
 }
 
@@ -178,10 +206,15 @@ fn one_that_did_not_answer_is_ended_and_does_not_get_the_lock() {
     // While one hangs, letting go of the lock is enough for the others.
     std::fs::write(d.path().join("asker"), "#!/bin/sh\nexec sleep 60\n").unwrap();
     std::thread::scope(|s| {
-        s.spawn(|| l.who(&[], S(4)));
+        s.spawn(|| l.who(&[], S(8)));
         std::thread::sleep(S(1));
         drop(lock);
-        assert!(Lock::open(d.path()).unwrap().try_shared());
+        // A program that another test is starting can hold a copy for a moment. Well before the one that hangs is ended.
+        let end = Instant::now() + S(4);
+        while !Lock::open(d.path()).unwrap().try_shared() {
+            assert!(Instant::now() < end, "the one that hangs has the lock");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     });
 }
 
@@ -290,10 +323,35 @@ fn the_last_five_backups_are_kept_for_the_user_only() {
     assert_eq!((mode(&all), mode(last)), (0o700, 0o700));
     assert_eq!(mode(&last.join("floor.db")), 0o600);
 
+    // The backup of a version that was kept after a failed check outlives them, until an update has passed.
+    let more = || {
+        for i in 0..6 {
+            store::back_up(home, &format!("later-{i}"), &stores, &quiet).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::fs::read_dir(&all).unwrap().count()
+    };
+    store::back_up(home, "failed", &stores, &quiet).unwrap();
+    store::protect(home, "failed").unwrap();
+    assert_eq!(more(), 6);
+    assert!(store::backup_of(home, "failed").is_ok());
+    store::protect_no_longer(home);
+    assert_eq!(more(), 5);
+    assert!(store::backup_of(home, "failed").is_err());
+    let last = &store::back_up(home, "last", &stores, &quiet).unwrap();
+
     // Nobody looked who has this one open.
     let not = [("rulebook".to_string(), other.clone())];
     assert!(store::back_up(home, "x", &not, &quiet).is_err());
-    assert!(store::put_back(&last.join("floor.db"), &other, &quiet).is_err());
+    let floor = last.join("floor.db");
+    assert!(store::keep(&floor, &other, &quiet).is_err());
+    let kept = store::keep(&floor, &stores[0].1, &quiet).unwrap();
+    assert!(store::put_back(&floor, &other, &quiet, &kept).is_err());
+    // Somebody looked, but nothing was kept of it.
+    let both = [stores[0].1.clone(), other.clone()];
+    let quiet = l.look(&lock, &both, S(60)).unwrap();
+    let e = store::put_back(&floor, &other, &quiet, &kept).unwrap_err();
+    assert!(e.to_string().starts_with("nothing was kept of"), "{e}");
     assert_eq!(store::about(&other).unwrap().0, 1);
 }
 
@@ -340,7 +398,8 @@ fn a_store_put_back_holds_what_the_backup_held_with_readers_connected() {
             busy.execute_batch("BEGIN").unwrap();
             assert_eq!(count(&busy), (5, 300));
         }
-        store::put_back(&backup, &s, &quiet).unwrap();
+        let copy = store::keep(&backup, &s, &quiet).unwrap();
+        store::put_back(&backup, &s, &quiet, &copy).unwrap();
         assert_eq!(count(&idle), (4, 0), "{mode}: a reader sees the old data");
         if mode == "WAL" {
             assert_eq!(count(&busy), (5, 300), "what it began with, whole");
@@ -355,9 +414,178 @@ fn a_store_put_back_holds_what_the_backup_held_with_readers_connected() {
         assert_eq!(std::fs::read(&backup).unwrap(), kept, "to be used again");
         assert_eq!(
             std::fs::read_dir(backup.parent().unwrap()).unwrap().count(),
-            1
+            2
         );
+        let copy = Connection::open(copy.at.unwrap()).unwrap();
+        assert_eq!(count(&copy), (5, 300), "what was there is kept");
     }
+}
+
+/// What a bad version, or anything else, can have done to a store.
+#[test]
+fn a_store_that_sqlite_refuses_is_put_back_all_the_same() {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let garbage = |f: &Path, at: u64, n: usize| {
+        let f = std::fs::File::options().write(true).open(f).unwrap();
+        f.write_all_at(&vec![0xA5; n], at).unwrap();
+    };
+    let beside = |s: &Path, end: &str| PathBuf::from(format!("{}{end}", s.display()));
+    type Harm<'a> = (&'a str, &'a dyn Fn(&Path));
+    let harms: [Harm; 12] = [
+        ("nothing", &|_| {}),
+        ("the header", &|s| garbage(s, 0, 100)),
+        ("the first page", &|s| garbage(s, 100, 3996)),
+        ("the middle", &|s| garbage(s, 8192, 4096)),
+        ("cut in half", &|s| {
+            let f = std::fs::File::options().write(true).open(s).unwrap();
+            f.set_len(f.metadata().unwrap().len() / 2 + 100).unwrap();
+        }),
+        ("empty", &|s| std::fs::write(s, "").unwrap()),
+        ("missing", &|s| std::fs::remove_file(s).unwrap()),
+        ("missing, with its -wal", &|s| {
+            std::fs::remove_file(s).unwrap();
+            std::fs::write(beside(s, "-wal"), [0xA5; 5000]).unwrap();
+        }),
+        ("a -wal of garbage", &|s| {
+            std::fs::write(beside(s, "-wal"), [0xA5; 5000]).unwrap()
+        }),
+        ("a bad header and a -wal that is whole", &|s| {
+            let c = Connection::open(s).unwrap();
+            c.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))
+                .unwrap();
+            c.execute_batch("UPDATE notes SET text='in the -wal'")
+                .unwrap();
+            let wal = std::fs::read(beside(s, "-wal")).unwrap();
+            drop(c);
+            std::fs::write(beside(s, "-wal"), wal).unwrap();
+            garbage(s, 0, 100);
+        }),
+        ("a -journal of garbage and a bad header", &|s| {
+            garbage(s, 0, 100);
+            std::fs::write(beside(s, "-journal"), [0xA5; 5000]).unwrap()
+        }),
+        ("another page size", &|s| {
+            let c = Connection::open(s).unwrap();
+            let mode = |m: &str| {
+                let q = format!("PRAGMA journal_mode={m}");
+                c.query_row(&q, [], |r| r.get::<_, String>(0)).unwrap()
+            };
+            let was: String = c
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            mode("DELETE");
+            c.execute_batch("PRAGMA page_size=8192; VACUUM;").unwrap();
+            mode(&was);
+        }),
+    ];
+    for mode in ["WAL", "DELETE"] {
+        for (what, harm) in &harms {
+            let d = tempfile::tempdir().unwrap();
+            let s = d.path().join("s.db");
+            make_store(&s, 4, 3000);
+            let c = Connection::open(&s).unwrap();
+            c.query_row(&format!("PRAGMA journal_mode={mode}"), [], |_| Ok(()))
+                .unwrap();
+            drop(c);
+            let had = notes(&s);
+            let lock = alone(d.path());
+            let l = Looker::new(Path::new(HELPER));
+            let paths = [s.clone()];
+            let quiet = l.look(&lock, &paths, S(60)).unwrap();
+            let stores = [("floor".to_string(), s.clone())];
+            let folder = store::back_up(d.path(), "x", &stores, &quiet).unwrap();
+            let backup = folder.join("floor.db");
+
+            let c = Connection::open(&s).unwrap();
+            c.execute_batch("UPDATE notes SET text='changed'; PRAGMA user_version=5;")
+                .unwrap();
+            drop(c);
+            harm(&s);
+            let before = std::fs::read(&s).ok();
+            let ino = std::fs::metadata(&s).map(|m| m.ino()).ok();
+            let kept = store::keep(&backup, &s, &quiet).unwrap();
+            let something = before.as_ref().is_some_and(|b| !b.is_empty());
+            assert_eq!(kept.at.is_some(), something, "{mode}, {what}");
+            store::put_back(&backup, &s, &quiet, &kept)
+                .unwrap_or_else(|e| panic!("{mode}, {what}: {e}"));
+
+            assert_eq!(notes(&s), had, "{mode}, {what}");
+            assert_eq!(store::about(&s).unwrap().0, 4);
+            let c = Connection::open(&s).unwrap();
+            let now: String = c
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert!(now.eq_ignore_ascii_case(mode), "{mode}, {what}: {now}");
+            drop(c);
+            let m = std::fs::metadata(&s).unwrap();
+            match ino {
+                Some(i) => assert_eq!(m.ino(), i, "{mode}, {what}: never another file"),
+                None => assert_eq!(m.permissions().mode() & 0o777, 0o600),
+            }
+            if ["the header", "the first page", "cut in half"].contains(what) {
+                let copy = std::fs::read(kept.at.unwrap()).unwrap();
+                assert_eq!(Some(copy), before, "{mode}, {what}: kept as it was");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_copy_is_kept_only_when_there_is_something_new_in_it() {
+    let d = tempfile::tempdir().unwrap();
+    let s = d.path().join("s.db");
+    make_store(&s, 4, 300);
+    let lock = alone(d.path());
+    let l = Looker::new(Path::new(HELPER));
+    let paths = [s.clone()];
+    let quiet = l.look(&lock, &paths, S(60)).unwrap();
+    let stores = [("floor".to_string(), s.clone())];
+    let folder = store::back_up(d.path(), "x", &stores, &quiet).unwrap();
+    let backup = folder.join("floor.db");
+    let keep = || store::keep(&backup, &s, &quiet).unwrap();
+    let write = |sql: &str| Connection::open(&s).unwrap().execute_batch(sql).unwrap();
+    assert!(keep().at.is_none(), "the backup has it");
+
+    write("UPDATE notes SET text='changed'; PRAGMA user_version=5;");
+    let first = keep().at.unwrap();
+    assert!(first.ends_with("floor.before-going-back-1.db"));
+    let was = std::fs::read(&first).unwrap();
+    // A helper that crashes each time, just before or just after the backup is back.
+    for n in 0..10 {
+        let kept = keep();
+        assert!(kept.at.is_none(), "again, {n}");
+        if n > 4 {
+            store::put_back(&backup, &s, &quiet, &kept).unwrap();
+        }
+    }
+    // Another program writes in between.
+    write("INSERT INTO notes (text) VALUES ('from outside')");
+    let second = keep().at.unwrap();
+    assert!(second.ends_with("floor.before-going-back-2.db"));
+    assert_eq!(std::fs::read(&first).unwrap(), was, "never overwritten");
+    assert_eq!(notes(&second), notes(&s));
+    let names = std::fs::read_dir(&folder).unwrap().count();
+    assert_eq!(names, 3, "nothing else is left there");
+}
+
+#[test]
+fn a_damaged_backup_leaves_the_store_alone() {
+    let d = tempfile::tempdir().unwrap();
+    let s = d.path().join("s.db");
+    make_store(&s, 4, 300);
+    let lock = alone(d.path());
+    let l = Looker::new(Path::new(HELPER));
+    let paths = [s.clone()];
+    let quiet = l.look(&lock, &paths, S(60)).unwrap();
+    let stores = [("floor".to_string(), s.clone())];
+    let backup = store::back_up(d.path(), "x", &stores, &quiet).unwrap();
+    let backup = backup.join("floor.db");
+    std::fs::write(&backup, [0xA5; 9000]).unwrap();
+    let had = std::fs::read(&s).unwrap();
+    let kept = store::keep(&backup, &s, &quiet).unwrap();
+    let e = store::put_back(&backup, &s, &quiet, &kept).unwrap_err();
+    assert!(matches!(e, Problem::NoBackup(_)), "{e:?}");
+    assert_eq!(std::fs::read(&s).unwrap(), had);
 }
 
 #[test]
@@ -746,9 +974,11 @@ fn a_program_with_a_store_open_is_named_and_the_tools_start_again() {
     let CalledOff::Open(who) = &e else {
         panic!("{e:?}")
     };
-    assert_eq!(who[0].0.pid, std::process::id() as i32);
-    let me = format!("(pid {}) still has a tool's data open", std::process::id());
-    assert!(e.to_string().ends_with(&me), "{e}");
+    // Beside it there can be a program that another test is just starting. The text names the first one.
+    let me = std::process::id() as i32;
+    assert!(who.iter().any(|(p, _)| p.pid == me), "{who:?}");
+    let first = format!("(pid {}) still has a tool's data open", who[0].0.pid);
+    assert!(e.to_string().ends_with(&first), "{e}");
     w.all_run(&s);
     w.is_clean();
 
@@ -1146,7 +1376,8 @@ fn an_update_that_is_the_helpers_is_left_to_it() {
     let dir = App::dir();
     let home = dir.path().join("home");
     std::fs::create_dir(&home).unwrap();
-    let helper = Pen::take_over(&home, Owner::Helper).unwrap();
+    Pen::take(&home, Owner::App).unwrap().sign_over().unwrap();
+    let helper = Pen::take(&home, Owner::Helper).unwrap();
     helper.write(journal::State::GoingBack).unwrap();
     std::fs::create_dir(home.join("trial")).unwrap();
     let a = App::start(dir, &[]);
@@ -1158,4 +1389,45 @@ fn an_update_that_is_the_helpers_is_left_to_it() {
         (journal::State::GoingBack, Owner::Helper)
     );
     assert!(home.join("trial").exists());
+}
+
+#[test]
+fn a_trials_tool_that_hung_before_it_opened_its_copy_is_ended_by_the_next_app() {
+    let runs = |pid| unsafe { libc::kill(pid, 0) } == 0;
+    let dir = App::dir();
+    let new = dir.path().join("new.json");
+    let table = std::fs::read_to_string(&new).unwrap();
+    // The last of the times that are noted is its.
+    std::fs::write(&new, table.replace("store=2", "store=2,slow=300000")).unwrap();
+    let a = App::trying(dir, None);
+    let noted = || -> Vec<i32> {
+        let text = std::fs::read(a.home().join("started.json")).unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_slice(&text).unwrap_or_default();
+        let all = v.as_array().cloned().unwrap_or_default();
+        all.iter()
+            .map(|p| p["pid"].as_i64().unwrap() as i32)
+            .collect()
+    };
+    let sleeps = |pid: &i32| {
+        let mut args = Command::new("/bin/ps");
+        let out = args
+            .args(["-E", "-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).contains("slow=300000")
+    };
+    soon("it hangs", || noted().iter().any(sleeps));
+    let pid = noted().into_iter().find(sleeps).unwrap();
+    let copy = a.home().join("trial/floor/copy.db");
+    let who = Looker::new(Path::new(HELPER)).who(&[copy], S(60)).unwrap();
+    assert!(
+        who.iter().all(|(p, _)| p.pid != pid),
+        "it has opened its copy"
+    );
+    let dir = a.kill();
+    std::thread::sleep(S(1));
+    assert!(runs(pid), "nobody ended it");
+    let a = App::start(dir, &[]);
+    a.run();
+    assert!(!runs(pid), "{pid} still runs");
 }

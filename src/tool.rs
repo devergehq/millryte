@@ -9,6 +9,7 @@ use crate::ports::{self, Listeners, Placeholder};
 use crate::spawn::{self, Exit, Program};
 use crate::status::{State, ToolStatus};
 use crate::supervisor::Act;
+use crate::update;
 use crate::{env, AGREEMENT};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -31,6 +32,8 @@ pub enum Msg {
     /// there is no process.
     Hold(Sender<()>),
     Release,
+    /// Whether the tool accepts changes, from now on and after every start.
+    Changes(bool),
     /// The local name to run with, or none.
     Name(Option<String>),
     Quit,
@@ -152,6 +155,8 @@ pub struct Runner {
     pub shared: Arc<Mutex<Shared>>,
     pub tx: Sender<Msg>,
     pub rx: Receiver<Msg>,
+    /// False while a new version is being checked.
+    pub changes: bool,
 }
 
 struct Machine {
@@ -214,6 +219,11 @@ impl Runner {
                 }
                 Some(Msg::Release) => {
                     m.release();
+                    false
+                }
+                Some(Msg::Changes(yes)) => {
+                    m.r.changes = yes;
+                    m.tell(&serde_json::json!({ "changes": yes }));
                     false
                 }
                 Some(Msg::Name(n)) => {
@@ -545,11 +555,12 @@ impl Machine {
                 (ports[1].as_fd(), 4),
             ],
         })?;
+        update::started::add(&self.r.home, pid);
         drop(read);
-        // Updates change the last two values later (DEV-1647).
+        // Updates change `end_sign_ins` later (DEV-1647).
         let line = serde_json::json!({
             "agreement": AGREEMENT, "ports": [3, 4], "address": t.address(),
-            "hostname": self.hostname, "changes": true, "end_sign_ins": false,
+            "hostname": self.hostname, "changes": self.r.changes, "end_sign_ins": false,
         });
         // If it has ended already this fails, and the news of its end says why.
         let _ = write.write_all(format!("{line}\n").as_bytes());
@@ -791,6 +802,7 @@ mod tests {
             .unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
             let mut m = Machine::new(Runner {
+                changes: true,
                 shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
                 tool,
                 timing: Timing::default(),
@@ -827,6 +839,7 @@ mod tests {
         .unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut m = Machine::new(Runner {
+            changes: true,
             shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
             tool,
             timing: Timing {
@@ -868,6 +881,7 @@ mod tests {
         .unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut m = Machine::new(Runner {
+            changes: true,
             shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
             tool,
             timing: Timing::default(),

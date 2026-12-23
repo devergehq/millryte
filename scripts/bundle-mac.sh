@@ -13,6 +13,7 @@
 #   Contents/MacOS/Millryte                             the app
 #   Contents/Helpers/millryte                           the command. Not in MacOS/, where it would be the same file
 #   Contents/Helpers/launcher                           what the commands on PATH start. The app copies it out
+#   Contents/Helpers/millryte-helper                    what finishes an update or takes it back. The app copies it out
 #   Contents/Helpers/<tool>                             each tool of the table, from the tools folder
 #   Contents/Library/LaunchAgents/<identifier>.plist    how macOS runs the app
 #   Contents/Resources/millryte.json                    a copy of the table of tools that is built into the app, with the
@@ -52,6 +53,10 @@ BUILD="$(git -C "$ROOT" rev-list --count HEAD)"
 sed -e "s/IDENTIFIER/$ID/; s/VERSION/$VERSION/; s/>BUILD</>$BUILD</" "$ROOT/resources/Info.plist" > "$C/Info.plist"
 sed -e "s/IDENTIFIER/$ID/g" "$ROOT/resources/agent.plist" > "$C/Library/LaunchAgents/$ID.plist"
 plutil -lint -s "$C/Info.plist" "$C/Library/LaunchAgents/$ID.plist"
+# Going back exchanges this version for the one before. A policy of its own could keep the helper from doing that, and then no
+# release could repair it.
+! plutil -extract NSUpdateSecurityPolicy raw "$C/Info.plist" >/dev/null 2>&1 \
+  || fail "Info.plist has an NSUpdateSecurityPolicy, so this version could not be taken back"
 cp "$TABLE" "$C/Resources/millryte.json"
 cp "$ROOT/resources/$ICON.icns" "$C/Resources/Millryte.icns"
 
@@ -75,13 +80,21 @@ for ((i = 0; i < N; i++)); do
 done
 
 # The app uses the table that it is built with, so this comes after the versions. The one in Resources is a copy.
-MILLRYTE_TABLE="$(cd "$C/Resources" && pwd)/millryte.json" cargo build --manifest-path "$ROOT/Cargo.toml" ${FLAG[@]+"${FLAG[@]}"} --bin millryte-app --bin millryte --bin launcher
+MILLRYTE_TABLE="$(cd "$C/Resources" && pwd)/millryte.json" cargo build --manifest-path "$ROOT/Cargo.toml" ${FLAG[@]+"${FLAG[@]}"} --bin millryte-app --bin millryte --bin launcher --bin millryte-helper
 BIN="${CARGO_TARGET_DIR:-$ROOT/target}/$PROFILE"
 cp "$BIN/millryte-app" "$C/MacOS/Millryte"
 cp "$BIN/millryte" "$C/Helpers/millryte"
 cp "$BIN/launcher" "$C/Helpers/launcher"
+cp "$BIN/millryte-helper" "$C/Helpers/millryte-helper"
+# The hooks for tests can replace launchctl and kill the app. They are for debug builds only.
+if [[ "$PROFILE" == release ]]; then
+  for P in MacOS/Millryte Helpers/millryte Helpers/launcher Helpers/millryte-helper; do
+    [[ "$(LC_ALL=C grep -ac MILLRYTE_TEST "$C/$P" || true)" == 0 ]] || fail "$P has hooks for tests in it"
+  done
+fi
 "${SIGN[@]}" --identifier "$ID.command" "$C/Helpers/millryte"
 "${SIGN[@]}" --identifier "$ID.launcher" "$C/Helpers/launcher"
+"${SIGN[@]}" --identifier "$ID.helper" "$C/Helpers/millryte-helper"
 "${SIGN[@]}" "$APP"
 codesign --verify --deep --strict "$APP"
 echo "$APP"
