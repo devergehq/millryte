@@ -22,19 +22,23 @@ esac
 
 # The slow test files that a change can affect. The quick ones always run. A file that is not here can affect everything.
 affects() {
+  local most="app launcher names tools update helper program"
   case "$1" in
-    *.md | docs/* | LICENSE | .github/* | tests/again.rs | tests/handover.rs | tests/jobs.rs | tests/links.rs | tests/restore.rs) ;;
-    src/bin/app/* | scripts/*) ;;
+    *.md | docs/* | LICENSE | .github/* | scripts/*) ;;
+    # No test starts the menu-bar app. Its own tests are quick ones.
+    src/bin/app/*) ;;
+    src/bin/helper.rs) echo program ;;
+    src/bin/launcher.rs | src/bin/launcher/*) echo app launcher mcp program ;;
+    # The launcher takes these in, too.
+    src/update/journal.rs | src/update/lock.rs) echo "$most mcp" ;;
+    # The supervisor uses most of the library, and most tests use the supervisor or start the whole app. tests/mcp.rs starts only
+    # the launcher.
+    src/*.rs) echo "$most" ;;
     tests/service/*) echo helper program ;;
     tests/github/*) echo program ;;
-    tests/budget/*) affects everything ;;
+    tests/budget/*) echo "$most mcp" ;;
     tests/*.rs) basename "$1" .rs ;;
-    src/bin/launcher.rs | src/bin/launcher/* | src/links.rs | src/commands.rs) echo launcher mcp app program ;;
-    src/names.rs) echo names program ;;
-    src/bin/helper.rs) echo program ;;
-    src/update/lock.rs) echo update helper program app launcher mcp ;;
-    src/update/* | src/place.rs) echo update helper program app ;;
-    *) echo app launcher mcp names tools update helper program ;;
+    *) echo "$most mcp" ;;
   esac
 }
 if [ -n "$only" ]; then
