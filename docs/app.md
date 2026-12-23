@@ -140,7 +140,12 @@ address works in any case, also with Docker or the proxy stopped.
   Turning them on or off starts the tools again.
 - **A name comes on only if it leads to its tool's page:** the proxy sends `http://<name>/` on to `https://<name>/`, and the
   name is found on this Mac only. Otherwise Open would show an error page.
-- **The menu and `millryte status` say why** the names are off, and how to close the proxy.
+- **The menu and `millryte status` say why** the names are off, and how to close the proxy. If only some are off, there is a
+  line for each.
+- **macOS may ask whether Millryte may find devices on the local network.** The looking needs that, and so does finding a
+  `.local` name. If the user says no, the names stay off, and the menu says where to allow it: System Settings > Privacy &
+  Security > Local Network. macOS does not tell the app about the no. It says "no route" to one of the Mac's own addresses,
+  so the menu says "may". Not tried yet with the signed app.
 - **Never in a test copy.** The proxy sends these names to the real tools.
 
 With OrbStack's "expose ports to LAN" off, Docker can report a port as open while it is closed. The names then stay off, which

@@ -24,6 +24,13 @@ const DAY: i64 = 24 * 60 * 60;
 const LONGEST: u64 = 8 * 1024 * 1024;
 
 const CLOSE_IT: &str = "To close it, publish all its ports on 127.0.0.1 only";
+/// What "no route" to an address of this Mac itself most likely means. macOS does not say so.
+const BLOCKED: &str = "macOS may not let Millryte look at the network";
+const NO_WAY: &str = "the proxy does not lead to";
+const ELSEWHERE: &str = "other devices could answer to";
+const NOT_FOUND: &str = "this Mac does not find";
+/// Finding a `.local` name needs the same permission as looking at the network.
+const ALLOW_IT: &str = "Check System Settings > Privacy & Security > Local Network";
 const WAITING: &str = "Local names come on once no page was used for ten minutes";
 
 /// Somewhere that the proxy would answer other devices, if it were open.
@@ -34,6 +41,14 @@ pub struct Place {
     pub secure: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Here {
+    /// On this Mac, and nowhere else.
+    Only,
+    Elsewhere,
+    NotFound,
+}
+
 /// Where to look, and how long. A test plays all of it.
 pub struct Look {
     /// Where a Docker may listen. One that is not there, or not running, publishes nothing.
@@ -41,8 +56,8 @@ pub struct Look {
     pub places: Box<dyn Fn() -> Result<Vec<Place>> + Send>,
     /// The proxy as this Mac's browser reaches it, without the secure handshake.
     pub proxy: SocketAddr,
-    /// Whether the browser would find this name on this Mac.
-    pub here: fn(&str) -> bool,
+    /// Where the browser would find this name.
+    pub here: Box<dyn Fn(&str) -> Here + Send>,
     /// From one look to the next. With two tries and a tool that is slow to stop, this stays under the minute that
     /// R-27 gives.
     pub every: Duration,
@@ -67,7 +82,7 @@ impl Default for Look {
             ],
             places: Box::new(places),
             proxy: (Ipv4Addr::LOCALHOST, HTTP).into(),
-            here,
+            here: Box::new(here),
             every: s(30),
             pause: s(1),
             connect: s(3),
@@ -133,17 +148,25 @@ impl Look {
 
     /// Whether the proxy sends the browser on to this name's secure page. Another proxy, or one without this name,
     /// would show an error page in place of the tool's.
-    fn leads_to(&self, name: &str) -> bool {
+    fn why_not(&self, name: &str) -> Option<&'static str> {
         let to = format!("https://{name}/");
-        http::get(self.proxy, name, "/", self.connect).is_ok_and(|m| {
+        let leads = http::get(self.proxy, name, "/", self.connect).is_ok_and(|m| {
             m.code().is_some_and(|c| (300..400).contains(&c)) && m.header("location") == Some(&to)
-        }) && (self.here)(name)
+        });
+        if !leads {
+            return Some(NO_WAY);
+        }
+        match (self.here)(name) {
+            Here::Only => None,
+            Here::Elsewhere => Some(ELSEWHERE),
+            Here::NotFound => Some(NOT_FOUND),
+        }
     }
 
     /// Which of the names may be on, or lines that say why none may.
-    fn once(&self, names: &[String]) -> std::result::Result<Vec<bool>, Sign> {
+    fn once(&self, names: &[String]) -> std::result::Result<Vec<Option<&'static str>>, Sign> {
         match self.proxy_is(names.first().map_or("", |n| n)) {
-            Sign::Closed => Ok(names.iter().map(|n| self.leads_to(n)).collect()),
+            Sign::Closed => Ok(names.iter().map(|n| self.why_not(n)).collect()),
             other => Err(other),
         }
     }
@@ -293,7 +316,15 @@ fn knock(p: &Place, name: &str, connect: Duration, silence: Duration) -> Sign {
         Ok(c) => c,
         // A VPN's address may never connect.
         Err(e) if none(&e) || e.kind() == ErrorKind::TimedOut => return Sign::Closed,
-        // Among others "no route": an address that has just gone, or macOS that keeps the app from looking.
+        // An address that has just gone, or macOS that keeps the app from looking. The next look tells them apart.
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::HostUnreachable | ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Sign::Unclear(BLOCKED.into());
+        }
         Err(e) => return unclear(&e),
     };
     let ask = if p.secure {
@@ -403,17 +434,22 @@ fn places() -> Result<Vec<Place>> {
     Ok(all)
 }
 
-/// Whether a name leads to this Mac and nowhere else. Asked in a thread: without its resolver this takes long.
-fn here(name: &str) -> bool {
+/// Asked in a thread: without its resolver this takes long.
+fn here(name: &str) -> Here {
     let (tx, rx) = channel();
     let name = name.to_string();
     std::thread::spawn(move || {
         let all: Vec<_> = (name.as_str(), HTTPS)
             .to_socket_addrs()
             .map_or(vec![], Iterator::collect);
-        let _ = tx.send(!all.is_empty() && all.iter().all(|a| a.ip().is_loopback()));
+        let _ = tx.send(match all[..] {
+            [] => Here::NotFound,
+            _ if all.iter().all(|a| a.ip().is_loopback()) => Here::Only,
+            _ => Here::Elsewhere,
+        });
     });
-    rx.recv_timeout(Duration::from_secs(3)) == Ok(true)
+    rx.recv_timeout(Duration::from_secs(3))
+        .unwrap_or(Here::NotFound)
 }
 
 // ---------------------------------------------------------------- when
@@ -451,6 +487,22 @@ fn seconds(t: &str) -> Option<i64> {
     Some(days * DAY + hour * 3600 + min * 60 + sec)
 }
 
+/// The lines for the names that lead nowhere, one for each reason when it is the same for all.
+fn off(names: &[String], not: &[Option<&str>]) -> Vec<String> {
+    let mut lines = vec![];
+    if let Some(Some(why)) = not.first().filter(|w| not.iter().all(|o| o == *w)) {
+        lines.push(format!("Local names are off: {why} them"));
+    } else {
+        for (name, why) in names.iter().zip(not) {
+            lines.extend(why.map(|why| format!("Off: {why} {name}")));
+        }
+    }
+    if let Some(i) = lines.iter().position(|l| l.contains(NOT_FOUND)) {
+        lines.insert(i + 1, ALLOW_IT.into());
+    }
+    lines
+}
+
 /// Look now and again for as long as the app runs, and turn the names on and off.
 pub fn watch(look: Look, tools: &Arc<Supervisor>) {
     let all: Vec<_> = tools.status().tools.into_iter().map(|t| t.name).collect();
@@ -462,7 +514,7 @@ pub fn watch(look: Look, tools: &Arc<Supervisor>) {
             let next = Instant::now() + look.every;
             let mut seen = look.once(&names);
             let again = match &seen {
-                Ok(good) => on.iter().zip(good).any(|(on, good)| *on && !good),
+                Ok(not) => on.iter().zip(not).any(|(on, not)| *on && not.is_some()),
                 Err(s) => matches!(s, Sign::Unclear(_)),
             };
             if again {
@@ -471,17 +523,17 @@ pub fn watch(look: Look, tools: &Arc<Supervisor>) {
             }
             let Some(t) = tools.upgrade() else { return };
             let (good, mut say) = match seen {
-                Ok(good) => (good, vec![]),
+                Ok(not) => (not.iter().map(Option::is_none).collect(), off(&names, &not)),
                 Err(Sign::Open(lines)) => (vec![false; all.len()], lines),
                 Err(Sign::Unclear(why)) => {
-                    let line = format!("Local names are off: {why}");
-                    (vec![false; all.len()], vec![line])
+                    let mut lines = vec![format!("Local names are off: {why}")];
+                    if why == BLOCKED {
+                        lines.push(ALLOW_IT.into());
+                    }
+                    (vec![false; all.len()], lines)
                 }
                 Err(Sign::Closed) => unreachable!("that is not an error"),
             };
-            if say.is_empty() && !good.contains(&true) {
-                say.push("Local names are off: the proxy does not lead to them".into());
-            }
             for i in 0..all.len() {
                 if on[i] && !good[i] {
                     on[i] = false;
@@ -669,11 +721,33 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_says_which_names_are_off_and_why() {
+        let names = ["app.floor.local", "app.rulebook.local"].map(String::from);
+        let say = |a, b| off(&names, &[a, b]).join(" | ");
+        assert_eq!(say(None, None), "");
+        assert_eq!(
+            say(Some(NO_WAY), Some(NO_WAY)),
+            "Local names are off: the proxy does not lead to them"
+        );
+        assert_eq!(
+            say(None, Some(ELSEWHERE)),
+            "Off: other devices could answer to app.rulebook.local"
+        );
+        assert_eq!(
+            say(Some(NOT_FOUND), Some(NO_WAY)),
+            format!("Off: this Mac does not find app.floor.local | {ALLOW_IT} | Off: the proxy does not lead to app.rulebook.local")
+        );
+    }
+
+    #[test]
     fn a_line_fits_the_menu() {
         let v6 = "fe80::1234:5678:9abc:def0%24";
         for l in [
             CLOSE_IT.to_string(),
             WAITING.into(),
+            ALLOW_IT.into(),
+            format!("Local names are off: {BLOCKED}"),
+            format!("Off: {ELSEWHERE} app.drafting-desk.local"),
             format!("It answers at {v6}, port 443"),
         ] {
             assert!(l.chars().count() <= 70, "{l}");

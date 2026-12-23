@@ -2,7 +2,7 @@
 
 use millryte::config::{Config, Timing, ToolConfig};
 use millryte::http;
-use millryte::names::{self, Look, Place};
+use millryte::names::{self, Here, Look, Place};
 use millryte::status::{State, ToolStatus};
 use millryte::supervisor::{Act, Supervisor};
 use std::collections::BTreeMap;
@@ -99,6 +99,8 @@ struct World {
     places: Vec<Place>,
     /// The names that the proxy knows.
     leads_to: Vec<&'static str>,
+    /// Where this Mac finds them.
+    here: Here,
 }
 
 struct Run {
@@ -132,6 +134,7 @@ impl Run {
             docker: CLOSED.into(),
             places: closed.clone(),
             leads_to: vec![NAME],
+            here: Here::Only,
         };
         change(&mut world);
         let world = Arc::new(Mutex::new(world));
@@ -187,12 +190,12 @@ impl Run {
             ..Timing::default()
         };
         let tools = Arc::new(Supervisor::start(&config, timing).unwrap());
-        let w = world.clone();
+        let (w, w2) = (world.clone(), world.clone());
         let look = Look {
             docker: vec![dir.path().join("no-such.sock"), socket.clone()],
             places: Box::new(move || Ok(w.lock().unwrap().places.clone())),
             proxy,
-            here: |_| true,
+            here: Box::new(move |_| w2.lock().unwrap().here),
             every: MS(150),
             pause: MS(50),
             connect: MS(1000),
@@ -418,6 +421,39 @@ fn the_names_go_off_at_once_and_come_back_only_at_a_quiet_moment() {
         r.says() == "Local names come on once no page was used for ten minutes"
     });
     std::thread::sleep(MS(1000));
+    r.is_off();
+}
+
+#[test]
+fn when_macos_keeps_the_app_from_looking_the_menu_says_where_to_allow_it() {
+    const WHERE: &str = "Check System Settings > Privacy & Security > Local Network";
+    let r = Run::new(Duration::ZERO, |_| {});
+    r.until_on();
+    // This gives the error that macOS gives then: a local address without the network it is on. Nothing is sent.
+    let at = SocketAddr::from((Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1), 443));
+    let e = TcpStream::connect_timeout(&at, MS(1000)).unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::EHOSTUNREACH));
+    r.play(CLOSED, Some(Place { at, secure: true }));
+    r.until_off();
+    assert_eq!(
+        r.says(),
+        format!("Local names are off: macOS may not let Millryte look at the network | {WHERE}")
+    );
+    r.play(CLOSED, None);
+    r.until_on();
+    assert_eq!(r.says(), "");
+
+    // It cannot find a name then either.
+    r.world.lock().unwrap().here = Here::NotFound;
+    r.until_off();
+    assert_eq!(
+        r.says(),
+        format!("Local names are off: this Mac does not find them | {WHERE}")
+    );
+    r.world.lock().unwrap().here = Here::Elsewhere;
+    r.until("why is said", |_| {
+        r.says() == "Local names are off: other devices could answer to them"
+    });
     r.is_off();
 }
 
