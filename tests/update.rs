@@ -1205,7 +1205,13 @@ fn the_session_that_holds_an_update_up_is_named_and_goes_on() {
     let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
     let pid = child.id();
     let look = format!("echo ask {pid}; echo name {pid} floor; echo open {pid} 0; echo end");
-    let real = format!("[ \"$1\" = whose ] && exec '{HELPER}' \"$@\"");
+    // By then commands run again: the lock is free, and the journal is clear.
+    let (home, then) = (w.now.home.display(), w.dir.path().join("then"));
+    let notes = format!(
+        "{{ cat '{home}/journal.json'; /usr/bin/lockf -k -s -t 0 '{home}/lock' echo free; }} > '{}'",
+        then.display()
+    );
+    let real = format!("[ \"$1\" = whose ] && {{ {notes}; exec '{HELPER}' \"$@\"; }}");
     w.helper = fake(w.dir.path(), &format!("{real}\n{look}"));
     let mut ps = Command::new("/bin/ps");
     ps.args(["-o", "lstart=", "-p", &me.to_string()]);
@@ -1215,6 +1221,10 @@ fn the_session_that_holds_an_update_up_is_named_and_goes_on() {
     std::fs::create_dir(&w.records).unwrap();
     std::fs::write(w.records.join(format!("{me}.json")), r.to_string()).unwrap();
     let e = held_or(&w, &s).err().unwrap();
+    let then = std::fs::read_to_string(then).unwrap();
+    let journal = then.strip_suffix("free\n").expect("the lock is still held");
+    let journal: serde_json::Value = serde_json::from_str(journal).unwrap();
+    assert_eq!(journal["state"], "none", "commands still wait");
     assert!(!e.to_string().contains("login"), "no name in the log: {e}");
     let said = words::called_off("0.9.0", &e, |t| t.to_uppercase());
     assert_eq!(

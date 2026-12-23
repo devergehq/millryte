@@ -1075,6 +1075,38 @@ fn a_session_with_a_store_open_before_the_backup_is_named_in_the_report() {
 }
 
 #[test]
+fn the_names_are_not_forgotten_when_the_helper_is_stopped_after_done() {
+    for stop in ["done", "app runs", "cleared"] {
+        let w = World::new(true, true);
+        a_session(&w);
+        w.quiet.set(MS(100));
+        let open = std::fs::File::open(w.store()).unwrap();
+        let stopped = w.run(w.first(), stop, &swap::exchange);
+        assert_eq!(stopped.unwrap_err(), stop);
+        // The one that is started again finds nobody.
+        drop(open);
+        w.run(From::CutOff, 0, &swap::exchange).unwrap();
+        let r = w.report();
+        assert!(names_it(&r.open), "{stop}: {r:?}");
+    }
+}
+
+/// Word for word as version 0.11.0 writes them. A new app can find both.
+#[test]
+fn the_files_of_the_version_before_are_read() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(helper::folder(d.path())).unwrap();
+    let report = r#"{"update":"u","outcome":"try_later","from":"1.2.0","to":"1.3.0","why":"Millryte did not quit","unchecked":[],"kept":[]}"#;
+    std::fs::write(helper::report_file(d.path()), report).unwrap();
+    let r = Report::read(d.path()).unwrap();
+    assert_eq!((r.outcome, r.open), (Outcome::TryLater, None));
+    let told = r#"{"update":"u","version":"1.3.0","text":"Waiting","answers":[],"tools":[],"safe":true,"by_hand":false,"bad":null,"backup":true,"other":null,"refused":false}"#;
+    std::fs::write(helper::folder(d.path()).join("waiting.json"), told).unwrap();
+    let t = helper::told(d.path()).unwrap();
+    assert_eq!((t.text.as_str(), t.open), ("Waiting", None));
+}
+
+#[test]
 fn a_session_with_a_store_open_on_the_way_back_is_named_and_waited_for() {
     let w = World::new(true, false);
     a_session(&w);

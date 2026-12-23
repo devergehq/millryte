@@ -1303,8 +1303,6 @@ impl Run<'_> {
     fn report(&self, (outcome, why): &(Outcome, Option<String>), kept: Vec<(String, PathBuf)>) {
         let stays = matches!(outcome, Outcome::Worked | Outcome::Kept);
         let plan = self.plan.as_ref().filter(|_| stays);
-        // After a stop only the file knows it.
-        let before = || self.written().filter(|r| r.why == *why)?.open;
         let r = Report {
             update: self.j.update.clone(),
             outcome: *outcome,
@@ -1313,7 +1311,7 @@ impl Run<'_> {
             why: why.clone(),
             unchecked: plan.map_or(vec![], |p| p.unchecked.clone()),
             kept,
-            open: self.open.borrow().clone().or_else(before),
+            open: self.open.borrow().clone(),
         };
         let done = (self.h.put)(&r);
         if let Err(e) = &done {
