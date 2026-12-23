@@ -275,7 +275,7 @@ fn after_a_minute_it_says_why_and_nothing_was_done() {
     stopped(
         &mut m.floor("echo ran"),
         75,
-        "is being updated. Nothing was done. Try again",
+        "The update of Millryte is not finished. Nothing was done. Open Millryte, then try again.",
     );
     assert!(start.elapsed() >= MS(1500));
     for bad in [
@@ -419,12 +419,12 @@ fn a_number_alone_proves_nothing() {
     stopped(
         m.floor("echo ran").env("MILLRYTE_LOCK_FD", "9"),
         75,
-        "being updated",
+        "is not finished",
     );
     // Open, and not the lock file.
     let mut c = m.floor("echo ran");
     c.env("MILLRYTE_LOCK_FD", "2");
-    stopped(&mut c, 75, "being updated");
+    stopped(&mut c, 75, "is not finished");
     // The lock file, but its owner has let go, and an update has it.
     let theirs = m.lock();
     let update = m.update().unwrap();
@@ -536,10 +536,10 @@ fn where_the_folder_cannot_be_written_the_lock_counts_as_much() {
     c.wait().unwrap();
 
     let update = m.update().unwrap();
-    stopped(&mut sandboxed("echo ran"), 75, "being updated");
+    stopped(&mut sandboxed("echo ran"), 75, "is not finished");
     drop(update);
     m.says("ready", 1, true);
-    stopped(&mut sandboxed("echo ran"), 75, "being updated");
+    stopped(&mut sandboxed("echo ran"), 75, "is not finished");
     m.says("done", 2, true);
     let o = sandboxed("echo ran $MILLRYTE_SWAPS").output().unwrap();
     assert_eq!(out(&o), "ran 2");

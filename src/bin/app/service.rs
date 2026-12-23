@@ -21,24 +21,29 @@ pub fn is_job(identifier: &str) -> bool {
     from_launchd && std::env::var("XPC_SERVICE_NAME").is_ok_and(|n| n == identifier)
 }
 
+/// Why macOS does not run the app.
+pub enum Not {
+    /// The user has switched it off, and System Settings is open at that place now.
+    Off,
+    Started(String),
+}
+
 /// Have macOS run the app, now and at every login.
-pub fn hand_over(identifier: &str) -> Result<(), String> {
+pub fn hand_over(identifier: &str) -> Result<(), Not> {
     let a = agent(identifier);
     unsafe {
         if a.status() != SMAppServiceStatus::Enabled {
             // This also starts it.
             if let Err(e) = a.registerAndReturnError() {
                 if a.status() != SMAppServiceStatus::RequiresApproval {
-                    return Err(format!(
-                        "macOS did not register the app: {}",
-                        e.localizedDescription()
-                    ));
+                    let why = e.localizedDescription();
+                    return Err(Not::Started(format!("it did not register the app: {why}")));
                 }
             }
         }
         if a.status() == SMAppServiceStatus::RequiresApproval {
             SMAppService::openSystemSettingsLoginItems();
-            return Err("turn Millryte on under Login Items in System Settings".into());
+            return Err(Not::Off);
         }
     }
     // After a Quit it is registered and not running. This changes nothing if it runs.
@@ -49,7 +54,7 @@ pub fn hand_over(identifier: &str) -> Result<(), String> {
         Duration::from_secs(10),
     )
     .map(|_| ())
-    .ok_or_else(|| format!("macOS did not start {job}"))
+    .ok_or_else(|| Not::Started(format!("its service manager did not start {job}")))
 }
 
 /// Stops the app too, if it runs.
