@@ -56,14 +56,44 @@ logs=$(mktemp -d /tmp/millryte-tests.XXXX)
 device=
 watcher=
 
+# Ends what is still running of this run, and nothing else: each has the run's folder in its arguments or its environment, or was
+# started by one that has. Without its disk, such a program would load the Mac until somebody ends it. More than once, because some
+# start others again. An editor with a file of that folder open ends, too: the folder goes away. What the tests said is elsewhere.
+end_programs() {
+  perl -e '
+    my $dir = shift;
+    for (1 .. 100) {
+      my (%started, @found, %seen);
+      for (`/bin/ps -xEww -o pid=,ppid=,command=`) {
+        my ($pid, $by, $text) = /^\s*(\d+)\s+(\d+)\s+(.*)/s or next;
+        push @{$started{$by}}, $pid;
+        push @found, $pid if $text =~ /\Q$dir\E(?!\w)/;
+      }
+      my @end;
+      while (defined(my $pid = shift @found)) {
+        next if $pid == $$ || $seen{$pid}++;
+        push @end, $pid;
+        push @found, @{$started{$pid} // []};
+      }
+      last if !@end;
+      kill "KILL", @end;
+      select undef, undef, undef, 0.05;
+    }' "$dir" || true
+}
+
 clean() {
   # First the one that would do this again: by then the name may belong to somebody else's disk.
   if [ -n "$watcher" ]; then kill -KILL "$watcher" 2>/dev/null || true; fi
+  end_programs
   # Only the disk that this run has made, by its own name.
   if [ -n "$device" ]; then
     hdiutil detach "$device" -force >/dev/null 2>&1 || true
   fi
-  [ $where = memory ] || rm -rf "${dir:?}"
+  if [ $where = disk ]; then
+    # A test that was stopped may have closed a folder.
+    chmod -R u+rwx "${dir:?}" 2>/dev/null || true
+    rm -rf "${dir:?}"
+  fi
   rmdir "$dir" 2>/dev/null || true
 }
 trap clean EXIT
@@ -72,11 +102,13 @@ trap 'exit 130' INT TERM HUP
 if [ $where = memory ]; then
   # 2 GB at most. It takes only what is written.
   device=$(hdiutil attach -nomount ram://4194304 | awk '{print $1; exit}')
-  # Also when this script is killed.
-  ( trap '' INT TERM HUP
-    while kill -0 $$ 2>/dev/null; do sleep 1; done
-    clean ) >/dev/null 2>&1 &
-  watcher=$!; disown
+fi
+# Also when this script is killed.
+( trap '' INT TERM HUP
+  while kill -0 $$ 2>/dev/null; do sleep 1; done
+  clean ) >/dev/null 2>&1 &
+watcher=$!; disown
+if [ $where = memory ]; then
   container=$(diskutil apfs createContainer "$device" | sed -n 's/.*Created new APFS Container \(disk[0-9]*\).*/\1/p')
   volume=$(diskutil apfs addVolume "$container" APFS millryte-tests -nomount | sed -n 's/.*Created new APFS Volume \(disk[0-9s]*\).*/\1/p')
   # Not in the Finder.
