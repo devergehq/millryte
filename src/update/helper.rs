@@ -35,6 +35,9 @@ pub struct Plan {
     pub stores: Vec<(String, PathBuf)>,
     /// The tools that were healthy before, and must be again.
     pub tools: Vec<String>,
+    /// Those that were broken before, by title.
+    #[serde(default)]
+    pub unchecked: Vec<String>,
 }
 
 pub fn folder(home: &Path) -> PathBuf {
@@ -156,6 +159,9 @@ pub struct Report {
     pub to: Option<String>,
     /// Sentences.
     pub why: Option<String>,
+    /// If the new version stays: the tools, by title, of which nobody knows whether it works for them.
+    #[serde(default)]
+    pub unchecked: Vec<String>,
 }
 
 /// `floor`, `floor and rulebook`, `floor, rulebook and drafting-desk`.
@@ -1220,12 +1226,15 @@ impl Run<'_> {
 
     /// Best effort: it never holds anything up.
     fn report(&self, (outcome, why): &(Outcome, Option<String>)) {
+        let stays = matches!(outcome, Outcome::Worked | Outcome::Kept);
+        let plan = self.plan.as_ref().filter(|_| stays);
         let r = Report {
             update: self.j.update.clone(),
             outcome: *outcome,
             from: self.j.from.clone(),
             to: self.j.to.clone(),
             why: why.clone(),
+            unchecked: plan.map_or(vec![], |p| p.unchecked.clone()),
         };
         if let Err(e) = whole(&report_file(self.h.home), &r) {
             eprintln!("millryte: how the update ended could not be written: {e}: {r:?}");

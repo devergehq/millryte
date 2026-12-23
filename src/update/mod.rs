@@ -87,6 +87,8 @@ pub enum CalledOff {
     Later(String),
     /// These programs have a store open.
     Open(Vec<(Program, PathBuf)>),
+    /// These tools are broken already, and the new version changes how their data is stored. Only the user can decide that.
+    Ask(Vec<String>),
     /// macOS did not say who has a store open, with the program it was asked about.
     NoAnswer(Option<Program>),
 }
@@ -105,6 +107,11 @@ impl std::fmt::Display for CalledOff {
         match self {
             CalledOff::Bad { why, .. } => write!(f, "The new version does not work. {why}"),
             CalledOff::Later(why) => f.write_str(why),
+            CalledOff::Ask(tools) => write!(
+                f,
+                "The version you have now does not work for {}, and the new one changes how that data is stored",
+                helper::and(tools)
+            ),
             CalledOff::Open(all) => {
                 let mut names: Vec<String> = all.iter().map(|(p, _)| p.to_string()).collect();
                 names.dedup();

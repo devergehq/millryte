@@ -7,7 +7,7 @@
 //! resources/millryte.json. Use ports and a `home` of your own. It is not part of the bundle.
 //!
 //! `headless <table.json> --update-when <file>` begins the update to the app in the update's folder once the file is there, and
-//! takes it away. It must run in a bundle. Why an update was called off is then in `<file>.why`.
+//! takes it away. A name in each line of it is a broken tool whose store may change. It must run in a bundle. Why an update was called off is then in `<file>.why`.
 //!
 //! `headless <table.json> --try <new table.json> [--stop-at <step>]` also tries the tools of the new table on copies, once
 //! its own tools run, and holds everything for a moment if a store changes version. It prints what came of it, and goes on
@@ -88,8 +88,10 @@ fn main() {
     }
     while let Some(when) = &when {
         std::thread::sleep(Duration::from_millis(50));
+        let agreed = std::fs::read_to_string(when).unwrap_or_default();
         if std::fs::remove_file(when).is_ok() {
-            match really(&config, &app.tools) {
+            let agreed: Vec<String> = agreed.lines().map(str::to_owned).collect();
+            match really(&config, &app.tools, &agreed) {
                 Ok(()) => {
                     app.tools.quit();
                     std::process::exit(0);
@@ -133,13 +135,14 @@ fn quit_here(step: &str) {
     }
 }
 
-fn really(config: &Config, tools: &Supervisor) -> Result<(), CalledOff> {
+fn really(config: &Config, tools: &Supervisor, agreed: &[String]) -> Result<(), CalledOff> {
     let place = Config::bundle().map_err(|e| CalledOff::Later(e.to_string()))?;
     Begin {
         now: config,
         place: &place,
         tools,
         healthy: &healthy(tools),
+        agreed,
         jobs: &Launchd {
             files: millryte::env::home().join("Library/LaunchAgents"),
         },
@@ -170,6 +173,7 @@ fn update(now: &Config, new: &Config, tools: &Supervisor, at: &str) -> Result<St
         from: "now",
         to: "new",
         healthy: &healthy,
+        agreed: &[],
         patience,
         step: &step,
     })?;

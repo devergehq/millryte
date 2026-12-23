@@ -32,6 +32,8 @@ pub struct Begin<'a> {
     pub tools: &'a Supervisor,
     /// Those that run and are healthy now.
     pub healthy: &'a [String],
+    /// As in `Attempt`.
+    pub agreed: &'a [String],
     pub jobs: &'a dyn Jobs,
     pub sealed: Sealed<'a>,
     pub patience: Patience,
@@ -122,6 +124,7 @@ impl Begin<'_> {
             from: &old.version,
             to: &new.version,
             healthy: self.healthy,
+            agreed: self.agreed,
             patience: self.patience,
             step: self.step,
         })?;
@@ -139,6 +142,7 @@ impl Begin<'_> {
             new,
             stores: tried.stores.clone(),
             tools: self.healthy.to_vec(),
+            unchecked: tried.unchecked.clone(),
         };
         let met = match self.call(&plan, me) {
             Ok(m) => m,

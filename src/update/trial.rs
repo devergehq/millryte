@@ -122,6 +122,8 @@ pub struct Attempt<'a> {
     pub to: &'a str,
     /// The tools that are healthy now. The store of each must be where the table says.
     pub healthy: &'a [String],
+    /// Tools that are broken already, and whose stores may change version all the same: the user said so.
+    pub agreed: &'a [String],
     pub patience: Patience,
     pub step: Step<'a>,
 }
@@ -137,6 +139,8 @@ pub struct Tried {
     pub changes: Vec<Change>,
     /// Those stores, by the tool's name.
     pub stores: Vec<(String, PathBuf)>,
+    /// The tools that are broken already, by title. Nothing says whether the new version works for them.
+    pub unchecked: Vec<String>,
 }
 
 impl Tried {
@@ -145,7 +149,8 @@ impl Tried {
     }
 }
 
-/// Run every tool of the new version on a copy of its store, after the current version has run on the same copy.
+/// Run every tool of the new version on a copy of its store, after the current version has run on the same copy. A tool whose
+/// current version does not run there is broken already: it must not stop an update that could repair it.
 pub fn run(a: &Attempt) -> Result<Tried, CalledOff> {
     let home = &a.now.home;
     let later = |e: std::io::Error| CalledOff::Later(format!("The update could not start: {e}"));
@@ -159,11 +164,12 @@ pub fn run(a: &Attempt) -> Result<Tried, CalledOff> {
     }
     (a.step)("copies deleted");
     match tried {
-        Ok((changes, stores)) => Ok(Tried {
+        Ok(all) => Ok(Tried {
             pen,
             id,
-            changes,
-            stores,
+            changes: all.changes,
+            stores: all.stores,
+            unchecked: all.unchecked,
         }),
         Err(e) => {
             super::clear(&pen);
@@ -172,9 +178,14 @@ pub fn run(a: &Attempt) -> Result<Tried, CalledOff> {
     }
 }
 
-type Stores = (Vec<Change>, Vec<(String, PathBuf)>);
+#[derive(Default)]
+struct All {
+    changes: Vec<Change>,
+    stores: Vec<(String, PathBuf)>,
+    unchecked: Vec<String>,
+}
 
-fn all(a: &Attempt) -> Result<Stores, CalledOff> {
+fn all(a: &Attempt) -> Result<All, CalledOff> {
     let at = folder(&a.now.home);
     let later = |e: std::io::Error| CalledOff::Later(format!("No copies could be made: {e}"));
     store::remove(&at, store::PATIENCE).map_err(later)?;
@@ -224,21 +235,35 @@ fn all(a: &Attempt) -> Result<Stores, CalledOff> {
             })
             .collect()
     });
-    let (mut changes, mut stores) = (vec![], vec![]);
+    let mut all = All::default();
+    let mut ask = vec![];
     for (r, (_, new, place, there)) in each.into_iter().zip(&found) {
-        let (from, to) = r?;
+        let one = r?;
+        let tool = new.name.clone();
         // A store that does not exist yet has nothing that could be put back.
-        if from != to && *there {
-            let tool = new.name.clone();
-            stores.push((tool.clone(), place.clone()));
-            changes.push(Change { tool, from, to });
+        let changes = one.from != one.to && *there;
+        // One that is healthy in the app is checked after the exchange, like the others.
+        if one.broken && !a.healthy.contains(&tool) {
+            all.unchecked.push(new.title.clone());
+            if changes && !a.agreed.contains(&tool) {
+                ask.push(tool.clone());
+            }
+        }
+        if changes {
+            all.stores.push((tool.clone(), place.clone()));
+            let (from, to) = (one.from, one.to);
+            all.changes.push(Change { tool, from, to });
         }
     }
-    Ok((changes, stores))
+    // Last, so that nobody is asked about an update that cannot be done.
+    if !ask.is_empty() {
+        return Err(CalledOff::Ask(ask));
+    }
+    Ok(all)
 }
 
 fn not_now(t: &ToolConfig, e: Problem) -> CalledOff {
-    CalledOff::Later(format!("{}: {e}", t.title))
+    CalledOff::Later(format!("The data of {} could not be copied: {e}", t.title))
 }
 
 fn sentence(s: &str) -> String {
@@ -247,7 +272,23 @@ fn sentence(s: &str) -> String {
     first.unwrap_or_default() + c.as_str()
 }
 
-/// The versions of one tool's store, before and after.
+/// What the trial of one tool found.
+struct One {
+    /// The versions of its store, before and after.
+    from: i64,
+    to: i64,
+    /// Its current version does not run on the copy.
+    broken: bool,
+}
+
+/// Why a tool did not run on a copy.
+enum Not {
+    /// It did not do what it should.
+    Works(String),
+    /// Something else was in the way, which says nothing about the tool.
+    Tried(String),
+}
+
 fn one(
     a: &Attempt,
     now: Option<&ToolConfig>,
@@ -255,39 +296,59 @@ fn one(
     real: Option<&Path>,
     at: &Path,
     path: &str,
-) -> Result<(i64, i64), CalledOff> {
+) -> Result<One, CalledOff> {
     let step = |s: &str| (a.step)(&format!("{} {s}", new.name));
-    // An app that is quitting deletes them, so none is made after that.
-    let made = journal::before_the_end(&a.now.home, || store::folder(at));
-    made.map_err(|e| not_now(new, e.into()))?;
     let copy = at.join("copy.db");
-    if let Some(real) = real {
-        store::copy(real, &copy).map_err(|e| not_now(new, e))?;
-    }
-    step("copied");
-    let before = match now {
-        // It runs on the real store already, so if this fails, the new version is not to blame.
-        Some(now) => {
-            let up = || step("current version up");
-            let r = start(now, &copy, at, &a.now.home, path, &a.patience, up);
-            let r = r.map_err(|why| {
-                let what = "the version you have now did not run on a copy of its data";
-                CalledOff::Later(format!("{}: {what}: {why}", new.title))
-            })?;
-            step("current version down");
-            Some(r)
-        }
-        None => None,
+    let fresh = || {
+        // An app that is quitting deletes them, so none is made after that.
+        let made = journal::before_the_end(&a.now.home, || store::folder(at));
+        made.map_err(|e| not_now(new, e.into()))?;
+        real.map_or(Ok(()), |real| {
+            store::copy(real, &copy).map_err(|e| not_now(new, e))
+        })
     };
+    let run =
+        |t: &ToolConfig, up: &str| start(t, &copy, at, &a.now.home, path, &a.patience, || step(up));
+    let later = |why: String| CalledOff::Later(format!("{}: {why}", new.title));
     let bad = |why: String| CalledOff::Bad {
         tool: new.name.clone(),
         why: format!("{}: {why}", new.title),
     };
-    let up = || step("new version up");
-    let after = start(new, &copy, at, &a.now.home, path, &a.patience, up).map_err(bad)?;
+    fresh()?;
+    step("copied");
+    let before = match now.map(|now| run(now, "current version up")) {
+        None => None,
+        Some(Ok(before)) => {
+            step("current version down");
+            Some(before)
+        }
+        Some(Err(Not::Tried(why))) => return Err(later(why)),
+        Some(Err(Not::Works(why))) => {
+            // What it did to the copy before it failed is not the new version's.
+            store::remove(at, store::PATIENCE).map_err(|e| not_now(new, e.into()))?;
+            fresh()?;
+            step("copied again");
+            return broken(
+                a,
+                new,
+                real.is_some(),
+                &copy,
+                &why,
+                run(new, "new version up"),
+            );
+        }
+    };
+    let after = run(new, "new version up").map_err(|e| match e {
+        Not::Works(why) => bad(why),
+        Not::Tried(why) => later(why),
+    })?;
     step("new version down");
     let Some(before) = before else {
-        return Ok((after.version, after.version));
+        return Ok(One {
+            from: after.version,
+            to: after.version,
+            broken: false,
+        });
     };
     for (what, n) in &before.counts {
         match after.counts.get(what) {
@@ -299,7 +360,52 @@ fn one(
             None => return Err(bad(format!("it no longer says how many {what} there are"))),
         }
     }
-    Ok((before.version, after.version))
+    Ok(One {
+        from: before.version,
+        to: after.version,
+        broken: false,
+    })
+}
+
+/// The current version does not run on a copy, because of `why`. `ran` is how the new one did on a fresh one.
+fn broken(
+    a: &Attempt,
+    new: &ToolConfig,
+    there: bool,
+    copy: &Path,
+    why: &str,
+    ran: Result<Store, Not>,
+) -> Result<One, CalledOff> {
+    let later = |why: &str| CalledOff::Later(format!("{}: {why}", new.title));
+    let own = format!("the version you have now did not run on a copy of its data: {why}");
+    let works = match ran {
+        Ok(_) => true,
+        Err(Not::Works(_)) => false,
+        Err(Not::Tried(why)) => return Err(later(&why)),
+    };
+    let same = One {
+        from: 0,
+        to: 0,
+        broken: true,
+    };
+    if !there {
+        return Ok(same);
+    }
+    let real = a.now.tools.iter().find(|t| t.name == new.name);
+    let real = real.unwrap_or(new).store_path().map_err(later)?;
+    let from = store::about(&real).map_err(|e| not_now(new, e))?.0;
+    // Also of one that failed: it can have upgraded the store first.
+    let to = store::version_of_copy(copy).map_err(|e| CalledOff::Bad {
+        tool: new.name.clone(),
+        why: format!("{}: it damaged a copy of its data: {e}", new.title),
+    })?;
+    // It runs in the app, so the copy may be to blame. Without a trial its data must not change, and it has to be healthy again
+    // afterwards, which a new version that fails here would not be.
+    if a.healthy.contains(&new.name) && (!works || from != to) {
+        return Err(later(&own));
+    }
+    eprintln!("millryte: {}: {own}", new.title);
+    Ok(One { from, to, ..same })
 }
 
 /// A port that is free on both addresses, held.
@@ -326,16 +432,15 @@ fn start(
     path: &str,
     p: &Patience,
     up: impl Fn(),
-) -> Result<Store, String> {
-    let (on, port) = spare().map_err(|e| format!("no free port: {e}"))?;
+) -> Result<Store, Not> {
+    let (on, port) = spare().map_err(|e| Not::Tried(format!("no free port: {e}")))?;
     let r = with_port(t, copy, at, home, path, p, up, &on, port);
     // What a tool says about itself can hold its address, or a link.
-    r.map_err(|why| {
-        if why.contains("://") || why.contains(&port.to_string()) {
-            "it did not run, and what it said holds an address that is no use to anyone".into()
-        } else {
-            why
-        }
+    r.map_err(|not| match not {
+        Not::Works(why) if why.contains("://") || why.contains(&port.to_string()) => Not::Works(
+            "it did not run, and what it said holds an address that is no use to anyone".into(),
+        ),
+        other => other,
     })
 }
 
@@ -350,26 +455,32 @@ fn with_port(
     up: impl Fn(),
     on: &Listeners,
     port: u16,
-) -> Result<Store, String> {
+) -> Result<Store, Not> {
+    let works = |why: &str| Not::Works(why.into());
     if !t.program.is_file() {
-        return Err("its program is missing".into());
+        return Err(works("its program is missing"));
     }
     let Some(place) = &t.store else {
-        return Err("the table does not say where its store is".into());
+        return Err(works("the table does not say where its store is"));
     };
     let mut t = t.clone();
     t.port = port;
     // Last, so that nothing in the table can point it at another store.
-    let text = |p: &Path| p.to_str().map(str::to_owned).ok_or("not a usable path");
+    let text = |p: &Path| {
+        p.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| works("not a usable path"))
+    };
     t.env.insert(place.variable.clone(), text(copy)?);
     t.env.insert("MILLRYTE_SAFE_MODE".into(), "1".into());
     t.env.insert("MILLRYTE_HOME".into(), text(at)?);
     let env = env::for_tool(std::env::vars_os(), path, &t.env);
 
     let failed = |e: std::io::Error| format!("it could not be started: {e}");
+    let mine = |e: std::io::Error| Not::Tried(failed(e));
     let said = at.join("said.log");
-    let log = File::create(&said).map_err(failed)?;
-    let (read, mut write) = std::io::pipe().map_err(failed)?;
+    let log = File::create(&said).map_err(mine)?;
+    let (read, mut write) = std::io::pipe().map_err(mine)?;
     let pid = spawn::start(&Program {
         path: &t.program,
         args: &["serve", "--from-app"],
@@ -382,7 +493,7 @@ fn with_port(
             (on[1].as_fd(), 4),
         ],
     })
-    .map_err(failed)?;
+    .map_err(|e| Not::Works(failed(e)))?;
     started(home, pid);
     drop(read);
     let line = serde_json::json!({
@@ -410,13 +521,13 @@ fn with_port(
         };
         if ended.recv_timeout(p.between).is_ok() {
             let how = reap(pid);
-            return Err(match crate::tool::last_line(&said, 0) {
+            return Err(Not::Works(match crate::tool::last_line(&said, 0) {
                 Some(s) => format!("{how}: {s}"),
                 None => how.to_string(),
-            });
+            }));
         }
         if wrong.is_some_and(|w| w.elapsed() >= p.wrong) || Instant::now() > until {
-            break Err(why);
+            break Err(Not::Works(why));
         }
     };
     if answer.is_ok() {
@@ -437,16 +548,18 @@ fn with_port(
         let _ = tell.send(());
     });
     if gone.recv_timeout(Duration::from_secs(10)).is_err() {
-        return Err("it could not be stopped".into());
+        return Err(Not::Tried("it could not be stopped".into()));
     }
 
-    let mut store = answer?.store.ok_or("it says nothing about its store")?;
-    let real = store::version_of_copy(copy).map_err(|e| e.to_string())?;
+    let mut store = answer?
+        .store
+        .ok_or_else(|| works("it says nothing about its store"))?;
+    let real = store::version_of_copy(copy).map_err(|e| works(&e.to_string()))?;
     if store.version != real {
-        return Err(format!(
+        return Err(Not::Works(format!(
             "it says that its store is version {}, and it is {real}",
             store.version
-        ));
+        )));
     }
     store.version = real;
     Ok(store)
