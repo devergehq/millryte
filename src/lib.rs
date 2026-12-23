@@ -2,6 +2,7 @@
 //! `millryte` command. How it treats a tool is written in docs/tool-agreement.md; "part 1" and so on point there.
 
 pub mod app;
+pub mod commands;
 pub mod config;
 pub mod control;
 pub mod env;

@@ -143,6 +143,10 @@ pub fn menu(s: &Status) -> Vec<Entry> {
             },
         ]);
     }
+    if !s.commands.is_empty() {
+        all.push(line());
+        all.extend(s.commands.iter().map(|c| entry(&short(c), None)));
+    }
     all.extend([
         line(),
         Entry {
@@ -246,6 +250,7 @@ mod tests {
             version: "1.2.3".into(),
             test_copy: false,
             notice: None,
+            commands: vec![],
             tools: vec![tool],
         }
     }
@@ -317,6 +322,19 @@ mod tests {
         assert!(s.needs_attention());
         s.notice.as_mut().unwrap().wrong = false;
         assert!(!s.needs_attention(), "an update that is being finished");
+    }
+
+    #[test]
+    fn a_command_that_was_replaced_is_said_under_the_tools() {
+        let mut s = status(State::Running, None);
+        let before = menu(&s);
+        assert!(!s.needs_attention());
+        s.commands = vec!["The command floor is not Millryte's: ~/.cargo/bin/floor".into()];
+        assert!(s.needs_attention() && s.text().contains(&s.commands[0]));
+        let now = menu(&s);
+        assert_eq!(now.len(), before.len() + 2);
+        let said = now.iter().find(|e| e.label == s.commands[0]).unwrap();
+        assert!(said.action.is_none());
     }
 
     #[test]

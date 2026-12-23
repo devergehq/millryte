@@ -12,6 +12,7 @@
 #
 #   Contents/MacOS/Millryte                             the app
 #   Contents/Helpers/millryte                           the command. Not in MacOS/, where it would be the same file
+#   Contents/Helpers/launcher                           what the commands on PATH start. The app copies it out
 #   Contents/Helpers/<tool>                             each tool of the table, from the tools folder
 #   Contents/Library/LaunchAgents/<identifier>.plist    how macOS runs the app
 #   Contents/Resources/millryte.json                    the table of tools, with the version each one says it is
@@ -41,7 +42,7 @@ done
 
 PROFILE="${PROFILE:-debug}"; FLAG=()
 [[ "$PROFILE" == release ]] && FLAG=(--release)
-cargo build --manifest-path "$ROOT/Cargo.toml" ${FLAG[@]+"${FLAG[@]}"} --bin millryte-app --bin millryte
+cargo build --manifest-path "$ROOT/Cargo.toml" ${FLAG[@]+"${FLAG[@]}"} --bin millryte-app --bin millryte --bin launcher
 BIN="${CARGO_TARGET_DIR:-$ROOT/target}/$PROFILE"
 
 APP="$OUT/Millryte.app"; C="$APP/Contents"
@@ -55,12 +56,14 @@ plutil -lint -s "$C/Info.plist" "$C/Library/LaunchAgents/$ID.plist"
 cp "$TABLE" "$C/Resources/millryte.json"
 cp "$BIN/millryte-app" "$C/MacOS/Millryte"
 cp "$BIN/millryte" "$C/Helpers/millryte"
+cp "$BIN/launcher" "$C/Helpers/launcher"
 
 # Inside out, never --deep. The hardened runtime with no exceptions: otherwise another program could run inside
 # the app and be given a sign-in link. Every program has an identifier of its own, and only the app has the app's.
 SIGN=(codesign --force --options runtime --sign "${SIGN_ID:-Developer ID Application}")
 if [[ "$PROFILE" == release && "${SIGN_ID:-}" != "-" ]]; then SIGN+=(--timestamp); else SIGN+=(--timestamp=none); fi
 "${SIGN[@]}" --identifier "$ID.command" "$C/Helpers/millryte"
+"${SIGN[@]}" --identifier "$ID.launcher" "$C/Helpers/launcher"
 EMPTY="$(mktemp -d)"
 trap 'rm -rf "$EMPTY"' EXIT
 for ((i = 0; i < N; i++)); do

@@ -1,0 +1,192 @@
+//! The program behind `drafting-desk`, `review-desk`, `floor` and `rulebook`: it becomes that tool, in the version that
+//! is in the app now, and keeps it out of an update's way until then. See "The launcher" in docs/tool-agreement.md.
+//!
+//! It lives outside the app, so it may be one version older or newer than the app. It starts with every command, so it
+//! takes in only the two files it needs, and neither SQLite nor AppKit.
+
+#[allow(dead_code)]
+#[path = "../update/journal.rs"]
+mod journal;
+#[allow(dead_code)]
+#[path = "../update/lock.rs"]
+mod lock;
+
+use journal::Commands;
+use lock::Lock;
+use std::ffi::{CString, OsStr, OsString};
+use std::fs::File;
+use std::io::{Error, ErrorKind, IsTerminal};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const TOOLS: [&str; 4] = ["drafting-desk", "review-desk", "floor", "rulebook"];
+
+const WRONG_USE: i32 = 64;
+const NO_APP: i32 = 69;
+const TRY_AGAIN: i32 = 75;
+
+fn fail(name: &str, code: i32, why: &str) -> ! {
+    eprintln!("{name}: {why}");
+    std::process::exit(code)
+}
+
+fn main() {
+    let home = home();
+    // Before any file is opened, or one could land on a stale number and match.
+    let handed = lock::handed_on(&home).then(|| {
+        let fd = std::env::var(lock::FD).ok().and_then(|v| v.parse().ok());
+        unsafe { File::from_raw_fd(fd.expect("it was just looked at")) }
+    });
+    let name = name();
+    // Then there is no update either, and nothing to wait for.
+    if app(&home).is_err() {
+        never_opened(name, &home)
+    }
+    let (lock, swaps) = wait(name, &home, handed);
+    become_it(name, &home, lock, swaps)
+}
+
+/// Where the app is. It writes this link at its start.
+fn app(home: &Path) -> std::io::Result<PathBuf> {
+    std::fs::read_link(home.join("app"))
+}
+
+fn never_opened(name: &str, home: &Path) -> ! {
+    let why = format!(
+        "Millryte has not been opened yet, or HOME is another folder here: nothing in {}. Nothing was done. Open Millryte once.",
+        home.display()
+    );
+    fail(name, NO_APP, &why)
+}
+
+/// `MILLRYTE_HOME` moves the folder, in safe mode only.
+fn home() -> PathBuf {
+    let set = |k| std::env::var_os(k).filter(|v| !v.is_empty());
+    let safe = set("MILLRYTE_SAFE_MODE").is_some_and(|v| v != "0");
+    match set("MILLRYTE_HOME").filter(|_| safe) {
+        Some(h) => h.into(),
+        None => std::env::home_dir().unwrap_or_default().join(".millryte"),
+    }
+}
+
+/// The name of the link it was started by, from macOS. The caller can set the first argument to anything.
+fn name() -> &'static str {
+    let me = std::env::current_exe().unwrap_or_default();
+    let me = me.file_name().unwrap_or(OsStr::new("launcher"));
+    match TOOLS.into_iter().find(|t| me.eq_ignore_ascii_case(t)) {
+        Some(t) => t,
+        None => {
+            let why = format!(
+                "this starts the tool that its link is named after, and only {} are tools",
+                TOOLS.join(", ")
+            );
+            fail(&me.to_string_lossy(), WRONG_USE, &why)
+        }
+    }
+}
+
+fn patience() -> Duration {
+    // Shorter in a test. Not in the program that ships.
+    if cfg!(debug_assertions) {
+        if let Some(ms) = std::env::var("LAUNCHER_PATIENCE_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            return Duration::from_millis(ms);
+        }
+    }
+    Duration::from_secs(60)
+}
+
+/// The shared lock, and how often the app had been swapped when it was taken.
+fn wait(name: &str, home: &Path, mut handed: Option<File>) -> (Lock, u64) {
+    let lock = Lock::open(home).unwrap_or_else(|e| {
+        let at = home.join("lock");
+        let why = format!("{} cannot be opened: {e}. Nothing was done.", at.display());
+        fail(name, NO_APP, &why)
+    });
+    // Time that the Mac sleeps does not count.
+    let start = Instant::now();
+    let mut told = !std::io::stderr().is_terminal();
+    loop {
+        // Not even a try while the journal says no, or many waiting commands would be in the updater's way.
+        if handed.is_some() || matches!(journal::commands(home), Commands::Run(_)) {
+            let mine = lock.try_shared();
+            // Its own now, or the handed one is not held either. Closed and never unlocked: that would take the lock from
+            // the one that handed it on. Left open, the tool would not know of it, and a program that the tool leaves
+            // behind would keep updates out.
+            let was_handed = handed.take().is_some();
+            if mine {
+                // Read under the lock. Before it, the answer could be out of date by now.
+                match journal::commands(home) {
+                    Commands::Run(swaps) => return (lock, swaps),
+                    Commands::Wait => {
+                        if let Some(swaps) = was_handed.then(|| known(home)).flatten() {
+                            return (lock, swaps);
+                        }
+                    }
+                }
+                lock.unlock();
+            }
+        }
+        if start.elapsed() >= patience() {
+            let why = match journal::read(home) {
+                Ok(_) => "Millryte is being updated. Nothing was done. Try again in a minute.",
+                Err(_) => "Millryte cannot tell whether an update is running. Nothing was done. Open Millryte: its menu says what to do.",
+            };
+            fail(name, TRY_AGAIN, why)
+        }
+        if !told && start.elapsed() >= Duration::from_secs(1) {
+            // For a person only. An agent often reads both outputs as one, and expects JSON.
+            eprintln!("{name}: waiting for an update of Millryte, for up to a minute");
+            told = true;
+        }
+        std::thread::sleep(lock::TRY);
+    }
+}
+
+/// The number of swaps for a command that runs although others wait: the journal's, or that of the one that started it.
+fn known(home: &Path) -> Option<u64> {
+    let read = journal::read(home).ok().map(|j| j.swaps);
+    read.or_else(|| std::env::var("MILLRYTE_SWAPS").ok()?.parse().ok())
+}
+
+fn become_it(name: &str, home: &Path, lock: Lock, swaps: u64) -> ! {
+    let fd = lock.as_fd().as_raw_fd();
+    std::env::set_var(lock::FD, fd.to_string());
+    std::env::set_var("MILLRYTE_SWAPS", swaps.to_string());
+    let text = |s: OsString| CString::new(s.into_vec()).expect("no NUL in what macOS gave");
+    let args: Vec<CString> = std::env::args_os().map(text).collect();
+    let mut args: Vec<_> = args.iter().map(|a| a.as_ptr()).collect();
+    args.push(std::ptr::null());
+    let start = Instant::now();
+    loop {
+        // Under the lock: another app may have been opened while this waited.
+        let Ok(app) = app(home) else {
+            never_opened(name, home)
+        };
+        let program = app.join("Contents/Helpers").join(name);
+        let path = text(program.clone().into());
+        // One call with a full path, so it is wholly the one version or the other while the app is exchanged. Not
+        // std's exec, which also changes which signals are blocked.
+        let e = unsafe {
+            libc::fcntl(fd, libc::F_SETFD, 0);
+            libc::execv(path.as_ptr(), args.as_ptr());
+            Error::last_os_error()
+        };
+        // The app may just be changing places.
+        if e.kind() != ErrorKind::NotFound || start.elapsed() > Duration::from_secs(1) {
+            let why = if app.is_dir() {
+                let at = program.display();
+                format!("{at} cannot be started: {e}. Install Millryte again.")
+            } else {
+                let at = app.display();
+                format!("Millryte is not at {at}. Nothing was done. Open Millryte once, or install it again.")
+            };
+            fail(name, NO_APP, &why)
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

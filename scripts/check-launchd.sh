@@ -41,14 +41,16 @@ trap finish EXIT
 ENV="\"env\": { \"STAND_IN_APP\": \"$ID\" }"
 cat > "$DIR/table.json" <<T
 { "identifier": "$ID", "home": "$DIR/home", "tools": [
-  { "name": "drafting-desk", "title": "Drafting Desk", "port": 27341, "program": "Helpers/stand-in", $ENV },
-  { "name": "review-desk", "title": "Review Desk", "port": 27777, "program": "Helpers/stand-in", $ENV },
-  { "name": "floor", "title": "Floor", "port": 24777, "program": "Helpers/stand-in", $ENV },
-  { "name": "rulebook", "title": "Rulebook", "port": 24778, "program": "Helpers/stand-in", $ENV } ] }
+  { "name": "drafting-desk", "title": "Drafting Desk", "port": 27341, "program": "Helpers/drafting-desk", $ENV },
+  { "name": "review-desk", "title": "Review Desk", "port": 27777, "program": "Helpers/review-desk", $ENV },
+  { "name": "floor", "title": "Floor", "port": 24777, "program": "Helpers/floor", $ENV },
+  { "name": "rulebook", "title": "Rulebook", "port": 24778, "program": "Helpers/rulebook", $ENV } ] }
 T
 cargo build -q --manifest-path "$ROOT/Cargo.toml" --bin stand-in || { no "build"; exit 1; }
 BIN="${CARGO_TARGET_DIR:-$ROOT/target}/debug"
-"$ROOT/scripts/bundle-mac.sh" --test "$ID" "$DIR/table.json" "$BIN" "$DIR" >/dev/null || { no "bundle and sign"; exit 1; }
+mkdir "$DIR/tools"
+for t in drafting-desk review-desk floor rulebook; do cp "$BIN/stand-in" "$DIR/tools/$t"; done
+"$ROOT/scripts/bundle-mac.sh" --test "$ID" "$DIR/table.json" "$DIR/tools" "$DIR" >/dev/null || { no "bundle and sign"; exit 1; }
 
 RULE="anchor apple generic and identifier \"$ID\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists
  and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"X5QKPRCC72\""
@@ -83,6 +85,15 @@ that "macOS gives it time to stop its tools" grep -q "exit timeout = 15" <<<"$AB
 G="$(curl -s -m 5 -H "Host: review-desk.localhost:27777" http://127.0.0.1:27777/given)"
 that "a tool started this way finds gh" grep -q '"gh":true' <<<"$G"
 that "a tool started this way finds floor" grep -q '"floor":true' <<<"$G"
+
+# A command on PATH is a link to the launcher that the app has written.
+mkdir "$DIR/bin" && ln -s "$DIR/home/launcher" "$DIR/bin/floor"
+command_says() { env MILLRYTE_SAFE_MODE=1 MILLRYTE_HOME="$DIR/home" "$DIR/bin/floor" --version; }
+SAYS="$(codesign -dv "$DIR/home/launcher" 2>&1)"
+that "the launcher is signed as itself" grep -q "^Identifier=$ID.launcher$" <<<"$SAYS"
+that "and is still whole" codesign --verify --strict "$DIR/home/launcher"
+that "a command becomes the tool in the app" test "$(command_says)" = "$("$APP/Contents/Helpers/floor" --version)"
+that "and says nothing else" test -z "$(command_says 2>&1 >/dev/null)"
 
 SAYS="$(M port-holder 27341)"
 that "the helper names who has a port" grep -q "(pid [0-9]*)" <<<"$SAYS"

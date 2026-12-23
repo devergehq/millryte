@@ -12,6 +12,9 @@ pub struct Status {
     /// Why no tool runs, when that is so for all of them, and what to do about it.
     #[serde(default)]
     pub notice: Option<Notice>,
+    /// What is wrong with the commands on PATH, a line each.
+    #[serde(default)]
+    pub commands: Vec<String>,
     pub tools: Vec<ToolStatus>,
 }
 
@@ -87,6 +90,7 @@ impl State {
 impl Status {
     pub fn needs_attention(&self) -> bool {
         self.notice.as_ref().is_some_and(|n| n.wrong)
+            || !self.commands.is_empty()
             || self.tools.iter().any(|t| t.needs_attention)
     }
 
@@ -115,6 +119,9 @@ impl Status {
             if t.needs_attention {
                 s += &format!("  {:wide$}  log: {}\n", "", t.log);
             }
+        }
+        for c in &self.commands {
+            s += &format!("  {c}\n");
         }
         s
     }
