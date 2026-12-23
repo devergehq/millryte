@@ -38,6 +38,8 @@ fn main() {
             Ok(()) => return,
             Err(e) => fail(&e),
         },
+        // For the check of a bundle.
+        Some("--updates-itself") => return println!("{UPDATES}"),
         // For comparing the icon with its design.
         Some("--draw-icon") => return icon::write_png(std::env::args().nth(2)),
         // For looking at the windows without showing them.

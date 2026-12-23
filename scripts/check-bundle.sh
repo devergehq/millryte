@@ -60,7 +60,11 @@ that "and its windows find the icon in the bundle" grep -q "^icon: yes$" <<<"$SA
 # The hooks for tests can shorten the updater's limits and replace launchctl.
 hooks() { LC_ALL=C grep -aq "$1" "$DIR/out/Millryte.app/Contents/MacOS/Millryte"; }
 that "a debug build has the hooks for tests, so the next check can fail" hooks MILLRYTE_TEST_FAST
-that "a release build is made" eval 'PROFILE=release bundle'
+updates() { test "$("$DIR/out/Millryte.app/Contents/MacOS/Millryte" --updates-itself)" = "$1"; }
+that "an app never updates itself unless that was asked for" updates false
+that "a release build that updates itself is made" eval 'UPDATES=1 PROFILE=release bundle'
+that "and it does" updates true
+that "a test copy never does" eval '! UPDATES=1 "$ROOT/scripts/bundle-mac.sh" --test test.millryte.icon "$DIR/test.json" "$DIR/tools" "$DIR/test" >"$DIR/said" 2>&1 && grep -q "a test copy never updates itself" "$DIR/said"'
 that "and has none of them" eval '! hooks MILLRYTE_TEST'
 
 printf '#!/bin/sh\necho floor 98.7.6\n' > "$DIR/tools/floor"; chmod +x "$DIR/tools/floor"

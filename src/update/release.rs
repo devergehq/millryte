@@ -119,7 +119,7 @@ impl std::fmt::Display for Not {
             Not::NoMillryte => f.write_str("there is no Millryte in it"),
             Not::Signed => f.write_str("it is not signed by Deverge"),
             Not::Newer(than) => write!(f, "it is not newer than {than}, which you have"),
-            Not::Version(v) => write!(f, "it is version {v}"),
+            Not::Version(v) => write!(f, "it could not be read: its version is {v}"),
             Not::Read(e) => write!(f, "it could not be read: {e}"),
         }
     }
