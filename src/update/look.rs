@@ -76,7 +76,7 @@ impl Looker {
         }
     }
 
-    /// One look. One is not enough for an update: an idle MCP server needs a moment to close its store.
+    /// One look. One is not enough for an update: a program without the lock may be just closing its store.
     pub fn look<'a>(
         &self,
         _lock: &'a Alone,
