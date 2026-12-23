@@ -125,7 +125,7 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
             let tools = tools.clone();
             std::thread::spawn(move || {
                 update::verdict(&home, |t| {
-                    tools.say(Some(Notice::from_helper(t)));
+                    tools.say(Some(Notice::from_helper(t, |n| tools.title(n))));
                 });
                 tools.accept_changes();
                 say_the_end(&home, &tools);
@@ -152,7 +152,8 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
                     std::process::exit(1);
                 }
                 // What the helper waits for says more than that it is there.
-                let told = update::helper::told(&home).map(Notice::from_helper);
+                let told = update::helper::told(&home);
+                let told = told.map(|t| Notice::from_helper(t, |n| tools.title(n)));
                 // Without a helper, what it said last may not be so any more.
                 let now = missing.clone().or(told);
                 tools.say(Some(now.unwrap_or_else(|| why.clone())));
