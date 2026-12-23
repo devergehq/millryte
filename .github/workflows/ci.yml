@@ -44,3 +44,17 @@ jobs:
           for t in drafting-desk review-desk floor rulebook; do cp target/debug/stand-in "target/tools/$t"; done
           SIGN_ID=- scripts/bundle-mac.sh --real target/tools target
           scripts/check-bundle.sh target/tools
+
+  release:
+    name: release scripts
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: rustup show
+      # With made-up tools: two of the real ones are private. The packing needs the certificate, so it is checked on a Mac of ours.
+      - run: |
+          corepack prepare pnpm@10.17.1
+          PNPM=10.17.1 scripts/check-release.sh

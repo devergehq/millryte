@@ -12,7 +12,7 @@ mod service;
 use millryte::config::{Config, Timing};
 use millryte::links::Links;
 use millryte::update::offers;
-use millryte::update::release::Releases;
+use millryte::update::release::{self, Releases};
 use millryte::{place, seal};
 use std::time::Duration;
 
@@ -54,6 +54,22 @@ fn fail(why: &str) -> ! {
     std::process::exit(1)
 }
 
+/// The updater's own check, for a Millryte older than any: how much newer a file is depends on who takes it. Also needs a new and
+/// empty folder to unpack into.
+fn accepts(at: Vec<std::path::PathBuf>) {
+    let [zip, into] = at.as_slice() else {
+        fail("--accepts <zip> <empty folder>")
+    };
+    let app = table().identifier;
+    let files = release::Files::of(zip.clone());
+    let version = Some(env!("CARGO_PKG_VERSION"));
+    if let Err(why) = release::accept(&files, into, "0.0.0", version, &|p| {
+        seal::ours(p, &app).ok()
+    }) {
+        fail(&format!("this file is not accepted: {why}"))
+    }
+}
+
 fn table() -> Config {
     Config::built_in().unwrap_or_else(|e| fail(&format!("no table of tools: {e}")))
 }
@@ -69,6 +85,9 @@ fn main() {
         },
         // For the check of a bundle.
         Some("--updates-itself") => return println!("{UPDATES}"),
+        // For the script that packs a release: the name of the file, and whether an older Millryte would take the finished one.
+        Some("--zip-name") => return println!("{}", release::zip_name(env!("CARGO_PKG_VERSION"))),
+        Some("--accepts") => return accepts(std::env::args_os().skip(2).map(Into::into).collect()),
         // For comparing the icon with its design.
         Some("--draw-icon") => return icon::write_png(std::env::args().nth(2)),
         // For looking at the windows without showing them.
