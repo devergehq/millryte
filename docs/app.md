@@ -305,6 +305,7 @@ cargo fmt --check && cargo clippy --all-targets && scripts/test.sh
 scripts/check-bundle.sh <folder with the four tools>
 scripts/check-release.sh
 cargo test --test links -- --ignored --test-threads 4
+cargo test --test full -- --ignored
 scripts/check-launchd.sh
 ```
 

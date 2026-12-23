@@ -102,5 +102,18 @@ fn on_a_full_disk_the_app_and_its_tools_go_on() {
     let ended = app.try_wait().unwrap();
     unsafe { libc::kill(app.id() as i32, libc::SIGTERM) };
     app.wait().unwrap();
+    // One that starts only now says what is wrong.
+    std::fs::remove_dir_all(&home).unwrap();
+    d.fill();
+    let o = Command::new(env!("CARGO_BIN_EXE_headless"))
+        .arg(&file)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let why = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(
+        o.status.code() == Some(1) && why.contains("the disk is full"),
+        "{o:?}"
+    );
     assert_eq!((said.as_str(), ended), ("floor: Running\n", None));
 }

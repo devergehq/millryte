@@ -5,6 +5,7 @@ mod budget;
 use budget::Budget;
 use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -89,6 +90,14 @@ impl Drop for App {
     fn drop(&mut self) {
         unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
         let _ = self.child.wait();
+        // A panic in the app leaves nothing else.
+        if let (true, Some(mut e)) = (std::thread::panicking(), self.child.stderr.take()) {
+            // What it started can still have the other end.
+            unsafe { libc::fcntl(e.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+            let mut said = vec![];
+            let _ = e.read_to_end(&mut said);
+            millryte::tell!("the app said:\n{}", text(&said));
+        }
     }
 }
 
