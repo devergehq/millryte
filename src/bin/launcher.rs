@@ -95,7 +95,7 @@ fn lock_cannot_be_opened(home: &Path, e: &Error) -> String {
 /// Why commands still had to wait when the time was up.
 fn waited(home: &Path) -> String {
     match journal::read(home) {
-        Ok(_) => "Millryte is being updated. Nothing was done. Try again in a minute.",
+        Ok(_) => "The update of Millryte is not finished. Nothing was done. Open Millryte, then try again.",
         Err(_) => "Millryte cannot tell whether an update is running. Nothing was done. Open Millryte: its menu says what to do.",
     }
     .into()

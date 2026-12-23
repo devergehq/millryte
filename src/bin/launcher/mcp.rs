@@ -430,7 +430,8 @@ impl Mcp {
     fn waited(&self) -> String {
         let why = waited(&self.home);
         match journal::read(&self.home) {
-            Ok(_) => why,
+            // An agent does not open the app, and most updates are over soon.
+            Ok(_) => "Millryte is being updated. Nothing was done. Try again in a minute.".into(),
             // This process can be older than the app by more than one version.
             Err(_) => format!("{why} If Millryte is fine, ask the user to reconnect with /mcp."),
         }

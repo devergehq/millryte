@@ -113,8 +113,7 @@ pub fn show(m: &Message, at: &Path) -> Result<(), String> {
     #[cfg(not(debug_assertions))]
     {
         let _ = at;
-        // It stays until the user has seen it.
-        on_the_screen(m, 0.0)
+        notice(m)
     }
 }
 
@@ -132,6 +131,11 @@ pub fn show_a_test() -> Result<(), String> {
         m.text
     );
     on_the_screen(&m, 120.0)
+}
+
+/// It stays until the user has seen it, also when this program has ended.
+pub fn notice(m: &Message) -> Result<(), String> {
+    on_the_screen(m, 0.0)
 }
 
 /// macOS takes it away after so many seconds, or never with 0.

@@ -2,6 +2,7 @@
 
 use millryte::place::{self, Moved, Opened, There};
 use millryte::seal::Bad;
+use millryte::update::message::Message;
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
@@ -22,6 +23,8 @@ struct Window {
     more: String,
     /// The first one is what Return does.
     buttons: &'static [&'static str],
+    /// The app is not good, so not even its icon is used.
+    distrusts: bool,
 }
 
 fn window(there: &There) -> Window {
@@ -38,6 +41,7 @@ fn window(there: &There) -> Window {
         says,
         more: more.into(),
         buttons,
+        distrusts: false,
     }
 }
 
@@ -46,6 +50,7 @@ fn says(says: &'static str, more: &str) -> Window {
         says,
         more: more.into(),
         buttons: &[QUIT],
+        distrusts: false,
     }
 }
 
@@ -62,8 +67,8 @@ fn damaged() -> Window {
 }
 
 /// The opened one itself is not good, so it is not offered to move it.
-fn refused(bad: &Bad) -> Window {
-    if bad.foreign {
+fn refused(foreign: bool) -> Window {
+    let w = if foreign {
         says(
             "This copy of Millryte is not from Deverge.",
             "Download Millryte again and install it. If you built it yourself, see \"Building it yourself\" in the README.",
@@ -74,6 +79,66 @@ fn refused(bad: &Bad) -> Window {
             "The app was changed or damaged after it was installed. Download Millryte again and install it. Your data \
              stays as it is.",
         )
+    };
+    Window {
+        distrusts: true,
+        ..w
+    }
+}
+
+/// Why the app does not run, although it is where it belongs.
+pub enum Why {
+    Damaged {
+        foreign: bool,
+    },
+    Off,
+    NotStarted(String),
+    /// Opened by hand. `cannot_start` is for a start by macOS, which tries again.
+    Failed(String),
+}
+
+fn because(why: &str, then: &str) -> String {
+    format!("The reason: {}. {then}", why.trim_end_matches('.'))
+}
+
+const COULD_NOT: &str = "Millryte could not start.";
+
+fn stopped(why: &Why) -> Window {
+    match why {
+        Why::Damaged { foreign } => refused(*foreign),
+        Why::Off => says(
+            "Millryte is turned off.",
+            "Turn it on under Login Items in System Settings.",
+        ),
+        Why::NotStarted(why) => says(
+            "macOS did not start Millryte.",
+            &because(why, "Open Millryte again."),
+        ),
+        Why::Failed(why) => says(COULD_NOT, &because(why, "Open Millryte again.")),
+    }
+}
+
+/// Until the user closes it.
+pub fn tell(why: &Why) {
+    if let Some(mtm) = MainThreadMarker::new() {
+        show(&stopped(why), mtm);
+    }
+}
+
+/// The same words for a file, from a test copy.
+pub fn words(why: &Why) -> Message {
+    let w = stopped(why);
+    Message {
+        title: w.says.into(),
+        text: w.more,
+    }
+}
+
+/// macOS shows it, and it stays when this program has ended. macOS calls its button "OK".
+pub fn cannot_start(why: &str) -> Message {
+    Message {
+        title: COULD_NOT.into(),
+        text: because(why, "It keeps trying by itself."),
     }
 }
 
@@ -93,7 +158,7 @@ pub fn ask(bundle: &Path, check: impl Fn(&Path) -> Result<(), Bad>) {
     };
     if let Err(e) = check(bundle) {
         eprintln!("millryte: {e}");
-        show(&refused(&e), mtm);
+        show(&refused(e.foreign), mtm);
         return;
     }
     eprintln!("millryte: {}", place::MOVE_IT);
@@ -139,11 +204,20 @@ fn icon() -> Option<Retained<NSImage>> {
     NSImage::imageNamed(&NSString::from_str("Millryte"))
 }
 
+/// One of macOS's own. By its name in `imageNamed`, a bundle could put a picture in its place.
+fn warning() -> Option<Retained<NSImage>> {
+    let name = NSString::from_str("exclamationmark.triangle.fill");
+    // Never without one: macOS would take the icon of the bundle.
+    NSImage::imageWithSystemSymbolName_accessibilityDescription(&name, None)
+        .or_else(|| Some(NSImage::new()))
+}
+
 fn alert(w: &Window, mtm: MainThreadMarker) -> Retained<NSAlert> {
     let a = NSAlert::new(mtm);
     a.setMessageText(&NSString::from_str(w.says));
     a.setInformativeText(&NSString::from_str(&w.more));
-    if let Some(icon) = icon() {
+    let icon = if w.distrusts { warning() } else { icon() };
+    if let Some(icon) = icon {
         unsafe { a.setIcon(Some(&icon)) };
     }
     for b in w.buttons {
@@ -156,7 +230,7 @@ fn alert(w: &Window, mtm: MainThreadMarker) -> Retained<NSAlert> {
 }
 
 /// `main` blocks these signals, and a window can stay open for hours. Nothing runs yet that has to be stopped first.
-fn end_when_asked() {
+pub fn end_when_asked() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| millryte::signals::on_stop(|| std::process::exit(0)));
 }
@@ -186,8 +260,11 @@ pub fn draw(folder: Option<String>) {
         ("other", window(&There::Other(p()))),
         ("failed", failed(place::NOT_ALLOWED)),
         ("damaged", damaged()),
-        ("refused-foreign", refused(&Bad::new(true, ""))),
-        ("refused-changed", refused(&Bad::new(false, ""))),
+        ("refused-foreign", refused(true)),
+        ("refused-changed", refused(false)),
+        ("off", stopped(&Why::Off)),
+        ("not-started", stopped(&Why::NotStarted("x".into()))),
+        ("could-not-start", stopped(&Why::Failed("x".into()))),
         ("not-opened-marked", not_opened(MARKED)),
         ("not-opened", not_opened(NOT_STARTED)),
     ] {
@@ -263,9 +340,11 @@ mod tests {
         // One that is not good is not to be put there by hand either.
         assert!(failed("x").more.contains("drag it"));
         assert!(!damaged().more.contains("drag it"));
-        let w = refused(&Bad::new(true, ""));
+        let w = refused(true);
+        assert!(w.distrusts);
         assert_eq!(w.says, "This copy of Millryte is not from Deverge.");
-        let w = refused(&Bad::new(false, ""));
+        let w = refused(false);
+        assert!(w.distrusts);
         assert_eq!(w.says, "Millryte cannot start.");
         assert_eq!(w.buttons, ["Quit"]);
         let w = not_opened(MARKED);
@@ -279,5 +358,16 @@ mod tests {
             not_opened(NOT_STARTED).more,
             "macOS did not start it. Open it from your Applications folder."
         );
+        let w = stopped(&Why::Off);
+        assert_eq!(w.says, "Millryte is turned off.");
+        assert_eq!(w.more, "Turn it on under Login Items in System Settings.");
+        assert_eq!(w.buttons, ["Quit"]);
+        let w = stopped(&Why::NotStarted("it is late.".into()));
+        assert_eq!(w.says, "macOS did not start Millryte.");
+        assert_eq!(w.more, "The reason: it is late. Open Millryte again.");
+        assert_eq!(w.buttons, ["Quit"]);
+        let m = cannot_start("it is late");
+        assert_eq!(m.title, "Millryte could not start.");
+        assert_eq!(m.text, "The reason: it is late. It keeps trying by itself.");
     }
 }

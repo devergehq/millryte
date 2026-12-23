@@ -11,9 +11,13 @@ mod service;
 
 use millryte::config::{Config, Timing};
 use millryte::links::Links;
+use millryte::refuse::Refuse;
+use millryte::update::jobs::Launchd;
+use millryte::update::message::{self, Message};
 use millryte::update::offers;
 use millryte::update::release::Releases;
 use millryte::{place, seal};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Whether this app looks for new versions and takes one from a file. Only `scripts/bundle-mac.sh` can say so, for a release: an
@@ -58,6 +62,93 @@ fn table() -> Config {
     Config::built_in().unwrap_or_else(|e| fail(&format!("no table of tools: {e}")))
 }
 
+/// By launchd or the Finder, so that nobody reads what it prints. At a terminal no window comes.
+fn started_by_macos() -> bool {
+    unsafe { libc::getppid() == 1 }
+}
+
+/// It is there from the message that the app could not start until a proper start. Not in the app's folder: that this one cannot
+/// be written can be the reason. After a restart of the Mac it may be told again.
+fn told(config: &Config) -> PathBuf {
+    std::env::temp_dir().join(format!("{}.not-started", config.identifier))
+}
+
+/// A test copy shows nothing. It writes the message to this file, each below the last.
+fn write_down(config: &Config, m: &Message) {
+    use std::io::Write;
+    let at = config.home.join("logs/not-started.log");
+    let text = format!("{}\n{}\n", m.title, m.text);
+    let f = std::fs::File::options().append(true).create(true).open(at);
+    if let Err(e) = f.and_then(|mut f| f.write_all(text.as_bytes())) {
+        eprintln!("millryte: the message could not be written: {e}");
+    }
+}
+
+fn tell(config: &Config, why: &ask::Why) {
+    if config.real {
+        ask::tell(why);
+    } else {
+        write_down(config, &ask::words(why));
+    }
+}
+
+fn asks_macos() -> Launchd {
+    // Only asked, so it needs no folder.
+    Launchd { files: "/".into() }
+}
+
+fn refuse<'a>(config: &'a Config, jobs: &'a Launchd) -> Refuse<'a> {
+    // This can take a while, and a helper that ends this app must not have to wait for it.
+    ask::end_when_asked();
+    Refuse {
+        home: &config.home,
+        identifier: &config.identifier,
+        jobs,
+        helper: Refuse::HELPER,
+        look: Refuse::LOOK,
+    }
+}
+
+/// It is not as it was signed. Nothing of the bundle is used from here on.
+fn damaged(config: &Config, bundle: &Path, rule: &str, bad: &seal::Bad) -> ! {
+    // For a person at a terminal, and then for the log.
+    eprintln!("millryte: {bad}");
+    log_to_file(config);
+    if !started_by_macos() {
+        fail(&bad.to_string());
+    }
+    eprintln!("millryte: {bad}");
+    let why = ask::Why::Damaged {
+        foreign: bad.foreign,
+    };
+    let whole = || seal::check(bundle, rule).is_ok();
+    let jobs = asks_macos();
+    let code = refuse(config, &jobs).damaged(whole, || tell(config, &why));
+    std::process::exit(code)
+}
+
+/// It could not start, for a reason that may pass.
+fn failed(config: &Config, why: &str) -> ! {
+    if !started_by_macos() {
+        fail(why);
+    }
+    eprintln!("millryte: {why}");
+    if !service::is_job(&config.identifier) {
+        tell(config, &ask::Why::Failed(why.into()));
+        std::process::exit(1);
+    }
+    let jobs = asks_macos();
+    let code = refuse(config, &jobs).failed(&told(config), || {
+        let m = ask::cannot_start(why);
+        if !config.real {
+            write_down(config, &m);
+        } else if let Err(e) = message::notice(&m) {
+            eprintln!("millryte: {e}");
+        }
+    });
+    std::process::exit(code)
+}
+
 fn main() {
     // Before any thread, so that all of them leave these signals to the one that waits for them.
     millryte::signals::block();
@@ -75,8 +166,15 @@ fn main() {
         Some("--draw-windows") => return ask::draw(std::env::args().nth(2)),
         _ => {}
     }
-    let config = table();
-    let bundle = Config::bundle().unwrap_or_else(|e| fail(&e.to_string()));
+    let config = Config::built_in().unwrap_or_else(|e| {
+        if started_by_macos() {
+            // Built in, so it is this program that is not good.
+            ask::tell(&ask::Why::Damaged { foreign: false });
+            std::process::exit(millryte::refuse::LEAVE);
+        }
+        fail(&format!("no table of tools: {e}"))
+    });
+    let bundle = Config::bundle().unwrap_or_else(|e| failed(&config, &e.to_string()));
     let rule = seal::requirement(&config.identifier);
     // First of all, and without a log: nothing may be left of a start from the wrong place.
     match place::can_stay(&bundle, config.real) {
@@ -85,25 +183,38 @@ fn main() {
             return ask::ask(&bundle, |b| seal::check(b, &rule));
         }
         Ok(false) => fail(place::MOVE_IT),
-        Err(e) => fail(&format!("cannot tell where it is: {e}")),
+        Err(e) => failed(&config, &format!("it cannot tell where it is: {e}")),
     }
     // Before a tool is started, macOS is told about this copy, or it can be sent a link.
     if let Err(e) = seal::check(&bundle, &rule) {
-        // For a person at a terminal, and then for the log.
-        eprintln!("millryte: {e}");
-        log_to_file(&config);
-        fail(&e.to_string());
+        damaged(&config, &bundle, &rule, &e);
     }
     if !service::is_job(&config.identifier) {
         match service::hand_over(&config.identifier) {
             Ok(()) => return,
-            Err(e) => fail(&e),
+            Err(not) => {
+                let (why, says) = match not {
+                    service::Not::Off => (
+                        ask::Why::Off,
+                        "turn Millryte on under Login Items in System Settings".to_owned(),
+                    ),
+                    service::Not::Started(e) => {
+                        let says = format!("macOS did not start it: {e}");
+                        (ask::Why::NotStarted(e), says)
+                    }
+                };
+                if started_by_macos() {
+                    tell(&config, &why);
+                }
+                fail(&says)
+            }
         }
     }
     millryte::app::end_on_panic();
     log_to_file(&config);
     let app = millryte::app::start(&config, Timing::default())
-        .unwrap_or_else(|e| fail(&format!("could not start: {e}")));
+        .unwrap_or_else(|e| failed(&config, &e.to_string()));
+    let _ = std::fs::remove_file(told(&config));
     let tools = app.tools.clone();
     millryte::signals::on_stop(move || {
         tools.quit();
