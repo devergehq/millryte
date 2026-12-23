@@ -3,6 +3,7 @@
 //! macOS runs it as a launch agent from inside its own bundle, starts it at login, and starts it again when it
 //! fails. Opened by hand, it only asks macOS to do that, and ends.
 
+mod ask;
 mod icon;
 mod layout;
 mod menu;
@@ -10,7 +11,7 @@ mod service;
 
 use millryte::config::{Config, Timing};
 use millryte::links::Links;
-use millryte::seal;
+use millryte::{place, seal};
 
 fn fail(why: &str) -> ! {
     eprintln!("millryte: {why}");
@@ -33,17 +34,28 @@ fn main() {
         },
         // For comparing the icon with its design.
         Some("--draw-icon") => return icon::write_png(std::env::args().nth(2)),
+        // For looking at the windows without showing them.
+        Some("--draw-windows") => return ask::draw(std::env::args().nth(2)),
         _ => {}
     }
     let config = table();
-    // Before a tool is started, macOS is told about this copy, or it can be sent a link.
+    let bundle = Config::bundle().unwrap_or_else(|e| fail(&e.to_string()));
     let rule = seal::requirement(&config.identifier);
-    let sealed = Config::bundle().map_err(|e| e.to_string());
-    if let Err(e) = sealed.and_then(|b| seal::check(&b, &rule)) {
+    // First of all, and without a log: nothing may be left of a start from the wrong place.
+    match place::can_stay(&bundle, config.real) {
+        Ok(true) => {}
+        Ok(false) if config.real => {
+            return ask::ask(&bundle, |b| seal::check(b, &rule));
+        }
+        Ok(false) => fail(place::MOVE_IT),
+        Err(e) => fail(&format!("cannot tell where it is: {e}")),
+    }
+    // Before a tool is started, macOS is told about this copy, or it can be sent a link.
+    if let Err(e) = seal::check(&bundle, &rule) {
         // For a person at a terminal, and then for the log.
         eprintln!("millryte: {e}");
         log_to_file(&config);
-        fail(&e);
+        fail(&e.to_string());
     }
     if !service::is_job(&config.identifier) {
         match service::hand_over(&config.identifier) {
