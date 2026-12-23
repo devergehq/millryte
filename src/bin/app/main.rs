@@ -14,10 +14,21 @@ use millryte::links::Links;
 use millryte::update::offers;
 use millryte::update::release::Releases;
 use millryte::{place, seal};
+use std::time::Duration;
 
 /// Whether this app looks for new versions and takes one from a file. Only `scripts/bundle-mac.sh` can say so, for a release: an
 /// app that somebody builds for themselves is never replaced.
 const UPDATES: bool = option_env!("MILLRYTE_UPDATES").is_some();
+
+/// Where to look for new versions, when for the first time, and how often after that.
+fn releases(config: &Config, _bundle: &std::path::Path) -> Option<(Releases, Duration, Duration)> {
+    #[cfg(debug_assertions)]
+    if !config.real {
+        let some = Duration::from_secs(3);
+        return Releases::for_a_test(_bundle).map(|r| (r, some, some));
+    }
+    (UPDATES && config.real).then(|| (Releases::real(), offers::FIRST, offers::EVERY))
+}
 
 fn fail(why: &str) -> ! {
     eprintln!("millryte: {why}");
@@ -82,9 +93,9 @@ fn main() {
     });
     let service = format!("{}.links", config.identifier);
     let links = Links::listen(&service, app.tools.clone(), Box::new(menu::open_in_browser));
-    let offers = (UPDATES && config.real).then(|| {
-        let offers = millryte::app::offers(&config, &bundle, &app.tools, Releases::real(), |_| {});
-        offers.clone().run(offers::FIRST, offers::EVERY);
+    let offers = releases(&config, &bundle).map(|(releases, first, every)| {
+        let offers = millryte::app::offers(&config, &bundle, &app.tools, releases, |_| {});
+        offers.clone().run(first, every);
         offers
     });
     menu::run(app.tools.clone(), offers, links)

@@ -65,7 +65,7 @@ that "an app never updates itself unless that was asked for" updates false
 that "a release build that updates itself is made" eval 'UPDATES=1 PROFILE=release bundle'
 that "and it does" updates true
 that "a test copy never does" eval '! UPDATES=1 "$ROOT/scripts/bundle-mac.sh" --test test.millryte.icon "$DIR/test.json" "$DIR/tools" "$DIR/test" >"$DIR/said" 2>&1 && grep -q "a test copy never updates itself" "$DIR/said"'
-that "and has none of them" eval '! hooks MILLRYTE_TEST'
+that "and has none of them" eval '! hooks MILLRYTE_TEST && ! hooks test-github'
 
 printf '#!/bin/sh\necho floor 98.7.6\n' > "$DIR/tools/floor"; chmod +x "$DIR/tools/floor"
 that "a bundle with another version of a tool is made" bundle

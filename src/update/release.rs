@@ -36,6 +36,20 @@ impl Releases {
         }
     }
 
+    /// A test copy can name a server on this Mac that plays GitHub.
+    #[cfg(debug_assertions)]
+    pub fn for_a_test(bundle: &Path) -> Option<Releases> {
+        let at = std::fs::read_to_string(bundle.join("Contents/Resources/test-github")).ok()?;
+        let at = at.trim();
+        Some(Releases {
+            page: format!("{at}/o/r"),
+            fetch: Fetch {
+                origins: vec![at.into()],
+                agent: "Millryte".into(),
+            },
+        })
+    }
+
     /// The version of the newest release, or `None` if there is none. One request, of which only the redirect is read.
     pub fn latest(&self) -> Result<Option<String>, Why> {
         let page = format!("{}/releases", self.page);

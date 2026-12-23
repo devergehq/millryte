@@ -156,6 +156,9 @@ for a version and never replaces itself.
 - **A download that does not pass the checks** is said in the menu, and not tried again before the next start.
 - The app that waits is `~/.millryte/update/Millryte.app`. `~/.millryte/download` is only used meanwhile.
 
+To see all of it in the menu, on a copy marked TEST with releases on this Mac: `scripts/show-update.sh`. It needs the
+signing identity, and it is visible: a menu-bar icon, and perhaps macOS's note about a background item.
+
 To try the tools of another table on copies: `cargo run --bin headless -- table.json --try new.json`. Each tool in both
 tables then needs `"store": { "variable": "FLOOR_DB", "path": "/tmp/my-test/floor.db" }`.
 
