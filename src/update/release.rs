@@ -106,8 +106,10 @@ pub enum Not {
     Signed,
     /// Not newer than this one, which the user has.
     Newer(String),
-    /// It says another version than its release. Only a download can.
+    /// Its version is not three numbers.
     Version(String),
+    /// Another version than its release says. Only a download can be that, and it is only for the log.
+    Other(String),
     Read(String),
 }
 
@@ -119,7 +121,8 @@ impl std::fmt::Display for Not {
             Not::NoMillryte => f.write_str("there is no Millryte in it"),
             Not::Signed => f.write_str("it is not signed by Deverge"),
             Not::Newer(than) => write!(f, "it is not newer than {than}, which you have"),
-            Not::Version(v) => write!(f, "it could not be read: its version is {v}"),
+            Not::Version(v) => write!(f, "its version, {v}, is not made of three plain numbers"),
+            Not::Other(v) => write!(f, "it is version {v}, and not the one of its release"),
             Not::Read(e) => write!(f, "it could not be read: {e}"),
         }
     }
@@ -174,8 +177,11 @@ pub fn accept(
         return Err(Not::Signed);
     }
     let new = App::at(&app).map_err(read)?;
-    if !is_version(&new.version) || release.is_some_and(|r| r != new.version) {
+    if !is_version(&new.version) {
         return Err(Not::Version(new.version));
+    }
+    if release.is_some_and(|r| r != new.version) {
+        return Err(Not::Other(new.version));
     }
     if !newer(&new.version, now) {
         return Err(Not::Newer(now.into()));

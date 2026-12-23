@@ -29,10 +29,7 @@ fn a_file_is_accepted_only_if_everything_about_it_is_right() {
     let good = zipped(&d, "0.9.0", APP);
     assert_eq!(check(&good, None).unwrap(), "0.9.0");
     assert_eq!(check(&good, Some("0.9.0")).unwrap(), "0.9.0");
-    assert_eq!(
-        check(&good, Some("0.9.1")),
-        Err(Not::Version("0.9.0".into()))
-    );
+    assert_eq!(check(&good, Some("0.9.1")), Err(Not::Other("0.9.0".into())));
 
     // The company's signature is asked for, and this one has none.
     let into = tempfile::tempdir().unwrap();

@@ -262,7 +262,7 @@ impl Offers {
         store::folder(at).map_err(bad)?;
         let files = self.with.releases.get(version, at)?;
         match self.take(&files, at, Some(version)) {
-            Ok(_) | Err(Refused::Waits(_) | Refused::Bad(_)) => Ok(()),
+            Ok(_) | Err(Refused::Waits(_) | Refused::Bad(_) | Refused::Open) => Ok(()),
             // The disk is full, for example.
             Err(Refused::Not(Not::Read(e))) => Err(Why::Offline(e)),
             Err(Refused::Not(e)) => {
@@ -308,7 +308,7 @@ impl Offers {
             return Err(Refused::Waits(w));
         }
         if !self.clear() {
-            return Err(read(std::io::Error::other("an update is not finished yet")));
+            return Err(Refused::Open);
         }
         self.throw_away();
         let to = new_app(&with.home);
@@ -331,6 +331,8 @@ enum Refused {
     Not(Not),
     Waits(String),
     Bad(String),
+    /// An update that began before this app is not over.
+    Open,
 }
 
 impl std::fmt::Display for Refused {
@@ -338,6 +340,7 @@ impl std::fmt::Display for Refused {
         match self {
             Refused::Not(n) => n.fmt(f),
             Refused::Waits(v) => write!(f, "it is not newer than {v}, which waits in the menu"),
+            Refused::Open => f.write_str("an update is not finished yet. Try again when it is"),
             Refused::Bad(v) => write!(f, "it is {v}, which did not work here"),
         }
     }

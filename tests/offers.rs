@@ -234,6 +234,11 @@ fn of_a_file_and_a_download_the_newer_one_waits_and_the_other_is_gone() {
     }
     let e = w.file("0.8.0", 3).unwrap_err();
     assert_eq!(e, "This file was not accepted: it is not newer than 0.8.0, which you have. Nothing was changed.");
+    let e = w.file("0.9.2-beta", 4).unwrap_err();
+    assert_eq!(
+        e,
+        "This file was not accepted: its version, 0.9.2-beta, is not made of three plain numbers. Nothing was changed."
+    );
     w.release("0.9.2", APP);
     w.offers.look().unwrap();
     assert_eq!((w.waits(), w.there()), (some("0.9.2"), some("0.9.2")));
@@ -382,6 +387,9 @@ fn what_waited_is_checked_again_at_the_next_start() {
     std::fs::write(w.home().join("journal.json"), j).unwrap();
     let w = w.restarted();
     let e = w.file("0.9.1", 2).unwrap_err();
-    assert!(e.contains("an update is not finished yet"), "{e}");
+    assert_eq!(
+        e,
+        "This file was not accepted: an update is not finished yet. Try again when it is. Nothing was changed."
+    );
     assert_eq!((w.waits(), w.there()), (None, some("0.9.0")));
 }
