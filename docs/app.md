@@ -77,6 +77,22 @@ tables then needs `"store": { "variable": "FLOOR_DB", "path": "/tmp/my-test/floo
 `src/bin/app/layout.rs` says what is in the menu, `menu.rs` shows it, and `icon.rs` draws the icon. The menu and
 `millryte status` are both made from one `Status`, so they cannot disagree. The command also gives the reasons.
 
+## Opening a tool signed in
+
+A click on a running tool asks it for a one-time link, and the app opens that through macOS. `src/links.rs` is the app's half
+of [part 7 of the agreement](tool-agreement.md#7-the-sign-in-link).
+
+- **Only the menu can ask.** The `millryte` command and the app's socket have no way to, and no log, status or error holds a
+  link.
+- **One page for each click.** A second click takes the place of the first, and a second link for one click is ignored.
+- **No link within 10 seconds:** the plain page is opened, and the menu says "Opened without signing in. Try Open again"
+  under the tool until a link works.
+- **The app checks its own bundle first** (`src/seal.rs`), before it reads its table of tools or macOS registers it, and
+  at every start. If any file was changed after signing, the table included, it ends and says so in `app.log`. If the table
+  can no longer be read, it cannot find that log, and says so only in a terminal.
+
+The app never changes a page that is already open. The browser decides which tab a link opens in.
+
 ## Test copies
 
 Only the table that ships, in a bundle, makes the real app. With any other identifier, folder, port, program or setting, or
@@ -111,14 +127,15 @@ top of `src/bin/stand-in.rs`.
 ```
 cargo fmt --check && cargo clippy --all-targets && cargo test
 scripts/check-bundle.sh <folder with the four tools>
+cargo test --test links -- --ignored --test-threads 4
 scripts/check-launchd.sh
 ```
 
-The last one signs a test app with an identifier of its own, has macOS run it, kills it, quits it, opens it again and
-removes it. It needs a "Developer ID Application" certificate, so it does not run in CI. `scripts/bundle-mac.sh` makes the
+The third has macOS run the app's link code under different signatures, with nothing on the screen. The last one signs a
+test app with an identifier of its own, has macOS run it, kills it, quits it, opens it again, changes it and removes it.
+Both need a "Developer ID Application" certificate, so they do not run in CI. `scripts/bundle-mac.sh` makes the
 bundle; the real identifier has to be asked for with `--real`, because opening that bundle adds it to your login items.
 
 ## Not built yet
 
-Swapping the app, going back, downloading, the launcher, signing in, the MCP process and local names. Until signing in is built, a click opens a tool's plain
-address.
+Swapping the app, going back, downloading, the launcher, the MCP process and local names.

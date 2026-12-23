@@ -1,4 +1,7 @@
-//! Plays the app without a menu, a bundle or launchd: `headless <table.json>`.
+//! Plays the app without a menu, a bundle or launchd: `headless <table.json> [--open <file>]`.
+//!
+//! `--open` clicks each tool once, when it runs, and writes what the app would open to the file, a line each. macOS
+//! gives the sign-in links only to a launchd job that names the service: see tests/links.rs.
 //!
 //! For tests, and for trying a tool against the app before there is a release. The table has the form of
 //! resources/millryte.json. Use ports and a `home` of your own. It is not part of the bundle.
@@ -8,10 +11,13 @@
 //! running. Nothing is swapped. With `--stop-at` it prints the step and goes no further, so that it can be killed there.
 
 use millryte::config::{Config, Timing};
+use millryte::links::Links;
 use millryte::status::State;
 use millryte::supervisor::Supervisor;
 use millryte::update::{hold, look::Looker, trial, CalledOff, Patience};
+use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn main() {
@@ -19,12 +25,15 @@ fn main() {
     millryte::app::end_on_panic();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (file, new, at) = match args[..] {
-        [file] => (file, None, ""),
-        [file, "--try", new] => (file, Some(new), ""),
-        [file, "--try", new, "--stop-at", at] => (file, Some(new), at),
+    let (file, opened, new, at) = match args[..] {
+        [file] => (file, None, None, ""),
+        [file, "--open", to] => (file, Some(to.to_owned()), None, ""),
+        [file, "--try", new] => (file, None, Some(new), ""),
+        [file, "--try", new, "--stop-at", at] => (file, None, Some(new), at),
         _ => {
-            eprintln!("usage: headless <table.json> [--try <new table.json> [--stop-at <step>]]");
+            eprintln!(
+                "usage: headless <table.json> [--open <file> | --try <new table.json> [--stop-at <step>]]"
+            );
             std::process::exit(64);
         }
     };
@@ -40,6 +49,9 @@ fn main() {
         tools.quit();
         std::process::exit(0);
     });
+    if let Some(file) = opened {
+        click_each(&app.tools, &format!("{}.links", config.identifier), file);
+    }
     if let Some(new) = new {
         match update(&config, &load(new), &app.tools, at) {
             Ok(what) => println!("{what}"),
@@ -97,4 +109,25 @@ fn update(now: &Config, new: &Config, tools: &Supervisor, at: &str) -> Result<St
     held.let_go();
     step("let go");
     Ok(format!("held: {}", what.join(", ")))
+}
+
+fn click_each(tools: &Arc<Supervisor>, service: &str, file: String) {
+    let write = move |address: &str| {
+        let f = std::fs::File::options()
+            .append(true)
+            .create(true)
+            .open(&file);
+        let _ = f.and_then(|mut f| f.write_all(format!("{address}\n").as_bytes()));
+    };
+    let links = Links::listen(service, tools.clone(), Box::new(write));
+    let mut left: Vec<String> = tools.status().tools.into_iter().map(|t| t.name).collect();
+    while !left.is_empty() {
+        for t in tools.status().tools {
+            if t.state == State::Running && left.contains(&t.name) {
+                links.open(&t.name);
+                left.retain(|n| *n != t.name);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

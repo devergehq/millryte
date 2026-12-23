@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{PipeWriter, Read, Result, Seek, SeekFrom, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -32,6 +32,8 @@ pub enum Msg {
     Hold(Sender<()>),
     Release,
     Quit,
+    /// Send a sign-in link for this ticket. The sender hears whether the tool was told.
+    Open(String, Sender<bool>),
     /// The user's own `PATH`, which a tool waits for before it starts.
     Path(String),
     /// Who has the port, if that could be found out.
@@ -57,6 +59,7 @@ impl Shared {
                 state: State::Starting,
                 summary: "Starting".into(),
                 reason: None,
+                note: None,
                 needs_attention: false,
                 pid: None,
                 version: None,
@@ -75,6 +78,10 @@ impl Shared {
         s.status.state = State::Stopped;
         s.status.summary = "Not started".into();
         s
+    }
+
+    pub fn note(&mut self, note: Option<&str>) {
+        self.status.note = note.map(Into::into);
     }
 
     pub fn now(&self) -> ToolStatus {
@@ -202,6 +209,10 @@ impl Runner {
                 }
                 Some(Msg::Release) => {
                     m.release();
+                    false
+                }
+                Some(Msg::Open(ticket, told)) => {
+                    let _ = told.send(m.tell(&serde_json::json!({ "open": ticket })));
                     false
                 }
                 Some(Msg::Path(p)) => {
@@ -349,6 +360,15 @@ impl Machine {
         if std::mem::take(&mut self.put_off) && self.wanted && matches!(self.phase, Phase::Down) {
             self.launch();
         }
+    }
+
+    /// One more line for a running tool. Never waits: a tool that does not read must still be stopped.
+    fn tell(&mut self, line: &serde_json::Value) -> bool {
+        let Phase::Up(Child { input: Some(w), .. }) = &mut self.phase else {
+            return false;
+        };
+        // This short, it is written whole or not at all.
+        w.write_all(format!("{line}\n").as_bytes()).is_ok()
     }
 
     fn quit(&mut self) -> bool {
@@ -511,6 +531,8 @@ impl Machine {
         });
         // If it has ended already this fails, and the news of its end says why.
         let _ = write.write_all(format!("{line}\n").as_bytes());
+        // For `tell`. The tool's end keeps its own mode.
+        unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
 
         let (run, tx) = (self.run, self.r.tx.clone());
         std::thread::spawn(move || {
@@ -760,6 +782,8 @@ mod tests {
             assert!(matches!(m.phase, Phase::Down) && m.due().is_none());
             let now = m.r.shared.lock().unwrap().now();
             assert_eq!(now.summary, "Stopped for an update");
+            let link = serde_json::json!({ "open": "a ticket" });
+            assert!(!m.tell(&link), "nobody is there to send a sign-in link");
             m.release();
             assert!(!matches!(m.phase, Phase::Down), "it starts now");
         }
@@ -799,6 +823,48 @@ mod tests {
             says,
             format!("Port {port} is used by another program, trying again")
         );
+    }
+
+    #[test]
+    fn a_tool_that_does_not_read_never_blocks_its_thread() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("logs")).unwrap();
+        let program = d.path().join("deaf");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let tool: ToolConfig = serde_json::from_value(serde_json::json!({
+            "name": "floor", "title": "Floor", "port": port, "program": program
+        }))
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut m = Machine::new(Runner {
+            shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
+            tool,
+            timing: Timing::default(),
+            home: d.path().into(),
+            helper: "/no/such/helper".into(),
+            tx,
+            rx,
+        });
+        let line = serde_json::json!({ "open": "0".repeat(32) });
+        assert!(!m.tell(&line), "it does not run");
+        m.ports = Some(ports::hold(port).unwrap());
+        let child = m.start("/usr/bin:/bin").unwrap();
+        let pid = child.pid;
+        m.phase = Phase::Up(child);
+        let (done, all) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let told = (0..10_000).filter(|_| m.tell(&line)).count();
+            let _ = done.send(told);
+        });
+        let told = all.recv_timeout(std::time::Duration::from_secs(20));
+        spawn::signal(pid, libc::SIGKILL);
+        let told = told.expect("a write to a full pipe waits");
+        assert!(told > 0 && told < 10_000, "{told}");
     }
 
     #[test]

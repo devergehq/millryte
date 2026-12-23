@@ -166,7 +166,7 @@ fn a_tool_is_started_and_answers_on_both_addresses() {
     assert!(!t.needs_attention);
     for at in r.at() {
         let m = http::get(at, &format!("floor.localhost:{}", r.port), "/", MS(2000)).unwrap();
-        assert_eq!(m.body, b"floor\n");
+        assert!(String::from_utf8_lossy(&m.body).contains("in place of floor"));
     }
 }
 

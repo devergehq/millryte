@@ -1,7 +1,7 @@
 //! A small tool that follows docs/tool-agreement.md, to test the app against. It is not part of the bundle.
 //!
 //! It covers the start line, the two listeners, stopping, the name table, `/health`, `/use`, the `changes` line
-//! and refusing in safe mode. It leaves out the sign-in link and the lock.
+//! refusing in safe mode, and the sign-in link, with a made-up token. It leaves out the lock.
 //!
 //! `STAND_IN` in its environment makes it misbehave: words with a comma between them.
 //!
@@ -23,6 +23,14 @@
 //! | `slow=500` | Takes so many milliseconds before it does anything |
 //! | `tells` | Prints its address and a link, and ends with code 1 |
 //! | `real` | Says in `/health` that it is not in safe mode |
+//!
+//! `STAND_IN_APP` is the identifier of the app that may have its sign-in link. Without it, it sends none. A real tool
+//! has the app's name built in, and never takes it from its environment. For the link there are more words:
+//!
+//! | Word | What it does |
+//! |---|---|
+//! | `elsewhere` | Sends a link to another tool's page |
+//! | `two-links` | Sends two links for one ticket |
 //!
 //! `STAND_IN_DB` names its store: SQLite, in WAL mode, with one table of notes. It stays open while the tool runs.
 
@@ -275,8 +283,8 @@ fn main() {
             t.changes
                 .store(c && !(safe && TOOLS.contains(&t.name.as_str())), SeqCst);
         }
-        if v["open"].is_string() {
-            eprintln!("stand-in: I have no sign-in, so no link was sent");
+        if let Some(ticket) = v["open"].as_str() {
+            send_link(&t, ticket);
         }
     }
     if !t.is("stubborn") {
@@ -284,6 +292,26 @@ fn main() {
     }
     loop {
         std::thread::park();
+    }
+}
+
+/// Part 7. In safe mode no link leaves a tool.
+fn send_link(t: &Tool, ticket: &str) {
+    let safe = std::env::var("MILLRYTE_SAFE_MODE").is_ok_and(|v| !v.is_empty() && v != "0");
+    let app = match std::env::var("STAND_IN_APP") {
+        Ok(a) if !safe => a,
+        _ => return eprintln!("stand-in: no link was sent"),
+    };
+    let base = if t.is("elsewhere") {
+        "http://elsewhere.localhost:1"
+    } else {
+        &t.address
+    };
+    for n in 0..if t.is("two-links") { 2 } else { 1 } {
+        let link = format!("{base}/#sign-in=MADE-UP-{n}");
+        millryte::offer::offer(&app, ticket, &t.name, &link, |why| {
+            eprintln!("stand-in: no link was sent: {why}")
+        });
     }
 }
 
@@ -438,7 +466,15 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
             std::thread::sleep(Duration::from_secs(1));
             plain("200 OK", "whole")
         }
-        _ => plain("200 OK", &t.name),
+        _ => {
+            // For a check by hand: which browser the app opened.
+            println!("showed {path} to {}", m.header("user-agent").unwrap_or("-"));
+            let says = format!(
+                "This is a test page of Millryte, in place of {}. You can close it.",
+                t.name
+            );
+            plain("200 OK", &says)
+        }
     }
 }
 
