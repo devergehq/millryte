@@ -209,47 +209,42 @@ mod tests {
     #[test]
     #[ignore = "makes a disk image and mounts it for a moment"]
     fn a_disk_image_is_no_place_to_stay() {
-        struct Mounted(std::path::PathBuf);
+        struct Mounted(PathBuf);
         impl Drop for Mounted {
             fn drop(&mut self) {
-                let _ = Command::new("/usr/bin/hdiutil")
-                    .args(["detach", "-quiet"])
-                    .arg(&self.0)
-                    .status();
+                let mut c = Command::new("/usr/bin/hdiutil");
+                c.args(["detach", "-quiet"]).arg(&self.0);
+                // Something may still be looking through the new disk.
+                let gone = (0..20).any(|_| {
+                    std::thread::sleep(Duration::from_millis(500));
+                    c.status().is_ok_and(|s| s.success())
+                });
+                if !gone {
+                    eprintln!("still mounted: {}", self.0.display());
+                }
             }
         }
-        let d = tempfile::tempdir().unwrap();
-        let at = |p: &str| d.path().join(p);
-        std::fs::create_dir_all(at("in/Millryte.app")).unwrap();
-        std::fs::create_dir(at("disk")).unwrap();
-        let hdiutil = |args: &[&str]| {
-            let mut c = Command::new("/usr/bin/hdiutil");
-            assert!(c
-                .args(args)
-                .current_dir(d.path())
-                .status()
-                .unwrap()
-                .success());
-        };
-        hdiutil(&[
-            "create",
-            "-quiet",
-            "-srcfolder",
-            "in",
-            "-format",
-            "UDZO",
-            "a.dmg",
-        ]);
-        hdiutil(&[
-            "attach",
-            "-quiet",
-            "-nobrowse",
-            "-mountpoint",
-            "disk",
-            "a.dmg",
-        ]);
-        let disk = Mounted(at("disk"));
-        assert!(!can_stay(&disk.0.join("Millryte.app"), false).unwrap());
+        // About one in six of these images can be written to, whatever its format says (macOS 26).
+        let refused = (0..8).any(|_| {
+            let d = tempfile::tempdir().unwrap();
+            let at = |p: &str| d.path().join(p);
+            std::fs::create_dir_all(at("in/Millryte.app")).unwrap();
+            std::fs::create_dir(at("disk")).unwrap();
+            for args in [
+                "create -quiet -srcfolder in -format UDZO a.dmg",
+                "attach -quiet -nobrowse -mountpoint disk a.dmg",
+            ] {
+                let mut c = Command::new("/usr/bin/hdiutil");
+                c.args(args.split(' ')).current_dir(d.path());
+                assert!(c.status().unwrap().success(), "{args}");
+            }
+            let disk = Mounted(at("disk"));
+            let can_stay = can_stay(&disk.0.join("Millryte.app"), false).unwrap();
+            let can_write = std::fs::write(disk.0.join("x"), "").is_ok();
+            assert_eq!(can_stay, can_write);
+            !can_stay
+        });
+        assert!(refused, "none of the images was read-only");
     }
 
     /// Two Applications folders and a download. Whether a bundle is ours is what its file `signed` says.
