@@ -13,7 +13,7 @@ use crate::update::{self, Helper, Start};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Result};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -65,9 +65,11 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
         Start::Stay(why) => Supervisor::idle(config, why.clone()),
     });
     let home = config.home.clone();
+    let real = config.real;
     match start {
         // The update is over but for its helper, which only has to go away.
         Start::Go => {
+            begin_names(real, &home, &tools);
             if let Some(w) = watch {
                 std::thread::spawn(move || {
                     while w.open() {
@@ -95,6 +97,8 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
                     tools.say(Some(Notice::from_helper(t)));
                 });
                 tools.accept_changes();
+                // Not before: a tool is started again when it gets its name, and the helper would find it down.
+                begin_names(real, &home, &tools);
             });
         }
         Start::Stay(why) => {
@@ -124,10 +128,6 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
         }
     }
     commands::watch(config, written, &tools);
-    // Never for a test copy: the proxy sends these names to the real tools.
-    if config.real && tools.status().notice.is_none() {
-        names::watch(names::Look::default(), &tools);
-    }
     match control::serve(&config.home, tools.clone()) {
         // The tools and the menu do not need it. Only the `millryte` command has to wait for room.
         Err(e) if e.kind() == ErrorKind::StorageFull => {
@@ -145,6 +145,21 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
         tools,
         _only_one: only_one,
     })
+}
+
+fn begin_names(real: bool, home: &Path, tools: &Arc<Supervisor>) {
+    #[cfg(debug_assertions)]
+    if let Some(f) = std::env::var_os("MILLRYTE_TEST_NAMES") {
+        use std::io::Write;
+        let state = journal::read(home).map(|j| j.state);
+        let f = File::options().append(true).create(true).open(f);
+        let _ = f.and_then(|mut f| writeln!(f, "{} {state:?}", tools.status().version));
+    }
+    let _ = home;
+    // Never for a test copy: the proxy sends these names to the real tools.
+    if real {
+        names::watch(names::Look::default(), tools);
+    }
 }
 
 /// How often macOS is asked whether an open update still has its helper.

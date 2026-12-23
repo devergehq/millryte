@@ -177,11 +177,13 @@ impl World {
         sh(pmset.to_str().unwrap(), &["warm"]);
         w.table = old;
         let (user, killed) = (w.root().join("user"), w.root().join("killed"));
+        let names = w.root().join("names");
         let env = [
             ("MILLRYTE_TEST_FAST", "1"),
             ("MILLRYTE_TEST_KILL", kill),
             ("MILLRYTE_TEST_KILLED", killed.to_str().unwrap()),
             ("MILLRYTE_TEST_PMSET", pmset.to_str().unwrap()),
+            ("MILLRYTE_TEST_NAMES", names.to_str().unwrap()),
         ];
         // Without the first one for a slow app.
         let env = &env[usize::from(slow > 0)..];
@@ -951,6 +953,30 @@ fn a_new_table_comes_and_goes_with_its_app() {
             w.is_whole("1.2.0", 1, written, "the old table");
             assert!(answers(was) && !answers(new));
         }
+    }
+}
+
+/// A tool is started again when it gets its local name. While a version is checked, that would count against it.
+#[test]
+fn local_names_begin_at_a_start_and_after_a_check_but_never_during_one() {
+    for (words, last) in [(GOOD, "1.3.0"), (BAD, "1.2.0")] {
+        let w = World::new(words, "");
+        w.go();
+        w.soon("a result", S(60), || w.report().is_some());
+        w.soon("it is over", S(60), || over(&w));
+        let began = || std::fs::read_to_string(w.root().join("names")).unwrap_or_default();
+        w.soon("names begin in both", S(10), || {
+            began().lines().count() >= 2
+        });
+        let all = began();
+        let all: Vec<&str> = all.lines().collect();
+        assert_eq!(all[0], "1.2.0 Ok(None)");
+        assert!(all[1].starts_with(last), "{all:?}");
+        assert!(
+            matches!(all[1], s if s.ends_with("Ok(None)") || s.ends_with("Ok(Done)")),
+            "{all:?}"
+        );
+        assert_eq!(all.len(), 2, "{all:?}");
     }
 }
 
