@@ -132,19 +132,25 @@ fn failed(config: &Config, why: &str) -> ! {
     if !started_by_macos() {
         fail(why);
     }
-    eprintln!("millryte: {why}");
     if !service::is_job(&config.identifier) {
+        eprintln!("millryte: {why}");
         tell(config, &ask::Why::Failed(why.into()));
         std::process::exit(1);
     }
+    log_to_file(config);
+    eprintln!("millryte: {why}");
     let jobs = asks_macos();
     let code = refuse(config, &jobs).failed(&told(config), || {
         let m = ask::cannot_start(why);
         if !config.real {
             write_down(config, &m);
-        } else if let Err(e) = message::notice(&m) {
+            return true;
+        }
+        let shown = message::notice(&m);
+        if let Err(e) = &shown {
             eprintln!("millryte: {e}");
         }
+        shown.is_ok()
     });
     std::process::exit(code)
 }

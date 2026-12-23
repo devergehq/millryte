@@ -1,6 +1,7 @@
 //! Whether the user hears that the app does not start: once, and never while the helper of an update puts it right. macOS is played: it
 //! starts the app again as long as that ends with anything but 0.
 
+use millryte::config::{Config, Timing};
 use millryte::refuse::{Refuse, AGAIN, LEAVE};
 use millryte::update::jobs::{Found, Job, Jobs};
 use millryte::update::journal::{Owner, Pen, State};
@@ -180,7 +181,10 @@ fn a_start_that_fails_is_told_once_until_there_was_a_proper_one() {
     let n = Cell::new(0);
     let start = |says: Found| {
         let helper = Helper::says(&[says]);
-        let code = refuse(d.path(), &helper).failed(&file, || n.set(n.get() + 1));
+        let code = refuse(d.path(), &helper).failed(&file, || {
+            n.set(n.get() + 1);
+            true
+        });
         assert_eq!(code, AGAIN, "it keeps trying");
         n.get()
     };
@@ -201,8 +205,61 @@ fn one_that_cannot_be_remembered_is_told_and_then_not_for_a_long_time() {
     let mut r = refuse(d.path(), &helper);
     r.helper = MS(5);
     let (n, began) = (Cell::new(0), Instant::now());
-    let code = r.failed(&d.path().join("no/folder"), || n.set(n.get() + 1));
+    let code = r.failed(&d.path().join("no/folder"), || {
+        n.set(n.get() + 1);
+        true
+    });
     assert_eq!((code, n.get()), (AGAIN, 1));
     assert!(began.elapsed() >= MS(600));
     assert!(Refuse::HELPER * 120 >= Duration::from_secs(3600));
+}
+
+#[test]
+fn a_message_that_macos_did_not_show_is_tried_again() {
+    let d = tempfile::tempdir().unwrap();
+    let helper = Helper::says(&[Found::Gone]);
+    let shown = [false, false, true, true];
+    let n = Cell::new(0);
+    for s in shown {
+        let tell = || {
+            n.set(n.get() + 1);
+            s
+        };
+        assert_eq!(
+            refuse(d.path(), &helper).failed(&d.path().join("told"), tell),
+            AGAIN
+        );
+    }
+    assert_eq!(n.get(), 3, "until it was shown");
+}
+
+#[test]
+fn a_good_app_that_was_put_there_while_the_message_was_open_starts() {
+    let d = tempfile::tempdir().unwrap();
+    let helper = Helper::says(&[Found::Gone]);
+    let whole = Cell::new(false);
+    let code = refuse(d.path(), &helper).damaged(|| whole.get(), || whole.set(true));
+    assert_eq!(code, AGAIN);
+}
+
+#[test]
+fn a_folder_that_cannot_be_written_is_named_in_plain_words() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let table = |home: &Path| {
+        let at = d.path().join("table.json");
+        let text = serde_json::json!({ "identifier": APP, "home": home, "tools": [] }).to_string();
+        std::fs::write(&at, text).unwrap();
+        Config::load(&at).unwrap()
+    };
+    let closed = d.path().join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::set_permissions(&closed, PermissionsExt::from_mode(0o500)).unwrap();
+    // One that is there, and one that cannot be made.
+    for home in [closed.clone(), closed.join("home")] {
+        let e = millryte::app::start(&table(&home), Timing::default()).err();
+        let want = format!("Millryte cannot write to its folder {}", home.display());
+        assert_eq!(e.unwrap().to_string(), want);
+    }
+    std::fs::set_permissions(&closed, PermissionsExt::from_mode(0o700)).unwrap();
 }

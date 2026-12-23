@@ -26,17 +26,36 @@ pub struct App {
     _only_one: File,
 }
 
+/// The user reads this, so it says where, and not what macOS calls the error. That is for the log.
+fn no_folder(home: &Path, e: &Error) -> Error {
+    if e.raw_os_error().is_none() {
+        return Error::new(e.kind(), e.to_string());
+    }
+    eprintln!("millryte: {}: {e}", home.display());
+    if e.kind() == ErrorKind::StorageFull {
+        return Error::new(e.kind(), "the disk is full");
+    }
+    let short = match home.strip_prefix(crate::env::home()) {
+        Ok(rest) => Path::new("~").join(rest),
+        Err(_) => home.into(),
+    };
+    let text = format!("Millryte cannot write to its folder {}", short.display());
+    Error::new(e.kind(), text)
+}
+
 pub fn start(config: &Config, timing: Timing) -> Result<App> {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&config.home)?;
+        .create(&config.home)
+        .map_err(|e| no_folder(&config.home, &e))?;
     // Not `lock`, which belongs to updates and commands (part 4).
     let only_one = File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(config.home.join("app.lock"))?;
+        .open(config.home.join("app.lock"))
+        .map_err(|e| no_folder(&config.home, &e))?;
     // An app that is just ending may still have it.
     let until = Instant::now() + Duration::from_secs(5);
     while only_one.try_lock().is_err() {
@@ -57,7 +76,8 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
     let watch = Watch::new(config);
     // First: with a helper, this app may be the one that is being checked.
     let went = watch.as_ref().map_or(Went::Fine, Watch::look);
-    let start = update::at_start(&config.home, &helper, leftovers)?;
+    let start = update::at_start(&config.home, &helper, leftovers)
+        .map_err(|e| no_folder(&config.home, &e))?;
     let start = match (start, update::no_helper(&went)) {
         (Start::Stay(_), Some(why)) => Start::Stay(why),
         (other, _) => other,

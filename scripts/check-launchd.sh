@@ -21,6 +21,8 @@ soon() { local n="$1"; shift; for ((k = 0; k < n * 5; k++)); do "$@" && return 0
 APP="$DIR/Millryte.app"
 M() { "$APP/Contents/Helpers/millryte" "$@"; }
 finish() {
+  # It may have been stopped while its folder was closed.
+  if [[ -d "$DIR/home" ]]; then chmod 700 "$DIR/home"; fi
   if [[ -x "$APP/Contents/MacOS/Millryte" ]]; then "$APP/Contents/MacOS/Millryte" --unregister; fi
   soon 15 gone || launchctl bootout "$JOB"
   that "removed: macOS has no such job" gone
@@ -175,4 +177,17 @@ that "and there was only one message" once
 restore "$APP"
 "$APP/Contents/MacOS/Millryte"
 that "put right and opened again, all four tools run" soon 25 running
+# It cannot write to its folder.
+OLD="$(pid)"; [[ -n "$OLD" ]] || { no "a process to stop"; exit 1; }
+kill -TERM "$OLD"
+that "asked to stop once more, it ends" soon 12 no_pid
+chmod 400 "$DIR/home/app.lock"; chmod 500 "$DIR/home"
+launchctl kickstart "$JOB"
+could_not() { test "$(grep -c "^Millryte could not start.$" "$DIR/home/logs/not-started.log")" = 1; }
+that "it says that it could not start" soon 15 could_not
+that "and names its folder" grep -q "cannot write to its folder .*It keeps trying by itself.$" "$DIR/home/logs/not-started.log"
+sleep 25 # Two more starts.
+that "only once, although macOS starts it again" could_not
+chmod 700 "$DIR/home"; chmod 600 "$DIR/home/app.lock"
+that "once it can write, all four tools run by themselves" soon 40 running
 if [[ -n "${KEEP_OPEN:-}" ]]; then echo "open for $KEEP_OPEN s: $APP"; sleep "$KEEP_OPEN"; fi

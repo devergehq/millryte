@@ -40,17 +40,27 @@ impl Refuse<'_> {
             return AGAIN;
         }
         tell();
-        LEAVE
+        // The message can have been open for hours. What was put in place meanwhile could not start: this one still ran.
+        if whole() {
+            AGAIN
+        } else {
+            LEAVE
+        }
     }
 
-    /// It could not start for a reason that may pass. `told` is a file that is there from the message until a proper start.
-    pub fn failed(&self, told: &Path, tell: impl FnOnce()) -> i32 {
+    /// It could not start for a reason that may pass. `tell` says whether macOS has shown the message. `told` is a file that is
+    /// there from the message until a proper start.
+    pub fn failed(&self, told: &Path, tell: impl FnOnce() -> bool) -> i32 {
         if self.helper_works() {
             return AGAIN;
         }
         match File::create_new(told) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Ok(_) => tell(),
+            Ok(_) => {
+                if !tell() {
+                    let _ = std::fs::remove_file(told);
+                }
+            }
             // It cannot be remembered, so it is not tried again for a while: rather one message an hour than one every ten seconds.
             Err(_) => {
                 tell();

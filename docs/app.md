@@ -225,12 +225,13 @@ It says so once, in one message, and the details are in `app.log`. The rule is i
 | Somebody else signed it | This copy of Millryte is not from Deverge. | The same |
 | It is switched off in System Settings | Millryte is turned off. | System Settings is open at that place |
 | macOS did not start it | macOS did not start Millryte. | Open it again |
-| Anything else, such as a folder that cannot be written | Millryte could not start. | It ends with 1, and macOS starts it again. The message comes back only after a proper start, or a restart of the Mac |
+| Anything else, such as a folder that cannot be written | Millryte could not start. | It ends with 1, and macOS starts it again. The message comes back only after a proper start, a restart of the Mac, or some days |
 
 - **Nothing in it is from the bundle** if that is not as it was signed: the words are fixed, and the icon is one of macOS's own.
 - **Nothing is said while the helper of an update runs.** It puts the old version back, and has a message of its own if that does
   not work. After a login it may take 30 seconds until it is there, and so long the app waits before it says anything. A job without a
   process does not count. If the helper goes, the app says it at its next start.
+- **If it is put right while the message is open,** the new one starts when the message is closed.
 - **It looks at the signature twice**, some seconds apart, because an app that is just being copied is not whole yet.
 - **At a terminal** there is no window, only the text. A test copy writes its messages to `logs/not-started.log` in its folder.
 
