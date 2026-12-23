@@ -23,6 +23,8 @@ fn patience() -> Duration {
 
 const FLOOR: &str = r#"#!/bin/sh
 run() { if [ -f "$HOME/$1" ]; then . "$HOME/$1"; fi; }
+# Not after the test has ended and its folder is gone.
+wait_for() { while [ -d "$HOME" ] && [ ! -f "$HOME/$1" ]; do sleep 0.02; done; }
 say() { printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$1}"; }
 echo start VERSION >> "$HOME/log"
 run on-start
@@ -293,14 +295,8 @@ fn the_lock_is_held_until_the_server_has_ended_and_not_between_calls() {
     let m = Mac::new();
     let mut s = m.session();
     soon("the lock is free between calls", || m.free());
-    m.write(
-        "on-call",
-        r#"while [ ! -f "$HOME/go" ]; do sleep 0.02; done"#,
-    );
-    m.write(
-        "on-end",
-        r#"while [ ! -f "$HOME/end" ]; do sleep 0.02; done"#,
-    );
+    m.write("on-call", r#"wait_for go"#);
+    m.write("on-end", r#"wait_for end"#);
     let id = s.call();
     soon("the call runs", || m.calls().len() == 1);
     assert!(!m.free());
@@ -336,10 +332,7 @@ fn a_session_from_before_an_update_gets_the_new_version_and_is_told_once() {
 fn a_call_in_progress_finishes_once_on_the_version_it_began_on() {
     let m = Mac::new();
     let mut s = m.session();
-    m.write(
-        "on-call",
-        r#"while [ ! -f "$HOME/go" ]; do sleep 0.02; done"#,
-    );
+    m.write("on-call", r#"wait_for go"#);
     let first = s.call();
     soon("the call runs", || m.calls().len() == 1);
     m.says("holding", 1, true);
@@ -398,10 +391,7 @@ fn a_cancelled_call_that_was_waiting_never_runs() {
     assert_eq!(m.calls(), [format!("{third} one")]);
 
     // The server has started, and has not answered the session's `initialize` yet.
-    m.write(
-        "on-start",
-        r#"while [ ! -f "$HOME/go" ]; do sleep 0.02; done"#,
-    );
+    m.write("on-start", r#"wait_for go"#);
     let starts = || m.log().matches("start").count();
     let before = starts();
     let id = s.call();
@@ -418,10 +408,7 @@ fn a_cancelled_call_that_was_waiting_never_runs() {
 fn a_cancelled_call_that_runs_already_finishes_without_an_answer() {
     let m = Mac::new();
     let mut s = m.session();
-    m.write(
-        "on-call",
-        r#"while [ ! -f "$HOME/go" ]; do sleep 0.02; done; echo finished >> "$HOME/log""#,
-    );
+    m.write("on-call", r#"wait_for go; echo finished >> "$HOME/log""#);
     let id = s.call();
     soon("the call runs", || m.calls().len() == 1);
     s.tell("notifications/cancelled", json!({ "requestId": id }));
@@ -585,10 +572,7 @@ fn a_server_that_cannot_run_does_not_cost_the_session_its_tool() {
 fn a_call_does_not_wait_longer_because_it_stands_behind_another() {
     let m = Mac::new();
     let mut s = m.session();
-    m.write(
-        "on-call",
-        r#"while [ ! -f "$HOME/go" ]; do sleep 0.02; done"#,
-    );
+    m.write("on-call", r#"wait_for go"#);
     let first = s.call();
     let second = s.call();
     assert_eq!(

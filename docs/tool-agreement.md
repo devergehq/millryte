@@ -303,7 +303,7 @@ with `SuccessfulExit` set to false: **after exit code 0 it stays down**, and aft
 |---|---|---|
 | A command, through the launcher | Shared | While it runs |
 | A waiting command (`inbox --wait`, `report --in`) | Shared | Only while it looks |
-| The MCP process, for its server | Shared | Only while a call runs |
+| An MCP server, started for one request | Shared | From its start until it has ended |
 | A tool the app started | Not at all | The app stops all four before it asks for the lock |
 | The app, then the helper | Alone | From `holding` to Done, only when a store changes version |
 
@@ -311,8 +311,8 @@ with `SuccessfulExit` set to false: **after exit code 0 it stays down**, and aft
 
 1. Writes `holding` *before* it asks for the lock, or new commands would keep it out. Then it stops the four tools.
 2. For up to 30 seconds in all, tries for the lock, and once it has it, [looks for programs](#who-has-a-store-open) that
-   have a store open, again and again, 200 ms apart. **One look is not enough:** an idle MCP server holds no lock and needs
-   a moment to close its store.
+   have a store open, again and again, 200 ms apart. **One look is not enough:** a program
+   that holds no lock may be just closing its store.
 3. If a program still has one open, or the last look got no answer, clears the journal, lets go, starts the tools and names
    the program in the menu. That is how it finds a program older than the app, which knows nothing of the lock.
 
@@ -413,20 +413,57 @@ login shell has not said what the PATH is, the app says nothing about commands.
 
 ### The MCP process
 
-`<tool> mcp` runs for days, so the launcher becomes the session's MCP process (D-36) without taking the lock. That process
-opens the lock file once, and its server, the tool itself, inherits it.
+An agent's session starts `floor mcp` or `rulebook mcp` once and keeps it for days. The launcher does not become the tool
+then. It stays, as the session's **MCP process** (D-36), and starts **a fresh server for each request**: the tool itself,
+with the same arguments, environment and folder, so the Floor still knows who is speaking. Between requests there is no
+server, no lock is held and no store is open. A file handed on in `MILLRYTE_LOCK_FD` is closed at the start.
 
-| When | What it does |
+For each request, `initialize` and `tools/list` included, one after the other and in the session's order:
+
+1. Open the lock file, take it shared and read the journal under it, as in steps 2 and 3 of the launcher.
+2. Start the server with that open file, and close its own copy. **Never unlock it:** the server alone has the lock then,
+   and an update gets it when the server has ended, not when it has answered.
+3. Send the session's own `initialize`, keep the answer to itself, then send `notifications/initialized`. Left out when
+   the request is `initialize`.
+4. Pass the request on, and its answer back. Then close the server's input and wait until it has ended. If it does not end,
+   SIGTERM after 5 seconds and SIGKILL 2 seconds later. The next server starts only after that.
+
+**A request is passed on once and never sent again.** Until step 4 nothing was done, and every error says so:
+
+| When | What the agent is told |
 |---|---|
-| The session sends a request, `initialize` and `tools/list` included | Steps 2 to 4 of the launcher, starts the server if there is none, passes the request on, and unlocks when the answer is out. It answers `ping` itself |
-| Step 4 runs out | Answers **that request** with an error, "an update is running, try again in a minute", and stays up. It never exits with 75 |
-| No request is running | Reads the journal **every second** |
-| Commands must wait | Stops the server at once, because it keeps its store open between calls |
-| `swaps` is not what it was when the server started | Stops the server, also when no store changed. Starts the new version, under the lock |
-| It has started a server that is not the session's first | Sends it the session's own `initialize` and `notifications/initialized`, keeps the answer to itself, then sends the session `notifications/tools/list_changed` |
+| Commands still wait 45 seconds after the call **arrived** | "Millryte is being updated. Nothing was done. Try again in a minute." |
+| The call stood behind another for 45 seconds | "The Floor is still busy with an earlier call. Nothing was done. Try again in a minute." |
+| The server ends before step 4, or gives no answer to `initialize` in 10 seconds | "Nothing was done. Try again." |
+| The server ends after that | "The Floor ended during this call. It may have been done. Look for it with floor_search before you repeat it." |
+| There is no app, or the tool cannot be started | What the launcher says. It looks again at each call |
+| The journal cannot be read | As the launcher says, and "ask the user to reconnect with /mcp": this process can be many versions older than the app |
 
-A request that is running is always finished first. The process stops the server by closing its input, and after 5 seconds
-as in [part 2](#2-stopping).
+These are results with `isError`, and the process stays up. It never exits with 75. It is 45 seconds and not the launcher's
+60 because Codex gives up on a call [after 60](https://developers.openai.com/codex/config-reference), and what is done
+after that is done twice.
+
+- **A cancelled call** that was not passed on never runs. One that was passed on may finish, for up to 45 seconds more, and
+  its answer is dropped.
+- **When the session ends,** a call that still waits for an update is not done. The process ends with 0.
+- **It answers itself:** `ping`, and `server/discover` with "no such method", because without an `initialize` from the session
+  it could not do step 3. A list of requests on one line is refused.
+
+**A session that opens during an update.** An error to `initialize`, or none for 30 seconds, loses the tool for as long as
+that session lives. So whenever a server answers `tools/list`, the process keeps that answer and the one to `initialize` in
+`~/.millryte/mcp/<tool>.json`: `{"format":1,"initialize":{...},"tools/list":{...}}`, mode 0600, whole or not at all.
+
+- **While commands must wait,** or when no server can run, it answers both from that file at once.
+- **With no usable file** it answers after 5 seconds, with no tools. Codex gives a start 10 seconds.
+
+**New tools.** Between requests it reads the journal every second. If `swaps` is not that of the list the session has, or the
+session has a kept one, it asks a server for the list, and sends `notifications/tools/list_changed` only when it differs.
+
+*Example.* An agent posts to the Floor while an update changes its store. The call waits, the new version makes the post, and
+the agent sees only a slow answer. A second later its session knows the new version's tools.
+
+*Test.* `tests/mcp.rs` covers each row and rule. In a tool: `initialize` and one call must be answered in the same way
+whether the server is new or has answered others before, so **nothing may live only in its memory**.
 
 ### What a tool must do
 
@@ -608,8 +645,8 @@ sequenceDiagram
 - Accepts one link for each ticket, and only `<address>/` or `https://<hostname>/`, then optionally `#` and up to 200 of
   `A-Z a-z 0-9 = _ -`. Otherwise an agent could have it open any page.
 - Is signed with the hardened runtime and none of its exceptions. Otherwise another program could run inside it.
-- Is the only program with this identifier. The launcher, the MCP process, the helper and the `millryte` command each have
-  their own: the app's, then `.launcher`, `.mcp`, `.helper` and `.command`. `millryte dev` is part of the command.
+- Is the only program with this identifier. The launcher, the helper and the `millryte` command each have
+  their own: the app's, then `.launcher` (the MCP process too), `.helper` and `.command`. `millryte dev` is part of the command.
 - Checks its whole bundle against its signature before it reads its table of tools, registers or listens, and ends if
   anything was changed. macOS checks only the program for the tool, and not the table of tools beside it.
 - Opens the tool's plain address when no link comes within 10 seconds of the click, and says so in its log and in the menu,
@@ -668,7 +705,8 @@ standard input closed, and it stays up.
 - **The check on the app's signature is only as good as the signing key.** On a Mac where the company's Developer ID key can
   be used without asking, any program running as the user, an agent included, can sign one with the app's identifier and
   so get a link. Users' Macs do not have the key.
-- **A session opened while a store is being changed** gets an error from that tool, and has to connect to it again.
+- **An open session keeps the arguments of a tool it has loaded,** also when it is told of a change. New tools work at once.
+- **The first session ever, opened while a store is being changed,** has no tools of that tool until the update is over.
 - **A command started by its full path**, not through the launcher, holds no lock. The updater finds it only if it has the
   store open at that moment.
 - **`serve` run by hand through the launcher** holds the lock for as long as it runs, and so delays an update that changes
