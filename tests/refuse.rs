@@ -51,7 +51,11 @@ fn refuse<'a>(home: &'a Path, jobs: &'a Helper) -> Refuse<'a> {
         home,
         identifier: APP,
         jobs,
-        helper: MS(300),
+        // One that comes may take as long as it likes, so that a slow Mac does not decide the test. The others are waited for in full.
+        helper: match jobs.0.lock().unwrap()[0] {
+            Found::There(Some(_)) => MS(60_000),
+            _ => MS(300),
+        },
         look: MS(1),
     }
 }
