@@ -2,6 +2,7 @@
 //! say different things.
 
 use crate::update::helper::Told;
+use crate::update::words::Said;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -19,6 +20,9 @@ pub struct Status {
     /// Why the local names are off and what to do about it, a line each.
     #[serde(default)]
     pub names: Vec<String>,
+    /// About an update that is over, or was not begun.
+    #[serde(default)]
+    pub update: Option<Said>,
     pub tools: Vec<ToolStatus>,
 }
 
@@ -162,6 +166,12 @@ impl Status {
         }
         for c in self.commands.iter().chain(&self.names) {
             s += &format!("  {c}\n");
+        }
+        if let Some(u) = &self.update {
+            s += &format!("  {}\n", u.text);
+            for k in &u.kept {
+                s += &format!("  kept: {}\n", k.display());
+            }
         }
         s
     }

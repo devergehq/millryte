@@ -3,7 +3,7 @@
 use super::handover::Door;
 use super::helper::{self, Plan};
 use super::hold;
-use super::jobs::{self, Job, Jobs};
+use super::jobs::{self, Found, Job, Jobs};
 use super::look::Looker;
 use super::power;
 use super::swap::{App, Sealed};
@@ -17,11 +17,23 @@ use std::io::{Error, Result};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Until macOS has started the helper and it has connected, and until it has said that it is ready.
 const CONNECT: Duration = Duration::from_secs(60);
 const READY: Duration = Duration::from_secs(10);
+/// Until macOS has started the helper once, to see that it does. Much longer than it takes on a busy Mac: a program that macOS
+/// checks first has a process by then.
+const RUNS: Duration = Duration::from_secs(120);
+const CANNOT: &str = "The helper could not be started";
+
+fn runs() -> Duration {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MILLRYTE_TEST_FAST").is_some() {
+        return Duration::from_secs(10);
+    }
+    RUNS
+}
 /// How long the helper waits at the other end, while the tools stop and the stores become quiet.
 pub const HANDED: Duration = Duration::from_secs(120);
 
@@ -32,6 +44,8 @@ pub struct Begin<'a> {
     pub tools: &'a Supervisor,
     /// Those that run and are healthy now.
     pub healthy: &'a [String],
+    /// As in `Attempt`.
+    pub agreed: &'a [String],
     pub jobs: &'a dyn Jobs,
     pub sealed: Sealed<'a>,
     pub patience: Patience,
@@ -86,6 +100,11 @@ impl Begin<'_> {
         let gone = || jobs::removed(self.jobs, &me, Duration::from_secs(10));
         gone().map_err(later("An earlier update is not quite finished"))?;
         let done = self.with(&me);
+        if let Err(CalledOff::Bad { why, .. }) = &done {
+            if let Ok(new) = App::at(&new_app(&self.now.home)) {
+                helper::Report::not_begun(&new.version, why).write(&self.now.home);
+            }
+        }
         if done.is_err() {
             helper::forget(&self.now.home);
             // Its own look at the journal ends it, too.
@@ -115,6 +134,8 @@ impl Begin<'_> {
         // The same as the one that is built into the new app, and just seen to be signed with it: see scripts/check-bundle.sh.
         let config = Config::load(&new_at.join("Contents/Resources/millryte.json"));
         let config = config.map_err(later(first))?;
+        self.helper_runs(me)?;
+        (self.step)("helper runs");
 
         let tried = trial::run(&Attempt {
             now: self.now,
@@ -122,6 +143,7 @@ impl Begin<'_> {
             from: &old.version,
             to: &new.version,
             healthy: self.healthy,
+            agreed: self.agreed,
             patience: self.patience,
             step: self.step,
         })?;
@@ -139,16 +161,63 @@ impl Begin<'_> {
             new,
             stores: tried.stores.clone(),
             tools: self.healthy.to_vec(),
+            unchecked: tried.unchecked.clone(),
         };
         let met = match self.call(&plan, me) {
             Ok(m) => m,
             Err(e) => {
                 tried.end();
-                return Err(later("The helper could not be started")(e));
+                return Err(e);
             }
         };
         (self.step)("helper connected");
         self.hand(tried, met)
+    }
+
+    /// Whether macOS runs the helper at all (D-38). Its list of what is switched off is the only thing that says why not, and it
+    /// may not name everything, so the helper is also run once. No update is open yet, so the helper
+    /// has nothing to do, and takes its own job away.
+    fn helper_runs(&self, me: &str) -> std::result::Result<(), CalledOff> {
+        if self.jobs.off(me) {
+            return Err(CalledOff::SwitchedOff);
+        }
+        let home = &self.now.home;
+        store::folder(&helper::folder(home)).map_err(later(CANNOT))?;
+        put_helper(self.place, home).map_err(later(CANNOT))?;
+        self.register(me)?;
+        let until = Instant::now() + runs();
+        let ran = loop {
+            match self.jobs.find(me) {
+                Found::There(Some(_)) | Found::Gone => break true,
+                _ if Instant::now() > until => break false,
+                _ => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        let gone = jobs::removed(self.jobs, me, Duration::from_secs(10));
+        gone.map_err(later(CANNOT))?;
+        ran.then_some(()).ok_or_else(|| {
+            let what = "macOS did not start Millryte's helper within two minutes";
+            self.off_or(me, CalledOff::NoHelper(what.into()))
+        })
+    }
+
+    /// It can have been switched off just now, also while a trial ran.
+    fn off_or(&self, me: &str, other: CalledOff) -> CalledOff {
+        match self.jobs.off(me) {
+            true => CalledOff::SwitchedOff,
+            false => other,
+        }
+    }
+
+    fn register(&self, me: &str) -> std::result::Result<(), CalledOff> {
+        let job = job(&self.now.home, &self.now.identifier, self.place);
+        self.jobs.add(&job).map_err(|e| match jobs::refused(&e) {
+            true => {
+                let what = format!("macOS did not take Millryte's helper: {e}");
+                self.off_or(me, CalledOff::NoHelper(what))
+            }
+            false => later(CANNOT)(e),
+        })
     }
 
     /// Everything that can be known without running anything.
@@ -176,16 +245,16 @@ impl Begin<'_> {
         Ok((App::at(self.place)?, App::at(new_at)?))
     }
 
-    fn call(&self, plan: &Plan, me: &str) -> Result<super::handover::Met> {
+    fn call(&self, plan: &Plan, me: &str) -> std::result::Result<super::handover::Met, CalledOff> {
         let home = &self.now.home;
-        plan.write(home)?;
-        put_helper(self.place, home)?;
-        store::folder(&helper::folder(home))?;
-        let door = Door::open(home)?;
-        self.jobs
-            .add(&job(home, &self.now.identifier, self.place))?;
+        plan.write(home).map_err(later(CANNOT))?;
+        put_helper(self.place, home).map_err(later(CANNOT))?;
+        store::folder(&helper::folder(home)).map_err(later(CANNOT))?;
+        let door = Door::open(home).map_err(later(CANNOT))?;
+        self.register(me)?;
         (self.step)("helper registered");
         door.wait(self.jobs, me, &plan.id, CONNECT)
+            .map_err(|e| self.off_or(me, later(CANNOT)(e)))
     }
 
     fn hand(&self, tried: Tried, met: super::handover::Met) -> std::result::Result<(), CalledOff> {

@@ -58,6 +58,20 @@ struct GoingBack {
 
 impl GoingBack {
     fn new() -> GoingBack {
+        GoingBack::to(5)
+    }
+
+    /// What the trial said of the new version. If that is 4, both may change.
+    fn to(to: i64) -> GoingBack {
+        GoingBack::from(4, to)
+    }
+
+    /// Stores that never had a version.
+    fn at_zero() -> GoingBack {
+        GoingBack::from(0, 0)
+    }
+
+    fn from(from: i64, to: i64) -> GoingBack {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let stores: Vec<(String, PathBuf)> = ["floor", "rulebook"]
@@ -67,7 +81,7 @@ impl GoingBack {
         let app = Pen::take(home, Owner::App).unwrap();
         let id = app.begin("1", "2").unwrap();
         for (_, s) in &stores {
-            make_store(s, 4, 200);
+            make_store(s, from, 200);
         }
         let lock = alone(home);
         let l = Looker::new(Path::new(HELPER));
@@ -82,8 +96,8 @@ impl GoingBack {
         }
         let change = |t: &(String, PathBuf)| Change {
             tool: t.0.clone(),
-            from: 4,
-            to: 5,
+            from,
+            to,
         };
         app.hold(&stores.iter().map(change).collect::<Vec<_>>())
             .unwrap();
@@ -131,6 +145,15 @@ impl GoingBack {
         let j = journal::read(self.home()).unwrap();
         assert_eq!((j.state, j.owner), (State::Done, Owner::Helper), "{what}");
         drop(alone(self.home()));
+    }
+
+    /// The rows, but not the version and the list of tables.
+    fn damage_rows(&self, tool: usize) {
+        let store = &self.stores[tool].1;
+        assert!(std::fs::metadata(store).unwrap().len() >= 8192);
+        let f = std::fs::File::options().write(true).open(store).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&f, &[0xA5; 4096], 4096).unwrap();
+        assert!(store::about(store).is_ok(), "that alone does not show it");
     }
 
     fn damage(&self, tool: usize) {
@@ -271,6 +294,67 @@ fn with_a_damaged_backup_it_can_be_given_up_and_no_store_is_left_empty() {
         assert!(now == was, "{how}: as it was, so its tool refuses it");
         assert_eq!(notes(&g.stores[1].1), g.had[1], "left alone");
     }
+}
+
+#[test]
+fn a_store_that_only_may_have_changed_is_put_back_only_if_it_has() {
+    let run = |g: &GoingBack| {
+        let end = go_back(g.home(), &g.stores, &|_| {}, &|_| {}, |r| r.run());
+        assert_eq!(end.unwrap(), End::Done);
+    };
+    let kept = |g: &GoingBack, tool: &str| store::last_kept(g.home(), &g.id, tool);
+    // The Floor's has not changed its version, and somebody has written to it.
+    let g = GoingBack::to(4);
+    let c = Connection::open(&g.stores[0].1).unwrap();
+    c.execute_batch("PRAGMA user_version=4; UPDATE notes SET text='new'")
+        .unwrap();
+    drop(c);
+    run(&g);
+    assert_eq!(notes(&g.stores[0].1), vec!["new"; 200], "nothing is lost");
+    assert_eq!(kept(&g, "floor"), None);
+    assert_eq!(notes(&g.stores[1].1), g.had[1], "this one has changed");
+    assert!(kept(&g, "rulebook").is_some());
+
+    // One that is gone, and one that cannot be read.
+    let g = GoingBack::to(4);
+    std::fs::remove_file(&g.stores[0].1).unwrap();
+    g.damage(1);
+    run(&g);
+    g.all_back("gone, and damaged");
+
+    // One at the same version whose rows cannot be read.
+    let g = GoingBack::to(4);
+    for (_, s) in &g.stores {
+        let c = Connection::open(s).unwrap();
+        c.execute_batch("PRAGMA user_version=4").unwrap();
+    }
+    g.damage_rows(0);
+    run(&g);
+    assert_eq!(notes(&g.stores[0].1), g.had[0], "the backup is better");
+    assert!(kept(&g, "floor").is_some(), "the damaged one is kept");
+    assert_eq!(notes(&g.stores[1].1), vec!["changed"; 200], "still whole");
+}
+
+#[test]
+fn a_store_that_may_have_changed_comes_back_whole_wherever_it_was_killed() {
+    for at in 1.. {
+        let g = GoingBack::to(4);
+        let done = g.killed_at(at, "").success();
+        if journal::read(g.home()).unwrap().state != State::Done {
+            go_back(g.home(), &g.stores, &|_| {}, &|_| {}, |r| r.run()).unwrap();
+        }
+        g.all_back(&format!("killed at step {at}"));
+        if done {
+            break;
+        }
+    }
+    // Emptied, a store has version 0. If that is also what it had before, it still has to come back.
+    let g = GoingBack::at_zero();
+    g.damage(0);
+    assert!(!g.killed_at(0, "emptied").success());
+    assert_eq!(std::fs::metadata(&g.stores[0].1).unwrap().len(), 0);
+    go_back(g.home(), &g.stores, &|_| {}, &|_| {}, |r| r.run()).unwrap();
+    assert_eq!(notes(&g.stores[0].1), g.had[0]);
 }
 
 #[test]

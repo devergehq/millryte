@@ -605,6 +605,7 @@ struct World {
     new: Config,
     patience: Patience,
     healthy: Vec<String>,
+    agreed: Vec<String>,
     helper: PathBuf,
 }
 
@@ -654,6 +655,7 @@ impl World {
                 ..Patience::default()
             },
             healthy: vec![],
+            agreed: vec![],
             helper: HELPER.into(),
         }
     }
@@ -673,6 +675,7 @@ impl World {
             from: "1.2.0",
             to: "1.3.0",
             healthy: &self.healthy,
+            agreed: &self.agreed,
             patience: self.patience,
             step,
         })
@@ -797,12 +800,23 @@ fn what_is_not_the_new_versions_fault_is_not_blamed_on_it() {
         assert!(w.bytes() == before);
         w.is_clean();
     };
-    // The version there is now does not run on a copy.
-    let mut w = World::new("");
-    w.now.tools[0]
-        .env
-        .insert("STAND_IN".into(), "exit=1".into());
-    later(&w, "the version you have now did not run");
+    // The version there is now does not run on a copy, although it runs in the app. Then the copy may be to blame, and
+    // neither a changed store nor a new version that fails there too is accepted.
+    for words in ["store=2", "exit=1"] {
+        let mut w = already_broken("exit=1", words);
+        w.healthy = vec!["floor".into()];
+        w.agreed = w.healthy.clone();
+        later(&w, "the version you have now did not run");
+    }
+
+    // A store that cannot be copied.
+    let w = World::new("");
+    std::fs::write(
+        w.store(0),
+        "no store at all, but some other file".repeat(99),
+    )
+    .unwrap();
+    later(&w, "The data of floor could not be copied");
 
     // A write was cut off.
     let w = World::new("");
@@ -824,6 +838,186 @@ fn what_is_not_the_new_versions_fault_is_not_blamed_on_it() {
     w.try_it().unwrap().end();
     assert!(!gone.exists());
     w.is_clean();
+}
+
+/// The words for the Floor as it is now, and for the new one.
+fn already_broken(now: &str, new: &str) -> World {
+    let mut w = World::new(new);
+    w.now.tools[0].env.insert("STAND_IN".into(), now.into());
+    w.patience.first_answer = S(6);
+    w.patience.health_wait = S(2);
+    w
+}
+
+#[test]
+fn a_tool_that_is_broken_already_does_not_stop_an_update() {
+    for (now, new) in [
+        ("exit=1", ""),
+        // It runs, and only leaves a number out.
+        ("failing", "forgets"),
+        // It drops a row of the copy before it fails, and that is not held against the new version.
+        ("loses,failing", ""),
+        // The current one upgrades the copy before it fails. The new one gets another copy, or it could not read it.
+        ("store=2,failing", ""),
+    ] {
+        let w = already_broken(now, new);
+        let before = w.bytes();
+        let t = w.try_it().unwrap_or_else(|e| panic!("{now}, {new}: {e}"));
+        assert_eq!(t.unchecked, ["floor"], "{now}, {new}");
+        assert!(t.changes.is_empty() && t.stores.is_empty(), "{now}, {new}");
+        t.end();
+        assert!(
+            w.bytes() == before,
+            "{now}, {new}: a real store has changed"
+        );
+        w.is_clean();
+    }
+    // Its program is not even there.
+    let mut w = World::new("");
+    w.now.tools[0].program = "/no/such/tool".into();
+    let t = w.try_it().unwrap();
+    assert_eq!(t.unchecked, ["floor"]);
+    t.end();
+}
+
+#[test]
+fn the_other_tools_are_still_tried_when_one_is_broken_already() {
+    let mut w = already_broken("exit=1", "store=2");
+    w.new.tools[1]
+        .env
+        .insert("STAND_IN".into(), "exit=1".into());
+    match w.try_it() {
+        Err(CalledOff::Bad { tool, .. }) => assert_eq!(tool, "rulebook"),
+        other => panic!("nobody is asked about a version that is bad: {other:?}"),
+    }
+    w.is_clean();
+}
+
+#[test]
+fn the_store_of_a_tool_that_is_broken_already_changes_only_if_the_user_says_so() {
+    // Also if the new version upgrades the store and fails only then.
+    for new in ["store=2", "store=2,failing"] {
+        let mut w = already_broken("exit=1", new);
+        let before = w.bytes();
+        for agreed in [vec![], vec!["rulebook".to_string()]] {
+            w.agreed = agreed;
+            match w.try_it() {
+                Err(CalledOff::Ask { tools, may }) => {
+                    assert_eq!((&tools[..], may), (&["floor".into()][..], false), "{new}")
+                }
+                other => panic!("{new}: {other:?}"),
+            }
+            assert!(w.bytes() == before);
+            w.is_clean();
+        }
+        w.agreed = vec!["floor".into()];
+        let t = w.try_it().unwrap();
+        // So it is backed up like any other.
+        assert_eq!(t.stores, [("floor".to_string(), w.store(0))], "{new}");
+        assert_eq!((t.changes[0].from, t.changes[0].to), (1, 2), "{new}");
+        assert_eq!(t.unchecked, ["floor"]);
+        t.end();
+        assert!(w.bytes() == before);
+        w.is_clean();
+    }
+}
+
+#[test]
+fn a_store_may_change_if_the_new_version_of_a_broken_tool_does_not_run_either() {
+    for (now, new) in [("exit=1", "exit=1"), ("deaf", "failing")] {
+        let mut w = already_broken(now, new);
+        let before = w.bytes();
+        match w.try_it() {
+            Err(e @ CalledOff::Ask { .. }) => {
+                let text = e.to_string();
+                assert!(
+                    text.contains("floor, and the new one may change how"),
+                    "{text}"
+                );
+            }
+            other => panic!("{now}, {new}: {other:?}"),
+        }
+        w.is_clean();
+        w.agreed = vec!["floor".into()];
+        let t = w.try_it().unwrap();
+        assert_eq!(t.unchecked, ["floor"], "{now}, {new}");
+        assert_eq!(t.stores, [("floor".to_string(), w.store(0))]);
+        assert_eq!((t.changes[0].from, t.changes[0].to), (1, 1));
+        t.end();
+        assert!(w.bytes() == before, "{now}, {new}");
+        w.is_clean();
+    }
+}
+
+#[test]
+fn nobody_is_asked_about_a_broken_tool_that_has_no_data() {
+    for new in ["exit=1", "store=2", "store=2,failing"] {
+        for empty in [false, true] {
+            let w = already_broken("exit=1", new);
+            std::fs::remove_file(w.store(0)).unwrap();
+            if empty {
+                std::fs::write(w.store(0), "").unwrap();
+            }
+            let t = w.try_it().unwrap_or_else(|e| panic!("{new}, {empty}: {e}"));
+            assert_eq!(t.unchecked, ["floor"]);
+            assert!(t.changes.is_empty() && t.stores.is_empty());
+            t.end();
+            w.is_clean();
+        }
+    }
+}
+
+#[test]
+fn one_question_is_true_for_a_store_that_changes_and_one_that_may() {
+    let mut w = already_broken("exit=1", "store=2");
+    for table in [&mut w.now, &mut w.new] {
+        table.tools[1]
+            .env
+            .insert("STAND_IN".into(), "exit=1".into());
+    }
+    match w.try_it() {
+        Err(CalledOff::Ask { tools, may }) => {
+            assert_eq!(tools, ["floor", "rulebook"]);
+            assert!(may);
+        }
+        other => panic!("{other:?}"),
+    }
+    w.agreed = vec!["floor".into(), "rulebook".into()];
+    let t = w.try_it().unwrap();
+    let versions: Vec<_> = t.changes.iter().map(|c| (c.from, c.to)).collect();
+    assert_eq!(versions, [(1, 2), (1, 1)]);
+    t.end();
+    w.is_clean();
+}
+
+#[test]
+fn a_tool_that_does_not_run_in_the_app_but_on_the_copy_is_not_broken() {
+    // Stopped by the user, or its port was taken: it is not among the healthy ones.
+    let mut w = World::new("");
+    w.healthy = vec!["rulebook".into()];
+    let t = w.try_it().unwrap();
+    assert!(t.unchecked.is_empty());
+    t.end();
+    // So its new version has to work, and its store may change without a question.
+    w.new.tools[0]
+        .env
+        .insert("STAND_IN".into(), "exit=1".into());
+    assert!(matches!(w.try_it(), Err(CalledOff::Bad { .. })));
+    w.new.tools[0]
+        .env
+        .insert("STAND_IN".into(), "store=2".into());
+    let t = w.try_it().unwrap();
+    assert_eq!(t.changes.len(), 1);
+    t.end();
+}
+
+#[test]
+fn a_tool_that_runs_in_the_app_but_not_on_the_copy_is_checked_after_the_exchange() {
+    let mut w = already_broken("exit=1", "");
+    w.healthy = vec!["floor".into()];
+    let t = w.try_it().unwrap();
+    assert!(t.unchecked.is_empty());
+    t.end();
 }
 
 #[test]
