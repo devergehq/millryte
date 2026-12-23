@@ -52,7 +52,7 @@ struct Mac(tempfile::TempDir, #[allow(dead_code)] Budget);
 
 impl Mac {
     fn new() -> Mac {
-        let m = Mac(tempfile::tempdir().unwrap(), Budget::take(2));
+        let m = Mac(tempfile::tempdir().unwrap(), Budget::take(3));
         for d in [".millryte", "bin", "work"] {
             std::fs::create_dir_all(m.at(d)).unwrap();
         }

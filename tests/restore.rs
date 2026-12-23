@@ -1,5 +1,8 @@
 //! Putting the changed stores back, the last part of going back, killed at every step. On throwaway stores.
 
+mod budget;
+
+use budget::Budget;
 use millryte::update::journal::{self, Change, Commands, Owner, Pen, State};
 use millryte::update::lock::{Alone, Lock};
 use millryte::update::look::{Looker, NotQuiet};
@@ -54,6 +57,7 @@ struct GoingBack {
     stores: Vec<(String, PathBuf)>,
     had: Vec<Vec<String>>,
     id: String,
+    _budget: Budget,
 }
 
 impl GoingBack {
@@ -72,6 +76,7 @@ impl GoingBack {
     }
 
     fn from(from: i64, to: i64) -> GoingBack {
+        let budget = Budget::take(2);
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let stores: Vec<(String, PathBuf)> = ["floor", "rulebook"]
@@ -109,6 +114,7 @@ impl GoingBack {
             stores,
             had,
             id,
+            _budget: budget,
         }
     }
 
