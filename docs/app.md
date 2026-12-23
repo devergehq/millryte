@@ -20,13 +20,25 @@ Opened by hand, the app only asks macOS to start that job, and ends. So macOS is
 
 ## Where the app has to be
 
-In Applications: `/Applications`, or the one in the user's home. **Anywhere else it does nothing but say so** (`src/place.rs`). It
-starts no tool, tells macOS nothing, and writes no file, a log included.
+In Applications: `/Applications`, or the one in the user's home. **Anywhere else it only asks** (`src/place.rs`). It starts no
+tool, registers nothing, and writes no file before the user says so, not even a log.
 
-macOS may run an app that was downloaded and not moved from a temporary, read-only path. Its start at login and the commands on
-PATH would point there, and an update could not replace it. A disk image has the same problem.
+| In the two Applications folders | The window says | It offers |
+|---|---|---|
+| No Millryte | Millryte needs to be in your Applications folder. | Move to Applications, Quit |
+| One that is signed by us and whole, of any version | Millryte is already in your Applications folder. | Open the Installed One, Quit |
+| Something else called `Millryte.app` in `/Applications` | Something else in your Applications folder is called Millryte. | Quit |
 
-A test copy may be in any folder that can be written to.
+- **It never replaces what is there.** That is the work of the updates, which know the rules for the data. If one appears
+  between the question and the click, the window asks again, about that one.
+- **It moves a copy**, checks its signature, and only then gives it its name. If anything fails, the window says why, and
+  nothing is left in Applications. What was opened stays where it is, because macOS may not say where that is.
+- `Millryte --draw-windows <folder>` in the bundle makes pictures of the windows without showing them.
+
+**Why:** macOS may run an app that was downloaded and not moved from a temporary, read-only path. Its start at login and the
+commands on PATH would point there, and an update could not replace it. A disk image has the same problem.
+
+A test copy may be in any folder that can be written to. Anywhere else it ends and says so, without a window.
 
 ## Starting, watching and stopping a tool
 
