@@ -4,7 +4,7 @@
 mod service;
 
 use millryte::update::healthy::Seen;
-use millryte::update::helper::{self, From, Helper, Limits, Outcome, Plan, Report};
+use millryte::update::helper::{self, Answer, From, Helper, Limits, Outcome, Plan, Report, Told};
 use millryte::update::jobs::{Found, Job, Jobs};
 use millryte::update::journal::{self, Change, Commands, Owner, Pen, State};
 use millryte::update::lock::{Alone, Lock};
@@ -27,8 +27,10 @@ struct Stopped;
 
 /// Plays the signature: whole if the last file is there.
 fn sealed(app: &Path) -> Option<String> {
+    // While it is being copied, its version may not be readable either.
+    let version = App::at(app).ok()?.version;
     let whole = app.join("Contents/MacOS/Millryte").exists();
-    whole.then(|| format!("code of {}", App::at(app).unwrap().version))
+    whole.then(|| format!("code of {version}"))
 }
 
 #[derive(PartialEq)]
@@ -57,7 +59,9 @@ struct World {
     lock: RefCell<Option<Alone>>,
     /// Whether the new version works.
     works: Cell<bool>,
-    said: RefCell<Vec<String>>,
+    said: RefCell<Vec<Told>>,
+    /// Stopped after so many waits.
+    waits: Cell<usize>,
 }
 
 fn bundle(at: &Path, version: &str) {
@@ -66,7 +70,11 @@ fn bundle(at: &Path, version: &str) {
         "<plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>"
     );
     std::fs::write(at.join("Contents/Info.plist"), list).unwrap();
-    let run = format!("echo {version} > \"$1/runs\"\nexec sleep 600\n");
+    // Ends with 0 when it is asked to, as the real one does: then macOS does not start it again.
+    let run = format!(
+        "exec /usr/bin/perl -e '$SIG{{TERM}} = sub {{ exit 0 }}; open F, \">$ARGV[0]\"; print F \"{version}\"; close F; \
+         sleep 600 while 1' \"$1/runs\"\n"
+    );
     std::fs::write(at.join("Contents/MacOS/Millryte"), run).unwrap();
 }
 
@@ -157,6 +165,7 @@ impl World {
             lock: RefCell::new(lock),
             works: Cell::new(works),
             said: RefCell::default(),
+            waits: Cell::new(usize::MAX),
         }
     }
 
@@ -221,8 +230,18 @@ impl World {
                 between: MS(20),
                 again: MS(50),
                 by_hand: MS(600),
+                copying: MS(1500),
+                settled: MS(60),
             },
-            waits: &|w| self.said.borrow_mut().extend(w.map(str::to_owned)),
+            place: &self.plan.at,
+            stores: &|| vec![("floor".into(), self.store())],
+            waits: &|w: Option<&Told>| {
+                let Some(t) = w else { return };
+                self.said.borrow_mut().push(t.clone());
+                if self.said.borrow().len() >= self.waits.get() {
+                    std::panic::resume_unwind(Box::new(Stopped));
+                }
+            },
             step: &step,
         };
         match catch_unwind(AssertUnwindSafe(|| h.run(from))) {
@@ -235,11 +254,39 @@ impl World {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .last()
-                    .unwrap()
-                    .clone()),
+                    .cloned()
+                    .unwrap_or_default()),
                 Err(e) => std::panic::resume_unwind(e),
             },
         }
+    }
+
+    fn told(&self, what: &str) -> bool {
+        self.said.borrow().iter().any(|t| t.text.contains(what))
+    }
+
+    fn swaps(&self) -> u64 {
+        journal::read(&self.home()).unwrap().swaps
+    }
+
+    /// The rule: the helper ends with an app that runs, or the update is still open and it says why. Returns whether it ended.
+    fn ended_or_open(&self, what: &str) -> bool {
+        let runs = || matches!(self.jobs.find(APP), Found::There(Some(_)));
+        if self.state() == State::None {
+            for _ in 0..15 {
+                assert!(runs(), "{what}: it ended, and no app runs");
+                std::thread::sleep(MS(20));
+            }
+            assert!(Lock::open(&self.home()).is_ok());
+            return true;
+        }
+        let said = self.said.borrow();
+        let last = said
+            .last()
+            .unwrap_or_else(|| panic!("{what}: open, and nothing was said"));
+        assert!(last.text.len() > 20, "{what}: {last:?}");
+        assert_eq!(last.shown, runs(), "{what}: {last:?}");
+        false
     }
 
     fn first(&self) -> From {
@@ -360,7 +407,7 @@ fn refused_on_the_way_back_it_waits_touches_no_store_and_goes_on_once_allowed() 
         }
         w.run(From::CutOff, 0, &once).unwrap();
         assert_eq!(w.is_whole("allowed in the end"), "1.2.0");
-        assert!(w.said.borrow().iter().any(|s| s.contains("App Management")));
+        assert!(w.told("App Management"));
         assert_eq!(
             w.report().outcome,
             Outcome::Bad,
@@ -414,6 +461,11 @@ fn an_app_that_the_user_put_there_is_not_touched() {
     assert_eq!(w.state(), State::None);
     assert!(w.report().why.unwrap().contains("Another copy"));
     assert_eq!(
+        w.swaps(),
+        2,
+        "it is not the app that commands were started from"
+    );
+    assert_eq!(
         std::fs::read_dir(w.home().join("backups")).unwrap().count(),
         1
     );
@@ -452,11 +504,12 @@ fn the_user_can_put_the_old_app_back_by_hand() {
     for moved in [true, false] {
         let w = World::new(true, false);
         let (at, other, home) = (w.plan.at.clone(), w.plan.other.clone(), w.home());
+        let id = w.plan.id.clone();
         refused_then(&w, true, &|n| match n {
             // First the message is there: the new app runs, though it is not healthy.
             0..=20 => {}
             // The menu writes this and the app quits.
-            21 => std::fs::write(helper::by_hand_file(&home), "").unwrap(),
+            21 => Answer::ByHand.write(&home, &id, &[]).unwrap(),
             22 => std::fs::remove_dir_all(&at).unwrap(),
             30 if moved => std::fs::rename(&other, &at).unwrap(),
             // Copied, slowly, and not whole for a while.
@@ -469,8 +522,7 @@ fn the_user_can_put_the_old_app_back_by_hand() {
         });
         assert_eq!(w.is_whole("by hand"), "1.2.0", "moved {moved}");
         assert_eq!(w.report().outcome, Outcome::Bad);
-        let said = w.said.borrow().join("\n");
-        assert_eq!(said.contains("not whole"), !moved, "{said}");
+        assert_eq!(w.told("not whole"), !moved);
     }
 }
 
@@ -479,7 +531,7 @@ fn while_macos_refuses_the_new_app_runs_and_tells_the_user() {
     let w = World::new(true, false);
     let runs = AtomicUsize::new(0);
     let (jobs, at) = (&w.jobs, w.plan.at.clone());
-    let home = w.home();
+    let (home, id) = (w.home(), w.plan.id.clone());
     refused_then(&w, true, &|n| {
         if matches!(jobs.find(APP), Found::There(Some(_)))
             && App::at(&at).is_ok_and(|a| a.version == "1.3.0")
@@ -487,7 +539,7 @@ fn while_macos_refuses_the_new_app_runs_and_tells_the_user() {
             runs.fetch_add(1, SeqCst);
         }
         if n == 60 {
-            std::fs::write(helper::by_hand_file(&home), "").unwrap();
+            Answer::ByHand.write(&home, &id, &[]).unwrap();
             std::fs::remove_dir_all(&at).unwrap();
             bundle(&at, "1.2.0");
         }
@@ -515,4 +567,199 @@ fn a_store_that_was_emptied_is_filled_again_before_another_app_may_run() {
         "and no new, empty one"
     );
     assert_eq!(App::at(&w.plan.at).unwrap().version, "1.4.0");
+}
+
+fn cut(at: &Path) {
+    let _ = std::fs::remove_file(at.join("Contents/MacOS/Millryte"));
+}
+
+type Harm = (&'static str, fn(&World));
+
+/// Everything that can be missing or damaged when macOS starts the helper again.
+const HARMS: [Harm; 9] = [
+    ("nothing", |_| {}),
+    ("the plan is gone", |w| {
+        let _ = std::fs::remove_file(helper::folder(&w.home()).join("plan.json"));
+    }),
+    ("the plan is damaged", |w| {
+        std::fs::write(helper::folder(&w.home()).join("plan.json"), "{\"id\":").unwrap()
+    }),
+    ("the other app is gone", |w| {
+        let _ = std::fs::remove_dir_all(&w.plan.other);
+    }),
+    ("the other app is damaged", |w| cut(&w.plan.other)),
+    ("the app in place is gone", |w| {
+        let _ = std::fs::remove_dir_all(&w.plan.at);
+    }),
+    ("the app in place is damaged", |w| cut(&w.plan.at)),
+    ("both are gone", |w| {
+        let _ = std::fs::remove_dir_all(&w.plan.at);
+        let _ = std::fs::remove_dir_all(&w.plan.other);
+    }),
+    ("the backups are gone", |w| {
+        let _ = std::fs::remove_dir_all(w.home().join("backups"));
+    }),
+];
+
+/// After every stop, with every harm, and with an exchange that macOS allows or refuses: an app runs, or the update is open and
+/// somebody can see it.
+#[test]
+fn it_ends_with_an_app_that_runs_or_stays_open_and_says_so() {
+    let mut all = vec![];
+    for (works, steps) in [(true, 12), (false, 22)] {
+        for stop in 1..=steps {
+            for harm in HARMS {
+                all.push((works, stop, harm, false));
+                // Every harm together with a refusal takes two minutes: `MILLRYTE_TEST_ALL=1`.
+                if harm.0 == "nothing" || std::env::var_os("MILLRYTE_TEST_ALL").is_some() {
+                    all.push((works, stop, harm, true));
+                }
+            }
+        }
+    }
+    let (next, ended, open) = (
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    );
+    std::thread::scope(|s| {
+        for _ in 0..12 {
+            s.spawn(|| {
+                while let Some((works, stop, (harm, f), refused)) =
+                    all.get(next.fetch_add(1, SeqCst))
+                {
+                    let w = World::new(true, *works);
+                    let Err(step) = w.run(w.first(), *stop, &swap::exchange) else {
+                        panic!("only {stop} steps")
+                    };
+                    let what =
+                        format!("works {works}, stopped after {step}, {harm}, refused {refused}");
+                    if step == "cleared" {
+                        continue;
+                    }
+                    f(&w);
+                    w.said.borrow_mut().clear();
+                    w.waits.set(12);
+                    let exchange: &(dyn Fn(&Path, &Path) -> Result<()> + Sync) =
+                        if *refused { &no } else { &swap::exchange };
+                    let _ = w.run(From::CutOff, 0, exchange);
+                    let done = w.ended_or_open(&what);
+                    if done { &ended } else { &open }.fetch_add(1, SeqCst);
+                    let whole = *harm == "nothing" && !refused;
+                    assert!(done || !whole, "{what}: {:?}", w.said.borrow().last());
+                }
+            });
+        }
+    });
+    let (ended, open) = (ended.into_inner(), open.into_inner());
+    println!("{ended} ended with an app that runs, {open} stay open and say why");
+    assert!(ended > 100 && open > 50, "{ended} {open}");
+}
+
+#[test]
+fn an_app_that_is_just_quitting_does_not_count_as_one_that_runs() {
+    let w = World::new(true, true);
+    assert!(w.run(w.first(), "app ended", &swap::exchange).is_err());
+    // The app of the hand-over is still there when the helper is back, and quits a moment later,
+    // after the helper would have seen enough of it.
+    w.jobs.restart(APP).unwrap();
+    let Found::There(Some(pid)) = w.jobs.find(APP) else {
+        panic!()
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(MS(200));
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        });
+        w.run(From::CutOff, 0, &swap::exchange).unwrap();
+    });
+    assert_eq!(w.is_whole("quitting"), "1.2.0");
+    assert!(w.ended_or_open("quitting"));
+}
+
+#[test]
+fn a_lost_plan_ends_when_the_user_gives_up() {
+    for (works, after) in [(true, "swapped"), (false, "going back"), (false, "kept")] {
+        let w = World::new(true, works);
+        assert!(w.run(w.first(), after, &swap::exchange).is_err());
+        let before = w.swaps();
+        std::fs::remove_file(helper::folder(&w.home()).join("plan.json")).unwrap();
+        if after == "kept" {
+            std::fs::write(w.store(), "").unwrap();
+        }
+        // An answer to another update counts for nothing.
+        Answer::GiveUp.write(&w.home(), "another", &[]).unwrap();
+        w.waits.set(5);
+        assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
+        assert!(!w.ended_or_open(after) && w.told("give up"));
+        assert!(
+            w.said.borrow().last().unwrap().shown,
+            "the app in place says it"
+        );
+        w.waits.set(usize::MAX);
+        Answer::GiveUp.write(&w.home(), &w.plan.id, &[]).unwrap();
+        w.run(From::CutOff, 0, &swap::exchange).unwrap();
+        assert!(w.ended_or_open(after));
+        assert!(w.swaps() > before);
+        let left = store_is(&w.store());
+        assert!(
+            left == (4, "mine".into()) || left == (5, "upgraded".into()),
+            "{left:?}"
+        );
+    }
+}
+
+#[test]
+fn the_new_app_is_never_put_in_as_the_old_one_and_a_download_ends_it() {
+    // The old app is thrown away before the exchange, and separately after it.
+    for (works, after) in [(true, "ready"), (false, "going back")] {
+        let w = World::new(true, works);
+        assert!(w.run(w.first(), after, &swap::exchange).is_err());
+        let old = if after == "ready" {
+            &w.plan.at
+        } else {
+            &w.plan.other
+        };
+        std::fs::remove_dir_all(old).unwrap();
+        w.waits.set(8);
+        assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
+        assert!(!w.ended_or_open(after) && w.told("Download Millryte 1.2.0"));
+        if after == "ready" {
+            assert!(!w.plan.at.exists(), "the new one was not moved in");
+        }
+        // The user does.
+        let _ = std::fs::remove_dir_all(&w.plan.at);
+        bundle(&w.plan.at, "1.2.0");
+        w.waits.set(usize::MAX);
+        w.run(From::CutOff, 0, &swap::exchange).unwrap();
+        assert_eq!(w.is_whole(after), "1.2.0");
+    }
+}
+
+#[test]
+fn a_damaged_old_app_is_not_put_in_place() {
+    let w = World::new(true, false);
+    assert!(w.run(w.first(), "going back", &swap::exchange).is_err());
+    cut(&w.plan.other);
+    w.waits.set(8);
+    assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
+    assert_eq!(
+        App::at(&w.plan.at).unwrap(),
+        w.plan.new,
+        "the new one stays"
+    );
+    assert!(!w.ended_or_open("damaged") && w.told("Download Millryte 1.2.0"));
+    assert!(w.said.borrow().last().unwrap().shown);
+}
+
+#[test]
+fn a_copy_that_breaks_off_is_replaced_in_the_end() {
+    let w = World::new(true, false);
+    assert!(w.run(w.first(), "going back", &swap::exchange).is_err());
+    std::fs::remove_dir_all(&w.plan.at).unwrap();
+    bundle(&w.plan.at, "1.2.0");
+    cut(&w.plan.at);
+    w.run(From::CutOff, 0, &swap::exchange).unwrap();
+    assert!(w.told("not whole"));
+    assert_eq!(w.is_whole("broken off"), "1.2.0");
 }
