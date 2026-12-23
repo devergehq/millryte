@@ -6,11 +6,9 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Fewer than 40, because the test programs themselves count, too. On a small Mac it is less, or everything there is late.
-fn all() -> usize {
-    let cores = std::thread::available_parallelism().map_or(4, usize::from);
-    (cores * 4).clamp(16, 30)
-}
+/// Fewer than 40, because the test programs themselves count, too. It is the same on a small Mac: most of these programs wait, and with
+/// half as many, GitHub's Mac with three cores needed much longer.
+const ALL: usize = 30;
 
 /// Where tests put their folders. The path of a socket must be short, and the usual temporary folder is not. `scripts/test.sh` names
 /// another disk here.
@@ -42,7 +40,7 @@ impl Budget {
     /// Waits until so many are free. A test that has some gets no more, and what it starts next runs on those: two tests that each have
     /// half of what they need would wait for each other.
     pub fn take(n: usize) -> Budget {
-        assert!(n <= 12, "a small Mac has no more");
+        assert!(n <= 12, "too much for one test");
         if HAS.replace(true) {
             return Budget { files: vec![] };
         }
@@ -59,7 +57,7 @@ impl Budget {
         door.lock().unwrap();
         let mut files = vec![];
         loop {
-            for i in 0..all() {
+            for i in 0..ALL {
                 if files.len() == n {
                     return Budget { files };
                 }
