@@ -84,6 +84,11 @@ impl Answer {
         rename_in(&self.file(home), text.collect::<String>().as_bytes())
     }
 
+    fn about(self, home: &Path) -> Option<String> {
+        let text = std::fs::read_to_string(self.file(home)).ok()?;
+        text.lines().next().map(str::to_owned)
+    }
+
     /// The lines after the id, if it is for this update, and when it was written.
     fn read(self, home: &Path, id: Option<&str>) -> Option<(Vec<String>, SystemTime)> {
         let at = self.file(home);
@@ -331,6 +336,16 @@ pub enum From {
 /// The user has agreed to these words.
 const FOREIGN: &str = "This copy of Millryte is not from Deverge.";
 
+/// Why the app is started.
+enum Start {
+    /// Its menu can then say what is in the way. Nothing happens if it runs. `known` is a click that was about an app that is
+    /// not there any more.
+    Tells { known: Option<SystemTime> },
+    /// It is to be checked, or it stays. One that runs is ended first: it can be the other version. No click counts: before the
+    /// check nothing was offered, and with the app that stays there is nothing left to replace.
+    Works,
+}
+
 impl Helper<'_> {
     /// Returns when nothing is left to do. An error is only possible while the journal is not the helper's.
     pub fn run(&self, from: From) -> Result<()> {
@@ -356,29 +371,35 @@ impl Helper<'_> {
                 continue;
             }
             // It is not known what is wrong. The app in place may still be able to show it.
-            if let Ok(j) = journal::read(self.home) {
-                self.starts_to_tell(j.update.as_deref(), None);
-            }
+            let _ = self.start(Start::Tells { known: None });
             self.wait(&format!("An update could not be finished yet: {e}"));
         }
     }
 
-    /// Start an app that does not run, so that its menu can say what is in the way. **Never one that the user quit to replace
-    /// it.** That is asked after it was seen to be down: the menu writes the click before the app quits, so it is there by then.
-    /// `known` is a click that was about an app that is not there any more.
-    fn starts_to_tell(&self, update: Option<&str>, known: Option<SystemTime>) {
-        if self.jobs.find(self.app) != Found::There(None) {
-            return;
+    /// **The only place that starts the app.** An app that only has something to tell is never started when the user has quit it
+    /// to replace it. That is asked last, after the app was seen to be down: the menu writes the click before the app quits, so
+    /// it is there by then. So nothing about the click may be looked up before and handed in.
+    fn start(&self, why: Start) -> Result<()> {
+        if let Start::Tells { known } = why {
+            if self.jobs.find(self.app) != Found::There(None) {
+                return Ok(());
+            }
+            let click = self.clicked();
+            if click.is_some() && click != known {
+                return Ok(());
+            }
         }
-        let click = self.clicked(update);
-        if click.is_none() || click == known {
-            let _ = self.jobs.restart(self.app);
-        }
+        self.jobs.restart(self.app)
     }
 
     /// When the user quit the app to replace it, as long as that counts.
-    fn clicked(&self, update: Option<&str>) -> Option<SystemTime> {
-        let asked = Answer::ByHand.read(self.home, update);
+    fn clicked(&self) -> Option<SystemTime> {
+        let update = match journal::read(self.home) {
+            Ok(j) => j.update,
+            // Then the click says itself which update it is about.
+            Err(_) => Answer::ByHand.about(self.home),
+        };
+        let asked = Answer::ByHand.read(self.home, update.as_deref());
         asked.map(|(_, t)| t).filter(|&t| {
             // The user has opened it again, or logged in. It is in the way of the Finder then, and has to offer the same again. One
             // that is just quitting began before.
@@ -658,7 +679,7 @@ impl Run<'_> {
         let plan = self.plan()?;
         let l = &self.h.limits;
         let mut watch = Watch::new(Time::now(), l.whole, l.healthy);
-        let _ = self.h.jobs.restart(self.h.app);
+        let _ = self.h.start(Start::Works);
         self.step("new app started");
         let mut down = 0;
         let why = loop {
@@ -673,7 +694,7 @@ impl Run<'_> {
                     // An app that the user quit is not started again by macOS.
                     down += 1;
                     if down % 3 == 0 {
-                        let _ = self.h.jobs.restart(self.h.app);
+                        let _ = self.h.start(Start::Works);
                     }
                     Seen::Bad("The new version did not stay running".into())
                 }
@@ -720,7 +741,11 @@ impl Run<'_> {
         self.pen.insist(|p| p.swapped(State::GoingBack))?;
         // The user can have quit it to replace it, and it is still the one that does not say where the stores are.
         let unknown = self.stores().is_empty() && !self.j.stores.is_empty();
-        if !(unknown && self.by_hand()) {
+        if unknown {
+            // One that runs can be the new one.
+            self.app_ended(false);
+            self.somebody_tells(None);
+        } else {
             self.start_old();
         }
         self.step("old app started");
@@ -778,7 +803,7 @@ impl Run<'_> {
 
     /// Also when one runs: it can be the new one, from its folder that is somewhere else now.
     fn start_old(&self) {
-        while let Err(e) = self.h.jobs.restart(self.h.app) {
+        while let Err(e) = self.h.start(Start::Works) {
             if self.h.jobs.find(self.h.app) == Found::Gone {
                 break;
             }
@@ -929,11 +954,11 @@ impl Run<'_> {
 
     /// Have the app in place run, so that its menu can say what is in the way. It starts no tool.
     fn somebody_tells(&self, known: Option<SystemTime>) {
-        self.h.starts_to_tell(self.j.update.as_deref(), known);
+        let _ = self.h.start(Start::Tells { known });
     }
 
     fn clicked(&self) -> Option<SystemTime> {
-        self.h.clicked(self.j.update.as_deref())
+        self.h.clicked()
     }
 
     fn by_hand(&self) -> bool {
@@ -1168,7 +1193,7 @@ impl Run<'_> {
                     now = None;
                     // Not again and again at once: each crash can cost macOS a report.
                     if Instant::now() >= next {
-                        if let Err(e) = self.h.jobs.restart(self.h.app) {
+                        if let Err(e) = self.h.start(Start::Works) {
                             self.wait(&format!("Millryte could not be started: {e}"));
                         }
                         next = Instant::now() + pause;

@@ -48,6 +48,12 @@ impl Pretend {
         Pretend(all, true)
     }
 
+    /// The same one, for somebody else.
+    #[allow(dead_code)]
+    pub fn same(&self) -> Pretend {
+        Pretend(self.0.clone(), false)
+    }
+
     /// Let other processes reach it as they reach the real one: through a program in place of `launchctl`, which goes into
     /// `MILLRYTE_TEST_LAUNCHCTL`. The programs that it starts get it, and `env`.
     #[allow(dead_code)]

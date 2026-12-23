@@ -16,7 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::io::{Error, Result};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 const APP: &str = "test.millryte.app";
@@ -70,8 +70,7 @@ struct World {
     no_table: Cell<bool>,
     /// What the user does, one after the other: each is asked at every wait until it says that it is done.
     acts: RefCell<Vec<Act>>,
-    /// The user quits the app to replace it while the helper checks signatures.
-    quits_late: Cell<bool>,
+    between: Between,
     /// At the next wait the user opens the app.
     opens: Cell<bool>,
     /// So long the app stays down for the user.
@@ -97,6 +96,84 @@ impl Jobs for Stuck<'_> {
     }
 }
 
+/// Lets the user quit the app to replace it between any two steps of the helper: at the call number `at` of anything that the helper
+/// is given, counted from when the menu offers it. An app that is down cannot be clicked.
+struct Between {
+    jobs: Pretend,
+    home: PathBuf,
+    id: String,
+    offered: AtomicBool,
+    at: AtomicUsize,
+    quit: AtomicBool,
+    /// The helper has started it after that.
+    again: AtomicBool,
+}
+
+impl Between {
+    fn step(&self) {
+        let runs = || matches!(self.jobs.find(APP), Found::There(Some(_)));
+        if !self.offered.load(SeqCst) || self.quit.load(SeqCst) || !runs() {
+            return;
+        }
+        if self.at.load(SeqCst) == 0 {
+            self.quit_to_replace();
+        } else {
+            self.at.fetch_sub(1, SeqCst);
+        }
+    }
+
+    /// A script that has only just started would die of the signal, and macOS would start it again.
+    /// `None` if it ends meanwhile.
+    fn ready(&self) -> Option<i32> {
+        loop {
+            let Found::There(Some(pid)) = self.jobs.find(APP) else {
+                return None;
+            };
+            let is = std::fs::read_to_string(self.home.join("runs.pid"));
+            if is.is_ok_and(|p| p == pid.to_string()) {
+                return Some(pid);
+            }
+            std::thread::sleep(MS(5));
+        }
+    }
+
+    /// As in the menu. False if the app was ending already, so that nobody could click.
+    fn quit_to_replace(&self) -> bool {
+        let Some(pid) = self.ready() else {
+            return false;
+        };
+        Answer::ByHand.write(&self.home, &self.id, &[]).unwrap();
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        while self.jobs.find(APP) != Found::There(None) {
+            std::thread::sleep(MS(5));
+        }
+        self.quit.store(true, SeqCst);
+        true
+    }
+}
+
+impl Jobs for Between {
+    fn find(&self, l: &str) -> Found {
+        self.step();
+        let found = self.jobs.find(l);
+        self.step();
+        found
+    }
+    fn add(&self, j: &Job) -> Result<()> {
+        self.jobs.add(j)
+    }
+    fn restart(&self, l: &str) -> Result<()> {
+        self.step();
+        if l == APP && self.quit.load(SeqCst) {
+            self.again.store(true, SeqCst);
+        }
+        self.jobs.restart(l)
+    }
+    fn remove(&self, l: &str) -> Result<()> {
+        self.jobs.remove(l)
+    }
+}
+
 fn bundle(at: &Path, version: &str) {
     std::fs::create_dir_all(at.join("Contents/MacOS")).unwrap();
     let list = format!(
@@ -106,6 +183,7 @@ fn bundle(at: &Path, version: &str) {
     // Ends with 0 when it is asked to, as the real one does: then macOS does not start it again.
     let run = format!(
         "exec /usr/bin/perl -e '$SIG{{TERM}} = sub {{ exit 0 }}; open F, \">$ARGV[0]\"; print F \"{version}\"; close F; \
+         open F, \">$ARGV[0].pid\"; print F $$; close F; \
          sleep 600 while 1' \"$1/runs\"\n"
     );
     std::fs::write(at.join("Contents/MacOS/Millryte"), run).unwrap();
@@ -192,6 +270,15 @@ impl World {
         };
         plan.write(&home).unwrap();
         pen.sign_over().unwrap();
+        let between = Between {
+            jobs: jobs.same(),
+            home: home.clone(),
+            id: plan.id.clone(),
+            offered: AtomicBool::new(false),
+            at: AtomicUsize::new(usize::MAX),
+            quit: AtomicBool::new(false),
+            again: AtomicBool::new(false),
+        };
         World {
             dir,
             jobs,
@@ -203,7 +290,7 @@ impl World {
             stuck: Cell::new(false),
             no_table: Cell::new(false),
             acts: RefCell::new(vec![]),
-            quits_late: Cell::new(false),
+            between,
             opens: Cell::new(false),
             by_hand: Cell::new(MS(600)),
             put: Cell::new(None),
@@ -232,7 +319,9 @@ impl World {
         let (home, stop) = (self.home(), stop.into());
         let steps = std::sync::Mutex::new(vec![]);
         let n = AtomicUsize::new(0);
+        let between = &self.between;
         let step = |s: &str| {
+            between.step();
             steps.lock().unwrap().push(s.to_owned());
             let n = n.fetch_add(1, SeqCst) + 1;
             if stop == Stop::At(n) || stop == Stop::After(s.to_owned()) {
@@ -257,14 +346,13 @@ impl World {
             home: &home,
             app: APP,
             me: ME,
-            jobs: if self.stuck.get() { &stuck } else { &self.jobs },
-            exchange,
+            jobs: if self.stuck.get() { &stuck } else { between },
+            exchange: &|a, b| {
+                between.step();
+                exchange(a, b)
+            },
             sealed: &|p| {
-                // After the helper has looked for a click, and before it starts an app that is down.
-                if p == self.plan.other && self.quits_late.take() {
-                    let told = self.said.borrow().last().cloned();
-                    self.quit(&told.unwrap());
-                }
+                self.between.step();
                 sealed(p)
             },
             seen: &seen,
@@ -282,9 +370,13 @@ impl World {
                 copying: MS(1500),
                 settled: MS(60),
             },
-            foreign: &|p| p.join("foreign").exists(),
+            foreign: &|p| {
+                between.step();
+                p.join("foreign").exists()
+            },
             place: &self.plan.at,
             stores: &|| {
+                between.step();
                 let known = !self.no_table.get();
                 known
                     .then(|| ("floor".into(), self.store()))
@@ -294,6 +386,10 @@ impl World {
             waits: &|w: Option<&Told>| {
                 let Some(t) = w else { return };
                 self.said.borrow_mut().push(t.clone());
+                if t.answers.contains(&Answer::ByHand) {
+                    between.offered.store(true, SeqCst);
+                }
+                between.step();
                 let next = self.acts.borrow().first().is_some_and(|a| a(self, t));
                 if next {
                     drop(self.acts.borrow_mut().remove(0));
@@ -333,27 +429,9 @@ impl World {
         self.said.borrow().iter().any(|t| t.text.contains(what))
     }
 
-    /// Quit to replace it, as in the menu. A script that has only just started would die of the signal, and macOS would start it again.
     fn quit(&self, t: &Told) {
-        assert!(matches!(self.jobs.find(APP), Found::There(Some(_))));
-        let runs = self.home().join("runs");
-        let _ = std::fs::remove_file(&runs);
-        self.jobs.restart(APP).unwrap();
-        while std::fs::read_to_string(&runs)
-            .unwrap_or_default()
-            .is_empty()
-        {
-            std::thread::sleep(MS(5));
-        }
-        let Found::There(Some(pid)) = self.jobs.find(APP) else {
-            panic!("no app runs");
-        };
         helper::tell(&self.home(), Some(t));
-        t.answer(&self.home(), Answer::ByHand).unwrap();
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-        while self.jobs.find(APP) != Found::There(None) {
-            std::thread::sleep(MS(5));
-        }
+        assert!(self.between.quit_to_replace(), "no app runs");
     }
 
     fn swaps(&self) -> u64 {
@@ -1335,51 +1413,104 @@ fn a_second_quit_is_about_the_copy_that_is_there_then() {
     assert_eq!(w.jobs.find(APP), Found::There(None));
 }
 
-/// Whatever the helper does at that moment, and also when it cannot find out what is in place.
+/// Whenever the user clicks, and whatever the helper is waiting for.
 #[test]
 fn an_app_that_was_quit_to_replace_it_is_not_started_again() {
-    let w = World::new(true, false);
-    assert!(w.run(w.first(), "going back", &swap::exchange).is_err());
-    std::fs::remove_dir_all(&w.plan.other).unwrap();
-    w.by_hand.set(MS(60_000));
-    let down = |w: &World, _: &Told| {
-        assert_eq!(w.jobs.find(APP), Found::There(None), "it was started again");
-        true
+    let folder = |w: &World, mode: u32| {
+        let at = w.plan.at.parent().unwrap();
+        std::fs::set_permissions(at, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
     };
-    let offered = |w: &World, t: &Told| {
-        w.quits_late.set(t.answers.contains(&Answer::ByHand));
-        w.quits_late.get()
-    };
-    // Then macOS does not say what is in place.
-    let may_look = |w: &World, mode: u32| {
-        let folder = w.plan.at.parent().unwrap();
-        std::fs::set_permissions(folder, std::os::unix::fs::PermissionsExt::from_mode(mode))
-            .unwrap();
-    };
-    let closed = move |w: &World, t: &Told| {
-        assert!(!w.quits_late.get(), "it has quit");
-        down(w, t);
-        may_look(w, 0o000);
-        true
-    };
-    let unknown =
-        move |w: &World, t: &Told| t.text.contains("could not be finished yet") && down(w, t);
-    let open_again = move |w: &World, t: &Told| {
-        may_look(w, 0o700);
-        down(w, t)
-    };
-    *w.acts.borrow_mut() = vec![
-        Box::new(offered),
-        Box::new(closed),
-        Box::new(unknown),
-        Box::new(unknown),
-        Box::new(open_again),
-        Box::new(down),
-        Box::new(down),
+    type Way = (&'static str, &'static str, fn(&World), &'static str);
+    let ways: [Way; 5] = [
+        (
+            "the old one is gone",
+            "going back",
+            |_| {},
+            "is gone or damaged",
+        ),
+        (
+            "macOS refuses",
+            "going back",
+            |_| {},
+            "does not let Millryte",
+        ),
+        (
+            "the data are not known",
+            "not healthy",
+            |w| w.no_table.set(true),
+            "does not say where",
+        ),
+        (
+            "it cannot look",
+            "going back",
+            |_| {},
+            "could not be finished yet",
+        ),
+        (
+            "the journal is damaged",
+            "going back",
+            |_| {},
+            "could not be finished yet",
+        ),
     ];
-    w.said.borrow_mut().clear();
-    w.waits.set(12);
-    assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
-    assert_eq!(w.acts.borrow().len(), 0, "not all of it happened");
+    for (what, until, first, says) in ways {
+        let mut tried = 0;
+        for n in 0.. {
+            let w = World::new(true, false);
+            assert!(w.run(w.first(), until, &swap::exchange).is_err());
+            first(&w);
+            match what {
+                "macOS refuses" => {}
+                "the data are not known" => lose_the_plan(&w),
+                _ => std::fs::remove_dir_all(&w.plan.other).unwrap(),
+            }
+            // What comes after the menu has offered it.
+            *w.acts.borrow_mut() = vec![Box::new(move |w: &World, _: &Told| {
+                if !w.between.quit.load(SeqCst) {
+                    w.between.ready();
+                }
+                if what == "it cannot look" {
+                    folder(w, 0o000);
+                }
+                true
+            })];
+            w.by_hand.set(MS(60_000));
+            w.between.at.store(n, SeqCst);
+            // The helper reads it only when it begins. The app still shows what it was told before.
+            if what == "the journal is damaged" {
+                std::fs::write(w.home().join("journal.json"), "{").unwrap();
+                w.between.offered.store(true, SeqCst);
+            }
+            w.said.borrow_mut().clear();
+            w.waits.set(4);
+            let known = what != "the data are not known";
+            let exchange = if known { no } else { swap::exchange };
+            let open = w.run(From::CutOff, 0, &exchange).is_err();
+            folder(&w, 0o700);
+            assert!(open, "{what}: it ended after a click at {n}");
+            assert!(w.told(says), "{what}: {:?}", w.said.borrow());
+            if !w.between.quit.load(SeqCst) {
+                break;
+            }
+            let again = w.between.again.load(SeqCst);
+            assert!(!again, "{what}: it was started again after a click at {n}");
+            assert_eq!(w.jobs.find(APP), Found::There(None), "{what}, {n}");
+            tried += 1;
+        }
+        println!("{what}: {tried} moments");
+        assert!(tried > 3, "{what}: only {tried} moments");
+    }
+}
+
+/// Nobody else could say what is wrong.
+#[test]
+fn an_app_that_is_down_is_started_also_when_the_journal_is_damaged() {
+    let w = World::new(true, false);
+    assert!(w.run(w.first(), "new app ended", &swap::exchange).is_err());
     assert_eq!(w.jobs.find(APP), Found::There(None));
+    std::fs::write(w.home().join("journal.json"), "{").unwrap();
+    w.waits.set(2);
+    assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
+    assert!(w.told("could not be finished yet"));
+    assert!(matches!(w.jobs.find(APP), Found::There(Some(_))));
 }
