@@ -111,18 +111,27 @@ pub fn hold<'a>(
         }),
         Err((lock, why)) => {
             let_go(&pen, lock, tools);
-            Err(why)
+            // Everybody goes on already, and only the text waits for the names.
+            Err(match why {
+                None => CalledOff::Later("A command was still running after 30 seconds".into()),
+                Some(NotQuiet::NoAnswer(p)) => CalledOff::NoAnswer(p),
+                Some(NotQuiet::Open(open)) => {
+                    let whose = looker.holding(&open, home, &stores);
+                    CalledOff::Open(NotQuiet::Open(open), whose)
+                }
+            })
         }
     }
 }
 
+/// The error: the lock, if there was one, and who has a store open. `None`: a command runs on.
 fn still(
     mut lock: Lock,
     stores: &[PathBuf],
     looker: &Looker,
     until: Instant,
     step: Step,
-) -> Result<Alone, (Option<Alone>, CalledOff)> {
+) -> Result<Alone, (Option<Alone>, Option<NotQuiet>)> {
     let left = || until.saturating_duration_since(Instant::now());
     let alone = loop {
         match lock.try_alone() {
@@ -130,8 +139,7 @@ fn still(
             Err(l) => lock = l,
         }
         if left().is_zero() {
-            let why = "A command was still running after 30 seconds".into();
-            return Err((None, CalledOff::Later(why)));
+            return Err((None, None));
         }
         std::thread::sleep(lock::TRY);
     };
@@ -152,8 +160,7 @@ fn still(
             Err(_) => {}
         }
         if left() <= AGAIN {
-            let why = last.map_or_else(|| CalledOff::NoAnswer(None), CalledOff::from);
-            return Err((Some(alone), why));
+            return Err((Some(alone), last.or(Some(NotQuiet::NoAnswer(None)))));
         }
         std::thread::sleep(AGAIN);
     }

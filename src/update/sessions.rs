@@ -5,6 +5,7 @@
 //! it is, so all that does not fit means "no session". It is asked for by a program of its own, `millryte whose`, because
 //! macOS can keep the one who asks about a stuck program for ever. See look.rs.
 
+use super::look::Program;
 use super::started;
 use crate::{env, spawn};
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,48 @@ pub struct Whose {
     pub session: Option<Session>,
     /// Started again in the same way, it comes through the launcher. If not, it would be the same old program again.
     pub restart: bool,
+}
+
+/// Who has the data of tools open, and so holds up an update.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Holding {
+    /// By name, each once.
+    pub tools: Vec<String>,
+    pub by: Vec<Holder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Holder {
+    pub program: Program,
+    pub session: Option<Session>,
+    pub restart: bool,
+}
+
+impl Holding {
+    pub fn new(
+        open: &[(Program, PathBuf)],
+        stores: &[(String, PathBuf)],
+        whose: &[Whose],
+    ) -> Holding {
+        let mut all = Holding::default();
+        for (tool, at) in stores {
+            if open.iter().any(|(_, s)| s == at) && !all.tools.contains(tool) {
+                all.tools.push(tool.clone());
+            }
+        }
+        for (p, _) in open {
+            if all.by.iter().any(|h| h.program.pid == p.pid) {
+                continue;
+            }
+            let known = whose.iter().find(|w| w.pid == p.pid);
+            all.by.push(Holder {
+                program: p.clone(),
+                session: known.and_then(|w| w.session.clone()),
+                restart: known.is_some_and(|w| w.restart),
+            });
+        }
+        all
+    }
 }
 
 pub fn records() -> PathBuf {

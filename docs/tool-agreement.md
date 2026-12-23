@@ -330,7 +330,7 @@ with `SuccessfulExit` set to false: **after exit code 0 it stays down**, and aft
    have a store open, again and again, 200 ms apart. **One look is not enough:** a program
    that holds no lock may be just closing its store.
 3. If a program still has one open, or the last look got no answer, clears the journal, lets go, starts the tools and names
-   the program in the menu. That is how it finds a program older than the app, which knows nothing of the lock.
+   the program, or its session, in the menu. That is how it finds a program older than the app, which knows nothing of the lock.
 
 **Handing over.** macOS starts the helper, so it is not the app's child and inherits nothing.
 
@@ -413,6 +413,19 @@ kernel gets the one who asks stuck too, and no signal ends that. So each look is
 With no answer, the menu names the program that was being asked about, or says that macOS gave no answer if there was none
 yet. When a store is being put back, it also says to restart the Mac if this lasts: that ends the stuck program, and the
 journal then lets the helper carry on.
+
+**Whose program it is** is asked only once the update is called off and everybody goes on, or while a store waits to be put
+back. It changes nothing but the text. `millryte whose`, again a program of its own, has one second:
+
+- It follows the programs that started this one up to the first with a record of a Claude Code session,
+  `~/.claude/sessions/<pid>.json`. The record counts only if it names the second in which that program began. Nobody
+  promises this format, so whatever does not fit means that no session is known. It reads nothing else in that folder.
+- The menu and `millryte status` name the session and its project. A session that was renamed in Allele can still have its
+  old name there, and the project helps to find it. Without a session they name the program and its number, as the log
+  always does.
+- "Restart" is said only if the path that the program was started from is the launcher now. Otherwise the same old program
+  would come back. So whoever takes a command over has to put the link at exactly the old path.
+- Millryte never ends a session.
 
 **What it does not find:** a program of another user or of the system that has a store open, and one that was killed but
 cannot finish ending. macOS answers `ESRCH` for that one too. It runs no more of its own code.

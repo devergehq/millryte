@@ -45,14 +45,22 @@ pub struct Notice {
     /// What an update waits for, with what the user can decide.
     #[serde(default)]
     pub told: Option<Box<Told>>,
+    /// Everybody who has a store open, if the text does not name them all.
+    #[serde(default)]
+    pub open: Vec<String>,
 }
 
 impl Notice {
     /// From the helper of an update.
-    pub fn from_helper(t: Told) -> Notice {
+    pub fn from_helper(t: Told, title: impl Fn(&str) -> String) -> Notice {
+        let (text, open) = match &t.open {
+            Some(h) => words::waits_for(h, title),
+            None => (t.text.clone(), vec![]),
+        };
         Notice {
             login_items: false,
-            text: t.text.clone(),
+            text,
+            open,
             wrong: true,
             busy: true,
             told: Some(Box::new(t)),
@@ -158,6 +166,9 @@ impl Status {
         let mut s = format!("{}\n", self.heading());
         if let Some(n) = &self.notice {
             s += &format!("  {}\n", n.text);
+            for o in &n.open {
+                s += &format!("  open: {o}\n");
+            }
         }
         for t in &self.tools {
             s += &format!("  {:wide$}  {}  {}\n", t.name, t.page(), t.summary);
@@ -176,6 +187,9 @@ impl Status {
         }
         if let Some(u) = &self.update {
             s += &format!("  {}\n", u.text);
+            for o in &u.open {
+                s += &format!("  open: {o}\n");
+            }
             for k in &u.kept {
                 s += &format!("  kept: {}\n", k.display());
             }

@@ -133,7 +133,8 @@ one, and loses the helper for good at each one, while an agent writes.
 
 `lock.rs` and `journal.rs` are for the launcher and the update helper too. `look.rs` finds who has a store open, through
 `millryte store-holders`, a process of its own for the same reason as `port-holder`. What may only be done while nobody has
-a store open asks for a `Quiet`, and only a look with the lock held alone gives one.
+a store open asks for a `Quiet`, and only a look with the lock held alone gives one. `sessions.rs` finds whose such a program
+is, through `millryte whose`, only for the text.
 
 ### Finding a new version
 

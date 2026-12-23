@@ -11,9 +11,9 @@ use super::journal::{self, Journal, Owner, Pen, State};
 use super::lock::{self, Alone, Lock};
 use super::look::{Looker, NotQuiet};
 use super::restore::{End, Return, Waits};
+use super::sessions::Holding;
 use super::store::{self, Problem};
 use super::swap::{self, App, Exchange, InPlace};
-use super::CalledOff;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::io::{Error, ErrorKind, Result, Write};
@@ -166,6 +166,9 @@ pub struct Report {
     /// If it was taken back: the tools whose data was put back, and where the copy is of what each held just before.
     #[serde(default)]
     pub kept: Vec<(String, PathBuf)>,
+    /// If that was why: who had a store open. `why` says it, too, with numbers only.
+    #[serde(default)]
+    pub open: Option<Holding>,
 }
 
 impl Report {
@@ -179,6 +182,7 @@ impl Report {
             why: Some(why.into()),
             unchecked: vec![],
             kept: vec![],
+            open: None,
         }
     }
 
@@ -354,6 +358,9 @@ pub struct Told {
     /// macOS did not allow the exchange. The user can, in System Settings.
     #[serde(default)]
     pub refused: bool,
+    /// Who has a store open, if it waits for that. `text` says it, too, with numbers only, because it is also for the log.
+    #[serde(default)]
+    pub open: Option<Holding>,
 }
 
 impl Told {
@@ -489,6 +496,7 @@ impl Helper<'_> {
             plan: Plan::read(self.home, j.update.as_deref()),
             j,
             unwritten: RefCell::default(),
+            open: RefCell::default(),
         };
         match from {
             From::App(lock) if run.j.state == State::Holding && run.plan.is_some() => {
@@ -571,6 +579,8 @@ struct Run<'a> {
     j: Journal,
     /// What was to be written last of how the update ends, if that failed.
     unwritten: RefCell<Option<Report>>,
+    /// Who had a store open, if the update was called off for that.
+    open: RefCell<Option<Holding>>,
 }
 
 impl Run<'_> {
@@ -722,7 +732,11 @@ impl Run<'_> {
                 Err(e) => {
                     let e = named.of(&e).unwrap_or(e);
                     if Instant::now() > until {
-                        return Err(CalledOff::from(e).to_string());
+                        if let NotQuiet::Open(open) = &e {
+                            let whose = self.h.looker.holding(open, self.h.home, &plan.stores);
+                            self.open.replace(Some(whose));
+                        }
+                        return Err(e.to_string());
                     }
                     std::thread::sleep(Duration::from_millis(200));
                 }
@@ -1289,6 +1303,8 @@ impl Run<'_> {
     fn report(&self, (outcome, why): &(Outcome, Option<String>), kept: Vec<(String, PathBuf)>) {
         let stays = matches!(outcome, Outcome::Worked | Outcome::Kept);
         let plan = self.plan.as_ref().filter(|_| stays);
+        // After a stop only the file knows it.
+        let before = || self.written().filter(|r| r.why == *why)?.open;
         let r = Report {
             update: self.j.update.clone(),
             outcome: *outcome,
@@ -1297,6 +1313,7 @@ impl Run<'_> {
             why: why.clone(),
             unchecked: plan.map_or(vec![], |p| p.unchecked.clone()),
             kept,
+            open: self.open.borrow().clone().or_else(before),
         };
         let done = (self.h.put)(&r);
         if let Err(e) = &done {
@@ -1364,6 +1381,13 @@ impl Run<'_> {
 impl super::restore::Hears for Run<'_> {
     fn waits(&self, w: &Waits) {
         let mut told = self.told(sentence(w), vec![]);
+        if let Waits::Open(NotQuiet::Open(open)) = w {
+            let stores = match &self.plan {
+                Some(p) => p.stores.clone(),
+                None => (self.h.stores)(),
+            };
+            told.open = Some(self.h.looker.holding(open, self.h.home, &stores));
+        }
         if let Waits::Store {
             tool,
             why: Problem::NothingLeft,
@@ -1393,10 +1417,9 @@ fn sentence(w: &Waits) -> String {
         Waits::Lock => "Waiting for a command that is still running".into(),
         // Such a program is stuck in the kernel, and only a restart ends it.
         Waits::Open(e @ NotQuiet::NoAnswer(_)) => format!(
-            "{}. If this stays for some minutes, restart the Mac. The update then goes on by itself.",
-            CalledOff::from(e.clone())
+            "{e}. If this stays for some minutes, restart the Mac. The update then goes on by itself."
         ),
-        Waits::Open(e) => CalledOff::from(e.clone()).to_string(),
+        Waits::Open(e) => e.to_string(),
         Waits::Store { tool, why } => {
             format!("The data of {tool} could not be put back yet: {why}")
         }
