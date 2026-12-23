@@ -555,6 +555,8 @@ fn a_server_that_goes_on_talking_does_not_make_others_wait_longer() {
     let began = Instant::now();
     let answer = || loop {
         let v = s.next();
+        // The news never ends by itself.
+        assert!(began.elapsed() < patience() * 2, "no answer among the news");
         if !v["id"].is_null() {
             return v;
         }
