@@ -9,6 +9,7 @@ use crate::ports::{self, Listeners, Placeholder};
 use crate::spawn::{self, Exit, Program};
 use crate::status::{State, ToolStatus};
 use crate::supervisor::Act;
+use crate::update;
 use crate::{env, AGREEMENT};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -523,6 +524,7 @@ impl Machine {
                 (ports[1].as_fd(), 4),
             ],
         })?;
+        update::started::add(&self.r.home, pid);
         drop(read);
         // Local names and updates change these three values later (DEV-1651, DEV-1647).
         let line = serde_json::json!({

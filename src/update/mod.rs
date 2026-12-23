@@ -5,11 +5,13 @@
 //! |---|---|
 //! | `lock`, `journal` | The app, the helper, and the launcher behind every command. Neither needs SQLite |
 //! | `look`, `store` | The app and the helper |
-//! | `jobs` | The app and the helper |
+//! | `jobs`, `handover` | The app and the helper |
+//! | `started` | The app notes the tools that it starts, and the helper ends them |
 //! | `helper`, `healthy`, `swap` | The helper. The app asks `swap` which one is in place |
 //! | `restore` | The helper, and the app in its place |
 //! | `trial`, `hold` | The app |
 
+pub mod handover;
 pub mod healthy;
 pub mod helper;
 pub mod hold;
@@ -18,6 +20,7 @@ pub mod journal;
 pub mod lock;
 pub mod look;
 pub mod restore;
+pub mod started;
 pub mod store;
 pub mod swap;
 pub mod trial;

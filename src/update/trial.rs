@@ -43,6 +43,7 @@ impl Trials {
 }
 
 fn started(home: &Path, pid: i32) {
+    super::started::add(home, pid);
     let mut t = TRIALS.lock().unwrap();
     t.running.push((home.into(), pid));
     if t.quitting.iter().any(|h| h == home) {
