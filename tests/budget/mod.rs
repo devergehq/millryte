@@ -19,6 +19,18 @@ pub fn short() -> PathBuf {
     std::env::var_os("MILLRYTE_TEST_DIR").map_or("/tmp".into(), PathBuf::from)
 }
 
+/// In a terminal, a program may have 256 files open. The tests in one file, side by side, come close to that.
+fn many_files() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let mut l: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 && l.rlim_cur < 2048 {
+            l.rlim_cur = l.rlim_max.min(2048);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &l);
+        }
+    });
+}
+
 thread_local! { static HAS: Cell<bool> = const { Cell::new(false) }; }
 
 /// Each is a locked file. The lock ends with the process, however that ends.
@@ -34,6 +46,7 @@ impl Budget {
         if HAS.replace(true) {
             return Budget { files: vec![] };
         }
+        many_files();
         let at = Path::new(env!("CARGO_TARGET_TMPDIR")).join("budget");
         std::fs::create_dir_all(&at).unwrap();
         let open = |name: String| {

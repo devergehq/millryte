@@ -1,12 +1,14 @@
 //! Plays macOS's service manager, as far as an update needs it: it starts a job at once, starts it again when it ends with
 //! anything but 0, and ends it when it is removed. What it does is held to the real one in `tests/jobs.rs`.
 
+use millryte::spawn::{self, Program};
 use millryte::update::jobs::{Found, Job, Jobs};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Result, Write};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -80,7 +82,7 @@ pub fn each<T: Sync>(n: usize, cases: &[T], f: impl Fn(&T) + Sync) {
 
 struct Entry {
     job: Job,
-    child: Option<Child>,
+    child: Option<i32>,
     /// When to start it, if it has to be.
     start: Option<Instant>,
 }
@@ -221,25 +223,37 @@ impl Drop for Entry {
 
 impl Entry {
     fn end(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+        if let Some(pid) = self.child.take() {
+            spawn::signal(pid, libc::SIGKILL);
+            spawn::reap(pid);
         }
     }
 
     fn turn(&mut self, env: &[(String, String)]) {
-        if let Some(c) = &mut self.child {
-            if let Ok(Some(status)) = c.try_wait() {
+        if let Some(pid) = self.child {
+            let mut status = 0;
+            if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == pid {
                 self.child = None;
-                self.start = (!status.success()).then(|| Instant::now() + AGAIN);
+                self.start = (status != 0).then(|| Instant::now() + AGAIN);
             }
         }
         if self.child.is_none() && self.start.is_some_and(|t| t <= Instant::now()) {
-            let started = Command::new(&self.job.program)
-                .args(&self.job.args)
-                .envs(env.iter().map(|(k, v)| (k, v)))
-                .stdin(Stdio::null())
-                .spawn();
+            let args: Vec<&str> = self.job.args.iter().map(String::as_str).collect();
+            let own =
+                std::env::vars_os().filter(|(k, _)| !env.iter().any(|(e, _)| k == e.as_str()));
+            let env: Vec<_> = own
+                .chain(env.iter().map(|(k, v)| (k.into(), v.into())))
+                .collect();
+            let (out, err) = (std::io::stdout(), std::io::stderr());
+            // As the app does it, and not with `Command`. That one could keep a pipe open that another test has just made, and that
+            // test would then wait for the end of this program.
+            let started = spawn::start(&Program {
+                path: &self.job.program,
+                args: &args,
+                env: &env,
+                dir: None,
+                fds: &[(out.as_fd(), 1), (err.as_fd(), 2)],
+            });
             // The real one keeps a job whose program is not there, too, and tries again.
             self.start = started.is_err().then(|| Instant::now() + AGAIN);
             self.child = started.ok();
@@ -250,7 +264,7 @@ impl Entry {
 impl Jobs for Pretend {
     fn find(&self, label: &str) -> Found {
         match self.0.lock().unwrap().jobs.get(label) {
-            Some(e) => Found::There(e.child.as_ref().map(|c| c.id() as i32)),
+            Some(e) => Found::There(e.child),
             None => Found::Gone,
         }
     }
