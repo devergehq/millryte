@@ -4,6 +4,8 @@
 use millryte::status::{State, Status, ToolStatus};
 use millryte::supervisor::Act;
 use millryte::update::helper::{and, Answer, Told};
+use millryte::update::words::Said;
+use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +25,8 @@ pub enum Action {
     Decide(Box<Told>, Answer, Question),
     /// Quit, so that the user can replace this app in the Finder. Show the previous version there, if there is one.
     PutBackByHand(Box<Told>),
+    /// Show these files in the Finder.
+    Show(Vec<PathBuf>),
     /// The page of System Settings where macOS lets an app change other apps.
     AllowInSettings,
     /// The page where the user switches Millryte on.
@@ -273,16 +277,31 @@ fn manage(tools: &[ToolStatus]) -> Vec<Entry> {
     all
 }
 
+/// About an update that is over, or was not begun.
+fn update(u: &Said) -> Vec<Entry> {
+    let mut all = rows(&u.text);
+    if u.refused {
+        all.push(entry("Open System Settings", Some(Action::AllowInSettings)));
+    }
+    if u.login_items {
+        all.push(entry(LOGIN_ITEMS, Some(Action::LoginItems)));
+    }
+    if !u.kept.is_empty() {
+        let show = Action::Show(u.kept.clone());
+        all.push(entry("Show the Kept Data in the Finder", Some(show)));
+    }
+    all
+}
+
+const LOGIN_ITEMS: &str = "Open Login Items in System Settings";
+
 pub fn menu(s: &Status) -> Vec<Entry> {
     let mut all = vec![entry(&s.heading(), None), line()];
     if let Some(n) = &s.notice {
         // No tool can be started, so there is nothing to click.
         all.extend(rows(&n.text));
         if n.login_items {
-            all.push(entry(
-                "Open Login Items in System Settings",
-                Some(Action::LoginItems),
-            ));
+            all.push(entry(LOGIN_ITEMS, Some(Action::LoginItems)));
         }
         if let Some(t) = &n.told {
             all.extend(answers(s, t));
@@ -309,6 +328,10 @@ pub fn menu(s: &Status) -> Vec<Entry> {
     if !s.names.is_empty() {
         all.push(line());
         all.extend(s.names.iter().map(|n| entry(&short(n), None)));
+    }
+    if let Some(u) = &s.update {
+        all.push(line());
+        all.extend(update(u));
     }
     let quit = if s.notice.as_ref().is_some_and(|n| n.busy) {
         Entry {
@@ -418,6 +441,7 @@ mod tests {
             notice: None,
             commands: vec![],
             names: vec![],
+            update: None,
             tools: vec![tool],
         }
     }
@@ -639,6 +663,37 @@ mod tests {
             "Quit Millryte",
         ];
         assert!(labels.ends_with(&end.map(String::from)), "{labels:?}");
+    }
+
+    #[test]
+    fn how_an_update_ended_is_said_above_quit_with_what_the_user_can_do() {
+        let mut s = status(State::Running, None);
+        s.update = Some(Said {
+            text: "Millryte 0.9.0 did not work. Floor: no.".into(),
+            refused: true,
+            login_items: true,
+            kept: vec!["/b/floor.db".into()],
+        });
+        let m = menu(&s);
+        let labels: Vec<_> = m.iter().map(|e| e.label.as_str()).collect();
+        let end = [
+            "",
+            "Millryte 0.9.0 did not work.",
+            "Floor: no.",
+            "Open System Settings",
+            "Open Login Items in System Settings",
+            "Show the Kept Data in the Finder",
+            "",
+            "Quit Millryte",
+        ];
+        assert!(labels.ends_with(&end), "{labels:?}");
+        let show = Action::Show(vec!["/b/floor.db".into()]);
+        assert!(m.iter().any(|e| e.action.as_ref() == Some(&show)));
+        assert!(!s.needs_attention());
+        assert!(
+            s.text().contains("kept: /b/floor.db"),
+            "the command names the place"
+        );
     }
 
     #[test]

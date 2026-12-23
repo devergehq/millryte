@@ -11,6 +11,7 @@
 //! | `helper`, `healthy`, `swap` | The helper. The app asks `swap` which one is in place |
 //! | `restore` | The helper, and the app in its place |
 //! | `trial`, `hold`, `power` | The app |
+//! | `words` | The app, for what it says about an update |
 
 pub mod again;
 pub mod begin;
@@ -29,6 +30,7 @@ pub mod started;
 pub mod store;
 pub mod swap;
 pub mod trial;
+pub mod words;
 
 use crate::config::{Config, ToolConfig};
 
@@ -85,6 +87,10 @@ pub enum CalledOff {
     Bad { tool: String, why: String },
     /// Not the new version's fault. Try again later.
     Later(String),
+    /// macOS says that the user has switched the helper off.
+    SwitchedOff,
+    /// macOS does not run the helper, and does not say that it was switched off.
+    NoHelper(String),
     /// These programs have a store open.
     Open(Vec<(Program, PathBuf)>),
     /// These tools are broken already, and the new version changes how their data is stored. Only the user can decide that.
@@ -106,7 +112,11 @@ impl std::fmt::Display for CalledOff {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             CalledOff::Bad { why, .. } => write!(f, "The new version does not work. {why}"),
-            CalledOff::Later(why) => f.write_str(why),
+            CalledOff::Later(why) | CalledOff::NoHelper(why) => f.write_str(why),
+            CalledOff::SwitchedOff => f.write_str(
+                "Millryte is switched off under Login Items in System Settings, and an update needs it. Turn it on and \
+                 install again.",
+            ),
             CalledOff::Ask(tools) => write!(
                 f,
                 "The version you have now does not work for {}, and the new one changes how that data is stored",
@@ -126,6 +136,28 @@ impl std::fmt::Display for CalledOff {
             }
         }
     }
+}
+
+/// What to tell the user about the last update, for the app that runs now. The result is best effort, so it can be missing.
+pub fn last(home: &Path, title: impl Fn(&str) -> String) -> Option<words::Said> {
+    let r = helper::Report::read(home)?;
+    let (now, to) = (crate::version(), r.to.clone()?);
+    let of_use = if helper::newer(&to, &now) {
+        // It is not in place, and nobody has put a later one there.
+        true
+    } else {
+        // What works needs no line for ever.
+        let day = Duration::from_secs(24 * 60 * 60);
+        let at = std::fs::metadata(helper::report_file(home)).and_then(|m| m.modified());
+        to == now && at.is_ok_and(|t| t.elapsed().map_or(true, |e| e < day))
+    };
+    words::ended(&r, title).filter(|_| of_use)
+}
+
+/// Whether this version is known not to work here. It is not offered again.
+pub fn is_bad(home: &Path, version: &str) -> bool {
+    helper::Report::read(home)
+        .is_some_and(|r| r.outcome == helper::Outcome::Bad && r.to.as_deref() == Some(version))
 }
 
 /// Clear the journal, however long that takes: while it says `holding`, commands wait.

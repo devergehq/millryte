@@ -3,7 +3,7 @@
 use super::handover::Door;
 use super::helper::{self, Plan};
 use super::hold;
-use super::jobs::{self, Job, Jobs};
+use super::jobs::{self, Found, Job, Jobs};
 use super::look::Looker;
 use super::power;
 use super::swap::{App, Sealed};
@@ -17,11 +17,14 @@ use std::io::{Error, Result};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Until macOS has started the helper and it has connected, and until it has said that it is ready.
 const CONNECT: Duration = Duration::from_secs(60);
 const READY: Duration = Duration::from_secs(10);
+/// Until macOS has started the helper once, to see that it does. Much longer than it takes on a busy Mac: a program that macOS
+/// checks first has a process by then.
+const RUNS: Duration = Duration::from_secs(120);
 /// How long the helper waits at the other end, while the tools stop and the stores become quiet.
 pub const HANDED: Duration = Duration::from_secs(120);
 
@@ -88,6 +91,11 @@ impl Begin<'_> {
         let gone = || jobs::removed(self.jobs, &me, Duration::from_secs(10));
         gone().map_err(later("An earlier update is not quite finished"))?;
         let done = self.with(&me);
+        if let Err(CalledOff::Bad { why, .. }) = &done {
+            if let Ok(new) = App::at(&new_app(&self.now.home)) {
+                helper::Report::not_begun(&new.version, why).write(&self.now.home);
+            }
+        }
         if done.is_err() {
             helper::forget(&self.now.home);
             // Its own look at the journal ends it, too.
@@ -117,6 +125,8 @@ impl Begin<'_> {
         // The same as the one that is built into the new app, and just seen to be signed with it: see scripts/check-bundle.sh.
         let config = Config::load(&new_at.join("Contents/Resources/millryte.json"));
         let config = config.map_err(later(first))?;
+        self.helper_runs(me)?;
+        (self.step)("helper runs");
 
         let tried = trial::run(&Attempt {
             now: self.now,
@@ -153,6 +163,41 @@ impl Begin<'_> {
         };
         (self.step)("helper connected");
         self.hand(tried, met)
+    }
+
+    /// Whether macOS runs the helper at all (D-38). Its list of what is switched off is the only thing that says why not, and it
+    /// may not name everything, so the helper is also run once. No update is open yet, so the helper
+    /// has nothing to do, and takes its own job away.
+    fn helper_runs(&self, me: &str) -> std::result::Result<(), CalledOff> {
+        let cannot = "The helper could not be started";
+        if self.jobs.off(me) {
+            return Err(CalledOff::SwitchedOff);
+        }
+        // It can have been switched off just now.
+        let why = |what: String| match self.jobs.off(me) {
+            true => CalledOff::SwitchedOff,
+            false => CalledOff::NoHelper(what),
+        };
+        let home = &self.now.home;
+        store::folder(&helper::folder(home)).map_err(later(cannot))?;
+        put_helper(self.place, home).map_err(later(cannot))?;
+        let job = job(home, &self.now.identifier, self.place);
+        self.jobs.add(&job).map_err(|e| match jobs::refused(&e) {
+            true => why(format!("macOS did not take Millryte's helper: {e}")),
+            false => later(cannot)(e),
+        })?;
+        let until = Instant::now() + RUNS;
+        let ran = loop {
+            match self.jobs.find(me) {
+                Found::There(Some(_)) | Found::Gone => break true,
+                _ if Instant::now() > until => break false,
+                _ => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        let gone = jobs::removed(self.jobs, me, Duration::from_secs(10));
+        gone.map_err(later(cannot))?;
+        ran.then_some(())
+            .ok_or_else(|| why("macOS did not start Millryte's helper within two minutes".into()))
     }
 
     /// Everything that can be known without running anything.

@@ -139,7 +139,7 @@ pub struct Tried {
     pub changes: Vec<Change>,
     /// Those stores, by the tool's name.
     pub stores: Vec<(String, PathBuf)>,
-    /// The tools that are broken already, by title. Nothing says whether the new version works for them.
+    /// The tools that are broken already. Nothing says whether the new version works for them.
     pub unchecked: Vec<String>,
 }
 
@@ -244,7 +244,7 @@ fn all(a: &Attempt) -> Result<All, CalledOff> {
         let changes = one.from != one.to && *there;
         // One that is healthy in the app is checked after the exchange, like the others.
         if one.broken && !a.healthy.contains(&tool) {
-            all.unchecked.push(new.title.clone());
+            all.unchecked.push(tool.clone());
             if changes && !a.agreed.contains(&tool) {
                 ask.push(tool.clone());
             }

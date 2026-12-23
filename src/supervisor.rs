@@ -5,6 +5,7 @@ use crate::status::{Notice, Status, ToolStatus};
 use crate::tool::{Msg, Runner, Shared};
 use crate::update;
 use crate::update::helper::{Answer, Told};
+use crate::update::words::Said;
 use serde::{Deserialize, Serialize};
 use std::io::Result;
 use std::path::PathBuf;
@@ -38,6 +39,8 @@ pub struct Supervisor {
     commands: Mutex<Vec<String>>,
     /// Why the local names are off.
     names: Mutex<Vec<String>>,
+    /// About the last update.
+    update: Mutex<Option<Said>>,
 }
 
 impl Supervisor {
@@ -58,6 +61,7 @@ impl Supervisor {
             notice: Mutex::new(Some(why)),
             commands: Mutex::default(),
             names: Mutex::default(),
+            update: Mutex::default(),
         }
     }
 
@@ -141,6 +145,7 @@ impl Supervisor {
             notice: Mutex::default(),
             commands: Mutex::default(),
             names: Mutex::default(),
+            update: Mutex::default(),
         })
     }
 
@@ -161,6 +166,7 @@ impl Supervisor {
             notice: self.notice.lock().unwrap().clone(),
             commands: self.commands.lock().unwrap().clone(),
             names: self.names.lock().unwrap().clone(),
+            update: self.update.lock().unwrap().clone(),
             tools,
         }
     }
@@ -175,6 +181,16 @@ impl Supervisor {
             let _ = heard.recv_timeout(Duration::from_secs(1));
         }
         true
+    }
+
+    /// About an update that is over, or was not begun. In the menu and in the status.
+    pub fn update(&self, said: Option<Said>) {
+        *self.update.lock().unwrap() = said;
+    }
+
+    /// What the menu calls a tool.
+    pub fn title(&self, tool: &str) -> String {
+        self.tool(tool).map_or_else(|| tool.into(), |t| t.title)
     }
 
     pub(crate) fn commands(&self, wrong: Vec<String>) {

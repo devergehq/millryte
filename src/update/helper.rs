@@ -9,7 +9,7 @@ use super::healthy::{Seen, Time, Verdict, Watch};
 use super::jobs::{Found, Jobs};
 use super::journal::{self, Journal, Owner, Pen, State};
 use super::lock::{self, Alone, Lock};
-use super::look::Looker;
+use super::look::{Looker, NotQuiet};
 use super::restore::{End, Return, Waits};
 use super::store::{self, Problem};
 use super::swap::{self, App, Exchange, InPlace};
@@ -35,7 +35,7 @@ pub struct Plan {
     pub stores: Vec<(String, PathBuf)>,
     /// The tools that were healthy before, and must be again.
     pub tools: Vec<String>,
-    /// Those that were broken before, by title.
+    /// Those that were broken before.
     #[serde(default)]
     pub unchecked: Vec<String>,
 }
@@ -159,9 +159,38 @@ pub struct Report {
     pub to: Option<String>,
     /// Sentences.
     pub why: Option<String>,
-    /// If the new version stays: the tools, by title, of which nobody knows whether it works for them.
+    /// If the new version stays: the tools of which nobody knows whether it works for them.
     #[serde(default)]
     pub unchecked: Vec<String>,
+    /// If it was taken back: the tools whose data was put back, and where the copy is of what each held just before.
+    #[serde(default)]
+    pub kept: Vec<(String, PathBuf)>,
+}
+
+impl Report {
+    /// Of a version that failed on the copies, so no helper has seen it.
+    pub fn not_begun(to: &str, why: &str) -> Report {
+        Report {
+            update: None,
+            outcome: Outcome::Bad,
+            from: Some(crate::version()),
+            to: Some(to.into()),
+            why: Some(why.into()),
+            unchecked: vec![],
+            kept: vec![],
+        }
+    }
+
+    pub fn read(home: &Path) -> Option<Report> {
+        serde_json::from_slice(&std::fs::read(report_file(home)).ok()?).ok()
+    }
+
+    /// Best effort.
+    pub fn write(&self, home: &Path) {
+        if let Err(e) = whole(&report_file(home), self) {
+            eprintln!("millryte: how the update ended could not be written: {e}: {self:?}");
+        }
+    }
 }
 
 /// `floor`, `floor and rulebook`, `floor, rulebook and drafting-desk`.
@@ -279,6 +308,8 @@ pub struct Helper<'a> {
     pub stores: &'a dyn Fn() -> Vec<(String, PathBuf)>,
     /// Hears what is waited for, and `None` when it goes on.
     pub waits: &'a dyn Fn(Option<&Told>),
+    /// For what only has to be in the log.
+    pub log: &'a dyn Fn(&str),
     pub step: super::Step<'a>,
 }
 
@@ -473,6 +504,8 @@ struct Left {
     ended: bool,
     /// The other app is kept.
     keep: bool,
+    /// The data from before the update is in its place again.
+    back: bool,
 }
 
 impl Left {
@@ -480,6 +513,7 @@ impl Left {
         Left {
             ended: true,
             keep: false,
+            back: false,
         }
     }
 }
@@ -495,7 +529,7 @@ enum Stays {
 }
 
 /// Whether version `a` is later than `b`. By its numbers; anything after them counts for nothing.
-fn newer(a: &str, b: &str) -> bool {
+pub(super) fn newer(a: &str, b: &str) -> bool {
     let n = |v: &str| -> Vec<u64> {
         let plain = v.split(['-', '+']).next().unwrap_or_default();
         plain.split('.').map(|p| p.parse().unwrap_or(0)).collect()
@@ -720,7 +754,7 @@ impl Run<'_> {
         };
         self.step("not healthy");
         // Now, because a stop can lose it. The end writes it again only if it knows more.
-        self.report(&why);
+        self.report(&why, vec![]);
         self.pen.insist(|p| p.write(State::GoingBack))?;
         self.step("going back");
         self.back(lock)
@@ -791,7 +825,7 @@ impl Run<'_> {
                 self.give_up(&r)?;
             }
         }
-        self.end(None, self.last_report(), left)
+        self.end(None, self.last_report(), Left { back: true, ..left })
     }
 
     fn put_back<'b>(&'b self, stores: &'b [(String, PathBuf)]) -> Return<'b> {
@@ -891,7 +925,11 @@ impl Run<'_> {
                 InPlace::Another if self.reads_old_stores()? => {
                     // The other app stays, too: it may be the one that the user wants next.
                     let keep = true;
-                    return Ok(Stays::Old(Left { ended: true, keep }));
+                    return Ok(Stays::Old(Left {
+                        ended: true,
+                        keep,
+                        back: false,
+                    }));
                 }
                 InPlace::Another => return Ok(Stays::Newer),
                 InPlace::Damaged if !still(copy) && (self.h.foreign)(at) => Err(FOREIGN.to_owned()),
@@ -1007,8 +1045,8 @@ impl Run<'_> {
         // It is not the one that commands and servers of agents were started from.
         let now = self.pen.read()?.state;
         self.pen.insist(|p| p.swapped(now))?;
-        let (ended, keep) = (false, true);
-        self.end(None, (how.0, Some(how.1)), Left { ended, keep })
+        let (ended, keep, back) = (false, true, false);
+        self.end(None, (how.0, Some(how.1)), Left { ended, keep, back })
     }
 
     fn after_a_stop(&self) -> Result<()> {
@@ -1135,7 +1173,7 @@ impl Run<'_> {
             }
             _ => {}
         }
-        self.report(&how);
+        self.report(&how, if left.back { self.were_kept() } else { vec![] });
         self.step("reported");
         self.pen.insist(|p| p.write(State::Done))?;
         self.step("done");
@@ -1225,26 +1263,36 @@ impl Run<'_> {
     }
 
     /// Best effort: it never holds anything up.
-    fn report(&self, (outcome, why): &(Outcome, Option<String>)) {
+    fn report(&self, (outcome, why): &(Outcome, Option<String>), kept: Vec<(String, PathBuf)>) {
         let stays = matches!(outcome, Outcome::Worked | Outcome::Kept);
         let plan = self.plan.as_ref().filter(|_| stays);
-        let r = Report {
+        Report {
             update: self.j.update.clone(),
             outcome: *outcome,
             from: self.j.from.clone(),
             to: self.j.to.clone(),
             why: why.clone(),
             unchecked: plan.map_or(vec![], |p| p.unchecked.clone()),
-        };
-        if let Err(e) = whole(&report_file(self.h.home), &r) {
-            eprintln!("millryte: how the update ended could not be written: {e}: {r:?}");
+            kept,
         }
+        .write(self.h.home);
+    }
+
+    /// Looked up on the disk, because the helper can have been started again since. Not of a tool whose backup was given up: it
+    /// has what it held before.
+    fn were_kept(&self) -> Vec<(String, PathBuf)> {
+        let id = self.j.update.as_deref().unwrap_or_default();
+        let given_up = self.answer(Answer::GiveUp).map_or(vec![], |(l, _)| l);
+        let stores = self.j.stores.iter().map(|c| &c.tool);
+        stores
+            .filter(|t| !given_up.contains(t))
+            .filter_map(|t| Some((t.clone(), store::last_kept(self.h.home, id, t)?)))
+            .collect()
     }
 
     /// What was written for this update so far.
     fn written(&self) -> Option<Report> {
-        let text = std::fs::read(report_file(self.h.home)).ok()?;
-        let r: Report = serde_json::from_slice(&text).ok()?;
+        let r = Report::read(self.h.home)?;
         (r.update == self.j.update).then_some(r)
     }
 
@@ -1283,13 +1331,20 @@ impl super::restore::Hears for Run<'_> {
 
     fn kept(&self, tool: &str, at: &Path) {
         let at = at.display();
-        eprintln!("millryte: {tool}'s data as the new version left it is in {at}");
+        (self.h.log)(&format!(
+            "{tool}'s data as the new version left it is in {at}"
+        ));
     }
 }
 
 fn sentence(w: &Waits) -> String {
     match w {
         Waits::Lock => "Waiting for a command that is still running".into(),
+        // Such a program is stuck in the kernel, and only a restart ends it.
+        Waits::Open(e @ NotQuiet::NoAnswer(_)) => format!(
+            "{}. If this stays for some minutes, restart the Mac. The update then goes on by itself.",
+            CalledOff::from(e.clone())
+        ),
         Waits::Open(e) => CalledOff::from(e.clone()).to_string(),
         Waits::Store { tool, why } => {
             format!("The data of {tool} could not be put back yet: {why}")
@@ -1299,7 +1354,24 @@ fn sentence(w: &Waits) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::newer;
+    use super::*;
+
+    #[test]
+    fn no_answer_for_long_means_a_restart_and_a_program_that_is_named_does_not() {
+        let p = |pid| super::super::look::Program {
+            pid,
+            name: "floor".into(),
+        };
+        let stuck = Waits::Open(NotQuiet::NoAnswer(Some(p(123))));
+        assert_eq!(
+            sentence(&stuck),
+            "macOS gave no answer about floor (pid 123). If this stays for some minutes, restart the Mac. The update then \
+             goes on by itself."
+        );
+        assert!(sentence(&Waits::Open(NotQuiet::NoAnswer(None))).contains("restart the Mac"));
+        let open = Waits::Open(NotQuiet::Open(vec![(p(5), "/s".into())]));
+        assert!(!sentence(&open).contains("restart"));
+    }
 
     #[test]
     fn versions_are_compared_by_their_numbers() {

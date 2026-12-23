@@ -387,6 +387,7 @@ impl World {
                     .into_iter()
                     .collect()
             },
+            log: &|_| {},
             waits: &|w: Option<&Told>| {
                 let Some(t) = w else { return };
                 self.said.borrow_mut().push(t.clone());

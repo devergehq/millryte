@@ -39,6 +39,10 @@ pub trait Jobs: Sync {
     /// Its file first and then the job, so that it is not back at the next login. The job's process is ended. No error if
     /// there is no such job. The job can be there a little longer: `removed` waits for that.
     fn remove(&self, label: &str) -> Result<()>;
+    /// Whether macOS says that the user has switched it off. False also when it does not say.
+    fn off(&self, _label: &str) -> bool {
+        false
+    }
 }
 
 /// Remove it, and wait until macOS says that it is gone.
@@ -67,6 +71,13 @@ impl Launchd {
     fn file(&self, label: &str) -> PathBuf {
         self.files.join(format!("{label}.plist"))
     }
+}
+
+/// In a list with lines such as `"au.com.deverge.millryte" => disabled`. Older ones say `true`.
+fn says_off(list: &str, label: &str) -> bool {
+    let start = format!("\"{label}\" => ");
+    let said = list.lines().find_map(|l| l.trim().strip_prefix(&start));
+    matches!(said, Some("disabled" | "true"))
 }
 
 fn domain() -> String {
@@ -155,6 +166,13 @@ impl Jobs for Launchd {
         asked(&["bootstrap", &domain(), path])
     }
 
+    fn off(&self, label: &str) -> bool {
+        match launchctl(&["print-disabled", &domain()]) {
+            Some((Exit::Code(0), text)) => says_off(&text, label),
+            _ => false,
+        }
+    }
+
     fn restart(&self, label: &str) -> Result<()> {
         asked(&["kickstart", "-k", &format!("{}/{label}", domain())])
     }
@@ -217,6 +235,13 @@ fn plist(job: &Job) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_job_that_macos_lists_as_off_is_off() {
+        let list = "disabled services = {\n\t\"a.b\" => disabled\n\t\"a.b.c\" => enabled\n\t\"old\" => true\n}\n";
+        assert!(says_off(list, "a.b") && says_off(list, "old"));
+        assert!(!says_off(list, "a.b.c") && !says_off(list, "a") && !says_off("", "a.b"));
+    }
 
     #[test]
     fn the_process_is_the_jobs_own() {

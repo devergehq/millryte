@@ -251,7 +251,7 @@ file ends, however it ends. `MILLRYTE_HOME` moves the folder, and is obeyed in s
 
 | `state` | `owner` | Who acts | What |
 |---|---|---|---|
-| `trying`, `holding` | `app` | The app | Nothing real has changed. It removes any helper, clears the journal, deletes the trial copies, and then starts the tools |
+| `trying`, `holding` | `app` | The app | Nothing real has changed. It clears the journal, removes any helper, deletes the trial copies, and then starts the tools |
 | `holding` to `going_back` | `helper` | The helper, which macOS starts again | What the design's table says (S-2). The app stays down ([next part](#keeping-the-app-down)) |
 | `done` | `helper` | The helper | Clears the journal and removes itself |
 

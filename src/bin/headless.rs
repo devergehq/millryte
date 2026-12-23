@@ -19,7 +19,7 @@ use millryte::status::State;
 use millryte::supervisor::Supervisor;
 use millryte::update::begin::Begin;
 use millryte::update::jobs::Launchd;
-use millryte::update::{hold, look::Looker, trial, CalledOff, Patience};
+use millryte::update::{hold, look::Looker, trial, words, CalledOff, Patience};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -97,6 +97,9 @@ fn main() {
                     std::process::exit(0);
                 }
                 Err(e) => {
+                    let to = "the new version";
+                    let said = words::called_off(to, &e, |t| app.tools.title(t));
+                    app.tools.update(Some(said));
                     let _ = std::fs::write(when.with_extension("why"), e.to_string());
                 }
             }

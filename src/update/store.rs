@@ -235,6 +235,13 @@ pub fn protect_no_longer(home: &Path) {
     }
 }
 
+/// What a store held just before it was put back, the last time.
+pub fn last_kept(home: &Path, id: &str, tool: &str) -> Option<PathBuf> {
+    let folder = backup_of(home, id).ok()?;
+    let copy = |n: usize| folder.join(format!("{tool}.before-going-back-{n}.db"));
+    (1..).map(copy).take_while(|p| p.exists()).last()
+}
+
 /// The folder of an update's backup, if it was finished.
 pub fn backup_of(home: &Path, id: &str) -> Result<PathBuf> {
     let mut all = list(&home.join("backups"), false).unwrap_or_default();
@@ -373,10 +380,7 @@ pub fn put_kept_back(home: &Path, id: &str, tool: &str, store: &Path, quiet: &Qu
             return Ok(());
         }
     }
-    let folder = backup_of(home, id).map_err(|_| Problem::NothingLeft)?;
-    let copy = |n: usize| folder.join(format!("{tool}.before-going-back-{n}.db"));
-    let last = (1..).take_while(|n| copy(*n).exists()).last();
-    let from = copy(last.ok_or(Problem::NothingLeft)?);
+    let from = last_kept(home, id, tool).ok_or(Problem::NothingLeft)?;
     make_empty(store)?;
     for end in ["-wal", "-journal"] {
         let side = beside(&from, end);
