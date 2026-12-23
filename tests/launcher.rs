@@ -2,6 +2,9 @@
 //! are written out here and not taken from the code: a launcher and an app can be one version apart, so these must not
 //! change without anyone noticing.
 
+mod budget;
+
+use budget::Budget;
 use millryte::config::Config;
 use millryte::update::lock::{Alone, Lock};
 use std::ffi::{CString, OsStr};
@@ -22,11 +25,11 @@ fn launcher() -> PathBuf {
 }
 
 /// The user's home folder, an app in it, and the four links in `bin`. Every tool is bash: a test says what it does.
-struct Mac(tempfile::TempDir);
+struct Mac(tempfile::TempDir, #[allow(dead_code)] Budget);
 
 impl Mac {
     fn new() -> Mac {
-        let m = Mac(tempfile::tempdir().unwrap());
+        let m = Mac(tempfile::tempdir().unwrap(), Budget::take(2));
         for d in [".millryte", "bin", "M.app/Contents/Helpers"] {
             std::fs::create_dir_all(m.at(d)).unwrap();
         }

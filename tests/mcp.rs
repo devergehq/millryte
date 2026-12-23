@@ -1,6 +1,9 @@
 //! An agent's connection to the Floor, before, during and after an update. The test plays the session. The Floor is a
 //! shell script that runs what a test puts in `on-start`, `on-call` and `on-end`, and writes down each call it is given.
 
+mod budget;
+
+use budget::Budget;
 use millryte::update::lock::Lock;
 use serde_json::{json, Value};
 use std::os::fd::{AsFd, AsRawFd};
@@ -45,11 +48,11 @@ run on-end
 echo end >> "$HOME/log"
 "#;
 
-struct Mac(tempfile::TempDir);
+struct Mac(tempfile::TempDir, #[allow(dead_code)] Budget);
 
 impl Mac {
     fn new() -> Mac {
-        let m = Mac(tempfile::tempdir().unwrap());
+        let m = Mac(tempfile::tempdir().unwrap(), Budget::take(2));
         for d in [".millryte", "bin", "work"] {
             std::fs::create_dir_all(m.at(d)).unwrap();
         }

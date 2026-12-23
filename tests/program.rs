@@ -2,8 +2,10 @@
 //! stand-in as every tool. Only macOS's service manager is played. An agent writes to a store all the time, and the programs
 //! are killed with SIGKILL at every step.
 
+mod budget;
 mod service;
 
+use budget::Budget;
 use millryte::config::Config;
 use millryte::control::{ask, Ask};
 use millryte::status::State as Tool;
@@ -12,11 +14,13 @@ use millryte::update::jobs::{Found, Job, Jobs};
 use millryte::update::journal::{self, Commands, Owner, State};
 use millryte::update::lock::Lock;
 use millryte::update::{begin, helper_job};
-use service::Pretend;
+use service::{each, link, script, shared, Pretend};
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const APP: &str = "test.millryte.program";
@@ -30,6 +34,52 @@ fn free() -> u16 {
             return port;
         }
     }
+}
+
+/// Where one update can run, with ports of its own. A test waits until one is free. The next one there has the same ports, and so the same signed apps.
+struct Place([u16; 2], #[allow(dead_code)] Budget);
+
+const PLACES: usize = 8;
+/// Mostly fewer, and a few more for a moment.
+const PROCESSES: usize = 4;
+static FREE: (Mutex<Option<Vec<[u16; 2]>>>, Condvar) = (Mutex::new(None), Condvar::new());
+
+impl Place {
+    fn take() -> Place {
+        let budget = Budget::take(PROCESSES);
+        let mut free = FREE.0.lock().unwrap();
+        let all = free.get_or_insert_with(|| {
+            // Below those that macOS hands out, or somebody could get one between two tests.
+            let first = 20_000 + (std::process::id() % 20_000) as u16;
+            let mut ports = (first..49_000).filter(|p| is_free(*p));
+            let mut next = || ports.next().unwrap();
+            (0..PLACES).map(|_| [next(), next()]).collect()
+        });
+        if let Some(p) = all.pop() {
+            return Place(p, budget);
+        }
+        let none = |f: &mut Option<Vec<_>>| f.as_ref().unwrap().is_empty();
+        free = FREE.1.wait_while(free, none).unwrap();
+        Place(free.as_mut().unwrap().pop().unwrap(), budget)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        // The tools end by themselves once their app is gone.
+        let end = Instant::now() + S(20);
+        while !self.0.iter().all(|p| is_free(*p)) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut free = FREE.0.lock().unwrap_or_else(|e| e.into_inner());
+        free.as_mut().unwrap().push(self.0);
+        FREE.1.notify_one();
+    }
+}
+
+fn is_free(port: u16) -> bool {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+        && TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_ok()
 }
 
 fn sh(program: &str, args: &[&str]) {
@@ -52,25 +102,74 @@ fn bundle(at: &Path, version: &str, table: &str) {
          <key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>"
     );
     std::fs::write(c.join("Info.plist"), list).unwrap();
-    for (from, to) in [
-        (env!("CARGO_BIN_EXE_headless"), "MacOS/Millryte"),
-        (env!("CARGO_BIN_EXE_millryte"), "Helpers/millryte"),
-        (
-            env!("CARGO_BIN_EXE_millryte-helper"),
-            "Helpers/millryte-helper",
-        ),
-        (env!("CARGO_BIN_EXE_stand-in"), "Helpers/stand-in"),
-    ] {
-        let to = c.join(to);
-        // A clone, which takes no room.
-        sh("/bin/cp", &["-c", from, to.to_str().unwrap()]);
-        if to.parent().unwrap().ends_with("Helpers") {
-            let name = to.file_name().unwrap().to_str().unwrap();
-            let name = name.trim_start_matches("millryte-");
-            sign_as(&to, &format!("{APP}.{name}"));
-        }
+    // A clone, which takes no room.
+    let main = c.join("MacOS/Millryte");
+    sh(
+        "/bin/cp",
+        &["-c", env!("CARGO_BIN_EXE_headless"), main.to_str().unwrap()],
+    );
+    for f in std::fs::read_dir(helpers()).unwrap() {
+        let f = f.unwrap();
+        link(&f.path(), &c.join("Helpers").join(f.file_name()));
     }
     sign(at);
+}
+
+/// The programs in `Helpers`, signed once for all apps.
+fn helpers() -> &'static Path {
+    static AT: OnceLock<PathBuf> = OnceLock::new();
+    AT.get_or_init(|| {
+        let at = shared().join("helpers");
+        std::fs::create_dir(&at).unwrap();
+        for (from, name) in [
+            (env!("CARGO_BIN_EXE_millryte"), "millryte"),
+            (env!("CARGO_BIN_EXE_millryte-helper"), "millryte-helper"),
+            (env!("CARGO_BIN_EXE_stand-in"), "stand-in"),
+        ] {
+            let to = at.join(name);
+            sh("/bin/cp", &["-c", from, to.to_str().unwrap()]);
+            sign_as(
+                &to,
+                &format!("{APP}.{}", name.trim_start_matches("millryte-")),
+            );
+            start_once(&to);
+        }
+        at
+    })
+}
+
+/// The same as `bundle`, but signed only once for each version and table.
+fn known_bundle(at: &Path, version: &str, table: &str) {
+    type One = Arc<OnceLock<PathBuf>>;
+    static MADE: Mutex<Option<HashMap<(String, String), One>>> = Mutex::new(None);
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let one = {
+        let mut made = MADE.lock().unwrap();
+        let key = (version.to_owned(), table.to_owned());
+        made.get_or_insert_default().entry(key).or_default().clone()
+    };
+    let from = one.get_or_init(|| {
+        let at = shared().join(format!("{}.app", N.fetch_add(1, SeqCst)));
+        bundle(&at, version, table);
+        at
+    });
+    lay(from, at);
+}
+
+/// The programs are links. The other files are copies, because tests write into them.
+fn lay(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for f in std::fs::read_dir(from).unwrap() {
+        let f = f.unwrap();
+        let at = to.join(f.file_name());
+        if f.file_type().unwrap().is_dir() {
+            lay(&f.path(), &at);
+        } else if from.ends_with("MacOS") || from.ends_with("Helpers") {
+            link(&f.path(), &at);
+        } else {
+            std::fs::copy(f.path(), at).unwrap();
+        }
+    }
 }
 
 /// A real one can be named, such as "Developer ID Application". Then the programs ask for the company's signature, too.
@@ -80,6 +179,17 @@ fn signer() -> Option<String> {
 
 fn sign(app: &Path) {
     sign_as(app, APP);
+    let program = app.join("Contents/MacOS/Millryte");
+    if program.exists() {
+        start_once(&program);
+    }
+}
+
+/// macOS checks a new file at its first start, which takes seconds on a busy Mac. An update that has only a few seconds to judge the
+/// new version would blame it. What a slow start does has a test of its own. Without arguments these programs only end.
+fn start_once(program: &Path) {
+    let out = Command::new(program).stdin(Stdio::null()).output().unwrap();
+    assert!(out.status.code().is_some(), "{out:?}");
 }
 
 fn sign_as(what: &Path, identifier: &str) {
@@ -114,6 +224,8 @@ struct World {
     port: u16,
     /// Of version 1.2.0.
     table: String,
+    /// Free again after everything above has ended.
+    _place: Place,
 }
 
 impl World {
@@ -126,34 +238,36 @@ impl World {
     fn with(words: &str, kill: &str, slow: u64) -> World {
         let dir = tempfile::Builder::new()
             .prefix("m")
-            .tempdir_in("/tmp")
+            .tempdir_in(budget::short())
             .unwrap();
+        let place = Place::take();
+        let [port, other] = place.0;
         let mut w = World {
             table: String::new(),
             jobs: Pretend::new(),
-            port: free(),
+            port,
             dir,
+            _place: place,
         };
-        let other = free();
+        // Nothing in it belongs to one test only: `~` is the folder of the test.
         let table = |words: &str| {
             let tool = |name: &str, port: u16, words: &str| {
-                let store = w.root().join(format!("{name}.db"));
+                let store = format!("~/{name}.db");
                 serde_json::json!({
                     "name": name, "title": name, "port": port, "program": "Helpers/stand-in",
                     "store": { "variable": "STAND_IN_DB", "path": store },
-                    "env": { "STAND_IN_DB": store, "STAND_IN": words },
+                    "env": { "STAND_IN_DEFAULT_DB": store, "STAND_IN": words },
                 })
             };
             let tools = [
                 tool("floor", w.port, words),
                 tool("rulebook", other, "store=1"),
             ];
-            serde_json::json!({ "identifier": APP, "home": w.home(), "tools": tools }).to_string()
+            serde_json::json!({ "identifier": APP, "home": "~/h", "tools": tools }).to_string()
         };
-        std::fs::create_dir_all(w.root().join("user")).unwrap();
         let (old, new) = (table("store=1"), table(words));
-        bundle(&w.place(), "1.2.0", &old);
-        bundle(&begin::new_app(&w.home()), "1.3.0", &new);
+        known_bundle(&w.place(), "1.2.0", &old);
+        known_bundle(&begin::new_app(&w.home()), "1.3.0", &new);
         if slow > 0 {
             let app = begin::new_app(&w.home());
             let file = app.join("Contents/Resources/test-slow");
@@ -162,21 +276,14 @@ impl World {
         }
         // Plays what macOS says of the battery: a line of `battery` each time, the last one from then on.
         let pmset = w.root().join("pmset");
-        let script = format!(
-            "#!/bin/sh\n[ \"$1\" = warm ] && exit\ncd {}\necho >> asked\nn=$(wc -l < asked)\n\
+        let text = "#!/bin/sh\n[ \"$1\" = warm ] && exit\ncd \"${0%/*}\"\necho >> asked\nn=$(wc -l < asked)\n\
              left=$(head -n $n battery | tail -n 1)\n\
              echo \"Now drawing from 'Battery Power'\"\n\
-             echo \" -InternalBattery-0 (id=1)\t$left%; discharging; 1:00 remaining present: true\"\n",
-            w.root().display()
-        );
+             echo \" -InternalBattery-0 (id=1)\t$left%; discharging; 1:00 remaining present: true\"\n";
         std::fs::write(w.root().join("battery"), "20\n").unwrap();
-        std::fs::write(&pmset, script).unwrap();
-        let may_run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        std::fs::set_permissions(&pmset, may_run).unwrap();
-        // macOS scans it before its first start.
-        sh(pmset.to_str().unwrap(), &["warm"]);
+        script("pmset", text, &pmset);
         w.table = old;
-        let (user, killed) = (w.root().join("user"), w.root().join("killed"));
+        let (user, killed) = (w.root(), w.root().join("killed"));
         let names = w.root().join("names");
         let env = [
             ("MILLRYTE_TEST_FAST", "1"),
@@ -298,7 +405,7 @@ impl World {
                 "{what}: {f} is left"
             );
         }
-        let files = self.root().join("user/Library/LaunchAgents");
+        let files = self.root().join("Library/LaunchAgents");
         self.soon(&format!("{what}: the job's file is gone"), S(10), || {
             std::fs::read_dir(&files).map_or(0, Iterator::count) == 0
         });
@@ -470,6 +577,12 @@ fn the_user_is_told_in_the_app_or_by_one_message_and_a_download_ends_it() {
 
 /// The steps that the helper of one run writes to its log.
 fn steps(words: &str) -> Vec<String> {
+    static KNOWN: [OnceLock<Vec<String>>; 2] = [const { OnceLock::new() }; 2];
+    let known = &KNOWN[usize::from(words == BAD)];
+    known.get_or_init(|| look_at_steps(words)).clone()
+}
+
+fn look_at_steps(words: &str) -> Vec<String> {
     let w = World::new(words, "");
     w.go();
     w.soon("a result", S(60), || w.report().is_some());
@@ -487,14 +600,21 @@ fn steps(words: &str) -> Vec<String> {
 #[test]
 fn killed_at_every_step_it_ends_whole() {
     let mut all: Vec<(&str, String)> = vec![];
+    // Two updates that nobody kills, side by side.
+    each(2, &[GOOD, BAD], |words| drop(steps(words)));
     for words in [GOOD, BAD] {
         for step in ["handed", "taken"]
             .map(str::to_owned)
             .into_iter()
             .chain(steps(words))
         {
-            all.push((words, format!("helper:{step}")));
-            all.push((words, format!("both:{step}")));
+            for who in ["helper", "both"] {
+                let one = (words, format!("{who}:{step}"));
+                // Some steps come twice, and it is always killed at the first of them.
+                if !all.contains(&one) {
+                    all.push(one);
+                }
+            }
         }
     }
     for step in [
@@ -511,32 +631,35 @@ fn killed_at_every_step_it_ends_whole() {
     ] {
         all.push((GOOD, format!("app:{step}")));
     }
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..4 {
-            s.spawn(|| {
-                while let Some((words, kill)) = all.get(next.fetch_add(1, SeqCst)) {
-                    let w = World::new(words, kill);
-                    let killed = || w.root().join("killed").exists();
-                    let written = w.while_an_agent_writes(|| {
-                        w.go();
-                        // "handed" and "taken" are not known to both.
-                        let none = kill == "both:handed" || kill == "both:taken";
-                        w.soon(&format!("{kill} is reached"), S(60), || none || killed());
-                        std::thread::sleep(Duration::from_millis(500));
-                        w.soon(&format!("{words} {kill}: over"), S(60), || over(&w));
-                    });
-                    let now = w.runs().unwrap_or_default();
-                    // Which one it is depends on the step. What counts is that all of it is of one version.
-                    let store = if now == "1.3.0" { 2 } else { 1 };
-                    w.is_whole(&now, store, written, &format!("{words} {kill}"));
-                    if *words == BAD {
-                        assert_eq!(now, "1.2.0", "{kill}\n{}", w.log());
-                    }
-                    println!("{words} {kill}: {now}, {written} notes");
+    each(PLACES, &all, |(words, kill)| {
+        let w = World::new(words, kill);
+        let killed = || w.root().join("killed").exists();
+        // "handed" and "taken" are not known to both.
+        let none = kill == "both:handed" || kill == "both:taken";
+        let written = w.while_an_agent_writes(|| {
+            w.go();
+            // Without a sign that it has begun, "over" would also be true before it.
+            w.soon(&format!("{kill} is reached"), S(60), || {
+                if none {
+                    w.report().is_some()
+                } else {
+                    killed()
                 }
             });
+            std::thread::sleep(Duration::from_millis(500));
+            w.soon(&format!("{words} {kill}: over"), S(60), || over(&w));
+        });
+        let now = w.runs().unwrap_or_default();
+        if none && *words == GOOD {
+            assert_eq!(now, "1.3.0", "{kill}\n{}", w.log());
         }
+        // Which one it is depends on the step. What counts is that all of it is of one version.
+        let store = if now == "1.3.0" { 2 } else { 1 };
+        w.is_whole(&now, store, written, &format!("{words} {kill}"));
+        if *words == BAD {
+            assert_eq!(now, "1.2.0", "{kill}\n{}", w.log());
+        }
+        println!("{words} {kill}: {now}, {written} notes");
     });
 }
 
@@ -571,15 +694,8 @@ fn without_a_helper_at_any_step_the_app_brings_it_back() {
             all_steps += 1;
         }
     }
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..4 {
-            s.spawn(|| {
-                while let Some((words, step, lost)) = all.get(next.fetch_add(1, SeqCst)) {
-                    without_a_helper(words, step, *lost);
-                }
-            });
-        }
+    each(PLACES, &all, |(words, step, lost)| {
+        without_a_helper(words, step, *lost);
     });
 }
 
@@ -651,7 +767,7 @@ fn an_app_that_needs_half_a_minute_to_start_is_not_a_bad_one() {
 #[test]
 fn no_update_goes_on_with_a_battery_that_is_nearly_empty() {
     // Before the trial, and after it.
-    for battery in ["19\n", "20\n19\n"] {
+    each(PLACES, &["19\n", "20\n19\n"], |&battery| {
         let w = World::new(GOOD, "");
         std::fs::write(w.root().join("battery"), battery).unwrap();
         let why = w.root().join("go.why");
@@ -672,7 +788,7 @@ fn no_update_goes_on_with_a_battery_that_is_nearly_empty() {
         );
         assert!(!w.home().join("trial").exists(), "the copies are deleted");
         w.is_whole("1.2.0", 1, written, battery);
-    }
+    });
 }
 
 #[test]
@@ -689,40 +805,33 @@ fn the_app_can_quit_at_every_moment_of_the_hand_over() {
         "helper ready",
         "signed over",
     ];
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..3 {
-            s.spawn(|| {
-                while let Some(step) = all.get(next.fetch_add(1, SeqCst)) {
-                    let w = World::new(GOOD, &format!("app-quits:{step}"));
-                    let mut signed = false;
-                    let written = w.while_an_agent_writes(|| {
-                        w.go();
-                        let quit = w.root().join("killed");
-                        w.soon(&format!("{step}: quits"), S(60), || quit.exists());
-                        let j = || journal::read(&w.home()).unwrap();
-                        w.soon(&format!("{step}: decided"), S(30), || {
-                            j().owner == Owner::Helper || w.jobs.find(APP) == Found::There(None)
-                        });
-                        signed = j().owner == Owner::Helper;
-                        if !signed {
-                            assert_eq!(j().state, State::None, "{step}: the journal is clear");
-                            // It ended as the user wished, so only the user opens it again.
-                            std::thread::sleep(S(2));
-                            assert_eq!(w.jobs.find(APP), Found::There(None), "{step}");
-                            w.jobs.restart(APP).unwrap();
-                        }
-                        w.soon(&format!("{step}: over"), S(60), || over(&w));
-                    });
-                    if *step == "signed over" {
-                        assert!(signed);
-                    }
-                    let (now, store) = if signed { ("1.3.0", 2) } else { ("1.2.0", 1) };
-                    w.is_whole(now, store, written, step);
-                    println!("quit at {step}: {now}, {written} notes");
-                }
+    each(PLACES, &all, |step| {
+        let w = World::new(GOOD, &format!("app-quits:{step}"));
+        let mut signed = false;
+        let written = w.while_an_agent_writes(|| {
+            w.go();
+            let quit = w.root().join("killed");
+            w.soon(&format!("{step}: quits"), S(60), || quit.exists());
+            let j = || journal::read(&w.home()).unwrap();
+            w.soon(&format!("{step}: decided"), S(30), || {
+                j().owner == Owner::Helper || w.jobs.find(APP) == Found::There(None)
             });
+            signed = j().owner == Owner::Helper;
+            if !signed {
+                assert_eq!(j().state, State::None, "{step}: the journal is clear");
+                // It ended as the user wished, so only the user opens it again.
+                std::thread::sleep(S(2));
+                assert_eq!(w.jobs.find(APP), Found::There(None), "{step}");
+                w.jobs.restart(APP).unwrap();
+            }
+            w.soon(&format!("{step}: over"), S(60), || over(&w));
+        });
+        if *step == "signed over" {
+            assert!(signed);
         }
+        let (now, store) = if signed { ("1.3.0", 2) } else { ("1.2.0", 1) };
+        w.is_whole(now, store, written, step);
+        println!("quit at {step}: {now}, {written} notes");
     });
 }
 
@@ -736,13 +845,14 @@ fn real_tools_go_forward_and_back_with_every_post_and_rule() {
     for (words, version) in [("store=1", "1.3.0"), ("store=1,outside,crash=300", "1.2.0")] {
         let dir = tempfile::Builder::new()
             .prefix("m")
-            .tempdir_in("/tmp")
+            .tempdir_in(budget::short())
             .unwrap();
         let mut w = World {
             table: String::new(),
             jobs: Pretend::new(),
             port: free(),
             dir,
+            _place: Place::take(),
         };
         let (user, root) = (w.root().join("user"), w.root());
         std::fs::create_dir_all(&user).unwrap();
@@ -903,7 +1013,7 @@ fn real_tools_go_forward_and_back_with_every_post_and_rule() {
 /// It can end with 0, after which macOS leaves it down, or stay without a word, as with a message on the screen.
 #[test]
 fn a_new_app_that_refuses_to_start_is_taken_back() {
-    for how in ["0", "1", "stays"] {
+    each(PLACES, &["0", "1", "stays"], |&how| {
         let w = World::new(GOOD, "");
         let app = begin::new_app(&w.home());
         std::fs::write(app.join("Contents/Resources/test-refuses"), how).unwrap();
@@ -920,13 +1030,13 @@ fn a_new_app_that_refuses_to_start_is_taken_back() {
             w.log()
         );
         w.is_whole("1.2.0", 1, written, how);
-    }
+    });
 }
 
 /// The table is part of each app: with the new version comes the new one, and with the old version the old one.
 #[test]
 fn a_new_table_comes_and_goes_with_its_app() {
-    for good in [true, false] {
+    each(PLACES, &[true, false], |&good| {
         let w = World::new(if good { GOOD } else { BAD }, "");
         let app = begin::new_app(&w.home());
         let file = app.join("Contents/Resources/millryte.json");
@@ -954,31 +1064,35 @@ fn a_new_table_comes_and_goes_with_its_app() {
             w.is_whole("1.2.0", 1, written, "the old table");
             assert!(answers(was) && !answers(new));
         }
-    }
+    });
 }
 
 /// A tool is started again when it gets its local name. While a version is checked, that would count against it.
 #[test]
 fn local_names_begin_at_a_start_and_after_a_check_but_never_during_one() {
-    for (words, last) in [(GOOD, "1.3.0"), (BAD, "1.2.0")] {
-        let w = World::new(words, "");
-        w.go();
-        w.soon("a result", S(60), || w.report().is_some());
-        w.soon("it is over", S(60), || over(&w));
-        let began = || std::fs::read_to_string(w.root().join("names")).unwrap_or_default();
-        w.soon("names begin in both", S(10), || {
-            began().lines().count() >= 2
-        });
-        let all = began();
-        let all: Vec<&str> = all.lines().collect();
-        assert_eq!(all[0], "1.2.0 Ok(None)");
-        assert!(all[1].starts_with(last), "{all:?}");
-        assert!(
-            matches!(all[1], s if s.ends_with("Ok(None)") || s.ends_with("Ok(Done)")),
-            "{all:?}"
-        );
-        assert_eq!(all.len(), 2, "{all:?}");
-    }
+    each(
+        PLACES,
+        &[(GOOD, "1.3.0"), (BAD, "1.2.0")],
+        |&(words, last)| {
+            let w = World::new(words, "");
+            w.go();
+            w.soon("a result", S(60), || w.report().is_some());
+            w.soon("it is over", S(60), || over(&w));
+            let began = || std::fs::read_to_string(w.root().join("names")).unwrap_or_default();
+            w.soon("names begin in both", S(10), || {
+                began().lines().count() >= 2
+            });
+            let all = began();
+            let all: Vec<&str> = all.lines().collect();
+            assert_eq!(all[0], "1.2.0 Ok(None)");
+            assert!(all[1].starts_with(last), "{all:?}");
+            assert!(
+                matches!(all[1], s if s.ends_with("Ok(None)") || s.ends_with("Ok(Done)")),
+                "{all:?}"
+            );
+            assert_eq!(all.len(), 2, "{all:?}");
+        },
+    );
 }
 
 /// Whole, but signed by somebody else or as another program: it is never put in place.
@@ -1002,8 +1116,10 @@ fn an_app_that_is_not_ours_is_named_so_and_its_table_is_not_believed() {
     let (other, decoy) = (w.root().join("Other.app"), w.root().join("decoy.db"));
     let table =
         std::fs::read_to_string(begin::new_app(&w.home()).join("Contents/Resources/millryte.json"));
-    let real = w.root().join("floor.db").display().to_string();
-    let table = table.unwrap().replace(&real, decoy.to_str().unwrap());
+    let table = table
+        .unwrap()
+        .replace("~/floor.db", decoy.to_str().unwrap());
+    assert!(table.contains(decoy.to_str().unwrap()));
     bundle(&other, "1.2.0", &table);
     sign_as(&other, "test.millryte.other");
     std::fs::write(&decoy, "somebody else's").unwrap();

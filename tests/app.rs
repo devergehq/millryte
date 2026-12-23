@@ -1,5 +1,8 @@
 //! The whole app without its menu, as a process of its own: the command, a second app, and being killed.
 
+mod budget;
+
+use budget::Budget;
 use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 use std::path::Path;
@@ -19,6 +22,7 @@ fn free() -> u16 {
 struct App {
     dir: tempfile::TempDir,
     child: Child,
+    _budget: Budget,
 }
 
 fn headless(dir: &Path, env: &[(&str, &str)]) -> Child {
@@ -32,8 +36,9 @@ fn headless(dir: &Path, env: &[(&str, &str)]) -> Child {
 
 impl App {
     fn new(env: &[(&str, &str)]) -> App {
+        let budget = Budget::take(3);
         // A socket's path must be short, and the usual temporary folder is not.
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir_in(budget::short()).unwrap();
         let tool = |name: &str| {
             serde_json::json!({ "name": name, "title": name, "port": free(),
                 "program": env!("CARGO_BIN_EXE_stand-in") })
@@ -42,7 +47,11 @@ impl App {
             "tools": [tool("floor"), tool("rulebook")] });
         std::fs::write(dir.path().join("table.json"), table.to_string()).unwrap();
         let child = headless(dir.path(), env);
-        App { dir, child }
+        App {
+            dir,
+            child,
+            _budget: budget,
+        }
     }
 
     fn command(&self, args: &[&str]) -> Output {

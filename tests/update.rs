@@ -1,6 +1,9 @@
 //! Updates as far as they cannot change anything real, with the stand-in as every tool, on throwaway stores and free
 //! ports.
 
+mod budget;
+
+use budget::Budget;
 use millryte::config::{Config, StorePlace, Timing, ToolConfig};
 use millryte::status::State;
 use millryte::supervisor::{Act, Supervisor};
@@ -606,12 +609,14 @@ struct World {
     patience: Patience,
     healthy: Vec<String>,
     helper: PathBuf,
+    _budget: Budget,
 }
 
 impl World {
     /// The Floor and the rulebook, each with a store of version 1. The words are for the new Floor.
     fn new(words: &str) -> World {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let budget = Budget::take(3);
+        let dir = tempfile::tempdir_in(budget::short()).unwrap();
         let home = dir.path().join("home");
         std::fs::create_dir(&home).unwrap();
         let table = |words: &str| {
@@ -655,6 +660,7 @@ impl World {
             },
             healthy: vec![],
             helper: HELPER.into(),
+            _budget: budget,
         }
     }
 
@@ -1055,11 +1061,12 @@ struct App {
     child: Child,
     /// Kept open, or the app could not print any more.
     out: BufReader<ChildStdout>,
+    _budget: Budget,
 }
 
 impl App {
     fn dir() -> tempfile::TempDir {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir_in(budget::short()).unwrap();
         let ports = [free(), free()];
         for (file, words) in [("now.json", ""), ("new.json", "store=2")] {
             let tool = |i: usize, name: &str, words: &str| {
@@ -1080,6 +1087,7 @@ impl App {
     }
 
     fn start(dir: tempfile::TempDir, more: &[&str]) -> App {
+        let budget = Budget::take(3);
         let mut child = Command::new(env!("CARGO_BIN_EXE_headless"))
             .arg(dir.path().join("now.json"))
             .args(more)
@@ -1088,7 +1096,12 @@ impl App {
             .spawn()
             .unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
-        App { dir, child, out }
+        App {
+            dir,
+            child,
+            out,
+            _budget: budget,
+        }
     }
 
     fn trying(dir: tempfile::TempDir, stop_at: Option<&str>) -> App {

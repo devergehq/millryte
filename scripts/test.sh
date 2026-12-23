@@ -1,0 +1,91 @@
+#!/bin/bash
+# Runs every test, several files side by side. `cargo test` runs the same tests, one file after the other.
+#
+#   scripts/test.sh          on a disk in memory, where a forced write costs nothing. The update forces each step onto the disk,
+#                            and a Mac does only a few hundred of those in a second.
+#   scripts/test.sh --disk   on the real disk, as GitHub does
+#
+# No more than 40 processes run at once: see tests/budget.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+where=memory
+case "${1:-}" in
+  "") ;;
+  --disk) where=disk ;;
+  *) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 64 ;;
+esac
+began=$SECONDS
+
+cargo test --locked --no-run 2>&1 | tee target/test-programs.txt | grep -v Executable || true
+# "tests/update.rs <program>". A build that failed names none.
+sed -n 's/^ *Executable \(unittests \)\{0,1\}\([^ ]*\) (\(.*\))$/\2 \3/p' target/test-programs.txt > target/test-programs
+[ -s target/test-programs ] || { echo "It does not build."; exit 1; }
+
+dir=$(mktemp -d /tmp/mr.XXXX)
+logs=$(mktemp -d /tmp/millryte-tests.XXXX)
+device=
+watcher=
+
+clean() {
+  # First the one that would do this again: by then the name may belong to somebody else's disk.
+  if [ -n "$watcher" ]; then kill -KILL "$watcher" 2>/dev/null || true; fi
+  # Only the disk that this run has made, by its own name.
+  if [ -n "$device" ]; then
+    hdiutil detach "$device" -force >/dev/null 2>&1 || true
+  fi
+  [ $where = memory ] || rm -rf "${dir:?}"
+  rmdir "$dir" 2>/dev/null || true
+}
+trap clean EXIT
+trap 'exit 130' INT TERM HUP
+
+if [ $where = memory ]; then
+  # 2 GB at most. It takes only what is written.
+  device=$(hdiutil attach -nomount ram://4194304 | awk '{print $1; exit}')
+  # Also when this script is killed.
+  ( trap '' INT TERM HUP
+    while kill -0 $$ 2>/dev/null; do sleep 1; done
+    clean ) >/dev/null 2>&1 &
+  watcher=$!; disown
+  container=$(diskutil apfs createContainer "$device" | sed -n 's/.*Created new APFS Container \(disk[0-9]*\).*/\1/p')
+  volume=$(diskutil apfs addVolume "$container" APFS millryte-tests -nomount | sed -n 's/.*Created new APFS Volume \(disk[0-9s]*\).*/\1/p')
+  # Not in the Finder.
+  diskutil mount -mountOptions nobrowse -mountPoint "$dir" "$volume" >/dev/null
+fi
+mkdir "$dir/t"
+export MILLRYTE_TEST_DIR="$dir" TMPDIR="$dir/t/" LOGS="$logs"
+
+# The longest first, six at a time. In Perl, because it is one process where a shell takes one for each file. Not with `&`, which would
+# make the tests deaf to Ctrl-C.
+sort -k1,1 target/test-programs | perl -e '
+  my %first = ("tests/program.rs" => 0, "tests/helper.rs" => 1, "tests/update.rs" => 2);
+  my @all = map { [split] } <STDIN>;
+  @all = sort { ($first{$a->[0]} // 9) <=> ($first{$b->[0]} // 9) } @all;
+  my %runs; my $failed = 0;
+  while (@all || %runs) {
+    while (@all && keys %runs < 6) {
+      my ($name, $program) = @{shift @all};
+      $name =~ s/\.rs$//; $name =~ s{^tests/}{}; $name =~ s{/}{-}g;
+      my $pid = fork // die "fork: $!";
+      if (!$pid) {
+        open STDIN, "<", "/dev/null"; open STDOUT, ">", "$ENV{LOGS}/$name.txt"; open STDERR, ">&STDOUT";
+        exec $program or die "$program: $!";
+      }
+      $runs{$pid} = [$name, time];
+    }
+    my $pid = wait; my ($name, $began) = @{delete $runs{$pid}};
+    $failed = 1 if $?;
+    printf "%-7s %4d s  %s\n", $? ? "FAILED" : "ok", time - $began, $name;
+    $| = 1;
+  }
+  exit $failed' && failed= || failed=yes
+
+for f in "$logs"/*.txt; do
+  grep -q '^test result: ok' "$f" || { echo; echo "== $(basename "$f" .txt)"; grep -vE '^test .*(ok|ignored.*)$' "$f" | tail -60; }
+done
+total=$(cat "$logs"/*.txt | sed -n 's/^test result: .* \([0-9]*\) passed.*/\1/p' | awk '{s += $1} END {print s + 0}')
+echo
+echo "$total passed in $((SECONDS - began)) seconds, on $([ $where = memory ] && echo "a disk in memory: GitHub tests on a real one" || echo "the real disk")."
+echo "What they said: $logs"
+[ -z "$failed" ]

@@ -5,12 +5,78 @@ use millryte::update::jobs::{Found, Job, Jobs};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Result, Write};
 use std::os::unix::net::UnixListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// A folder for programs that many tests start, gone with the next run. macOS checks each new file at its first start, one after the
+/// other for the whole Mac, which takes half a second and more. It does not check another hard link to a file that it knows.
+#[allow(dead_code)]
+pub fn shared() -> &'static Path {
+    static AT: OnceLock<PathBuf> = OnceLock::new();
+    AT.get_or_init(|| {
+        // On the disk where the tests are, or there could be no links.
+        let at = std::env::var_os("MILLRYTE_TEST_DIR");
+        let at = at.map_or(env!("CARGO_TARGET_TMPDIR").into(), PathBuf::from);
+        let all = at.join("programs");
+        std::fs::create_dir_all(&all).unwrap();
+        for old in std::fs::read_dir(&all).unwrap().flatten() {
+            let pid = old.file_name().to_str().and_then(|p| p.parse().ok());
+            if pid.is_none_or(|p: i32| unsafe { libc::kill(p, 0) } != 0) {
+                let _ = std::fs::remove_dir_all(old.path());
+            }
+        }
+        let mine = all.join(std::process::id().to_string());
+        std::fs::create_dir_all(&mine).unwrap();
+        mine
+    })
+}
+
+/// Another name for a program. Never write into it: every other test has the same file.
+#[allow(dead_code)]
+pub fn link(from: &Path, to: &Path) {
+    // Another disk has no links to this one. Then it is a slower copy.
+    if std::fs::hard_link(from, to).is_err() {
+        std::fs::copy(from, to).unwrap();
+    }
+}
+
+/// Put a script at `to`, which has to find what it needs beside itself. macOS has checked it already: it is started once with
+/// `warm`, and has to end then.
+#[allow(dead_code)]
+pub fn script(name: &str, text: &str, to: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    static MADE: Mutex<Vec<String>> = Mutex::new(vec![]);
+    let from = shared().join(name);
+    let mut made = MADE.lock().unwrap();
+    if !made.iter().any(|m| m == name) {
+        std::fs::write(&from, text).unwrap();
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Command::new(&from).arg("warm").status().unwrap().success());
+        made.push(name.into());
+    }
+    drop(made);
+    link(&from, to);
+}
+
 const AGAIN: Duration = Duration::from_secs(1);
+
+/// Runs every case, `n` at a time. One that fails does not keep the others from running.
+#[allow(dead_code)]
+pub fn each<T: Sync>(n: usize, cases: &[T], f: impl Fn(&T) + Sync) {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..n.min(cases.len()) {
+            s.spawn(|| {
+                while let Some(case) = cases.get(next.fetch_add(1, SeqCst)) {
+                    f(case);
+                }
+            });
+        }
+    });
+}
 
 struct Entry {
     job: Job,
@@ -58,16 +124,12 @@ impl Pretend {
     /// `MILLRYTE_TEST_LAUNCHCTL`. The programs that it starts get it, and `env`.
     #[allow(dead_code)]
     pub fn open(&self, dir: &Path, env: &[(&str, &str)]) {
-        use std::os::unix::fs::PermissionsExt;
         let (sock, ctl) = (dir.join("ctl.sock"), dir.join("launchctl"));
-        let script = format!(
-            "#!/usr/bin/perl\nuse IO::Socket::UNIX;\n\
-             my $s = IO::Socket::UNIX->new(Peer => '{}') or exit 5;\n\
-             print $s join(\"\\t\", @ARGV), \"\\n\"; my $code = <$s>; print while <$s>; exit $code;\n",
-            sock.display()
-        );
-        std::fs::write(&ctl, script).unwrap();
-        std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let text = "#!/usr/bin/perl\nuse IO::Socket::UNIX;\nexit 0 if $ARGV[0] eq 'warm';\n\
+             my $dir = $0 =~ s|/[^/]*$||r;\n\
+             my $s = IO::Socket::UNIX->new(Peer => \"$dir/ctl.sock\") or exit 5;\n\
+             print $s join(\"\\t\", @ARGV), \"\\n\"; my $code = <$s>; print while <$s>; exit $code;\n";
+        script("launchctl", text, &ctl);
         let mut all: Vec<_> = env
             .iter()
             .map(|(k, v)| ((*k).into(), (*v).into()))
