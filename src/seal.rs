@@ -24,6 +24,8 @@ extern "C" {
 /// Every architecture, the programs inside, strictly, and no link that leads out of the bundle.
 const FLAGS: u32 = 1 | 1 << 3 | 1 << 4 | 1 << 7;
 
+/// Whole, but its signature is not the one that was asked for.
+const NOT_THE_RULE: i32 = -67050;
 const UTF8: u32 = 0x0800_0100;
 
 /// The requirement in the agreement, for an app with this identifier.
@@ -76,13 +78,16 @@ pub fn check(bundle: &Path, rule: &str) -> Result<(), String> {
         CFRelease(rule);
         status
     };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(format!(
-            "{} is not as it was signed, or not signed by us (macOS error {status}). Install Millryte again",
-            bundle.display()
-        ))
+    let at = bundle.display();
+    match status {
+        0 => Ok(()),
+        NOT_THE_RULE => Err(format!(
+            "{at} is not signed by Deverge, so it does not run. If you built it yourself, use `headless`: see \
+             \"Building it yourself\" in README.md. If not, install Millryte again"
+        )),
+        _ => Err(format!(
+            "{at} is not as it was signed (macOS error {status}). Install Millryte again"
+        )),
     }
 }
 
@@ -160,13 +165,16 @@ mod tests {
         ] {
             assert!(super::check(&app, other).is_err(), "{other}");
         }
+        let said = super::check(&app, &requirement("test.seal")).unwrap_err();
+        assert!(said.contains("use `headless`"), "{said}");
 
         for p in ["Resources/millryte.json", "Helpers/tool", "Info.plist"] {
             let was = std::fs::read(at(p)).unwrap();
             let mut now = was.clone();
             now.push(b' ');
             std::fs::write(at(p), now).unwrap();
-            assert!(check(&app).is_err(), "{p} was changed");
+            let said = check(&app).unwrap_err();
+            assert!(said.contains("not as it was signed"), "{p}: {said}");
             std::fs::write(at(p), was).unwrap();
             assert_eq!(check(&app), Ok(()), "{p} is back");
         }
