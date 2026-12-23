@@ -252,14 +252,31 @@ fn a_folder_that_cannot_be_written_is_named_in_plain_words() {
         std::fs::write(&at, text).unwrap();
         Config::load(&at).unwrap()
     };
-    let closed = d.path().join("closed");
-    std::fs::create_dir(&closed).unwrap();
-    std::fs::set_permissions(&closed, PermissionsExt::from_mode(0o500)).unwrap();
-    // One that is there, and one that cannot be made.
-    for home in [closed.clone(), closed.join("home")] {
-        let e = millryte::app::start(&table(&home), Timing::default()).err();
+    let closed = |name: &str, has: &[&str]| {
+        let at = d.path().join(name);
+        std::fs::create_dir(&at).unwrap();
+        for h in has {
+            match *h {
+                "logs" => std::fs::create_dir(at.join(h)).unwrap(),
+                file => std::fs::write(at.join(file), "").unwrap(),
+            }
+        }
+        std::fs::set_permissions(&at, PermissionsExt::from_mode(0o500)).unwrap();
+        at
+    };
+    let new = closed("new", &[]);
+    let homes = [
+        new.join("cannot be made"),
+        new,
+        closed("used", &["app.lock"]),
+        closed("used and with logs", &["app.lock", "logs"]),
+    ];
+    for home in &homes {
+        let e = millryte::app::start(&table(home), Timing::default()).err();
         let want = format!("Millryte cannot write to its folder {}", home.display());
         assert_eq!(e.unwrap().to_string(), want);
     }
-    std::fs::set_permissions(&closed, PermissionsExt::from_mode(0o700)).unwrap();
+    for home in &homes[1..] {
+        std::fs::set_permissions(home, PermissionsExt::from_mode(0o700)).unwrap();
+    }
 }

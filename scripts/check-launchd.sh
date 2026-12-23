@@ -181,13 +181,13 @@ that "put right and opened again, all four tools run" soon 25 running
 OLD="$(pid)"; [[ -n "$OLD" ]] || { no "a process to stop"; exit 1; }
 kill -TERM "$OLD"
 that "asked to stop once more, it ends" soon 12 no_pid
-chmod 400 "$DIR/home/app.lock"; chmod 500 "$DIR/home"
+chmod 500 "$DIR/home"
 launchctl kickstart "$JOB"
 could_not() { test "$(grep -c "^Millryte could not start.$" "$DIR/home/logs/not-started.log")" = 1; }
 that "it says that it could not start" soon 15 could_not
 that "and names its folder" grep -q "cannot write to its folder .*It keeps trying by itself.$" "$DIR/home/logs/not-started.log"
 sleep 25 # Two more starts.
 that "only once, although macOS starts it again" could_not
-chmod 700 "$DIR/home"; chmod 600 "$DIR/home/app.lock"
+chmod 700 "$DIR/home"
 that "once it can write, all four tools run by themselves" soon 40 running
 if [[ -n "${KEEP_OPEN:-}" ]]; then echo "open for $KEEP_OPEN s: $APP"; sleep "$KEEP_OPEN"; fi

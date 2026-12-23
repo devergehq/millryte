@@ -67,6 +67,13 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    // The lock can be opened in a folder that is closed, if it was there before. Without this, the tools would start first, and then
+    // the app would fail. On a full disk it can go on.
+    let probe = config.home.join("app.probe");
+    match File::create(&probe).and_then(|_| std::fs::remove_file(&probe)) {
+        Err(e) if e.kind() != ErrorKind::StorageFull => return Err(no_folder(&config.home, &e)),
+        _ => {}
+    }
     // Only the one app of this folder may, and before the journal is written. The tools do not need it.
     let written = commands::write(config);
     // Before any port, tool or menu (part 4).
