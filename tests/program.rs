@@ -52,8 +52,6 @@ fn bundle(at: &Path, version: &str, table: &str) {
          <key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>"
     );
     std::fs::write(c.join("Info.plist"), list).unwrap();
-    // A real one can be named, such as "Developer ID Application".
-    let id = std::env::var("MILLRYTE_TEST_SIGN").unwrap_or("-".into());
     for (from, to) in [
         (env!("CARGO_BIN_EXE_headless"), "MacOS/Millryte"),
         (env!("CARGO_BIN_EXE_millryte"), "Helpers/millryte"),
@@ -67,21 +65,46 @@ fn bundle(at: &Path, version: &str, table: &str) {
         // A clone, which takes no room.
         sh("/bin/cp", &["-c", from, to.to_str().unwrap()]);
         if to.parent().unwrap().ends_with("Helpers") {
-            sh(
-                "/usr/bin/codesign",
-                &["--force", "--sign", &id, to.to_str().unwrap()],
-            );
+            let name = to.file_name().unwrap().to_str().unwrap();
+            let name = name.trim_start_matches("millryte-");
+            sign_as(&to, &format!("{APP}.{name}"));
         }
     }
     sign(at);
 }
 
+/// A real one can be named, such as "Developer ID Application". Then the programs ask for the company's signature, too.
+fn signer() -> Option<String> {
+    std::env::var("MILLRYTE_TEST_SIGN").ok()
+}
+
 fn sign(app: &Path) {
-    let id = std::env::var("MILLRYTE_TEST_SIGN").unwrap_or("-".into());
+    sign_as(app, APP);
+}
+
+fn sign_as(what: &Path, identifier: &str) {
+    let who = signer().unwrap_or("-".into());
+    let what = what.to_str().unwrap();
     sh(
         "/usr/bin/codesign",
-        &["--force", "--sign", &id, app.to_str().unwrap()],
+        &[
+            "--force",
+            "--timestamp=none",
+            "--sign",
+            &who,
+            "--identifier",
+            identifier,
+            what,
+        ],
     );
+}
+
+/// For the programs. Without a certificate they only ask for the identifiers.
+fn no_certificate() -> &'static [(&'static str, &'static str)] {
+    match signer() {
+        Some(_) => &[],
+        None => &[("MILLRYTE_TEST_NO_CERTIFICATE", "1")],
+    }
 }
 
 struct World {
@@ -165,6 +188,7 @@ impl World {
         let env = [
             &[("HOME", user.to_str().unwrap()), ("SHELL", "/bin/sh")],
             env,
+            no_certificate(),
         ]
         .concat();
         w.jobs.open(&w.root(), &env);
@@ -761,11 +785,15 @@ fn real_tools_go_forward_and_back_with_every_post_and_rule() {
         w.jobs.open(
             &root,
             &[
-                ("HOME", user.to_str().unwrap()),
-                ("SHELL", "/bin/sh"),
-                ("MILLRYTE_TEST_FAST", "1"),
-                ("MILLRYTE_TEST_KILLED", killed.to_str().unwrap()),
-            ],
+                &[
+                    ("HOME", user.to_str().unwrap()),
+                    ("SHELL", "/bin/sh"),
+                    ("MILLRYTE_TEST_FAST", "1"),
+                    ("MILLRYTE_TEST_KILLED", killed.to_str().unwrap()),
+                ][..],
+                no_certificate(),
+            ]
+            .concat(),
         );
         let text = |p: PathBuf| p.to_str().unwrap().to_owned();
         let app = Job {
@@ -890,4 +918,52 @@ fn a_new_app_that_refuses_to_start_is_taken_back() {
         );
         w.is_whole("1.2.0", 1, written, how);
     }
+}
+
+/// The table is part of each app: with the new version comes the new one, and with the old version the old one.
+#[test]
+fn a_new_table_comes_and_goes_with_its_app() {
+    for good in [true, false] {
+        let w = World::new(if good { GOOD } else { BAD }, "");
+        let app = begin::new_app(&w.home());
+        let file = app.join("Contents/Resources/millryte.json");
+        let mut table: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let was = table["tools"][1]["port"].as_u64().unwrap() as u16;
+        let new = free();
+        table["tools"][1]["port"] = new.into();
+        std::fs::write(&file, table.to_string()).unwrap();
+        sign(&app);
+        let answers = |port: u16| {
+            let host = format!("rulebook.localhost:{port}");
+            millryte::http::get((Ipv4Addr::LOCALHOST, port).into(), &host, "/health", S(2)).is_ok()
+        };
+        assert!(answers(was) && !answers(new));
+        let written = w.while_an_agent_writes(|| {
+            w.go();
+            w.soon("a result", S(60), || w.report().is_some());
+            w.soon("it is over", S(60), || over(&w));
+        });
+        if good {
+            w.is_whole("1.3.0", 2, written, "a new table");
+            assert!(answers(new) && !answers(was));
+        } else {
+            w.is_whole("1.2.0", 1, written, "the old table");
+            assert!(answers(was) && !answers(new));
+        }
+    }
+}
+
+/// Whole, but signed by somebody else or as another program: it is never put in place.
+#[test]
+fn an_app_that_is_not_ours_is_not_installed() {
+    let w = World::new(GOOD, "");
+    sign_as(&begin::new_app(&w.home()), "test.millryte.other");
+    let written = w.while_an_agent_writes(|| {
+        w.go();
+        w.soon("why not", S(30), || w.root().join("go.why").exists());
+    });
+    let why = std::fs::read_to_string(w.root().join("go.why")).unwrap();
+    assert!(why.contains("not as it was signed"), "{why}");
+    w.is_whole("1.2.0", 1, written, "not ours");
 }

@@ -23,6 +23,23 @@ The tools it will run:
 
 Each tool keeps its own repository. This one holds the app, and the list of tool versions that were tested together.
 
+## Building it yourself
+
+You need a Mac and [Rust](https://rustup.rs). You do not need our signing certificate:
+
+```
+cargo build
+cargo test
+cargo run --bin headless -- table.json
+```
+
+`headless` is the app without its menu. It runs the tools that your own `table.json` names, on ports of your own:
+[Trying a tool against the app](docs/app.md#trying-a-tool-against-the-app) has an example. A few tests need the certificate.
+`cargo test` leaves them out.
+
+**The menu-bar app itself runs only when we have signed it.** It hands out sign-ins, so the app and its tools both check that
+signature. You can still put a bundle together with `SIGN_ID=- scripts/bundle-mac.sh`, but it ends at its start and says so.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). A first contribution needs the [contributor licence agreement](CLA.md).

@@ -51,6 +51,7 @@ fn update(home: &Path, app: &str, place: &Path) {
     let jobs = jobs();
     let program = std::env::current_exe().unwrap_or_else(|_| "/nowhere".into());
     let looker = Looker::new(&program);
+    // The same as the one built into the app in place, and signed with it: see scripts/check-bundle.sh.
     let table = place.join("Contents/Resources/millryte.json");
     let last = Arc::new(Mutex::new(None::<Told>));
     message_if_needed(home, app, last.clone());
@@ -61,7 +62,7 @@ fn update(home: &Path, app: &str, place: &Path) {
         me: &me,
         jobs: &jobs,
         exchange: &swap::exchange,
-        sealed: &|p| millryte::seal::sealed(p).ok(),
+        sealed: &|p| millryte::seal::ours(p, app).ok(),
         seen: &|plan, pid| seen(home, &table, plan, pid),
         end_tools: &|| {
             if !started::end(home, Duration::from_secs(7)) {
@@ -71,7 +72,11 @@ fn update(home: &Path, app: &str, place: &Path) {
         looker: &looker,
         limits: limits(),
         place,
-        stores: &|| stores(&table),
+        // It may be one that somebody put there.
+        stores: &|| match millryte::seal::ours(place, app) {
+            Ok(_) => stores(&table),
+            Err(_) => vec![],
+        },
         waits: &|told: Option<&Told>| {
             helper::tell(home, told);
             let mut last = last.lock().unwrap();

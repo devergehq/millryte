@@ -24,6 +24,10 @@ done
 that "the table is still JSON" plutil -convert json -o /dev/null "$T"
 that "and is not a property list" grep -q '^ *{' "$T"
 that "macOS lets the helper take this version back (no update policy of its own)" eval '! plutil -extract NSUpdateSecurityPolicy raw "$DIR/out/Millryte.app/Contents/Info.plist" >/dev/null 2>&1'
+# The exact text, in the program itself.
+built_in() { perl -0777 -e 'local (@ARGV) = @ARGV; my ($t, $p) = map { open my $f, "<", $_ or die; <$f> } @ARGV; exit(index($p, $t) < 0)' "$T" "$1"; }
+that "that table is built into the app" built_in "$DIR/out/Millryte.app/Contents/MacOS/Millryte"
+that "and into the command" built_in "$DIR/out/Millryte.app/Contents/Helpers/millryte"
 L="$DIR/out/Millryte.app/Contents/Helpers/launcher"
 SAYS="$(codesign -dv "$L" 2>&1)"
 that "the launcher has an identifier of its own" grep -q "^Identifier=au.com.deverge.millryte.launcher$" <<<"$SAYS"
@@ -37,6 +41,11 @@ that "and is still signed when it is copied out of the app" codesign --verify --
 SAYS="$(otool -L "$H")"
 that "and does without AppKit" eval '[[ "$SAYS" == *libSystem* && "$SAYS" != *AppKit* ]]'
 that "nothing changed after the app was signed" codesign --verify --deep --strict "$DIR/out/Millryte.app"
+
+printf '#!/bin/sh\necho floor 98.7.6\n' > "$DIR/tools/floor"; chmod +x "$DIR/tools/floor"
+that "a bundle with another version of a tool is made" bundle
+that "and its table has that version" test "$(plutil -extract tools.2.version raw "$T")" = 98.7.6
+that "and is built into the app in place of the last one" built_in "$DIR/out/Millryte.app/Contents/MacOS/Millryte"
 
 rm "$DIR/tools/rulebook"
 that "a missing tool stops it" refuses "no rulebook in"

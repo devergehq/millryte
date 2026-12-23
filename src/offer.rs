@@ -1,5 +1,6 @@
 //! The tool's half of part 7, for the stand-in. The app does not use it: the real tools have their own.
 
+use crate::seal::requirement;
 use crate::xpc::*;
 use block2::RcBlock;
 use std::ffi::CString;
@@ -7,16 +8,6 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::Duration;
-
-/// The requirement in the agreement, for an app with this identifier.
-fn requirement(app: &str) -> String {
-    format!(
-        "anchor apple generic and identifier \"{app}\" \
-         and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
-         and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
-         and certificate leaf[subject.OU] = \"X5QKPRCC72\""
-    )
-}
 
 /// Say hello to the app, and give it the link once macOS has checked it. Returns at once. `failed` is called at
 /// most once, and not when the link was handed over.

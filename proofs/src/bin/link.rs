@@ -255,6 +255,29 @@ fn sign(program: &Path, identity: &str, identifier: &str) {
     assert!(ok, "codesign: {out}");
 }
 
+/// A bundle with this program as its own, signed as a whole with what is in it already.
+fn bundle(
+    dir: &Path,
+    name: &str,
+    from: &Path,
+    program: &str,
+    id: &str,
+    identifier: &str,
+) -> PathBuf {
+    let c = dir.join(name).join("Contents");
+    std::fs::create_dir_all(c.join("MacOS")).unwrap();
+    let info = format!(
+        "<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>{program}</string>\
+         <key>CFBundleIdentifier</key><string>{identifier}</string>\
+         <key>CFBundlePackageType</key><string>APPL</string></dict></plist>"
+    );
+    std::fs::write(c.join("Info.plist"), info).unwrap();
+    let to = c.join("MacOS").join(program);
+    std::fs::copy(from, &to).unwrap();
+    sign(&dir.join(name), id, identifier);
+    to
+}
+
 /// A temporary launchd job that owns the service. Gone when this is dropped, also after a failed check.
 struct Job {
     label: String,
@@ -473,6 +496,32 @@ fn main() {
             heard && said == "refused: not the app" && !job.has_secret(),
         );
     }
+    // As it ships: signed as a bundle. Then that same program as a file in a bundle that somebody else has signed.
+    let ours = bundle(&dir, "Ours.app", &me, "app", &company, APP);
+    let other = dir.join("Theirs.app/Contents/Resources/app");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::copy(&ours, &other).unwrap();
+    bundle(&dir, "Theirs.app", &me, "other", "-", "proof.somebody-else");
+    let theirs = dir.join("Theirs.app");
+    let (sealed, out) = run(
+        "/usr/bin/codesign",
+        &["--verify", "--deep", "--strict", theirs.to_str().unwrap()],
+    );
+    assert!(sealed, "{out}");
+    run(ours.to_str().unwrap(), &["scanned"]);
+    let (starts, _) = run(other.to_str().unwrap(), &["scanned"]);
+    for (name, program, gets) in [("ours", &ours, true), ("theirs", &other, false)] {
+        let job = Job::new(&dir, name, program, "any");
+        let said = ask(&job.label, "asked", "T1");
+        let what = if gets {
+            "the app in its own bundle gets the link"
+        } else {
+            "no link: the app's program in a bundle that somebody else has signed"
+        };
+        c.that(what, (said == "sent") == gets && job.has_secret() == gets);
+    }
+    let does = if starts { "starts" } else { "does not start" };
+    println!("      (on this macOS that program {does} there)");
     let job = Job::new(&dir, "told", &dir.join("launcher"), "any");
     let said = ask(&job.label, "told", "T1");
     c.that(

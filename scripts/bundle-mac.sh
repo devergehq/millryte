@@ -7,8 +7,8 @@
 # --test makes a copy that shares nothing with the real app: its own identifier, ports and folder, from the table.
 # --real must be asked for, because opening that bundle makes macOS run it at every login.
 #
-# SIGN_ID is the signing identity. The default is "Developer ID Application"; "-" is no certificate, for a build
-# without the key. PROFILE=release makes a release build.
+# SIGN_ID is the signing identity. The default is "Developer ID Application"; "-" is no certificate, to check a build
+# without the key. The app then ends at its start: it runs only when it is signed with the company's certificate. PROFILE=release makes a release build.
 #
 #   Contents/MacOS/Millryte                             the app
 #   Contents/Helpers/millryte                           the command. Not in MacOS/, where it would be the same file
@@ -16,7 +16,8 @@
 #   Contents/Helpers/millryte-helper                    what finishes an update or takes it back. The app copies it out
 #   Contents/Helpers/<tool>                             each tool of the table, from the tools folder
 #   Contents/Library/LaunchAgents/<identifier>.plist    how macOS runs the app
-#   Contents/Resources/millryte.json                    the table of tools, with the version each one says it is
+#   Contents/Resources/millryte.json                    a copy of the table of tools that is built into the app, with the
+#                                                       version each tool says it is
 #
 # A tool that is missing, or does not say its version, stops the build: the app could not tell a wrong one later.
 set -euo pipefail
@@ -43,10 +44,6 @@ done
 
 PROFILE="${PROFILE:-debug}"; FLAG=()
 [[ "$PROFILE" == release ]] && FLAG=(--release)
-cargo build --manifest-path "$ROOT/Cargo.toml" ${FLAG[@]+"${FLAG[@]}"} --bin millryte-app --bin millryte --bin launcher \
-  --bin millryte-helper
-BIN="${CARGO_TARGET_DIR:-$ROOT/target}/$PROFILE"
-
 APP="$OUT/Millryte.app"; C="$APP/Contents"
 rm -rf "$APP"
 mkdir -p "$C/MacOS" "$C/Helpers" "$C/Resources" "$C/Library/LaunchAgents"
@@ -60,24 +57,11 @@ plutil -lint -s "$C/Info.plist" "$C/Library/LaunchAgents/$ID.plist"
 ! plutil -extract NSUpdateSecurityPolicy raw "$C/Info.plist" >/dev/null 2>&1 \
   || fail "Info.plist has an NSUpdateSecurityPolicy, so this version could not be taken back"
 cp "$TABLE" "$C/Resources/millryte.json"
-cp "$BIN/millryte-app" "$C/MacOS/Millryte"
-cp "$BIN/millryte" "$C/Helpers/millryte"
-cp "$BIN/launcher" "$C/Helpers/launcher"
-cp "$BIN/millryte-helper" "$C/Helpers/millryte-helper"
-# The hooks for tests can replace launchctl and kill the app. They are for debug builds only.
-if [[ "$PROFILE" == release ]]; then
-  for P in MacOS/Millryte Helpers/millryte Helpers/launcher Helpers/millryte-helper; do
-    [[ "$(LC_ALL=C grep -ac MILLRYTE_TEST "$C/$P" || true)" == 0 ]] || fail "$P has hooks for tests in it"
-  done
-fi
 
 # Inside out, never --deep. The hardened runtime with no exceptions: otherwise another program could run inside
 # the app and be given a sign-in link. Every program has an identifier of its own, and only the app has the app's.
 SIGN=(codesign --force --options runtime --sign "${SIGN_ID:-Developer ID Application}")
 if [[ "$PROFILE" == release && "${SIGN_ID:-}" != "-" ]]; then SIGN+=(--timestamp); else SIGN+=(--timestamp=none); fi
-"${SIGN[@]}" --identifier "$ID.command" "$C/Helpers/millryte"
-"${SIGN[@]}" --identifier "$ID.launcher" "$C/Helpers/launcher"
-"${SIGN[@]}" --identifier "$ID.helper" "$C/Helpers/millryte-helper"
 EMPTY="$(mktemp -d)"
 trap 'rm -rf "$EMPTY"' EXIT
 for ((i = 0; i < N; i++)); do
@@ -92,6 +76,23 @@ for ((i = 0; i < N; i++)); do
   # -replace also adds one that is not there.
   plutil -replace "tools.$i.version" -string "${BASH_REMATCH[1]}" "$C/Resources/millryte.json"
 done
+
+# The app uses the table that it is built with, so this comes after the versions. The one in Resources is a copy.
+MILLRYTE_TABLE="$(cd "$C/Resources" && pwd)/millryte.json" cargo build --manifest-path "$ROOT/Cargo.toml" ${FLAG[@]+"${FLAG[@]}"} --bin millryte-app --bin millryte --bin launcher --bin millryte-helper
+BIN="${CARGO_TARGET_DIR:-$ROOT/target}/$PROFILE"
+cp "$BIN/millryte-app" "$C/MacOS/Millryte"
+cp "$BIN/millryte" "$C/Helpers/millryte"
+cp "$BIN/launcher" "$C/Helpers/launcher"
+cp "$BIN/millryte-helper" "$C/Helpers/millryte-helper"
+# The hooks for tests can replace launchctl and kill the app. They are for debug builds only.
+if [[ "$PROFILE" == release ]]; then
+  for P in MacOS/Millryte Helpers/millryte Helpers/launcher Helpers/millryte-helper; do
+    [[ "$(LC_ALL=C grep -ac MILLRYTE_TEST "$C/$P" || true)" == 0 ]] || fail "$P has hooks for tests in it"
+  done
+fi
+"${SIGN[@]}" --identifier "$ID.command" "$C/Helpers/millryte"
+"${SIGN[@]}" --identifier "$ID.launcher" "$C/Helpers/launcher"
+"${SIGN[@]}" --identifier "$ID.helper" "$C/Helpers/millryte-helper"
 "${SIGN[@]}" "$APP"
 codesign --verify --deep --strict "$APP"
 echo "$APP"

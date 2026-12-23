@@ -143,7 +143,7 @@ fn really(config: &Config, tools: &Supervisor) -> Result<(), CalledOff> {
         jobs: &Launchd {
             files: millryte::env::home().join("Library/LaunchAgents"),
         },
-        sealed: &|p| millryte::seal::sealed(p).ok(),
+        sealed: &|p| millryte::seal::ours(p, &config.identifier).ok(),
         patience: Patience::default(),
         step: &|s| {
             millryte::kill_here("app", s, || {});

@@ -16,6 +16,9 @@ pub struct Status {
     /// What is wrong with the commands on PATH, a line each.
     #[serde(default)]
     pub commands: Vec<String>,
+    /// Why the local names are off and what to do about it, a line each.
+    #[serde(default)]
+    pub names: Vec<String>,
     pub tools: Vec<ToolStatus>,
 }
 
@@ -53,7 +56,11 @@ impl Notice {
 pub struct ToolStatus {
     pub name: String,
     pub title: String,
+    /// Its own address on this Mac, which is there also while the local names are off.
     pub address: String,
+    /// Its local name, while it runs with one.
+    #[serde(default)]
+    pub hostname: Option<String>,
     pub state: State,
     /// One short line about the state. The menu shows it under the tool's name.
     pub summary: String,
@@ -110,6 +117,16 @@ impl State {
     }
 }
 
+impl ToolStatus {
+    /// Where to open it.
+    pub fn page(&self) -> String {
+        match &self.hostname {
+            Some(h) => format!("https://{h}"),
+            None => self.address.clone(),
+        }
+    }
+}
+
 impl Status {
     pub fn needs_attention(&self) -> bool {
         self.notice.as_ref().is_some_and(|n| n.wrong)
@@ -135,7 +152,7 @@ impl Status {
             s += &format!("  {}\n", n.text);
         }
         for t in &self.tools {
-            s += &format!("  {:wide$}  {}  {}\n", t.name, t.address, t.summary);
+            s += &format!("  {:wide$}  {}  {}\n", t.name, t.page(), t.summary);
             for r in t.reason.iter().chain(&t.note) {
                 s += &format!("  {:wide$}  {r}\n", "");
             }
@@ -143,7 +160,7 @@ impl Status {
                 s += &format!("  {:wide$}  log: {}\n", "", t.log);
             }
         }
-        for c in &self.commands {
+        for c in self.commands.iter().chain(&self.names) {
             s += &format!("  {c}\n");
         }
         s

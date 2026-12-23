@@ -21,7 +21,8 @@ Opened by hand, the app only asks macOS to start that job, and ends. So macOS is
 
 ## Starting, watching and stopping a tool
 
-One thread looks after each tool (`src/tool.rs`). The table of tools is `resources/millryte.json`.
+One thread looks after each tool (`src/tool.rs`). The table of tools is `resources/millryte.json`,
+and it is built into the app.
 
 | What happens | What the app does |
 |---|---|
@@ -32,8 +33,8 @@ One thread looks after each tool (`src/tool.rs`). The table of tools is `resourc
 | The user stops it | Answers "not running" on its port, until it is started or the app starts again |
 
 The table names the version each tool must report, and one that reports another is not healthy. `scripts/bundle-mac.sh`
-fills the versions in: it asks each tool it bundles, before the app is signed, and stops if a tool is missing or does not
-say. The table in this repository names none, so without a bundle any version is healthy.
+fills the versions in: it asks each tool it bundles, builds the app with that table, and stops if a tool is missing or does
+not say. `Contents/Resources/millryte.json` is a copy for people and scripts. The app does not read it. The table in this repository names none, so without a bundle any version is healthy.
 
 The app never asks macOS about other programs itself. A question about one that is stuck in the kernel gets the one who asks
 stuck too. `millryte port-holder <port>` asks, as a process of its own, and the app stops waiting for it after 3 seconds.
@@ -133,11 +134,45 @@ of [part 7 of the agreement](tool-agreement.md#7-the-sign-in-link).
 - **One page for each click.** A second click takes the place of the first, and a second link for one click is ignored.
 - **No link within 10 seconds:** the plain page is opened, and the menu says "Opened without signing in. Click again to retry"
   under the tool until a link works.
-- **The app checks its own bundle first** (`src/seal.rs`), before it reads its table of tools or macOS registers it, and
-  at every start. If any file was changed after signing, the table included, it ends and says so in `app.log`. If the table
-  can no longer be read, it cannot find that log, and says so only in a terminal.
+- **The app checks its own bundle first** (`src/seal.rs`), before it starts a tool or macOS registers it, and at every start.
+  The bundle has to be signed by us, by the same requirement that the tools have for the app. If it is not, or any file was
+  changed after signing, the app ends and says so in `app.log`.
+- **So a bundle made without the company's certificate does not run.** Use `headless` instead, as described below.
 
 The app never changes a page that is already open. The browser decides which tab a link opens in.
+
+## The local names
+
+A tool's page has two addresses: its own, such as `http://floor.localhost:4777`, and a local name behind the proxy, such as
+`https://app.floor.local`. The name is on **only while no other device can reach the proxy** (`src/names.rs`, D-63). Its own
+address works in any case, also with Docker or the proxy stopped.
+
+**Two signs, and both must say closed.** The app only looks. It never changes the proxy, Docker or the Mac's settings.
+
+| | What Docker says | What answers at this Mac's addresses |
+|---|---|---|
+| It asks | Docker's list of running containers | Ports 80 and 443 at every address but loopback, IPv6 and VPN too, for each name |
+| Closed | Every port of the proxy is on loopback | Every connection is refused, never made, or dropped without an answer |
+| Open | Any other address | Any answer: a page, an error page, a refused handshake |
+| Not clear | Docker does not run or cannot be read, or nothing publishes both ports | Connected, and silent for 5 seconds. Also any other error, such as "no route" |
+
+- **It looks at the start and every 30 seconds.** Open turns the names off at once. Not clear is tried once more, then they go
+  off too. So they are off within a minute, also when a tool is slow to stop.
+- **They come on only at a quiet moment:** no page was used for ten minutes, and there is no unsent text from the last day.
+  Turning them on or off starts the tools again.
+- **A name comes on only if it leads to its tool's page:** the proxy sends `http://<name>/` on to `https://<name>/`, and the
+  name is found on this Mac only. Otherwise Open would show an error page.
+- **The menu and `millryte status` say why** the names are off, and how to close the proxy. If only some are off, there is a
+  line for each.
+- **macOS may ask whether Millryte may find devices on the local network.** The looking needs that, and so does finding a
+  `.local` name. If the user says no, the names stay off, and the menu says where to allow it: System Settings > Privacy &
+  Security > Local Network. macOS does not tell the app about the no. It says "no route" to one of the Mac's own addresses,
+  so the menu says "may". Not tried yet with the signed app.
+- **Never in a test copy.** The proxy sends these names to the real tools.
+
+With OrbStack's "expose ports to LAN" off, Docker can report a port as open while it is closed. The names then stay off, which
+is the safe mistake. To see what the app sees on this Mac, without changing anything:
+`cargo test --lib names -- --ignored --nocapture`.
 
 ## Test copies
 
@@ -179,8 +214,32 @@ scripts/check-launchd.sh
 
 The third has macOS run the app's link code under different signatures, with nothing on the screen. The last one signs a
 test app with an identifier of its own, has macOS run it, kills it, quits it, opens it again, changes it and removes it.
-Both need a "Developer ID Application" certificate, so they do not run in CI. `scripts/bundle-mac.sh` makes the
+Both need a "Developer ID Application" certificate, so they do not run in CI. With one,
+`MILLRYTE_TEST_SIGN="Developer ID Application" cargo test --test program` runs whole updates that ask for the real signature. `scripts/bundle-mac.sh` makes the
 bundle; the real identifier has to be asked for with `--real`, because opening that bundle adds it to your login items.
+
+## At each release, the first one too: from a second device
+
+What this Mac asks itself never leaves it, so this needs a phone or another computer. It takes five minutes.
+
+1. On the Mac, check that the names are on: `millryte status` shows `https://app.floor.local`.
+2. On the Mac, run `ipconfig getifaddr en0`. That is its address, called `<mac>` here. If it prints nothing, use `en1`.
+3. **See that the device can reach the Mac at all.** Without this, a guest network would pass the test. On the Mac:
+   `cd "$(mktemp -d)" && python3 -m http.server 8765`. On the device, on the same Wi-Fi and with mobile data off, open
+   `http://<mac>:8765`. An empty list must appear. Then stop it on the Mac with Ctrl-C.
+4. On the device, open `http://<mac>` and then `https://<mac>`. **Neither may show anything from the Mac:** no page, no
+   error page of the proxy such as "404 page not found", and no warning about a certificate. "Cannot connect" is right.
+5. On another computer, also ask by name. Each line must end with an error, and none may print a page:
+
+   ```
+   for t in drafting-desk review-desk floor rulebook; do
+     curl -m 8 -k --resolve app.$t.local:443:<mac> https://app.$t.local/
+     curl -m 8 --resolve app.$t.local:80:<mac> http://app.$t.local/
+   done
+   ```
+
+Write down the date, the device and what step 4 showed. If anything was shown, the names must not stay on: say so before
+the release.
 
 ## At each release, from the second one on
 
@@ -195,4 +254,4 @@ LAUNCHER=<new Millryte.app>/Contents/Helpers/launcher cargo test --manifest-path
 
 ## Not built yet
 
-Looking for new versions and downloading them, putting the commands on PATH and local names.
+Looking for new versions and downloading them, and putting the commands on PATH.

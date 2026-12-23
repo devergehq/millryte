@@ -3,6 +3,7 @@
 use crate::commands;
 use crate::config::{Config, Timing};
 use crate::control;
+use crate::names;
 use crate::status::Notice;
 use crate::supervisor::Supervisor;
 use crate::update::again::{Again, Seen, Went, NO_PROCESS};
@@ -123,6 +124,10 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
         }
     }
     commands::watch(config, written, &tools);
+    // Never for a test copy: the proxy sends these names to the real tools.
+    if config.real && tools.status().notice.is_none() {
+        names::watch(names::Look::default(), &tools);
+    }
     match control::serve(&config.home, tools.clone()) {
         // The tools and the menu do not need it. Only the `millryte` command has to wait for room.
         Err(e) if e.kind() == ErrorKind::StorageFull => {
@@ -198,7 +203,7 @@ impl Watch {
             jobs: &Launchd {
                 files: crate::env::home().join("Library/LaunchAgents"),
             },
-            sealed: &|p| crate::seal::sealed(p).ok(),
+            sealed: &|p| crate::seal::ours(p, &self.identifier).ok(),
             no_process: again_after().max(Duration::from_secs(2)).min(NO_PROCESS),
             seen: *seen,
         };

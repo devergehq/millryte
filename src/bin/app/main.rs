@@ -19,7 +19,7 @@ fn fail(why: &str) -> ! {
 }
 
 fn table() -> Config {
-    Config::in_bundle().unwrap_or_else(|e| fail(&format!("no table of tools: {e}")))
+    Config::built_in().unwrap_or_else(|e| fail(&format!("no table of tools: {e}")))
 }
 
 fn main() {
@@ -35,18 +35,16 @@ fn main() {
         Some("--draw-icon") => return icon::write_png(std::env::args().nth(2)),
         _ => {}
     }
-    // Before the table is read, macOS is told about this copy, or it can be sent a link: a changed table could name
-    // any program.
-    if let Err(e) = Config::bundle().map_or_else(|e| Err(e.to_string()), |b| seal::check(&b)) {
-        // The table is only for finding the log here. It may be what was changed.
-        if let Ok(config) = Config::in_bundle() {
-            // For a person at a terminal, and then for the log.
-            eprintln!("millryte: {e}");
-            log_to_file(&config);
-        }
+    let config = table();
+    // Before a tool is started, macOS is told about this copy, or it can be sent a link.
+    let rule = seal::requirement(&config.identifier);
+    let sealed = Config::bundle().map_err(|e| e.to_string());
+    if let Err(e) = sealed.and_then(|b| seal::check(&b, &rule)) {
+        // For a person at a terminal, and then for the log.
+        eprintln!("millryte: {e}");
+        log_to_file(&config);
         fail(&e);
     }
-    let config = table();
     if !service::is_job(&config.identifier) {
         match service::hand_over(&config.identifier) {
             Ok(()) => return,

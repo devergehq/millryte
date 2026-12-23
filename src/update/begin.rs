@@ -112,6 +112,7 @@ impl Begin<'_> {
         };
         let code = sealed(self.place)?;
         sealed(&new_at)?;
+        // The same as the one that is built into the new app, and just seen to be signed with it: see scripts/check-bundle.sh.
         let config = Config::load(&new_at.join("Contents/Resources/millryte.json"));
         let config = config.map_err(later(first))?;
 

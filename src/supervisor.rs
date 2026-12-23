@@ -1,7 +1,7 @@
 //! All the tools together.
 
 use crate::config::{Config, Timing};
-use crate::status::{Notice, Status};
+use crate::status::{Notice, Status, ToolStatus};
 use crate::tool::{Msg, Runner, Shared};
 use crate::update;
 use crate::update::helper::{Answer, Told};
@@ -36,6 +36,8 @@ pub struct Supervisor {
     notice: Mutex<Option<Notice>>,
     /// What is wrong with the commands on PATH.
     commands: Mutex<Vec<String>>,
+    /// Why the local names are off.
+    names: Mutex<Vec<String>>,
 }
 
 impl Supervisor {
@@ -55,6 +57,7 @@ impl Supervisor {
             real: config.real,
             notice: Mutex::new(Some(why)),
             commands: Mutex::default(),
+            names: Mutex::default(),
         }
     }
 
@@ -137,6 +140,7 @@ impl Supervisor {
             real: config.real,
             notice: Mutex::default(),
             commands: Mutex::default(),
+            names: Mutex::default(),
         })
     }
 
@@ -156,6 +160,7 @@ impl Supervisor {
             test_copy: !self.real || tools.iter().any(|t| t.stand_in),
             notice: self.notice.lock().unwrap().clone(),
             commands: self.commands.lock().unwrap().clone(),
+            names: self.names.lock().unwrap().clone(),
             tools,
         }
     }
@@ -176,9 +181,20 @@ impl Supervisor {
         *self.commands.lock().unwrap() = wrong;
     }
 
-    pub fn address(&self, tool: &str) -> Option<String> {
+    pub(crate) fn names(&self, off: Vec<String>) {
+        *self.names.lock().unwrap() = off;
+    }
+
+    /// Give a tool its local name, or take it away. One that runs is started again.
+    pub(crate) fn name(&self, tool: &str, hostname: Option<String>) {
+        if let Some(t) = self.tools.iter().find(|t| t.name == tool) {
+            let _ = t.tx.send(Msg::Name(hostname));
+        }
+    }
+
+    pub(crate) fn tool(&self, tool: &str) -> Option<ToolStatus> {
         let t = self.tools.iter().find(|t| t.name == tool)?;
-        Some(t.shared.lock().unwrap().now().address)
+        Some(t.shared.lock().unwrap().now())
     }
 
     /// Shown with the tool until it is taken back with `None`.
