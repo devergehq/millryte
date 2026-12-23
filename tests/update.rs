@@ -81,8 +81,19 @@ fn fake(dir: &Path, body: &str) -> PathBuf {
     f
 }
 
+/// A process that starts at the same moment has a copy of every open file until it becomes its own program. So a lock that
+/// was closed can be held a moment longer.
 fn alone(home: &Path) -> Alone {
-    Lock::open(home).unwrap().try_alone().unwrap()
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let mut lock = Lock::open(home).unwrap();
+    loop {
+        match lock.try_alone() {
+            Ok(a) => return a,
+            Err(l) => lock = l,
+        }
+        assert!(std::time::Instant::now() < end, "the lock is held");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 // ---------------------------------------------------------------- who has a store open

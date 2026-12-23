@@ -70,6 +70,21 @@ fn bundle(at: &Path, version: &str) {
     std::fs::write(at.join("Contents/MacOS/Millryte"), run).unwrap();
 }
 
+/// A process that starts at the same moment has a copy of every open file until it becomes its own program. So a lock that
+/// was closed can be held a moment longer.
+fn alone(home: &Path) -> Alone {
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let mut lock = Lock::open(home).unwrap();
+    loop {
+        match lock.try_alone() {
+            Ok(a) => return a,
+            Err(l) => lock = l,
+        }
+        assert!(std::time::Instant::now() < end, "the lock is held");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn store_is(at: &Path) -> (i64, String) {
     let c = Connection::open(at).unwrap();
     (
@@ -119,7 +134,7 @@ impl World {
             &[]
         })
         .unwrap();
-        let lock = changes.then(|| Lock::open(&home).unwrap().try_alone().unwrap());
+        let lock = changes.then(|| alone(&home));
         let plan = Plan {
             id,
             old: App::at(&at).unwrap(),
@@ -248,10 +263,7 @@ impl World {
         let j = journal::read(&home).unwrap();
         assert_eq!((j.state, j.owner), (State::None, Owner::App), "{what}");
         assert!(matches!(journal::commands(&home), Commands::Run(_)));
-        assert!(
-            Lock::open(&home).unwrap().try_alone().is_ok(),
-            "{what}: the lock"
-        );
+        drop(alone(&home));
         assert!(!self.plan.other.exists(), "{what}: the other app is left");
         let upgraded = v == "1.3.0" && !self.plan.stores.is_empty();
         let want = if upgraded {

@@ -33,8 +33,19 @@ fn notes(at: &Path) -> Vec<String> {
     all.map(Result::unwrap).collect()
 }
 
+/// A process that starts at the same moment has a copy of every open file until it becomes its own program. So a lock that
+/// was closed can be held a moment longer.
 fn alone(home: &Path) -> Alone {
-    Lock::open(home).unwrap().try_alone().unwrap()
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let mut lock = Lock::open(home).unwrap();
+    loop {
+        match lock.try_alone() {
+            Ok(a) => return a,
+            Err(l) => lock = l,
+        }
+        assert!(std::time::Instant::now() < end, "the lock is held");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Two stores of version 4, backed up, and since then at version 5. The journal says `going_back` and is the helper's.
@@ -119,7 +130,7 @@ impl GoingBack {
         }
         let j = journal::read(self.home()).unwrap();
         assert_eq!((j.state, j.owner), (State::Done, Owner::Helper), "{what}");
-        assert!(Lock::open(self.home()).unwrap().try_shared(), "{what}");
+        drop(alone(self.home()));
     }
 
     fn damage(&self, tool: usize) {
