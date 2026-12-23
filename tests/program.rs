@@ -450,8 +450,10 @@ fn the_user_is_told_in_the_app_or_by_one_message_and_a_download_ends_it() {
         // Now nobody can.
         std::fs::remove_dir_all(w.place()).unwrap();
         w.jobs.restart(APP).unwrap();
-        w.soon("the message", S(30), || message.exists());
-        let text = std::fs::read_to_string(&message).unwrap();
+        // The file is there before its text is.
+        let text = || std::fs::read_to_string(&message).unwrap_or_default();
+        w.soon("the message", S(30), || text().ends_with('\n'));
+        let text = text();
         assert!(
             text.contains("Millryte 1.2.0") && text.contains("Your data is safe"),
             "{text}"
@@ -982,7 +984,8 @@ fn local_names_begin_at_a_start_and_after_a_check_but_never_during_one() {
         w.soon("it is over", S(60), || over(&w));
         let began = || std::fs::read_to_string(w.root().join("names")).unwrap_or_default();
         w.soon("names begin in both", S(10), || {
-            began().lines().count() >= 2
+            // A line is written in pieces.
+            began().matches('\n').count() >= 2
         });
         let all = began();
         let all: Vec<&str> = all.lines().collect();
@@ -1001,11 +1004,13 @@ fn local_names_begin_at_a_start_and_after_a_check_but_never_during_one() {
 fn an_app_that_is_not_ours_is_not_installed() {
     let w = World::new(GOOD, "");
     sign_as(&begin::new_app(&w.home()), "test.millryte.other");
+    // The file is there before its text is.
+    let why = || std::fs::read_to_string(w.root().join("go.why")).unwrap_or_default();
     let written = w.while_an_agent_writes(|| {
         w.go();
-        w.soon("why not", S(30), || w.root().join("go.why").exists());
+        w.soon("why not", S(30), || !why().is_empty());
     });
-    let why = std::fs::read_to_string(w.root().join("go.why")).unwrap();
+    let why = why();
     assert!(why.contains("not as it was signed"), "{why}");
     w.is_whole("1.2.0", 1, written, "not ours");
 }
