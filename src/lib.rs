@@ -9,6 +9,7 @@ pub mod env;
 pub mod health;
 pub mod http;
 pub mod links;
+pub mod names;
 pub mod offer;
 pub mod ports;
 pub mod seal;

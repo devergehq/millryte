@@ -227,10 +227,15 @@ fn main() {
         );
     }
     if let Some(ms) = number("crash=") {
-        std::thread::spawn(move || {
+        let crash = move || {
             std::thread::sleep(Duration::from_millis(ms));
-            end(1, "stand-in: crashing, as I was told to");
-        });
+            end(1, "stand-in: crashing, as I was told to")
+        };
+        // At once means before it answers anything. On a busy Mac another thread would come too late for that.
+        if ms == 0 {
+            crash()
+        }
+        std::thread::spawn(crash);
     }
 
     let t = Arc::new(Tool {
@@ -302,10 +307,14 @@ fn send_link(t: &Tool, ticket: &str) {
         Ok(a) if !safe => a,
         _ => return eprintln!("stand-in: no link was sent"),
     };
+    let own = match &t.hostname {
+        Some(h) => format!("https://{h}"),
+        None => t.address.clone(),
+    };
     let base = if t.is("elsewhere") {
         "http://elsewhere.localhost:1"
     } else {
-        &t.address
+        &own
     };
     for n in 0..if t.is("two-links") { 2 } else { 1 } {
         let link = format!("{base}/#sign-in=MADE-UP-{n}");

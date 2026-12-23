@@ -81,7 +81,7 @@ pub fn read(c: &mut TcpStream, until: Instant, to_end: bool) -> Result<Message> 
     }
 }
 
-fn parse(head: &str) -> Message {
+pub(crate) fn parse(head: &str) -> Message {
     let mut lines = head.split("\r\n");
     Message {
         first: lines.next().unwrap_or_default().to_owned(),

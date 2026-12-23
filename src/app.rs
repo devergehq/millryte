@@ -3,6 +3,7 @@
 use crate::commands;
 use crate::config::{Config, Timing};
 use crate::control;
+use crate::names;
 use crate::supervisor::Supervisor;
 use crate::update::{self, Start};
 use std::fs::File;
@@ -60,6 +61,10 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
         }
     });
     commands::watch(config, written, &tools);
+    // Never for a test copy: the proxy sends these names to the real tools.
+    if config.real && tools.status().notice.is_none() {
+        names::watch(names::Look::default(), &tools);
+    }
     match control::serve(&config.home, tools.clone()) {
         // The tools and the menu do not need it. Only the `millryte` command has to wait for room.
         Err(e) if e.kind() == ErrorKind::StorageFull => {
