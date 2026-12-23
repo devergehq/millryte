@@ -136,6 +136,12 @@ fn main() {
                 fail(1, &e.to_string());
             }
         }
+        // Whose programs these are, only to name them.
+        ["whose", ref rest @ ..] => {
+            if let Err(e) = millryte::update::sessions::say_whose(rest, &mut std::io::stdout()) {
+                fail(1, &e.to_string());
+            }
+        }
         ["version" | "--version" | "-V"] => println!("millryte {}", env!("CARGO_PKG_VERSION")),
         ["help" | "--help" | "-h"] => print!("{HELP}"),
         _ => {

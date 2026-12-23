@@ -30,6 +30,7 @@ pub mod offers;
 pub mod power;
 pub mod release;
 pub mod restore;
+pub mod sessions;
 pub mod started;
 pub mod store;
 pub mod swap;
