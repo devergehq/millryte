@@ -4,7 +4,7 @@
 use crate::spawn::{self, Exit};
 use std::ffi::CString;
 use std::fs::File;
-use std::io::{Error, Result};
+use std::io::{Error, ErrorKind, Result};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -51,48 +51,60 @@ impl App {
             .to_str()
             .ok_or_else(|| Error::other("a path that is not UTF-8"))?;
         let args = ["-extract", "CFBundleShortVersionString", "raw", list];
-        match spawn::run(
-            Path::new("/usr/bin/plutil"),
-            &args,
-            Duration::from_secs(5),
-            || {},
-        ) {
+        let wait = Duration::from_secs(5);
+        match spawn::run(Path::new("/usr/bin/plutil"), &args, wait, || {}) {
             Some((Exit::Code(0), v)) => Ok(App {
                 version: v.trim().into(),
                 inode,
             }),
-            _ => Err(Error::other("its version could not be read")),
+            Some((Exit::Code(_), _)) => Err(Error::new(
+                ErrorKind::InvalidData,
+                "its version could not be read",
+            )),
+            _ => Err(Error::other("macOS did not say which version it is")),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InPlace {
+    /// The old one, or a copy of it that the user put there.
     Old,
     New,
-    /// There is no app.
+    /// There is no app. The Finder may be in the middle of replacing it.
     Nothing,
-    /// Another one, for example one that the user dragged in, or one that is damaged. It is not touched.
-    Neither,
+    /// Not as it was signed, or not an app. It may still be being copied.
+    Damaged,
+    /// Another one, whole, for example one that the user dragged in. It is not touched.
+    Another,
 }
 
-/// Looked up after every restart and after every exchange that failed, in every state. `good` says whether its signature is.
+/// Gives the hash of the signed code, if the app is as it was signed.
+pub type Sealed<'a> = &'a dyn Fn(&Path) -> Option<String>;
+
+/// Looked up after every restart and after every exchange that failed, in every state. `code` is the old app's hash.
 /// An error means that it could not be found out, and then nothing is decided.
-pub fn in_place(at: &Path, old: &App, new: &App, good: &dyn Fn(&Path) -> bool) -> Result<InPlace> {
+pub fn in_place(at: &Path, old: &App, code: &str, new: &App, sealed: Sealed) -> Result<InPlace> {
     if !at.try_exists()? {
         return Ok(InPlace::Nothing);
     }
-    let Ok(app) = App::at(at) else {
-        return Ok(InPlace::Neither);
+    // The folder that this update brought, whatever has become of what is in it. So it can always be taken back.
+    if std::fs::symlink_metadata(at)?.ino() == new.inode {
+        return Ok(InPlace::New);
+    }
+    let app = match App::at(at) {
+        Err(e) if e.kind() == ErrorKind::InvalidData => return Ok(InPlace::Damaged),
+        other => other?,
     };
-    let found = if app == *old {
+    let Some(hash) = sealed(at) else {
+        return Ok(InPlace::Damaged);
+    };
+    let copy = app.version == old.version && hash == code;
+    Ok(if app == *old || copy {
         InPlace::Old
-    } else if app == *new {
-        InPlace::New
     } else {
-        return Ok(InPlace::Neither);
-    };
-    Ok(if good(at) { found } else { InPlace::Neither })
+        InPlace::Another
+    })
 }
 
 /// macOS lets a program of the same team change an app, unless the app in place says otherwise in its Info.plist. On the way
@@ -138,20 +150,51 @@ mod tests {
     #[test]
     fn it_goes_there_and_back_and_is_recognized() {
         let (_d, at, other, old, new) = two();
-        let now = |good: bool| in_place(&at, &old, &new, &|_| good).unwrap();
-        assert_eq!(now(true), InPlace::Old);
+        let now = |code: Option<&str>| {
+            in_place(&at, &old, "aa", &new, &|_| code.map(str::to_owned)).unwrap()
+        };
+        assert_eq!(now(Some("aa")), InPlace::Old);
+        assert_eq!(now(None), InPlace::Damaged);
         exchange(&at, &other).unwrap();
-        assert_eq!(now(true), InPlace::New);
-        assert_eq!(now(false), InPlace::Neither, "damaged");
+        assert_eq!(now(Some("bb")), InPlace::New);
+        assert_eq!(now(None), InPlace::New, "so that it can be taken back");
         assert_eq!(App::at(&other).unwrap(), old);
         exchange(&at, &other).unwrap();
-        assert_eq!(now(true), InPlace::Old);
+        assert_eq!(now(Some("aa")), InPlace::Old);
 
-        // The same version again, but not the same folder.
+        // Put there by the user.
         std::fs::rename(&at, at.with_extension("away")).unwrap();
-        assert_eq!(now(true), InPlace::Nothing);
+        assert_eq!(now(Some("aa")), InPlace::Nothing);
+        std::fs::create_dir(&at).unwrap();
+        assert_eq!(now(Some("aa")), InPlace::Damaged, "only begun");
         app(at.parent().unwrap(), "1.2.0", "");
-        assert_eq!(now(true), InPlace::Neither);
+        assert_eq!(now(Some("aa")), InPlace::Old, "a copy of the old one");
+        assert_eq!(now(Some("cc")), InPlace::Another, "only the same number");
+        assert_eq!(now(None), InPlace::Damaged);
+    }
+
+    #[test]
+    fn what_could_not_be_found_out_is_an_error() {
+        let (_d, at, _, old, new) = two();
+        // No program can be started, as when the Mac has no process left. In a process of its own, for the limit counts for
+        // all of it.
+        if std::env::var_os("NO_PROGRAMS").is_some() {
+            let none = libc::rlimit {
+                rlim_cur: 1,
+                rlim_max: 1,
+            };
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &none) }, 0);
+            assert!(in_place(&at, &old, "aa", &new, &|_| Some("aa".into())).is_err());
+            return;
+        }
+        let me = std::env::current_exe().unwrap();
+        let name = "update::swap::tests::what_could_not_be_found_out_is_an_error";
+        let done = std::process::Command::new(me)
+            .args(["--exact", name, "--test-threads=1"])
+            .env("NO_PROGRAMS", "1")
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
     }
 
     #[test]
@@ -166,7 +209,11 @@ mod tests {
         let e = exchange(&at, &other).unwrap_err();
         may(0o700);
         assert!(refused(&e), "{e}");
-        assert_eq!(in_place(&at, &old, &new, &|_| true).unwrap(), InPlace::Old);
+        let sealed = |_: &Path| Some("aa".to_owned());
+        assert_eq!(
+            in_place(&at, &old, "aa", &new, &sealed).unwrap(),
+            InPlace::Old
+        );
         let e = exchange(&at, &d.path().join("none")).unwrap_err();
         assert!(!refused(&e), "{e}");
     }

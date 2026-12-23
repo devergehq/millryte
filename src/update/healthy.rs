@@ -62,6 +62,8 @@ pub enum Verdict {
 }
 
 pub struct Watch {
+    whole: Duration,
+    limit: Duration,
     began: Time,
     /// The process that has been healthy without a break, and since when.
     good: Option<(i32, Duration)>,
@@ -69,8 +71,10 @@ pub struct Watch {
 }
 
 impl Watch {
-    pub fn new(now: Time) -> Watch {
+    pub fn new(now: Time, whole: Duration, limit: Duration) -> Watch {
         Watch {
+            whole,
+            limit,
             began: now,
             good: None,
             last: Seen::Bad("The new version did not start".into()),
@@ -98,10 +102,10 @@ impl Watch {
             }
         }
         let good_for = |(_, since): (i32, Duration)| to.awake.saturating_sub(since);
-        if self.good.is_some_and(|g| good_for(g) >= WHOLE) {
+        if self.good.is_some_and(|g| good_for(g) >= self.whole) {
             return Verdict::Healthy;
         }
-        if to.awake.saturating_sub(self.began.awake) < LIMIT {
+        if to.awake.saturating_sub(self.began.awake) < self.limit {
             return Verdict::GoOn;
         }
         match &self.last {
@@ -122,7 +126,7 @@ mod tests {
             awake: Duration::from_secs(s),
             all: Duration::from_secs(s),
         };
-        let mut w = Watch::new(at(0));
+        let mut w = Watch::new(at(0), WHOLE, LIMIT);
         (1..)
             .map(|s| (s, w.saw(see(s), at(s), at(s))))
             .find(|(_, v)| *v != Verdict::GoOn)
@@ -172,7 +176,7 @@ mod tests {
             awake: Duration::from_secs(awake),
             all: Duration::from_secs(all),
         };
-        let mut w = Watch::new(t(0, 0));
+        let mut w = Watch::new(t(0, 0), WHOLE, LIMIT);
         assert_eq!(w.saw(Seen::Good(7), t(1, 1), t(1, 1)), Verdict::GoOn);
         // The lid is closed during a look, for an hour, and the look fails.
         assert_eq!(w.saw(bad(), t(20, 20), t(21, 3620)), Verdict::GoOn);
@@ -184,7 +188,7 @@ mod tests {
         assert_eq!(end, Verdict::Healthy, "the sleep is not counted at all");
 
         // The same failure without a sleep breaks it.
-        let mut w = Watch::new(t(0, 0));
+        let mut w = Watch::new(t(0, 0), WHOLE, LIMIT);
         w.saw(Seen::Good(7), t(1, 1), t(1, 1));
         w.saw(bad(), t(20, 20), t(21, 21));
         assert_eq!(w.saw(Seen::Good(7), t(31, 31), t(31, 31)), Verdict::GoOn);

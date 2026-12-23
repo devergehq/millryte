@@ -3,7 +3,7 @@
 use millryte::update::journal::{self, Change, Commands, Owner, Pen, State};
 use millryte::update::lock::{Alone, Lock};
 use millryte::update::look::{Looker, NotQuiet};
-use millryte::update::restore::{End, Return, Waits};
+use millryte::update::restore::{End, Hears, Return, Waits};
 use millryte::update::store::{self, Problem};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -93,15 +93,18 @@ impl GoingBack {
 
     /// In a process of its own, which kills itself at the step of this number, or at a place with this name.
     fn killed_at(&self, step: usize, place: &str) -> std::process::ExitStatus {
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "in_a_process_of_its_own", "--ignored"])
+        self.command(step, place).status().unwrap()
+    }
+
+    fn command(&self, step: usize, place: &str) -> Command {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "in_a_process_of_its_own", "--ignored"])
             .env("GOING_BACK", self.home())
             .env("STEP", step.to_string())
             .env("MILLRYTE_TEST_CUT", place)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
+            .stderr(Stdio::null());
+        c
     }
 
     fn backup(&self, tool: &str) -> PathBuf {
@@ -127,6 +130,15 @@ impl GoingBack {
     }
 }
 
+struct To<'a>(&'a dyn Fn(&Waits));
+
+impl Hears for To<'_> {
+    fn waits(&self, w: &Waits) {
+        (self.0)(w)
+    }
+    fn kept(&self, _: &str, _: &Path) {}
+}
+
 fn go_back<T>(
     home: &Path,
     stores: &[(String, PathBuf)],
@@ -139,8 +151,7 @@ fn go_back<T>(
         stores,
         looker: &Looker::new(Path::new(HELPER)),
         again: Duration::from_millis(200),
-        waits,
-        kept: &|_, _| {},
+        waits: &To(waits),
         step,
     })
 }
@@ -159,9 +170,14 @@ fn in_a_process_of_its_own() {
     let step = |_: &str| {
         if n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == at {
             unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+            loop {
+                std::thread::park();
+            }
         }
     };
-    go_back(&home, &stores, &step, &|_| {}, |r| r.run()).unwrap();
+    let up = std::env::var_os("GIVE_UP").is_some();
+    let f = |r: &Return| if up { r.give_up(&|_| false) } else { r.run() };
+    go_back(&home, &stores, &step, &|_| {}, f).unwrap();
 }
 
 #[test]
@@ -235,7 +251,9 @@ fn with_a_damaged_backup_it_can_be_given_up_and_no_store_is_left_empty() {
         let state = || journal::read(g.home()).unwrap().state;
         assert_eq!(state(), State::GoingBack, "nobody is let in");
 
-        let end = go_back(g.home(), &g.stores, &|_| {}, &|_| {}, |r| r.give_up());
+        let end = go_back(g.home(), &g.stores, &|_| {}, &|_| {}, |r| {
+            r.give_up(&|_| false)
+        });
         assert_eq!(end.unwrap(), End::Done);
         assert_eq!(state(), State::Done);
         let now = std::fs::read(&g.stores[0].1).unwrap();
@@ -312,4 +330,88 @@ fn a_backup_is_found_by_its_id_also_after_the_clock_was_set_back() {
     std::fs::create_dir(part).unwrap();
     assert_eq!(store::backup_of(g.home(), &g.id).unwrap(), mine);
     assert!(store::backup_of(g.home(), "ffff").is_err());
+}
+
+#[test]
+fn giving_up_can_be_cut_off_in_the_middle_of_a_copy() {
+    let g = GoingBack::new();
+    g.damage(0);
+    let was = std::fs::read(&g.stores[0].1).unwrap();
+    assert!(!g.killed_at(0, "emptied").success());
+    std::fs::write(g.backup("floor"), [0xA5; 9000]).unwrap();
+    for _ in 0..2 {
+        let cut = g.command(0, "half put back").env("GIVE_UP", "1").status();
+        assert!(!cut.unwrap().success());
+        let now = std::fs::read(&g.stores[0].1).unwrap();
+        assert!(
+            now != was && now.starts_with(&[0; 4096]),
+            "{} of {}, {:?}",
+            now.len(),
+            was.len(),
+            &now[..now.len().min(20)]
+        );
+    }
+    let end = go_back(g.home(), &g.stores, &|_| {}, &|_| {}, |r| {
+        r.give_up(&|_| false)
+    });
+    assert_eq!(end.unwrap(), End::Done);
+    assert!(std::fs::read(&g.stores[0].1).unwrap() == was);
+}
+
+#[test]
+fn a_tool_begins_empty_only_if_the_user_agrees() {
+    let g = GoingBack::new();
+    g.damage(0);
+    assert!(!g.killed_at(0, "emptied").success());
+    let folder = g.backup("floor").parent().unwrap().to_owned();
+    std::fs::remove_dir_all(folder).unwrap();
+    let agreed = std::cell::Cell::new(false);
+    let said = std::cell::Cell::new(0);
+    let waits = |w: &Waits| {
+        let Waits::Store { tool, why } = w else {
+            panic!("{w:?}")
+        };
+        assert_eq!((tool.as_str(), why), ("floor", &Problem::NothingLeft));
+        assert_eq!(journal::commands(g.home()), Commands::Wait);
+        said.set(said.get() + 1);
+        agreed.set(true);
+    };
+    let end = go_back(g.home(), &g.stores, &|_| {}, &waits, |r| {
+        r.give_up(&|tool| tool == "floor" && agreed.get())
+    });
+    assert_eq!((end.unwrap(), said.get()), (End::Done, 1));
+}
+
+#[test]
+fn it_looks_again_after_each_wait() {
+    let g = GoingBack::new();
+    // The first try fails, and while it waits, somebody opens the store.
+    let folder = g.backup("floor").parent().unwrap().to_owned();
+    let may = |m| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    may(0o500);
+    let open = std::cell::RefCell::new(None);
+    let saw = std::cell::RefCell::new(vec![]);
+    let waits = |w: &Waits| match w {
+        Waits::Store { .. } => {
+            may(0o700);
+            let c = Connection::open(&g.stores[0].1).unwrap();
+            let _: i64 = c
+                .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))
+                .unwrap();
+            *open.borrow_mut() = Some(c);
+            saw.borrow_mut().push("could not");
+        }
+        Waits::Open(_) => {
+            assert_eq!(store::about(&g.stores[0].1).unwrap().0, 5, "not touched");
+            open.borrow_mut().take();
+            saw.borrow_mut().push("open");
+        }
+        Waits::Lock => {}
+    };
+    go_back(g.home(), &g.stores, &|_| {}, &waits, |r| r.run()).unwrap();
+    assert_eq!(*saw.borrow(), ["could not", "open"]);
+    g.all_back("after both");
 }

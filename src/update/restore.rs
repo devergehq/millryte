@@ -34,6 +34,13 @@ pub enum End {
     },
 }
 
+pub trait Hears {
+    /// What is waited for, each time that changes.
+    fn waits(&self, w: &Waits);
+    /// Where a store was kept that held something new.
+    fn kept(&self, tool: &str, at: &Path);
+}
+
 pub struct Return<'a> {
     pub home: &'a Path,
     /// Every tool that the journal can name, with its store.
@@ -41,10 +48,7 @@ pub struct Return<'a> {
     pub looker: &'a Looker,
     /// Between two tries of something that failed.
     pub again: Duration,
-    /// Hears what is waited for, each time that changes.
-    pub waits: &'a dyn Fn(&Waits),
-    /// Hears where a store was kept that held something new.
-    pub kept: &'a dyn Fn(&str, &Path),
+    pub waits: &'a dyn Hears,
     pub step: super::Step<'a>,
 }
 
@@ -52,7 +56,9 @@ impl Return<'_> {
     /// Put back every store that the journal names, and write `done`. The lock comes first: whoever does not get it writes
     /// nothing. It is let go of once `done` is safely on the disk.
     pub fn run(&self) -> Result<End> {
-        self.alone(|id, stores, quiet| {
+        self.alone(|id, stores, lock| {
+            let mut quiet = self.quiet(lock, stores);
+            (self.step)("nobody has them open");
             // The other tools get theirs all the same.
             let mut bad = None;
             for (tool, store) in stores {
@@ -65,12 +71,12 @@ impl Return<'_> {
                 };
                 let mut said = None;
                 loop {
-                    let put = store::keep(&backup, store, quiet).and_then(|kept| {
+                    let put = store::keep(&backup, store, &quiet).and_then(|kept| {
                         if let Some(at) = &kept.at {
-                            (self.kept)(tool, at);
+                            self.waits.kept(tool, at);
                         }
                         (self.step)("kept");
-                        store::put_back(&backup, store, quiet, &kept)
+                        store::put_back(&backup, store, &quiet, &kept)
                     });
                     match put {
                         Ok(()) => break,
@@ -87,6 +93,8 @@ impl Return<'_> {
                         ),
                     }
                     std::thread::sleep(self.again);
+                    // Somebody can have opened one meanwhile.
+                    quiet = self.quiet(lock, stores);
                 }
                 (self.step)("put back");
             }
@@ -95,20 +103,21 @@ impl Return<'_> {
     }
 
     /// The user gives up on a backup that cannot be used. Stores that were emptied get their contents again, so that their
-    /// tool refuses them and makes no new one.
-    pub fn give_up(&self) -> Result<End> {
-        self.alone(|id, stores, quiet| {
+    /// tool refuses them and makes no new one. If nothing is left of one, it waits until `may_begin_empty` says that the
+    /// user agrees to that for this tool.
+    pub fn give_up(&self, may_begin_empty: &dyn Fn(&str) -> bool) -> Result<End> {
+        self.alone(|id, stores, lock| {
+            let mut quiet = self.quiet(lock, stores);
             for (tool, store) in stores {
                 let mut said = None;
-                while let Err(why) = store::put_kept_back(self.home, id, tool, store, quiet) {
-                    self.say(
-                        &mut said,
-                        Waits::Store {
-                            tool: tool.clone(),
-                            why,
-                        },
-                    );
+                while let Err(why) = store::put_kept_back(self.home, id, tool, store, &quiet) {
+                    if why == Problem::NothingLeft && may_begin_empty(tool) {
+                        break;
+                    }
+                    let tool = tool.clone();
+                    self.say(&mut said, Waits::Store { tool, why });
                     std::thread::sleep(self.again);
+                    quiet = self.quiet(lock, stores);
                 }
                 (self.step)("contents back");
             }
@@ -118,12 +127,12 @@ impl Return<'_> {
 
     fn say(&self, said: &mut Option<Waits>, what: Waits) {
         if said.as_ref() != Some(&what) {
-            (self.waits)(&what);
+            self.waits.waits(&what);
             *said = Some(what);
         }
     }
 
-    fn alone(&self, f: impl FnOnce(&str, &[(String, PathBuf)], &Quiet) -> End) -> Result<End> {
+    fn alone(&self, f: impl FnOnce(&str, &[(String, PathBuf)], &Alone) -> End) -> Result<End> {
         let lock = self.lock()?;
         (self.step)("locked");
         // Read under the lock: another one may have finished meanwhile.
@@ -147,13 +156,10 @@ impl Return<'_> {
                     .ok_or_else(|| wrong("the journal names an unknown tool"))?,
             );
         }
-        let paths: Vec<PathBuf> = stores.iter().map(|(_, p)| p.clone()).collect();
-        let end = if paths.is_empty() {
+        let end = if stores.is_empty() {
             End::Done
         } else {
-            let quiet = self.quiet(&lock, &paths);
-            (self.step)("nobody has them open");
-            f(&id, &stores, &quiet)
+            f(&id, &stores, &lock)
         };
         if end == End::Done {
             pen.insist(|p| p.write(State::Done))?;
@@ -178,10 +184,11 @@ impl Return<'_> {
         }
     }
 
-    fn quiet<'l>(&self, lock: &'l Alone, stores: &[PathBuf]) -> Quiet<'l> {
+    fn quiet<'l>(&self, lock: &'l Alone, stores: &[(String, PathBuf)]) -> Quiet<'l> {
+        let paths: Vec<PathBuf> = stores.iter().map(|(_, p)| p.clone()).collect();
         let mut said = None;
         loop {
-            match self.looker.look(lock, stores, LIMIT) {
+            match self.looker.look(lock, &paths, LIMIT) {
                 Ok(q) => return q,
                 Err(e) => self.say(&mut said, Waits::Open(e)),
             }

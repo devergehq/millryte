@@ -52,6 +52,10 @@ BUILD="$(git -C "$ROOT" rev-list --count HEAD)"
 sed -e "s/IDENTIFIER/$ID/; s/VERSION/$VERSION/; s/>BUILD</>$BUILD</" "$ROOT/resources/Info.plist" > "$C/Info.plist"
 sed -e "s/IDENTIFIER/$ID/g" "$ROOT/resources/agent.plist" > "$C/Library/LaunchAgents/$ID.plist"
 plutil -lint -s "$C/Info.plist" "$C/Library/LaunchAgents/$ID.plist"
+# Going back exchanges this version for the one before. A policy of its own could keep the helper from doing that, and then no
+# release could repair it.
+! plutil -extract NSUpdateSecurityPolicy raw "$C/Info.plist" >/dev/null 2>&1 \
+  || fail "Info.plist has an NSUpdateSecurityPolicy, so this version could not be taken back"
 cp "$TABLE" "$C/Resources/millryte.json"
 cp "$BIN/millryte-app" "$C/MacOS/Millryte"
 cp "$BIN/millryte" "$C/Helpers/millryte"

@@ -6,6 +6,7 @@ use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io::ErrorKind;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -31,6 +32,8 @@ pub enum Problem {
     Refused(String),
     /// The backup is damaged or gone. The store was not touched.
     NoBackup(String),
+    /// The store is empty, and nothing that was in it is left anywhere.
+    NothingLeft,
     Other(String),
 }
 
@@ -46,6 +49,9 @@ impl std::fmt::Display for Problem {
                 write!(f, "the disk needs {need} MB free, and has {free} MB")
             }
             Problem::Refused(s) | Problem::Other(s) => f.write_str(s),
+            Problem::NothingLeft => {
+                f.write_str("its data is gone, from its own place and from the backup")
+            }
             Problem::NoBackup(s) => write!(f, "the backup cannot be used: {s}"),
         }
     }
@@ -335,37 +341,63 @@ fn is_empty(store: &Path) -> bool {
 /// For an update that is given up because its backup is damaged or gone. A store that was emptied to put the backup back
 /// gets again what was in it, file by file, as it was kept. Otherwise its tool would make a new and empty one. A store with
 /// anything in it is left alone.
+///
+/// **Cut off, it can be done again:** the first page is written last and is zeros until then, which no store begins with. Not
+/// if there is nothing to put back: only the user can decide that a tool begins with an empty store.
 pub fn put_kept_back(home: &Path, id: &str, tool: &str, store: &Path, quiet: &Quiet) -> Result<()> {
     quiet.covers(store)?;
-    let there = store.exists();
-    if there {
+    let begun = match File::open(store) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        other => first_page_is_zero(&mut other?)?,
+    };
+    if !begun {
         // A write that was cut off is undone first: it may be all there is.
         let _ = recover(store);
         if !is_empty(store) {
             return Ok(());
         }
     }
-    let Ok(folder) = backup_of(home, id) else {
-        return Ok(());
-    };
+    let folder = backup_of(home, id).map_err(|_| Problem::NothingLeft)?;
     let copy = |n: usize| folder.join(format!("{tool}.before-going-back-{n}.db"));
-    let Some(last) = (1..).take_while(|n| copy(*n).exists()).last() else {
-        return Ok(());
-    };
+    let last = (1..).take_while(|n| copy(*n).exists()).last();
+    let from = copy(last.ok_or(Problem::NothingLeft)?);
     make_empty(store)?;
-    for end in ["-wal", "-journal", ""] {
-        let from = beside(&copy(last), end);
-        if from.exists() {
-            let mut to = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(beside(store, end))?;
-            std::io::copy(&mut File::open(from)?, &mut to)?;
-            to.sync_all()?;
+    for end in ["-wal", "-journal"] {
+        let side = beside(&from, end);
+        if side.exists() {
+            put_file(&side, &beside(store, end), "half a side file")?;
         }
     }
+    put_file(&from, store, "half put back")
+}
+
+const FIRST: usize = 4096;
+
+fn first_page_is_zero(f: &mut File) -> std::io::Result<bool> {
+    let mut page = vec![];
+    f.take(FIRST as u64).read_to_end(&mut page)?;
+    Ok(page.iter().all(|b| *b == 0))
+}
+
+/// The first page last, when the rest is safely there.
+fn put_file(from: &Path, to: &Path, cut: &str) -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut from = File::open(from)?;
+    let mut to = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(to)?;
+    let mut first = vec![];
+    (&mut from).take(FIRST as u64).read_to_end(&mut first)?;
+    to.write_all(&vec![0; first.len()])?;
+    std::io::copy(&mut from, &mut to)?;
+    to.sync_all()?;
+    cut_here(cut);
+    to.seek(SeekFrom::Start(0))?;
+    to.write_all(&first)?;
+    to.sync_all()?;
     Ok(())
 }
 
@@ -374,6 +406,10 @@ fn cut_here(_at: &str) {
     #[cfg(debug_assertions)]
     if std::env::var("MILLRYTE_TEST_CUT").is_ok_and(|at| at == _at) {
         unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+        // The signal is for the process, and this thread could go on for a moment.
+        loop {
+            std::thread::park();
+        }
     }
 }
 

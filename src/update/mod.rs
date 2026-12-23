@@ -6,11 +6,12 @@
 //! | `lock`, `journal` | The app, the helper, and the launcher behind every command. Neither needs SQLite |
 //! | `look`, `store` | The app and the helper |
 //! | `jobs` | The app and the helper |
-//! | `healthy`, `swap` | The helper. The app asks `swap` which one is in place |
+//! | `helper`, `healthy`, `swap` | The helper. The app asks `swap` which one is in place |
 //! | `restore` | The helper, and the app in its place |
 //! | `trial`, `hold` | The app |
 
 pub mod healthy;
+pub mod helper;
 pub mod hold;
 pub mod jobs;
 pub mod journal;

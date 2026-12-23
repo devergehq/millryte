@@ -227,10 +227,15 @@ fn main() {
         );
     }
     if let Some(ms) = number("crash=") {
-        std::thread::spawn(move || {
+        let crash = move || {
             std::thread::sleep(Duration::from_millis(ms));
-            end(1, "stand-in: crashing, as I was told to");
-        });
+            end(1, "stand-in: crashing, as I was told to")
+        };
+        // At once means before it answers anything. On a busy Mac another thread would come too late for that.
+        if ms == 0 {
+            crash()
+        }
+        std::thread::spawn(crash);
     }
 
     let t = Arc::new(Tool {
