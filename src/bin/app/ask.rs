@@ -95,8 +95,15 @@ fn alert(w: &Window, mtm: MainThreadMarker) -> Retained<NSAlert> {
     a
 }
 
+/// `main` blocks these signals, and a window can stay open for hours. Nothing runs yet that has to be stopped first.
+fn end_when_asked() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| millryte::signals::on_stop(|| std::process::exit(0)));
+}
+
 /// Whether the first of two buttons was clicked.
 fn show(w: &Window, mtm: MainThreadMarker) -> bool {
+    end_when_asked();
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     #[allow(deprecated)]
@@ -138,6 +145,43 @@ fn png(w: &Window, mtm: MainThreadMarker) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Not a test: the process that the next one stops.
+    #[test]
+    #[ignore = "the other process of a_window_does_not_keep_the_app_from_being_stopped"]
+    fn waits_as_with_a_window() {
+        std::thread::spawn(|| {
+            millryte::signals::block();
+            end_when_asked();
+            println!("waits");
+            std::thread::sleep(Duration::from_secs(20));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_window_does_not_keep_the_app_from_being_stopped() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        c.args(["--ignored", "--nocapture", "waits_as_with_a_window"]);
+        c.stdout(std::process::Stdio::piped());
+        // As in `main`: blocked before there is any thread.
+        unsafe {
+            c.pre_exec(|| {
+                millryte::signals::block();
+                Ok(())
+            })
+        };
+        let mut child = c.spawn().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(lines.any(|l| l.unwrap().contains("waits")));
+        let asked = std::time::Instant::now();
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        assert_eq!(child.wait().unwrap().code(), Some(0));
+        assert!(asked.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn the_windows_say_what_was_agreed_and_never_offer_to_replace() {
