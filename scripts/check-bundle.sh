@@ -41,6 +41,19 @@ that "and is still signed when it is copied out of the app" codesign --verify --
 SAYS="$(otool -L "$H")"
 that "and does without AppKit" eval '[[ "$SAYS" == *libSystem* && "$SAYS" != *AppKit* ]]'
 that "nothing changed after the app was signed" codesign --verify --deep --strict "$DIR/out/Millryte.app"
+# The icon that Info.plist names.
+icon() { echo "$1/Contents/Resources/$(plutil -extract CFBundleIconFile raw "$1/Contents/Info.plist").icns"; }
+that "it has the icon" cmp -s "$(icon "$DIR/out/Millryte.app")" "$ROOT/resources/icon.icns"
+for NAME in icon icon-test; do
+  iconutil -c iconset -o "$DIR/$NAME.iconset" "$ROOT/resources/$NAME.icns"
+  # Why not 16 and 32: see scripts/draw-icons.sh.
+  that "$NAME.icns has the sizes from 128 up, and no smaller one" test "$(ls "$DIR/$NAME.iconset" | tr '\n' ' ')" = \
+    "icon_128x128.png icon_128x128@2x.png icon_256x256.png icon_256x256@2x.png icon_512x512.png icon_512x512@2x.png "
+done
+sed 's/"au.com.deverge.millryte"/"test.millryte.icon"/' "$ROOT/resources/millryte.json" > "$DIR/test.json"
+mkdir "$DIR/test"
+that "a test copy is made" eval '"$ROOT/scripts/bundle-mac.sh" --test test.millryte.icon "$DIR/test.json" "$DIR/tools" "$DIR/test" >"$DIR/said" 2>&1'
+that "and its icon says TEST" cmp -s "$(icon "$DIR/test/Millryte.app")" "$ROOT/resources/icon-test.icns"
 
 printf '#!/bin/sh\necho floor 98.7.6\n' > "$DIR/tools/floor"; chmod +x "$DIR/tools/floor"
 that "a bundle with another version of a tool is made" bundle

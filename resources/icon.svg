@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<!-- The millstone of the menu bar (src/bin/app/icon.rs), from the same numbers. scripts/draw-icons.sh makes the .icns files. -->
+<defs><linearGradient id="tc" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f0bd55"/>
+<stop offset="1" stop-color="#c98420"/>
+</linearGradient>
+<linearGradient id="sc" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f1eee8"/>
+<stop offset="1" stop-color="#b9b2a6"/>
+</linearGradient>
+<linearGradient id="rc" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/>
+<stop offset="1" stop-color="#8d8577"/>
+</linearGradient>
+</defs>
+<rect x="100" y="100" width="824" height="824" rx="186" fill="url(#tc)"/>
+<circle cx="512" cy="536" r="322" fill="#7a4a08" opacity=".35"/>
+<circle cx="512" cy="512" r="322" fill="url(#rc)"/>
+<circle cx="512" cy="512" r="304" fill="url(#sc)"/>
+<path transform="translate(190.0 190.0) scale(35.77777777777778)" fill="#ffffff" opacity=".7" d="M6.000 6.000L6.000 2.000L7.000 2.000L7.000 6.000ZM8.929 4.687L11.758 1.858L12.606 2.707L9.778 5.535ZM12.000 6.000L16.000 6.000L16.000 7.000L12.000 7.000ZM13.313 8.929L16.142 11.758L15.293 12.606L12.465 9.778ZM12.000 12.000L12.000 16.000L11.000 16.000L11.000 12.000ZM9.071 13.313L6.242 16.142L5.394 15.293L8.222 12.465ZM6.000 12.000L2.000 12.000L2.000 11.000L6.000 11.000ZM4.687 9.071L1.858 6.242L2.707 5.394L5.535 8.222ZM7 7H11V11H7Z" />
+<path transform="translate(190 182) scale(35.77777777777778)" fill="#4b443a" d="M6.000 6.000L6.000 2.000L7.000 2.000L7.000 6.000ZM8.929 4.687L11.758 1.858L12.606 2.707L9.778 5.535ZM12.000 6.000L16.000 6.000L16.000 7.000L12.000 7.000ZM13.313 8.929L16.142 11.758L15.293 12.606L12.465 9.778ZM12.000 12.000L12.000 16.000L11.000 16.000L11.000 12.000ZM9.071 13.313L6.242 16.142L5.394 15.293L8.222 12.465ZM6.000 12.000L2.000 12.000L2.000 11.000L6.000 11.000ZM4.687 9.071L1.858 6.242L2.707 5.394L5.535 8.222ZM7 7H11V11H7Z"/>
+</svg>

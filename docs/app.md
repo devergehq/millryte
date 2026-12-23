@@ -124,6 +124,10 @@ What Claude Code did in headless sessions (2.1.357), which decided the design:
 `src/bin/app/layout.rs` says what is in the menu, `menu.rs` shows it, and `icon.rs` draws the icon. The menu and
 `millryte status` are both made from one `Status`, so they cannot disagree. The command also gives the reasons.
 
+**The app's icon** in Finder and in its windows is `resources/icon.svg`, the same millstone in colour. `icon-test.svg` is the one
+of a test copy. After a change to a drawing, `scripts/draw-icons.sh` makes the `.icns` files, which are in the repository so
+that a build needs no other tool.
+
 ## Opening a tool signed in
 
 A click on a running tool asks it for a one-time link, and the app opens that through macOS. `src/links.rs` is the app's half
@@ -178,7 +182,7 @@ is the safe mistake. To see what the app sees on this Mac, without changing anyt
 
 Only the table that ships, in a bundle, makes the real app. With any other identifier, folder, port, program or setting, or
 with the stand-in in a tool's place, it is a test copy. The menu then begins with "TEST COPY, not your real tools", as does
-`millryte status`, and the menu bar has "TEST" beside the icon. The app works this out itself; there is nothing to set.
+`millryte status`, the menu bar has "TEST" beside the icon, and the app's own icon has a red band with "TEST". The app works this out itself; there is nothing to set.
 
 ## Trying a tool against the app
 
