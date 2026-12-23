@@ -131,25 +131,39 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    /// A process that another test is just starting has our open files for a moment, so a lock that was closed can be
+    /// held a little longer.
+    fn soon(mut free: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            if free() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the lock is still held");
+    }
+
     #[test]
     fn an_update_and_commands_keep_each_other_out() {
         let d = tempfile::tempdir().unwrap();
         let open = || Lock::open(d.path()).unwrap();
         let (a, b) = (open(), open());
         assert!(a.try_shared() && b.try_shared());
-        let mut c = open().try_alone();
-        assert!(c.is_err());
+        let mut c = Some(open().try_alone().unwrap_err());
         a.unlock();
         drop(b);
-        // A process that another test is just starting has a copy of `b` for a moment.
-        for _ in 0..400 {
-            c = c.or_else(Lock::try_alone);
-            if c.is_ok() {
-                break;
+        let mut alone = None;
+        soon(|| match c.take().unwrap().try_alone() {
+            Ok(l) => {
+                alone = Some(l);
+                true
             }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let c = c.unwrap();
+            Err(l) => {
+                c = Some(l);
+                false
+            }
+        });
+        let c = alone.unwrap();
         assert!(!a.try_shared());
         c.unlock();
         assert!(a.try_shared());
@@ -177,7 +191,7 @@ mod tests {
         let command = Lock::open(d.path()).unwrap();
         assert!(!command.try_shared());
         drop(helper);
-        assert!(command.try_shared());
+        soon(|| command.try_shared());
     }
 
     #[test]
