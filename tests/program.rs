@@ -520,9 +520,16 @@ fn killed_at_every_step_it_ends_whole() {
                     let killed = || w.root().join("killed").exists();
                     let written = w.while_an_agent_writes(|| {
                         w.go();
-                        // "handed" and "taken" are not known to both.
+                        // "handed" and "taken" are not known to both, so nothing is killed. Without a wait for the result, an
+                        // update that has not begun yet would look like one that is over.
                         let none = kill == "both:handed" || kill == "both:taken";
-                        w.soon(&format!("{kill} is reached"), S(60), || none || killed());
+                        w.soon(&format!("{kill} is reached"), S(60), || {
+                            if none {
+                                w.report().is_some()
+                            } else {
+                                killed()
+                            }
+                        });
                         std::thread::sleep(Duration::from_millis(500));
                         w.soon(&format!("{words} {kill}: over"), S(60), || over(&w));
                     });
@@ -532,6 +539,8 @@ fn killed_at_every_step_it_ends_whole() {
                     w.is_whole(&now, store, written, &format!("{words} {kill}"));
                     if *words == BAD {
                         assert_eq!(now, "1.2.0", "{kill}\n{}", w.log());
+                    } else if kill == "both:handed" || kill == "both:taken" {
+                        assert_eq!(now, "1.3.0", "nothing stopped it\n{}", w.log());
                     }
                     println!("{words} {kill}: {now}, {written} notes");
                 }
