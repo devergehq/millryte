@@ -16,7 +16,7 @@ use millryte::update::journal::{self, Commands, Owner, State};
 use millryte::update::lock::Lock;
 use millryte::update::{begin, helper_job};
 use service::{each, link, script, shared, Pretend};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -843,12 +843,76 @@ fn the_app_can_quit_at_every_moment_of_the_hand_over() {
     });
 }
 
-/// The real Floor and the real rulebook, on made-up stores, with posts made through the launcher. `MILLRYTE_TEST_REAL` is a folder
-/// with `old/floor`, `old/rulebook`, `new/floor` and `new/rulebook`, where the new ones raise the version of their stores, and with
-/// `rulebook.db`, made by the old one, with an active rule. To go back, a third tool passes its trial and then crashes.
+/// Every row of every table, each value with the name of its column. The step of a throwaway version adds a table, which is left out.
+type Rows = BTreeMap<String, Vec<BTreeMap<String, String>>>;
+
+/// The session in Drafting Desk that the agent writes to.
+const AGENT: &str = "the-agent-writes-here";
+
+fn rows(store: &Path) -> Rows {
+    let c = rusqlite::Connection::open(store).unwrap();
+    let tables = "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'made_up_step'";
+    let mut tables = c.prepare(tables).unwrap();
+    let tables = tables.query_map([], |r| r.get::<_, String>(0)).unwrap();
+    let read = |table: String| {
+        let mut all = c.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+        let columns: Vec<String> = all.column_names().map(str::to_owned).collect();
+        let row = |r: &rusqlite::Row| {
+            let value = |(i, n): (usize, &String)| {
+                let v: rusqlite::types::Value = r.get(i)?;
+                Ok((n.clone(), format!("{v:?}")))
+            };
+            let mut row: BTreeMap<_, _> = columns
+                .iter()
+                .enumerate()
+                .map(value)
+                .collect::<rusqlite::Result<_>>()?;
+            // When the agent was last there, on its own row. Nothing else may change.
+            if table == "agents" {
+                row.remove("seen_at");
+            } else if row.get("slug").is_some_and(|s| s.contains(AGENT)) {
+                row.remove("updated_at");
+            }
+            Ok(row)
+        };
+        let all = all.query_map([], row).unwrap().map(Result::unwrap);
+        let all = all.collect();
+        (table, all)
+    };
+    tables.map(|t| read(t.unwrap())).collect()
+}
+
+/// What is in one and not in the other, as `table: row`. A row with a new column is the same row.
+fn missing(from: &Rows, there: &Rows) -> Vec<String> {
+    let mut out = vec![];
+    for (table, rows) in from {
+        let none = vec![];
+        let mut left: Vec<_> = there.get(table).unwrap_or(&none).iter().collect();
+        for row in rows {
+            let same = |o: &&BTreeMap<_, _>| row.iter().all(|(k, v)| o.get(k) == Some(v));
+            match left.iter().position(same) {
+                Some(i) => drop(left.swap_remove(i)),
+                None => out.push(format!("{table}: {row:?}")),
+            }
+        }
+    }
+    out
+}
+
+/// The four real tools, on made-up stores that hold what a person signed off, while an agent writes through the launcher.
+/// `MILLRYTE_TEST_REAL` is the folder that `scripts/real-tools.sh` makes. To go back, a fifth tool passes its trial and then crashes.
 #[test]
-#[ignore = "needs real tools: see MILLRYTE_TEST_REAL"]
-fn real_tools_go_forward_and_back_with_every_post_and_rule() {
+#[ignore = "needs real tools: see scripts/real-tools.sh"]
+fn real_tools_go_forward_and_back_and_everything_signed_off_stays() {
+    const REAL: [(&str, &str); 4] = [
+        ("floor", "FLOOR_DB"),
+        ("rulebook", "RULEBOOK_DB"),
+        ("drafting-desk", "DRAFTING_DESK_DB"),
+        ("review-desk", "REVIEW_DESK_DB"),
+    ];
+    // Without `gh`, `floor` and `rulebook`: a desk would run them.
+    const PATH: &str = "/usr/bin:/bin";
+    const NONE: [String; 0] = [];
     let real = PathBuf::from(std::env::var("MILLRYTE_TEST_REAL").unwrap());
     for (words, version) in [("store=1", "1.3.0"), ("store=1,outside,crash=300", "1.2.0")] {
         let dir = tempfile::Builder::new()
@@ -867,25 +931,23 @@ fn real_tools_go_forward_and_back_with_every_post_and_rule() {
         std::fs::create_dir_all(w.home()).unwrap();
         // Where the launcher looks.
         std::os::unix::fs::symlink(w.home(), user.join(".millryte")).unwrap();
-        std::fs::copy(real.join("rulebook.db"), root.join("rulebook.db")).unwrap();
+        let store = |name: &str| root.join(format!("{name}.db"));
+        for (name, _) in &REAL[1..] {
+            std::fs::copy(real.join(format!("{name}.db")), store(name)).unwrap();
+        }
         let tool = |name: &str, var: &str, program: &str, words: &str| {
-            let store = root.join(format!("{name}.db"));
             let port = if name == "floor" { w.port } else { free() };
             serde_json::json!({
                 "name": name, "title": name, "port": port, "program": format!("Helpers/{program}"),
-                "store": { "variable": var, "path": store }, "env": { var: store, "STAND_IN": words },
+                "store": { "variable": var, "path": store(name) },
+                "env": { var: store(name), "STAND_IN": words, "PATH": PATH },
             })
         };
-        let table = |words: &str| {
-            let tools = [
-                tool("floor", "FLOOR_DB", "floor", ""),
-                tool("rulebook", "RULEBOOK_DB", "rulebook", ""),
-                tool("review-desk", "STAND_IN_DB", "stand-in", words),
-            ];
-            serde_json::json!({ "identifier": APP, "home": w.home(), "tools": tools }).to_string()
-        };
+        let mut tools: Vec<_> = REAL.iter().map(|(n, var)| tool(n, var, n, "")).collect();
+        tools.push(tool("fifth", "STAND_IN_DB", "stand-in", "store=1"));
         // Ports stay the same in both.
-        let old = table("store=1");
+        let old = serde_json::json!({ "identifier": APP, "home": w.home(), "tools": tools });
+        let old = old.to_string();
         let new = old.replace("\"store=1\"", &format!("\"{words}\""));
         for (app, v, table, set) in [
             (w.place(), "1.2.0", &old, "old"),
@@ -893,7 +955,7 @@ fn real_tools_go_forward_and_back_with_every_post_and_rule() {
         ] {
             bundle(&app, v, table);
             let helpers = app.join("Contents/Helpers");
-            for name in ["floor", "rulebook"] {
+            for (name, _) in REAL {
                 std::fs::copy(real.join(set).join(name), helpers.join(name)).unwrap();
                 sign(&helpers.join(name));
             }
@@ -936,8 +998,8 @@ fn real_tools_go_forward_and_back_with_every_post_and_rule() {
                 .args(args)
                 .current_dir(&user)
                 .env("HOME", &user)
-                .env("FLOOR_DB", root.join("floor.db"))
-                .env("RULEBOOK_DB", root.join("rulebook.db"))
+                .env("PATH", PATH)
+                .envs(REAL.map(|(name, var)| (var, store(name))))
                 .output()
                 .unwrap();
             assert!(
@@ -947,25 +1009,53 @@ fn real_tools_go_forward_and_back_with_every_post_and_rule() {
             );
             String::from_utf8(out.stdout).unwrap()
         };
+        // Each goes into a row of its own.
+        let write = |n: &str| {
+            let note = format!("note {n}");
+            run("floor", &["say", &note]);
+            run("drafting-desk", &["say", "--session", AGENT, &note]);
+            let to = ["message", "reply", "--review", "2", "--step", "draft"];
+            run("review-desk", &[&to[..], &["--body", &note]].concat());
+            let rule =
+                "--prevents loss --stages build --scope everywhere --why made-up --evidence mill";
+            let rule: Vec<&str> = rule.split(' ').collect();
+            run(
+                "rulebook",
+                &[&["propose", "--statement", &note], &rule[..]].concat(),
+            );
+        };
         run(
             "floor",
             &["join", "--project", "made-up", "--area", "agent"],
         );
-        let rules = run("rulebook", &["--json", "list"]);
-        assert!(rules.contains("\"state\":\"active\""), "{rules}");
-        let at = |name: &str| {
-            let c = rusqlite::Connection::open(root.join(format!("{name}.db"))).unwrap();
+        write("before");
+        // What the tools themselves show.
+        let shown = || {
+            [
+                run("rulebook", &["--json", "show", "1"]),
+                run("drafting-desk", &["session", "show", "a-made-up-mill"]),
+                run(
+                    "review-desk",
+                    &["--json", "review", "show", "--review", "1"],
+                ),
+            ]
+        };
+        let all = || REAL.map(|(name, _)| rows(&store(name)));
+        let at = |store: &Path| {
+            let c = rusqlite::Connection::open(store).unwrap();
             c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap()
         };
-        let before = (at("floor"), at("rulebook"));
+        let versions = || REAL.map(|(name, _)| at(&store(name)));
+        let before = (versions(), shown(), all());
+        assert!(before.1[0].contains("\"state\":\"active\""));
 
         let stop = AtomicBool::new(false);
-        let posts = std::thread::scope(|s| {
+        let notes = std::thread::scope(|s| {
             let agent = s.spawn(|| {
                 let mut n = 0;
                 while !stop.load(SeqCst) {
-                    run("floor", &["say", &format!("post number {n}")]);
+                    write(&n.to_string());
                     n += 1;
                 }
                 n
@@ -984,37 +1074,82 @@ fn real_tools_go_forward_and_back_with_every_post_and_rule() {
         });
         assert!(over(&w), "{:?}\n{}", journal::read(&w.home()), w.log());
         assert_eq!(w.runs().as_deref(), Some(version), "{}", w.log());
-        let after = (at("floor"), at("rulebook"));
-        if version == "1.2.0" {
-            assert_eq!(after, before);
-            // They had been upgraded, and that is kept.
-            let backups = std::fs::read_dir(w.home().join("backups")).unwrap();
-            let kept = |name: &str| format!("{name}.before-going-back-1.db");
-            let folder = backups.last().unwrap().unwrap().path();
-            for (name, was) in [("floor", before.0), ("rulebook", before.1)] {
-                let c = rusqlite::Connection::open(folder.join(kept(name))).unwrap();
-                let v: i64 = c
-                    .query_row("PRAGMA user_version", [], |r| r.get(0))
-                    .unwrap();
-                assert!(v > was, "{name} had not been upgraded");
+
+        assert!(notes > 0, "the agent wrote nothing during the update");
+        let next = before.0.map(|v| v + 1);
+        let now = if version == "1.2.0" {
+            // The new versions had raised them, and that is kept.
+            let backups = std::fs::read_dir(w.home().join("backups"));
+            let backups =
+                backups.expect("no newer store was kept: did the new versions raise anything?");
+            let folders: Vec<_> = backups.map(|f| f.unwrap().path()).collect();
+            let [folder] = &folders[..] else {
+                panic!("{folders:?}")
+            };
+            let kept = REAL.map(|(n, _)| folder.join(format!("{n}.before-going-back-1.db")));
+            assert_eq!(kept.each_ref().map(|k| at(k)), next);
+            for (kept, before) in kept.iter().zip(&before.2) {
+                assert_eq!(missing(before, &rows(kept)), NONE);
             }
+            before.0
         } else {
+            next
+        };
+        assert_eq!(versions(), now);
+        assert_eq!(shown(), before.1, "what the tools show");
+        let after = all();
+        for ((name, _), (before, after)) in REAL.iter().zip(before.2.iter().zip(&after)) {
+            assert_eq!(missing(before, after), NONE, "{name} lost this");
+            // The rulebook writes two rows for each, and only one has the words.
+            let (rules, new): (Vec<_>, Vec<_>) = missing(after, before)
+                .into_iter()
+                .partition(|r| r.starts_with("rules: "));
+            let number = |row: &String| {
+                let (_, rest) = row
+                    .split_once("note ")
+                    .unwrap_or_else(|| panic!("{name}: {row}"));
+                let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap();
+                rest[..end].parse::<usize>().unwrap()
+            };
+            let mut new: Vec<_> = new.iter().map(number).collect();
+            new.sort();
+            assert_eq!(new, Vec::from_iter(0..notes), "{name}: each note once");
+            assert_eq!(rules.len(), if *name == "rulebook" { notes } else { 0 });
+        }
+
+        // The versions that are there now can also write.
+        write("after");
+        assert_eq!(versions(), now);
+        for ((name, _), (after, last)) in REAL.iter().zip(after.iter().zip(&all())) {
+            assert_eq!(missing(after, last), NONE, "{name} lost this");
+            let new = missing(last, after);
             assert!(
-                after.0 > before.0 && after.1 > before.1,
-                "{before:?} {after:?}"
+                new.iter().any(|r| r.contains("note after")),
+                "{name}: {new:?}"
             );
         }
-        assert_eq!(run("rulebook", &["--json", "list"]), rules, "the rules");
-        let c = rusqlite::Connection::open(root.join("floor.db")).unwrap();
-        let got: (i64, i64) = c
-            .query_row(
-                "SELECT count(DISTINCT body), count(*) FROM entries WHERE body LIKE 'post number %'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(got, (posts, posts), "a post is lost or was made twice");
-        println!("{version}: {posts} posts, stores {before:?} to {after:?}");
+
+        // It would have been seen if one thing that a person signed had changed.
+        for (i, change) in [
+            (1, "DROP TRIGGER events_no_update; UPDATE events SET sig = 'other' WHERE id = (SELECT min(id) FROM events WHERE kind = 'activated')"),
+            (2, "DROP TRIGGER confirmations_no_update; UPDATE confirmations SET confirmed_by = 'Another' WHERE id = 1"),
+            (2, "DROP TRIGGER confirmations_no_update; UPDATE confirmations SET confirmed_at = 'later' WHERE id = 1"),
+            (3, "UPDATE briefs SET confirmed_at = confirmed_at + 1"),
+            (3, "UPDATE drafts SET approved_at = approved_at + 1"),
+            (3, "DELETE FROM review_messages WHERE review_id = 1"),
+        ] {
+            let copy = root.join("changed.db");
+            let _ = std::fs::remove_file(&copy);
+            let c = rusqlite::Connection::open(store(REAL[i].0)).unwrap();
+            c.execute("VACUUM INTO ?1", [copy.to_str().unwrap()]).unwrap();
+            let c = rusqlite::Connection::open(&copy).unwrap();
+            c.execute_batch(change).unwrap();
+            assert_eq!(missing(&before.2[i], &rows(&copy)).len(), 1, "{change}");
+        }
+        println!(
+            "{version}: {notes} notes in each, stores {:?} to {now:?}",
+            before.0
+        );
     }
 }
 

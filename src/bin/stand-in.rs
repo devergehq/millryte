@@ -90,10 +90,11 @@ fn take(fd: i32, port: u16) -> TcpListener {
     }
 }
 
-const TOOLS: [&str; 4] = ["drafting-desk", "review-desk", "floor", "rulebook"];
+/// The last one is for a table that already has the four real tools in it.
+const TOOLS: [&str; 5] = ["drafting-desk", "review-desk", "floor", "rulebook", "fifth"];
 
-/// "Which address a tool accepts" in part 1. A real tool has one name of its own. This one plays any of the four,
-/// so it cannot refuse the names of the other three.
+/// "Which address a tool accepts" in part 1. A real tool has one name of its own. This one plays any of them,
+/// so it cannot refuse the names of the others.
 fn accepts(name: &str, safe: bool, changes: bool, hostname: bool) -> bool {
     let label = (1..=63).contains(&name.len())
         && name

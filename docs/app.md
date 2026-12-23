@@ -330,7 +330,7 @@ bundle; the real identifier has to be asked for with `--real`, because opening t
 ## Making a release
 
 `resources/tools.json` names the version and the commit of each tool, and the Node and pnpm that build its dashboard. Rust is the
-one in `rust-toolchain.toml`, for all of them. **The four on the list have to be tested together before a release.**
+one in `rust-toolchain.toml`, for all of them. **The four on the list have to be tested together before a release.** See "The real tools in an update" below.
 
 | Step | What it does |
 |---|---|
@@ -355,6 +355,29 @@ Each step stops instead of guessing:
 "Repeatable" means the same commits, libraries, compilers and settings. It does not mean the same bytes: a signature has the time in
 it, and a dashboard has a random number in the names of some files. `NOT_NOTARIZED=1 scripts/pack-release.sh` is for trying it
 without Apple. The files then say so in their names.
+
+## The real tools in an update
+
+At each release, and when `resources/tools.json` changes. The other tests have a stand-in in every tool's place; this one has the
+four programs of the release. It needs no certificate, and never opens a store of yours:
+
+```
+SIGN_ID=- scripts/bundle-mac.sh --release <folder>
+scripts/real-tools.sh <folder>/Millryte.app <new folder>
+MILLRYTE_TEST_REAL=<new folder> cargo test --test program -- --ignored --nocapture real_tools
+```
+
+All four go to a newer version whose stores have a higher number, once to stay there, and once to be taken back because another
+tool crashes. Meanwhile an agent writes to all four through the launcher. The stores are made up, and hold confirmed designs, an
+approved review, a comment and an active rule. Afterwards every row from before has to be there unchanged, with who confirmed what
+and when, and every note of the agent exactly once. The versions of the release then have to read and write their stores again.
+
+**The newer versions are throwaway builds.** `scripts/real-tools.sh` makes them from the commits on the list, and gives each a real,
+tiny step: a store number that is one higher, and one new table. Raising only the number is not enough. A tool may then make all its
+tables again and fail at the first one, as the rulebook did. When a tool has changed so much that its step no longer fits, the script
+stops and names it. Then correct the step in the script.
+
+**It does not show** that a tool's own next step keeps its data. When a tool raises its store number, put that version into `new/`.
 
 ## At each release, the first one too: from a second device
 
