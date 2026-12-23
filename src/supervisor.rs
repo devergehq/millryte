@@ -5,12 +5,13 @@ use crate::status::{Notice, State, Status, ToolStatus};
 use crate::tool::{Msg, Runner, Shared};
 use crate::update;
 use crate::update::helper::{Answer, Told};
+use crate::update::offers::Offer;
 use crate::update::words::{self, Said};
 use serde::{Deserialize, Serialize};
 use std::io::Result;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -30,6 +31,8 @@ struct Tool {
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
+type OnFile = Box<dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync>;
+
 pub struct Supervisor {
     tools: Vec<Tool>,
     home: PathBuf,
@@ -41,6 +44,10 @@ pub struct Supervisor {
     names: Mutex<Vec<String>>,
     /// About the last update.
     update: Mutex<Option<Said>>,
+    /// A newer version that waits.
+    offer: Mutex<Option<Offer>>,
+    /// Takes a new version from a file. Not there in an app that does not update itself.
+    file: OnceLock<OnFile>,
 }
 
 impl Supervisor {
@@ -62,6 +69,8 @@ impl Supervisor {
             commands: Mutex::default(),
             names: Mutex::default(),
             update: Mutex::default(),
+            offer: Mutex::default(),
+            file: OnceLock::new(),
         }
     }
 
@@ -146,6 +155,8 @@ impl Supervisor {
             commands: Mutex::default(),
             names: Mutex::default(),
             update: Mutex::default(),
+            offer: Mutex::default(),
+            file: OnceLock::new(),
         })
     }
 
@@ -177,6 +188,7 @@ impl Supervisor {
             commands: self.commands.lock().unwrap().clone(),
             names: self.names.lock().unwrap().clone(),
             update,
+            offer: self.offer.lock().unwrap().clone(),
             tools,
         }
     }
@@ -196,6 +208,20 @@ impl Supervisor {
     /// About an update that is over, or was not begun. In the menu and in the status.
     pub fn update(&self, said: Option<Said>) {
         *self.update.lock().unwrap() = said;
+    }
+
+    pub(crate) fn offer(&self, o: Option<Offer>) {
+        *self.offer.lock().unwrap() = o;
+    }
+
+    pub(crate) fn on_file(&self, f: OnFile) {
+        let _ = self.file.set(f);
+    }
+
+    /// For the command: a file with a new version. Gives the text for the user, as an error if it was not accepted.
+    pub fn file(&self, name: &str) -> std::result::Result<String, String> {
+        let f = self.file.get();
+        f.map_or_else(|| Err(words::NO_UPDATES.into()), |f| f(name))
     }
 
     /// What the menu calls a tool.

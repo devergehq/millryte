@@ -7,7 +7,7 @@ How the menu-bar app is put together. What it agrees with the tools is in [tool-
 | Program | What it is | In the bundle |
 |---|---|---|
 | `millryte-app` | The menu-bar app: `Contents/MacOS/Millryte` | Yes |
-| `millryte` | The command: the state of every tool, and start, stop, restart | Yes |
+| `millryte` | The command: the state of every tool, start, stop, restart, and a new version from a file | Yes |
 | `launcher` | What the commands on PATH start. The app copies it to `~/.millryte/launcher` | Yes |
 | `millryte-helper` | Finishes an update, or takes it back. The app copies it out, and macOS runs the copy as a job of its own | Yes |
 | `headless` | The app without its menu, for tests and for trying a tool | No |
@@ -73,7 +73,7 @@ Logs are in `~/.millryte/logs`: `<tool>.log` is the tool's standard error, with 
 
 ## Updates
 
-In `src/update/`. Nothing in the app starts an update yet: that comes with looking for new versions. What holds between
+In `src/update/`. An update begins only with a click in the menu ([below](#finding-a-new-version)). What holds between
 the app, its helper and the tools is in [part 4 of the agreement](tool-agreement.md#4-the-lock-and-the-journal).
 
 | Step | What happens | If it fails |
@@ -97,7 +97,8 @@ one, and loses the helper for good at each one, while an agent writes.
 | `again.rs` | Gives macOS the helper's job again when it is gone |
 | `message.rs` | The helper's one message, for when no app can say what is in the way |
 | `power.rs` | No update on battery power below 20% |
-| `words.rs` | What the menu and `millryte status` say about an update that is over, or could not begin |
+| `offers.rs`, `release.rs`, `fetch.rs` | Finding, getting, checking and offering a new version |
+| `words.rs` | Every text about a new version and about an update that is over, or could not begin |
 
 - **A tool that does not work already** does not stop an update. If its current version does not run on its copy, only the
   new one is tried, on a fresh copy, and it need not work. Afterwards the menu names the tool as not checked. If the update
@@ -105,8 +106,9 @@ one, and loses the helper for good at each one, while an agent writes.
   the copy either, because then nobody knows. Going back puts such a store back only if its version has changed.
 - **A store that cannot be copied does stop it.** The menu names the tool, and nothing was changed. This is a limit of the
   first release.
-- **How it ended** is in `~/.millryte/update-result.json`. The app reads it at its start and after the check. It can be
-  missing, and then the menu says nothing. That a tool was not checked is said until it runs, and
+- **How it ended** is in `~/.millryte/update-result.json`. The app reads it at its start and after the check, and
+  once more when the helper has closed the update. Nothing waits for this file: if it cannot be written, the helper tries again
+  for ten seconds once the app and the tools run. It can be missing, and then the menu says nothing. That a tool was not checked is said until it runs, and
   for a day at most.
 - **What a store held before its backup was put back** is kept beside the backup. The menu shows it in the Finder, and
   `helper.log` and `millryte status` give the path.
@@ -132,6 +134,32 @@ one, and loses the helper for good at each one, while an agent writes.
 `lock.rs` and `journal.rs` are for the launcher and the update helper too. `look.rs` finds who has a store open, through
 `millryte store-holders`, a process of its own for the same reason as `port-holder`. What may only be done while nobody has
 a store open asks for a `Quiet`, and only a look with the lock held alone gives one.
+
+### Finding a new version
+
+**Only an app that was built with `UPDATES=1 PROFILE=release scripts/bundle-mac.sh --real` does this.** One that you build yourself never looks
+for a version and never replaces itself.
+
+| | |
+|---|---|
+| When | A minute after the start, and every six hours. Time asleep counts. Again after ten minutes if there was no connection, and after an hour if a look failed in another way |
+| Which hosts | `github.com`, one request, of which only the redirect is read: it names the newest version. For a newer one also `release-assets.githubusercontent.com`, where GitHub keeps the files. No other host, whatever a redirect says |
+| What a request says | "Millryte", and nothing about you, your Mac or your version. No cookies. The settings and proxy that you have for curl are not used |
+| What it gets | `Millryte-v<version>-macos.zip` and the same name with `.sha256`. Two requests to each host, once for each version |
+| What is checked | The sum. That every part is as it was signed, by Deverge. That it is the version that the release says, and newer than this one |
+| What you see | "Install Millryte ..." in the menu. Nothing while there is nothing newer or no internet |
+
+- **A release that is marked as a pre-release is not found.** GitHub leaves it out.
+- **From a file:** `millryte update <file>`, with its `.sha256` beside it. It gets the same checks and waits in the menu too.
+  The command makes a copy for the app, because macOS may not let the app read where the file is.
+- **One version waits at most.** Of two the newer one stays, and the other is deleted. It is checked again at each start.
+- **A version that did not work here is not offered again,** neither as a download nor as a file. The next one is.
+- **After an update that was refused or put off,** the version stays and is offered again, also one from a file.
+- **A download that does not pass the checks** is said in the menu, and not tried again before the next start.
+- The app that waits is `~/.millryte/update/Millryte.app`. `~/.millryte/download` is only used meanwhile.
+
+To see all of it in the menu, on a copy marked TEST with releases on this Mac: `scripts/show-update.sh`. It needs the
+signing identity, and it is visible: a menu-bar icon, and perhaps macOS's note about a background item.
 
 To try the tools of another table on copies: `cargo run --bin headless -- table.json --try new.json`. Each tool in both
 tables then needs `"store": { "variable": "FLOOR_DB", "path": "/tmp/my-test/floor.db" }`.
@@ -311,4 +339,4 @@ LAUNCHER=<new Millryte.app>/Contents/Helpers/launcher cargo test --manifest-path
 
 ## Not built yet
 
-Looking for new versions and downloading them, and putting the commands on PATH.
+Putting the commands on PATH.

@@ -3,6 +3,7 @@
 //! are killed with SIGKILL at every step.
 
 mod budget;
+mod github;
 mod service;
 
 use budget::Budget;
@@ -556,8 +557,10 @@ fn the_user_is_told_in_the_app_or_by_one_message_and_a_download_ends_it() {
         // Now nobody can.
         std::fs::remove_dir_all(w.place()).unwrap();
         w.jobs.restart(APP).unwrap();
-        w.soon("the message", S(30), || message.exists());
-        let text = std::fs::read_to_string(&message).unwrap();
+        // The file is there before its text is.
+        let text = || std::fs::read_to_string(&message).unwrap_or_default();
+        w.soon("the message", S(30), || text().ends_with('\n'));
+        let text = text();
         assert!(
             text.contains("Millryte 1.2.0") && text.contains("Your data is safe"),
             "{text}"
@@ -1085,7 +1088,8 @@ fn local_names_begin_at_a_start_and_after_a_check_but_never_during_one() {
             w.soon("it is over", S(60), || over(&w));
             let began = || std::fs::read_to_string(w.root().join("names")).unwrap_or_default();
             w.soon("names begin in both", S(10), || {
-                began().lines().count() >= 2
+                // A line is written in pieces.
+                began().matches('\n').count() >= 2
             });
             let all = began();
             let all: Vec<&str> = all.lines().collect();
@@ -1105,11 +1109,13 @@ fn local_names_begin_at_a_start_and_after_a_check_but_never_during_one() {
 fn an_app_that_is_not_ours_is_not_installed() {
     let w = World::new(GOOD, "");
     sign_as(&begin::new_app(&w.home()), "test.millryte.other");
+    // The file is there before its text is.
+    let why = || std::fs::read_to_string(w.root().join("go.why")).unwrap_or_default();
     let written = w.while_an_agent_writes(|| {
         w.go();
-        w.soon("why not", S(30), || w.root().join("go.why").exists());
+        w.soon("why not", S(30), || !why().is_empty());
     });
-    let why = std::fs::read_to_string(w.root().join("go.why")).unwrap();
+    let why = why();
     assert!(why.contains("not as it was signed"), "{why}");
     w.is_whole("1.2.0", 1, written, "not ours");
 }
@@ -1345,4 +1351,135 @@ fn a_helper_that_macos_takes_and_never_runs_stops_the_update_before_it_begins() 
     );
     assert!(s.login_items && w.report().is_none());
     w.is_whole("1.2.0", 1, written, "never run");
+}
+
+/// The app again, which now looks for new versions at a server on this Mac. The new app is there as a release, and not in the
+/// update's folder.
+fn from_a_release(w: &World) -> github::Server {
+    let s = github::server();
+    let d = tempfile::tempdir().unwrap();
+    std::fs::rename(begin::new_app(&w.home()), d.path().join("Millryte.app")).unwrap();
+    s.release("1.3.0", &github::zip(d.path(), "1.3.0"));
+    let file = w.place().join("Contents/Resources/test-github");
+    std::fs::write(file, &s.at).unwrap();
+    sign(&w.place());
+    w.jobs.restart(APP).unwrap();
+    s
+}
+
+fn waits(w: &World) -> Option<String> {
+    let offer = ask(&w.home(), &Ask::Status).ok()?.offer;
+    offer.filter(|o| !o.trying).map(|o| o.version)
+}
+
+#[test]
+fn a_release_is_found_downloaded_offered_and_installed_on_a_click() {
+    std::thread::scope(|s| {
+        for (words, version, store) in [(GOOD, "1.3.0", 2), (BAD, "1.2.0", 1)] {
+            s.spawn(move || {
+                let w = World::new(words, "");
+                let github = from_a_release(&w);
+                w.soon("it is offered", S(30), || {
+                    waits(&w).as_deref() == Some("1.3.0")
+                });
+                w.soon("all tools run", S(30), || w.runs().is_some());
+                assert_eq!(w.runs().as_deref(), Some("1.2.0"), "not without a click");
+                let written = w.while_an_agent_writes(|| {
+                    w.go();
+                    w.soon("a result", S(60), || w.report().is_some());
+                    w.soon("it is over", S(60), || over(&w));
+                });
+                w.is_whole(version, store, written, words);
+                assert_eq!(github.times(".zip"), 1);
+                if words == BAD {
+                    // It looks each second.
+                    let n = github.times("/latest");
+                    w.soon("it has looked again", S(30), || {
+                        github.times("/latest") > n + 1
+                    });
+                    assert_eq!(waits(&w), None, "not offered again");
+                    assert_eq!(github.times(".zip"), 1, "nor downloaded");
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn the_command_hands_over_a_file_and_says_what_came_of_it() {
+    let w = World::new(GOOD, "");
+    let update = |file: &Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_millryte"))
+            .args(["update", file.to_str().unwrap()])
+            .env("MILLRYTE_SAFE_MODE", "1")
+            .env("MILLRYTE_HOME", w.home())
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        (out.status.code().unwrap(), text.trim().to_owned())
+    };
+    let d = tempfile::tempdir().unwrap();
+    std::fs::rename(begin::new_app(&w.home()), d.path().join("Millryte.app")).unwrap();
+    let files = github::zip(d.path(), "1.3.0");
+    let own = "This build of Millryte does not update itself.";
+    assert_eq!(update(&files.zip), (1, own.into()));
+
+    let s = github::server();
+    let page = format!("{}/o/r/releases", s.at);
+    s.put("/o/r/releases/latest", 302, &page, b"");
+    std::fs::write(w.place().join("Contents/Resources/test-github"), &s.at).unwrap();
+    sign(&w.place());
+    w.jobs.restart(APP).unwrap();
+    w.soon("it looks for releases", S(30), || s.times("/latest") > 0);
+    let no = |why: &str| {
+        (
+            1,
+            format!("This file was not accepted: {why}. Nothing was changed."),
+        )
+    };
+    let sum = std::fs::read(&files.sum).unwrap();
+    std::fs::write(&files.sum, "0".repeat(64)).unwrap();
+    assert_eq!(update(&files.zip), no("its sum is wrong"));
+    std::fs::remove_file(&files.sum).unwrap();
+    assert_eq!(update(&files.zip), no("there is no .sha256 file beside it"));
+    std::fs::write(&files.sum, sum).unwrap();
+    github::mark(&files.zip);
+    let missing = update(&d.path().join("none.zip"));
+    assert!(
+        missing.1.contains("it could not be read: "),
+        "{}",
+        missing.1
+    );
+    assert_eq!(waits(&w), None);
+    let good = "Millryte 1.3.0 passed the checks and waits in the menu.";
+    assert_eq!(update(&files.zip), (0, good.into()));
+    w.soon("it waits", S(5), || waits(&w).as_deref() == Some("1.3.0"));
+    w.soon("all tools run", S(30), || w.runs().is_some());
+    // macOS refuses the exchange. The file is not needed a second time.
+    let folder = w.root().join("Applications");
+    let may_write = |yes: bool| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(if yes { 0o755 } else { 0o555 });
+        std::fs::set_permissions(&folder, mode).unwrap();
+    };
+    w.go();
+    // Not before: an update does not even begin in a folder that cannot be changed.
+    w.soon("the trial runs", S(30), || {
+        journal::read(&w.home()).is_ok_and(|j| j.state == State::Trying)
+    });
+    may_write(false);
+    w.soon("a result", S(60), || w.report().is_some());
+    w.soon("it is over", S(60), || over(&w));
+    assert_eq!(w.report().unwrap().outcome, Outcome::Refused);
+    w.is_whole("1.2.0", 1, 0, "refused");
+    w.soon("it is offered again", S(10), || {
+        waits(&w).as_deref() == Some("1.3.0")
+    });
+    assert!(said(&w).unwrap().refused);
+    may_write(true);
+    w.go();
+    w.soon("another result", S(60), || {
+        w.report().is_some_and(|r| r.outcome != Outcome::Refused)
+    });
+    w.is_whole("1.3.0", 2, 0, "from a file");
+    assert_eq!(github::marked(&w.place()), 0);
 }

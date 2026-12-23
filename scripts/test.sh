@@ -26,6 +26,7 @@ affects() {
     *.md | docs/* | LICENSE | .github/* | tests/again.rs | tests/handover.rs | tests/jobs.rs | tests/links.rs | tests/restore.rs) ;;
     src/bin/app/* | scripts/*) ;;
     tests/service/*) echo helper program ;;
+    tests/github/*) echo program ;;
     tests/budget/*) affects everything ;;
     tests/*.rs) basename "$1" .rs ;;
     src/bin/launcher.rs | src/bin/launcher/* | src/links.rs | src/commands.rs) echo launcher mcp app program ;;

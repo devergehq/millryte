@@ -1667,3 +1667,22 @@ fn a_trials_tool_that_hung_before_it_opened_its_copy_is_ended_by_the_next_app() 
     a.run();
     assert!(!runs(pid), "{pid} still runs");
 }
+
+/// The helper can write it only after the app has started, up to when it closes the update.
+#[test]
+fn how_an_update_ended_is_said_also_if_it_is_written_late() {
+    let dir = App::dir();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    Pen::take(&home, Owner::App).unwrap().sign_over().unwrap();
+    let helper = Pen::take(&home, Owner::Helper).unwrap();
+    helper.write(journal::State::Done).unwrap();
+    let a = App::start(dir, &[]);
+    a.run();
+    let says = || a.command(&["status"]);
+    let said = "Millryte 99.0.0";
+    assert!(!says().contains(said));
+    millryte::update::helper::Report::not_begun("99.0.0", "Floor does not answer").write(&home);
+    helper.clear().unwrap();
+    soon("it is said", || says().contains(said));
+}
