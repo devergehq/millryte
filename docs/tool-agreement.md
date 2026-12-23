@@ -652,8 +652,8 @@ sequenceDiagram
 - Is signed with the hardened runtime and none of its exceptions. Otherwise another program could run inside it.
 - Is the only program with this identifier. The launcher, the helper and the `millryte` command each have
   their own: the app's, then `.launcher` (the MCP process too), `.helper` and `.command`. `millryte dev` is part of the command.
-- Checks its whole bundle against its signature before it reads its table of tools, registers or listens, and ends if
-  anything was changed. macOS checks only the program for the tool, and not the table of tools beside it.
+- Uses only the table it was built with, and checks that its bundle is signed by us: the whole bundle, by the requirement
+  above, before it registers, listens or starts a tool. Otherwise it ends. macOS checks only the program for the tool.
 - Opens the tool's plain address when no link comes within 10 seconds of the click, and says so in its log and in the menu,
   without the link.
 - Runs from a launch agent in its bundle (`SMAppService.agent`), because only that can name a service and be kept running.
@@ -672,9 +672,9 @@ sequenceDiagram
 *Example.* The user clicks Open on Drafting Desk. The app writes `{"open":"9f2c"}`, the desk says hello with `9f2c`, the app
 asks for it, and the reply is `http://drafting-desk.localhost:7341/#auth=<token>`. The browser opens, signed in.
 
-*Test.* [`proofs/src/bin/link.rs`](../proofs/src/bin/link.rs): the signed app gets the link. Five others do not: a program
-with no certificate, the launcher, the MCP process, `millryte dev`, and the app's identifier with a development
-certificate. In a tool, without the app: send `open`, then search its output, its errors, `/health` and every command for
+*Test.* [`proofs/src/bin/link.rs`](../proofs/src/bin/link.rs): the signed app gets the link. Six others do not: a program
+with no certificate, the launcher, the MCP process, `millryte dev`, the app's identifier with a development certificate, and
+the app's program in a bundle that somebody else has signed. In a tool, without the app: send `open`, then search its output, its errors, `/health` and every command for
 the token.
 
 **The limit** is the one the desks already state. It stops an agent signing off by accident or with one command, not a

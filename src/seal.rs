@@ -1,10 +1,9 @@
-//! Whether this bundle is still as it was signed, resources included.
+//! Whether this bundle is ours, and still as it was signed, resources included.
 //!
 //! A tool has macOS check the app's signature before it hands over a sign-in link (part 7). For a running program
-//! that covers the program and not the files beside it. So the app itself makes sure that its table of tools is
-//! the one that was signed.
+//! that covers the program and not the files beside it. So the app itself checks the rest, by the same requirement.
 
-use std::ffi::{c_void, CString};
+use std::ffi::{c_char, c_void, CString};
 use std::path::Path;
 
 type Ref = *const c_void;
@@ -12,23 +11,51 @@ type Ref = *const c_void;
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFURLCreateFromFileSystemRepresentation(a: Ref, path: *const u8, n: isize, dir: u8) -> Ref;
+    fn CFStringCreateWithCString(a: Ref, text: *const c_char, encoding: u32) -> Ref;
     fn CFRelease(o: Ref);
 }
 #[link(name = "Security", kind = "framework")]
 extern "C" {
     fn SecStaticCodeCreateWithPath(url: Ref, flags: u32, code: *mut Ref) -> i32;
+    fn SecRequirementCreateWithString(text: Ref, flags: u32, requirement: *mut Ref) -> i32;
     fn SecStaticCodeCheckValidity(code: Ref, flags: u32, requirement: Ref) -> i32;
 }
 
 /// Every architecture, the programs inside, strictly, and no link that leads out of the bundle.
 const FLAGS: u32 = 1 | 1 << 3 | 1 << 4 | 1 << 7;
 
-/// `Err` says what is wrong, for a log.
-pub fn check(bundle: &Path) -> Result<(), String> {
+const UTF8: u32 = 0x0800_0100;
+
+/// The requirement in the agreement, for an app with this identifier.
+pub fn requirement(app: &str) -> String {
+    format!(
+        "anchor apple generic and identifier \"{app}\" \
+         and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
+         and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
+         and certificate leaf[subject.OU] = \"X5QKPRCC72\""
+    )
+}
+
+/// `rule` is what its signature has to be. `Err` says what is wrong, for a log.
+pub fn check(bundle: &Path, rule: &str) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
     let bytes = bundle.as_os_str().as_bytes();
     let path = CString::new(bytes).map_err(|e| e.to_string())?;
+    let text = CString::new(rule).map_err(|e| e.to_string())?;
     let status = unsafe {
+        let mut rule = std::ptr::null();
+        let string = CFStringCreateWithCString(std::ptr::null(), text.as_ptr(), UTF8);
+        if string.is_null() {
+            return Err("the requirement cannot be read".into());
+        }
+        let parsed = SecRequirementCreateWithString(string, 0, &mut rule);
+        CFRelease(string);
+        // Without it, any signature would do.
+        if parsed != 0 || rule.is_null() {
+            return Err(format!(
+                "the requirement cannot be read (macOS error {parsed})"
+            ));
+        }
         let url = CFURLCreateFromFileSystemRepresentation(
             std::ptr::null(),
             path.as_ptr().cast(),
@@ -36,22 +63,24 @@ pub fn check(bundle: &Path) -> Result<(), String> {
             1,
         );
         if url.is_null() {
+            CFRelease(rule);
             return Err("its path cannot be read".into());
         }
         let mut code = std::ptr::null();
         let mut status = SecStaticCodeCreateWithPath(url, 0, &mut code);
         CFRelease(url);
         if status == 0 {
-            status = SecStaticCodeCheckValidity(code, FLAGS, std::ptr::null());
+            status = SecStaticCodeCheckValidity(code, FLAGS, rule);
             CFRelease(code);
         }
+        CFRelease(rule);
         status
     };
     if status == 0 {
         Ok(())
     } else {
         Err(format!(
-            "{} is not as it was signed (macOS error {status}). Install Millryte again",
+            "{} is not as it was signed, or not signed by us (macOS error {status}). Install Millryte again",
             bundle.display()
         ))
     }
@@ -59,23 +88,24 @@ pub fn check(bundle: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::check;
+    use super::requirement;
     use std::path::Path;
     use std::process::Command;
 
     fn sign(what: &Path) {
+        sign_as("-", what);
+    }
+
+    fn sign_as(who: &str, what: &Path) {
         let done = Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-"])
+            .args(["--force", "--sign", who, "--timestamp=none"])
             .arg(what)
             .output()
             .unwrap();
         assert!(done.status.success(), "{done:?}");
     }
 
-    #[test]
-    fn a_bundle_with_any_file_changed_is_noticed() {
-        let d = tempfile::tempdir().unwrap();
-        let app = d.path().join("A.app");
+    fn bundle(app: &Path) {
         let at = |p: &str| app.join("Contents").join(p);
         for p in ["MacOS", "Helpers", "Resources"] {
             std::fs::create_dir_all(at(p)).unwrap();
@@ -87,10 +117,49 @@ mod tests {
         std::fs::write(at("Resources/millryte.json"), "{}").unwrap();
         std::fs::copy("/usr/bin/true", at("MacOS/A")).unwrap();
         std::fs::copy("/usr/bin/true", at("Helpers/tool")).unwrap();
+    }
+
+    /// `cargo test --lib seal -- --ignored`. It signs a folder of its own, and starts nothing.
+    #[test]
+    #[ignore = "needs the company's certificate"]
+    fn only_our_certificate_and_the_apps_identifier_will_do() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("A.app");
+        let ours = requirement("test.seal");
+        bundle(&app);
+        for (who, good) in [("Developer ID Application", true), ("-", false)] {
+            sign_as(who, &app.join("Contents/Helpers/tool"));
+            sign_as(who, &app);
+            assert_eq!(super::check(&app, &ours).is_ok(), good, "{who}");
+            assert!(super::check(&app, &requirement("test.other")).is_err());
+        }
+    }
+
+    /// Other tests have no certificate, so they only ask for the identifier.
+    const RULE: &str = "identifier \"test.seal\"";
+
+    fn check(app: &Path) -> Result<(), String> {
+        super::check(app, RULE)
+    }
+
+    #[test]
+    fn a_bundle_with_any_file_changed_is_noticed() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("A.app");
+        let at = |p: &str| app.join("Contents").join(p);
+        bundle(&app);
         assert!(check(&app).is_err(), "not signed as a bundle yet");
         sign(&at("Helpers/tool"));
         sign(&app);
         assert_eq!(check(&app), Ok(()));
+        for other in [
+            &requirement("test.seal"),
+            "identifier \"test.other\"",
+            "?",
+            "",
+        ] {
+            assert!(super::check(&app, other).is_err(), "{other}");
+        }
 
         for p in ["Resources/millryte.json", "Helpers/tool", "Info.plist"] {
             let was = std::fs::read(at(p)).unwrap();

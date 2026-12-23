@@ -1,4 +1,4 @@
-//! The one table of tools: name, port and program (D-44). It ships inside the signed bundle.
+//! The one table of tools: name, port and program (D-44). It is built into the app: see build.rs.
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -23,6 +23,8 @@ pub struct Config {
     pub helper: PathBuf,
 }
 
+/// The table that this program was built with.
+const BUILT_IN: &str = include_str!(concat!(env!("OUT_DIR"), "/table.json"));
 /// The table that ships.
 const SHIPPED: &str = include_str!("../resources/millryte.json");
 
@@ -96,11 +98,16 @@ impl ToolConfig {
 }
 
 impl Config {
+    /// A table in a file: for `headless`, and for the app of a new release that is tried out.
     pub fn load(file: &Path) -> Result<Config> {
+        Config::read(&std::fs::read(file)?, file)
+    }
+
+    /// `file` is where the text is from. Programs are named from there.
+    fn read(text: &[u8], file: &Path) -> Result<Config> {
         let bad =
             |e: String| Error::new(ErrorKind::InvalidData, format!("{}: {e}", file.display()));
-        let mut c: Config =
-            serde_json::from_slice(&std::fs::read(file)?).map_err(|e| bad(e.to_string()))?;
+        let mut c: Config = serde_json::from_slice(text).map_err(|e| bad(e.to_string()))?;
         // As written, before any path is filled in. A program name in it is then the bundle's own Helpers.
         c.real = file.ends_with("Contents/Resources/millryte.json")
             && serde_json::from_str(SHIPPED).is_ok_and(|s| same(&c, &s));
@@ -155,9 +162,19 @@ impl Config {
         Ok(me.ancestors().nth(3).unwrap_or(Path::new("/")).into())
     }
 
-    /// The table that ships with a program in the bundle.
-    pub fn in_bundle() -> Result<Config> {
-        Config::load(&Config::bundle()?.join("Contents/Resources/millryte.json"))
+    /// The table that this program was built with, for a program in the bundle. The copy of it in the bundle's
+    /// Resources is for people and scripts, and is not read here.
+    pub fn built_in() -> Result<Config> {
+        Config::built_in_at(&Config::bundle()?)
+    }
+
+    fn built_in_at(bundle: &Path) -> Result<Config> {
+        // From a build folder it must not find the user's own app.
+        if !bundle.join("Contents/Info.plist").is_file() {
+            return Err(Error::new(ErrorKind::NotFound, "it is not in a bundle"));
+        }
+        let file = bundle.join("Contents/Resources/millryte.json");
+        Config::read(BUILT_IN.as_bytes(), &file)
     }
 }
 
@@ -256,6 +273,24 @@ mod tests {
         ] {
             assert!(!real(bundle, from, to), "{to}");
         }
+    }
+
+    #[test]
+    fn the_table_beside_the_program_is_not_read() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("A.app");
+        std::fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+        let none = Config::built_in_at(&app).unwrap_err();
+        assert_eq!(none.kind(), ErrorKind::NotFound, "not a bundle");
+
+        std::fs::write(app.join("Contents/Info.plist"), "").unwrap();
+        let built = Config::built_in_at(&app).unwrap();
+        assert!(built.real);
+        let floor = built.tools.iter().find(|t| t.name == "floor").unwrap();
+        assert_eq!(floor.program, app.join("Contents/Helpers/floor"));
+        let other = SHIPPED.replace("4777", "24777");
+        std::fs::write(app.join("Contents/Resources/millryte.json"), other).unwrap();
+        assert!(same(&Config::built_in_at(&app).unwrap(), &built));
     }
 
     #[test]

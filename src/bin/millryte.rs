@@ -32,7 +32,7 @@ fn home() -> PathBuf {
     if let (true, Some(h)) = (safe, std::env::var_os("MILLRYTE_HOME")) {
         return h.into();
     }
-    match Config::in_bundle() {
+    match Config::built_in() {
         Ok(c) => c.home,
         Err(e) => fail(69, &format!("this command is not inside the app: {e}")),
     }
