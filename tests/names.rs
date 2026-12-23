@@ -96,6 +96,10 @@ const PUBLISHED: &str =
 /// What the test plays now.
 struct World {
     docker: String,
+    /// How many times more Docker cannot be read.
+    garbled: usize,
+    /// Where the proxy sends a name on to, if not to the name itself.
+    sends_to: Option<&'static str>,
     places: Vec<Place>,
     /// The names that the proxy knows.
     leads_to: Vec<&'static str>,
@@ -132,6 +136,8 @@ impl Run {
         ];
         let mut world = World {
             docker: CLOSED.into(),
+            garbled: 0,
+            sends_to: None,
             places: closed.clone(),
             leads_to: vec![NAME],
             here: Here::Only,
@@ -152,6 +158,7 @@ impl Run {
                 };
                 let host = m.header("host").unwrap_or_default();
                 let known = w.lock().unwrap().leads_to.contains(&host);
+                let host = w.lock().unwrap().sends_to.unwrap_or(host);
                 let _ = match known {
                     true => {
                         let to = format!("Location: https://{host}/\r\n");
@@ -285,7 +292,16 @@ fn play_docker(socket: &PathBuf, world: &Arc<Mutex<World>>) {
         for c in l.incoming() {
             let mut c = c.unwrap();
             let _ = c.read(&mut [0; 1024]);
-            let body = w.lock().unwrap().docker.clone();
+            let body = {
+                let mut w = w.lock().unwrap();
+                let garbled = w.garbled > 0;
+                w.garbled -= usize::from(garbled);
+                if garbled {
+                    "what".into()
+                } else {
+                    w.docker.clone()
+                }
+            };
             // In two chunks, as Docker sends a long list.
             let (a, b) = body.split_at(body.len() / 2);
             let _ = write!(
@@ -468,4 +484,33 @@ fn a_name_that_the_proxy_does_not_know_stays_off() {
     r.until_on();
     r.world.lock().unwrap().leads_to.pop();
     r.until_off();
+
+    // It knows the name, and sends it on to somebody else.
+    r.world.lock().unwrap().leads_to.push(NAME);
+    r.until_on();
+    r.world.lock().unwrap().sends_to = Some("app.another.local");
+    r.until_off();
+    assert!(r.says().contains("does not lead to them"));
+}
+
+#[test]
+fn one_look_that_is_not_clear_is_tried_again_and_changes_nothing() {
+    let r = Run::new(Duration::ZERO, |_| {});
+    r.until_on();
+    let pid = r.now().pid;
+    for _ in 0..2 {
+        r.world.lock().unwrap().garbled = 1;
+        let end = Instant::now() + Duration::from_secs(20);
+        while r.world.lock().unwrap().garbled > 0 {
+            assert!(Instant::now() < end, "Docker is not asked");
+            std::thread::sleep(MS(5));
+        }
+        // Both tries, each with the second that the address without a connection takes. Before that, the next one would
+        // spoil the second try.
+        std::thread::sleep(MS(2600));
+        assert_eq!((r.now().pid, r.says()), (pid, String::new()));
+    }
+    r.world.lock().unwrap().garbled = usize::MAX;
+    r.until_off();
+    assert!(r.says().contains("Docker cannot be read"), "{}", r.says());
 }

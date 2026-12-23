@@ -11,7 +11,7 @@ use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -108,7 +108,8 @@ fn open(what: String) -> Sign {
 
 impl Look {
     /// Both signs, asked at the same time. The first that says open is enough.
-    fn proxy_is(&self, name: &str) -> Sign {
+    /// Every address is asked for every name: a proxy may answer for one and drop the others. All at the same time.
+    fn proxy_is(&self, names: &[String]) -> Sign {
         let places = match (self.places)() {
             Ok(p) => p,
             Err(e) => {
@@ -120,30 +121,18 @@ impl Look {
         std::thread::spawn(move || {
             let _ = to.send(docker_says(&docker, limit));
         });
-        let all = places.len() + 1;
-        for p in places {
-            let (to, name) = (tx.clone(), name.to_string());
+        let all = places.len() * names.len() + 1;
+        for (p, name) in places
+            .iter()
+            .flat_map(|p| names.iter().map(move |n| (*p, n)))
+        {
+            let (to, name) = (tx.clone(), name.clone());
             let (connect, silence) = (self.connect, self.silence);
             std::thread::spawn(move || {
                 let _ = to.send(knock(&p, &name, connect, silence));
             });
         }
-        // One that gets stuck must not keep the names on.
-        let until = Instant::now() + limit + SPARE;
-        let mut unclear = None;
-        for _ in 0..all {
-            let left = until.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(left) {
-                Ok(Sign::Closed) => {}
-                Ok(Sign::Unclear(why)) => unclear = unclear.or(Some(why)),
-                Ok(open) => return open,
-                Err(_) => {
-                    unclear = unclear.or(Some("the proxy could not be checked in time".into()));
-                    break;
-                }
-            }
-        }
-        unclear.map_or(Sign::Closed, Sign::Unclear)
+        both(&rx, all, limit + SPARE)
     }
 
     /// Whether the proxy sends the browser on to this name's secure page. Another proxy, or one without this name,
@@ -165,7 +154,7 @@ impl Look {
 
     /// Which of the names may be on, or lines that say why none may.
     fn once(&self, names: &[String]) -> std::result::Result<Vec<Option<&'static str>>, Sign> {
-        match self.proxy_is(names.first().map_or("", |n| n)) {
+        match self.proxy_is(names) {
             Sign::Closed => Ok(names.iter().map(|n| self.why_not(n)).collect()),
             other => Err(other),
         }
@@ -173,6 +162,25 @@ impl Look {
 }
 
 // ---------------------------------------------------------------- what Docker says
+
+/// Closed only when all of them say so. One that gets stuck must not keep the names on.
+fn both(rx: &Receiver<Sign>, all: usize, limit: Duration) -> Sign {
+    let until = Instant::now() + limit;
+    let mut unclear = None;
+    for _ in 0..all {
+        let left = until.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(Sign::Closed) => {}
+            Ok(Sign::Unclear(why)) => unclear = unclear.or(Some(why)),
+            Ok(open) => return open,
+            Err(_) => {
+                unclear = unclear.or(Some("the proxy could not be checked in time".into()));
+                break;
+            }
+        }
+    }
+    unclear.map_or(Sign::Closed, Sign::Unclear)
+}
 
 fn docker_says(sockets: &[PathBuf], limit: Duration) -> Sign {
     let mut asked = Vec::new();
@@ -434,6 +442,14 @@ fn places() -> Result<Vec<Place>> {
     Ok(all)
 }
 
+fn found(all: &[SocketAddr]) -> Here {
+    match all {
+        [] => Here::NotFound,
+        _ if all.iter().all(|a| a.ip().is_loopback()) => Here::Only,
+        _ => Here::Elsewhere,
+    }
+}
+
 /// Asked in a thread: without its resolver this takes long.
 fn here(name: &str) -> Here {
     let (tx, rx) = channel();
@@ -442,11 +458,7 @@ fn here(name: &str) -> Here {
         let all: Vec<_> = (name.as_str(), HTTPS)
             .to_socket_addrs()
             .map_or(vec![], Iterator::collect);
-        let _ = tx.send(match all[..] {
-            [] => Here::NotFound,
-            _ if all.iter().all(|a| a.ip().is_loopback()) => Here::Only,
-            _ => Here::Elsewhere,
-        });
+        let _ = tx.send(found(&all));
     });
     rx.recv_timeout(Duration::from_secs(3))
         .unwrap_or(Here::NotFound)
@@ -709,6 +721,103 @@ mod tests {
             let mine = s.local_addr().unwrap().ip();
             assert_eq!(all.iter().filter(|p| p.at.ip() == mine).count(), 2);
         }
+    }
+
+    /// `ifconfig` is macOS's own list, IPv6 and VPN included.
+    #[test]
+    fn no_address_that_ifconfig_shows_is_left_out() {
+        let shown = std::process::Command::new("/sbin/ifconfig")
+            .arg("-a")
+            .output();
+        let shown = String::from_utf8(shown.unwrap().stdout).unwrap();
+        let words = |l: &str| l.split_whitespace().map(String::from).collect::<Vec<_>>();
+        let want: std::collections::BTreeSet<IpAddr> = shown
+            .lines()
+            .map(words)
+            .filter(|w| w.len() > 1 && ["inet", "inet6"].contains(&w[0].as_str()))
+            .map(|w| w[1].split('%').next().unwrap().parse().unwrap())
+            .filter(|a: &IpAddr| !a.is_loopback())
+            .collect();
+        for port in [HTTP, HTTPS] {
+            let all = places().unwrap().into_iter().map(|p| p.at);
+            let asked = all.filter(|a| a.port() == port).map(|a| a.ip()).collect();
+            assert_eq!(want, asked, "port {port}");
+        }
+        // The bare address of a link cannot be reached without its network.
+        for p in places().unwrap() {
+            if let SocketAddr::V6(a) = p.at {
+                assert!(!a.ip().is_unicast_link_local() || a.scope_id() != 0, "{a}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_counts_as_here_only_when_all_its_addresses_are_loopback() {
+        let at = |a: &str| SocketAddr::new(a.parse().unwrap(), HTTPS);
+        assert_eq!(found(&[]), Here::NotFound);
+        assert_eq!(found(&[at("127.0.0.1"), at("::1")]), Here::Only);
+        for other in ["192.168.1.5", "0.0.0.0", "fe80::1"] {
+            assert_eq!(found(&[at(other)]), Here::Elsewhere, "{other}");
+            assert_eq!(found(&[at("127.0.0.1"), at(other)]), Here::Elsewhere);
+        }
+        // Through the resolver of this Mac. An address needs no network to be found.
+        assert_eq!(here("localhost"), Here::Only);
+        assert_eq!(here("192.0.2.1"), Here::Elsewhere);
+    }
+
+    #[test]
+    fn a_check_that_gets_stuck_does_not_count_as_closed() {
+        let ms = Duration::from_millis;
+        let (tx, rx) = channel();
+        tx.send(Sign::Closed).unwrap();
+        tx.send(Sign::Closed).unwrap();
+        assert_eq!(both(&rx, 2, ms(50)), Sign::Closed);
+        tx.send(Sign::Closed).unwrap();
+        let late = "the proxy could not be checked in time";
+        assert_eq!(both(&rx, 2, ms(50)), Sign::Unclear(late.into()));
+    }
+
+    #[test]
+    fn a_proxy_that_answers_for_one_name_only_is_open() {
+        use std::os::unix::net::UnixListener;
+        let d = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = d.path().join("d.sock");
+        let docker = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            for c in docker.incoming() {
+                let mut c = c.unwrap();
+                let _ = c.read(&mut [0; 1024]);
+                let list = json!([{ "Ports": [{ "IP": "127.0.0.1", "PublicPort": 80 }, { "IP": "::1", "PublicPort": 443 }] }]);
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{list}");
+            }
+        });
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let place = Place {
+            at: l.local_addr().unwrap(),
+            secure: true,
+        };
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let mut c = c.unwrap();
+                let mut asked = [0; 1024];
+                let n = c.read(&mut asked).unwrap_or(0);
+                if String::from_utf8_lossy(&asked[..n]).contains("app.floor.local") {
+                    let _ = c.write_all(&[22]);
+                }
+            }
+        });
+        let look = Look {
+            docker: vec![socket],
+            places: Box::new(move || Ok(vec![place])),
+            ..Look::default()
+        };
+        let is = |names: &[&str]| {
+            let names: Vec<_> = names.iter().map(|n| format!("app.{n}.local")).collect();
+            look.proxy_is(&names)
+        };
+        assert_eq!(is(&["drafting-desk", "rulebook"]), Sign::Closed);
+        assert!(matches!(is(&["drafting-desk", "floor"]), Sign::Open(_)));
+        assert!(matches!(is(&["floor", "drafting-desk"]), Sign::Open(_)));
     }
 
     #[test]

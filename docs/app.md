@@ -129,7 +129,7 @@ address works in any case, also with Docker or the proxy stopped.
 
 | | What Docker says | What answers at this Mac's addresses |
 |---|---|---|
-| It asks | Docker's list of running containers | Ports 80 and 443 at every address but loopback, IPv6 and VPN too |
+| It asks | Docker's list of running containers | Ports 80 and 443 at every address but loopback, IPv6 and VPN too, for each name |
 | Closed | Every port of the proxy is on loopback | Every connection is refused, never made, or dropped without an answer |
 | Open | Any other address | Any answer: a page, an error page, a refused handshake |
 | Not clear | Docker does not run or cannot be read, or nothing publishes both ports | Connected, and silent for 5 seconds. Also any other error, such as "no route" |
