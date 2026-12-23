@@ -26,6 +26,7 @@ pub mod lock;
 pub mod look;
 pub mod message;
 pub mod power;
+pub mod release;
 pub mod restore;
 pub mod started;
 pub mod store;
