@@ -89,6 +89,7 @@ fn update(home: &Path, app: &str, place: &Path) {
                 *last = told.cloned();
             }
         },
+        log: &|what| log(home, what),
         step: &|s| {
             // Not again at every try.
             if std::mem::replace(&mut *before.lock().unwrap(), s.to_owned()) != s {

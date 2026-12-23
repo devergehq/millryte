@@ -57,6 +57,7 @@ pub fn hold<'a>(
         id,
         changes,
         stores,
+        unchecked: _,
     } = tried;
     let paths: Vec<PathBuf> = stores.iter().map(|(_, p)| p.clone()).collect();
     let ready = || -> Result<Lock, CalledOff> {

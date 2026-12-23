@@ -106,6 +106,28 @@ pub fn about(store: &Path) -> Result<(i64, u64)> {
     Ok((number(&c, "user_version")?, size.max(0) as u64))
 }
 
+/// Whether there is no table and no version in it. Nothing of the store is written.
+pub fn holds_nothing(store: &Path) -> Result<bool> {
+    nothing_in(&open(store, OpenFlags::SQLITE_OPEN_READ_ONLY)?)
+}
+
+fn nothing_in(c: &Connection) -> Result<bool> {
+    let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+    Ok(n == 0 && number(c, "user_version")? == 0)
+}
+
+/// Whether a store that an update may have changed is still at this version. Then it keeps what was written since. One that
+/// a return has emptied is not, and neither is one that cannot be read or is damaged, because its backup is whole.
+pub fn is_still(store: &Path, version: i64, quiet: &Quiet) -> Result<bool> {
+    quiet.covers(store)?;
+    if !store.exists() || recover(store).is_err() || is_empty(store) {
+        return Ok(false);
+    }
+    // The version and the names of the tables can be read while the rows cannot.
+    let whole = || check(&open(store, OpenFlags::SQLITE_OPEN_READ_ONLY)?);
+    Ok(about(store).is_ok_and(|(v, _)| v == version) && whole().is_ok())
+}
+
 /// Whether the disk of this folder has room for copies of this many bytes. Twice that is asked for: a tool that upgrades
 /// its copy can write every page again.
 pub fn room(folder: &Path, bytes: u64) -> Result<()> {
@@ -235,6 +257,13 @@ pub fn protect_no_longer(home: &Path) {
     }
 }
 
+/// What a store held just before it was put back, the last time.
+pub fn last_kept(home: &Path, id: &str, tool: &str) -> Option<PathBuf> {
+    let folder = backup_of(home, id).ok()?;
+    let copy = |n: usize| folder.join(format!("{tool}.before-going-back-{n}.db"));
+    (1..).map(copy).take_while(|p| p.exists()).last()
+}
+
 /// The folder of an update's backup, if it was finished.
 pub fn backup_of(home: &Path, id: &str) -> Result<PathBuf> {
     let mut all = list(&home.join("backups"), false).unwrap_or_default();
@@ -344,14 +373,9 @@ pub fn keep(backup: &Path, store: &Path, quiet: &Quiet) -> Result<Kept> {
 /// Whether there is no database in this file: nothing in it, or no table and no version. Opened to write, because reading
 /// alone would leave a -wal and a -shm beside it.
 fn is_empty(store: &Path) -> bool {
-    let tables = |c: Connection| -> Result<i64> {
-        let n = c.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0));
-        let n: i64 = n?;
-        Ok(n + number(&c, "user_version")?)
-    };
     open(store, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .and_then(tables)
-        .is_ok_and(|n| n == 0)
+        .and_then(|c| nothing_in(&c))
+        .unwrap_or(false)
 }
 
 /// For an update that is given up because its backup is damaged or gone. A store that was emptied to put the backup back
@@ -373,10 +397,7 @@ pub fn put_kept_back(home: &Path, id: &str, tool: &str, store: &Path, quiet: &Qu
             return Ok(());
         }
     }
-    let folder = backup_of(home, id).map_err(|_| Problem::NothingLeft)?;
-    let copy = |n: usize| folder.join(format!("{tool}.before-going-back-{n}.db"));
-    let last = (1..).take_while(|n| copy(*n).exists()).last();
-    let from = copy(last.ok_or(Problem::NothingLeft)?);
+    let from = last_kept(home, id, tool).ok_or(Problem::NothingLeft)?;
     make_empty(store)?;
     for end in ["-wal", "-journal"] {
         let side = beside(&from, end);

@@ -266,6 +266,7 @@ impl World {
         let lock = changes.then(|| alone(&home));
         let plan = Plan {
             tools: vec![],
+            unchecked: vec![],
             id,
             old: App::at(&at).unwrap(),
             code: "code of 1.2.0".into(),
@@ -395,6 +396,7 @@ impl World {
                     .into_iter()
                     .collect()
             },
+            log: &|_| {},
             waits: &|w: Option<&Told>| {
                 let Some(t) = w else { return };
                 self.said.borrow_mut().push(t.clone());
@@ -538,6 +540,10 @@ fn stopped_after_every_step_it_ends_whole() {
             let was = w.state();
             if changes && !matches!(was, State::None | State::Done) {
                 assert_eq!(journal::commands(&w.home()), Commands::Wait, "{what}");
+            }
+            // The app starts as soon as it reads `done`, and then it reads how the update ended.
+            if changes && !works && was == State::Done {
+                assert_eq!(w.report().kept.len(), 1, "{what}");
             }
             // And stopped once more, one step further on.
             let _ = w.run(From::CutOff, 2, &swap::exchange);

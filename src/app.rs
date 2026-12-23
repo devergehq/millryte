@@ -69,6 +69,7 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
     match start {
         // The update is over but for its helper, which only has to go away.
         Start::Go => {
+            tools.update(update::last(&home, |t| tools.title(t)));
             begin_names(real, &home, &tools);
             if let Some(w) = watch {
                 std::thread::spawn(move || {
@@ -97,6 +98,7 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
                     tools.say(Some(Notice::from_helper(t)));
                 });
                 tools.accept_changes();
+                tools.update(update::last(&home, |t| tools.title(t)));
                 // Not before: a tool is started again when it gets its name, and the helper would find it down.
                 begin_names(real, &home, &tools);
             });

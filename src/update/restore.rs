@@ -5,7 +5,7 @@
 //! means that nothing real has changed: the app would clear it when it starts or quits, and a tool would open a store that
 //! has just been emptied.
 
-use super::journal::{Owner, Pen, State};
+use super::journal::{Change, Owner, Pen, State};
 use super::lock::{self, Alone, Lock};
 use super::look::{Looker, Named, NotQuiet, Quiet, LIMIT};
 use super::store::{self, Problem};
@@ -40,6 +40,8 @@ pub trait Hears {
     fn waits(&self, w: &Waits);
     /// Where a store was kept that held something new.
     fn kept(&self, tool: &str, at: &Path);
+    /// Before `done` is written. An app that waits for it starts at once, so what it reads then has to be there.
+    fn before_done(&self) {}
 }
 
 pub struct Return<'a> {
@@ -54,15 +56,20 @@ pub struct Return<'a> {
 }
 
 impl Return<'_> {
-    /// Put back every store that the journal names, and write `done`. The lock comes first: whoever does not get it writes
+    /// Put back every store that the journal names, but not one that only may have changed and has not. Then write `done`. The lock comes first: whoever does not get it writes
     /// nothing. It is let go of once `done` is safely on the disk.
     pub fn run(&self) -> Result<End> {
-        self.alone(|id, stores, lock| {
+        self.alone(|id, stores, lock, may| {
             let mut quiet = self.quiet(lock, stores);
             (self.step)("nobody has them open");
             // The other tools get theirs all the same.
             let mut bad = End::Done;
             for (tool, store) in stores {
+                let at = may.iter().find(|c| c.tool == *tool).map(|c| c.from);
+                if at.is_some_and(|v| store::is_still(store, v, &quiet).unwrap_or(false)) {
+                    (self.step)("not changed");
+                    continue;
+                }
                 let backup = match store::backup_of(self.home, id) {
                     Ok(f) => f.join(format!("{tool}.db")),
                     Err(why) => {
@@ -107,7 +114,7 @@ impl Return<'_> {
     /// tool refuses them and makes no new one. If nothing is left of one, it waits until `may_begin_empty` says that the
     /// user agrees to that for this tool.
     pub fn give_up(&self, may_begin_empty: &dyn Fn(&str) -> bool) -> Result<End> {
-        self.alone(|id, stores, lock| {
+        self.alone(|id, stores, lock, _| {
             let mut quiet = self.quiet(lock, stores);
             for (tool, store) in stores {
                 let mut said = None;
@@ -133,7 +140,11 @@ impl Return<'_> {
         }
     }
 
-    fn alone(&self, f: impl FnOnce(&str, &[(String, PathBuf)], &Alone) -> End) -> Result<End> {
+    /// `f` also gets those that the update may have changed, and nobody knew before.
+    fn alone(
+        &self,
+        f: impl FnOnce(&str, &[(String, PathBuf)], &Alone, &[Change]) -> End,
+    ) -> Result<End> {
         let lock = self.lock()?;
         (self.step)("locked");
         // Read under the lock: another one may have finished meanwhile.
@@ -160,9 +171,16 @@ impl Return<'_> {
         let end = if stores.is_empty() {
             End::Done
         } else {
-            f(&id, &stores, &lock)
+            let may: Vec<_> = j
+                .stores
+                .iter()
+                .filter(|c| c.from == c.to)
+                .cloned()
+                .collect();
+            f(&id, &stores, &lock, &may)
         };
         if end == End::Done {
+            self.waits.before_done();
             pen.insist(|p| p.write(State::Done))?;
             (self.step)("done");
         }

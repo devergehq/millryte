@@ -634,11 +634,11 @@ fn killed_at_every_step_it_ends_whole() {
     each(PLACES, &all, |(words, kill)| {
         let w = World::new(words, kill);
         let killed = || w.root().join("killed").exists();
-        // "handed" and "taken" are not known to both.
+        // "handed" and "taken" are not known to both, so nothing is killed.
         let none = kill == "both:handed" || kill == "both:taken";
         let written = w.while_an_agent_writes(|| {
             w.go();
-            // Without a sign that it has begun, "over" would also be true before it.
+            // Without a wait for the result, an update that has not begun yet would look like one that is over.
             w.soon(&format!("{kill} is reached"), S(60), || {
                 if none {
                     w.report().is_some()
@@ -770,6 +770,9 @@ fn no_update_goes_on_with_a_battery_that_is_nearly_empty() {
     each(PLACES, &["19\n", "20\n19\n"], |&battery| {
         let w = World::new(GOOD, "");
         std::fs::write(w.root().join("battery"), battery).unwrap();
+        let registered = w.root().join("registered");
+        let count = format!("[ \"$1\" = bootstrap ] && echo >> {}", registered.display());
+        in_front_of_launchctl(&w, &count);
         let why = w.root().join("go.why");
         let written = w.while_an_agent_writes(|| {
             w.go();
@@ -782,10 +785,12 @@ fn no_update_goes_on_with_a_battery_that_is_nearly_empty() {
         });
         let asked = std::fs::read_to_string(w.root().join("asked")).unwrap();
         assert_eq!(asked.lines().count(), battery.lines().count());
-        assert!(
-            !helper::folder(&w.home()).join("helper").exists(),
-            "no helper yet"
-        );
+        // Once is the look whether macOS runs it, which comes after the first question. The update's own would be the second.
+        let times = std::fs::read_to_string(&registered).unwrap_or_default();
+        let want = battery.lines().count() - 1;
+        assert_eq!(times.lines().count(), want, "{battery}");
+        assert_eq!(w.jobs.find(&helper_job(APP)), Found::Gone, "no helper");
+        assert!(w.report().is_none(), "no update was begun");
         assert!(!w.home().join("trial").exists(), "the copies are deleted");
         w.is_whole("1.2.0", 1, written, battery);
     });
@@ -1140,4 +1145,204 @@ fn an_app_that_is_not_ours_is_named_so_and_its_table_is_not_believed() {
     assert!(!w.log().contains("not whole"), "{}", w.log());
     assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "somebody else's");
     w.is_whole("1.2.0", 1, written, "not ours");
+}
+
+/// What the menu says about an update that is over or was not begun, and whether it leads to Login Items.
+fn said(w: &World) -> Option<millryte::update::words::Said> {
+    ask(&w.home(), &Ask::Status).ok()?.update
+}
+
+/// The app again, with `floor` broken in the version that is in place.
+fn floor_is_broken(w: &World) {
+    let file = w.place().join("Contents/Resources/millryte.json");
+    let mut table: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    table["tools"][0]["env"]["STAND_IN"] = "store=1,exit=78".into();
+    std::fs::write(&file, table.to_string()).unwrap();
+    sign(&w.place());
+    w.jobs.restart(APP).unwrap();
+    w.soon("only floor is broken", S(30), || {
+        ask(&w.home(), &Ask::Status).is_ok_and(|s| {
+            s.tools[0].state != Tool::Running
+                && s.tools[0].state != Tool::Starting
+                && s.tools[1].state == Tool::Running
+        })
+    });
+}
+
+#[test]
+fn a_tool_that_was_broken_before_is_repaired_or_named_after_the_update() {
+    std::thread::scope(|s| {
+        for (words, works) in [
+            (GOOD, true),
+            ("store=2,exit=78", false),
+            // Nobody knows whether this one would change its data.
+            ("store=1,exit=78", false),
+        ] {
+            s.spawn(move || {
+                let w = World::new(words, "");
+                floor_is_broken(&w);
+                // The user has agreed to it.
+                std::fs::write(w.root().join("go.part"), "floor\n").unwrap();
+                std::fs::rename(w.root().join("go.part"), w.root().join("go")).unwrap();
+                w.soon("a result", S(180), || w.report().is_some());
+                w.soon("it is over", S(60), || {
+                    journal::read(&w.home()).is_ok_and(|j| j.state == State::None)
+                        && w.jobs.find(&helper_job(APP)) == Found::Gone
+                });
+                let r = w.report().unwrap();
+                assert_eq!(r.outcome, Outcome::Worked, "{words}\n{}", w.log());
+                let backup =
+                    millryte::update::store::backup_of(&w.home(), r.update.as_ref().unwrap());
+                assert!(backup.unwrap().join("floor.db").exists(), "{words}");
+                let status = ask(&w.home(), &Ask::Status).unwrap();
+                assert_eq!(status.version, "1.3.0");
+                assert_eq!(status.tools[1].state, Tool::Running);
+                // Also of one that works now: the update has not waited for it. But then the menu need not say so.
+                assert_eq!(r.unchecked, ["floor"]);
+                if works {
+                    w.is_whole("1.3.0", 2, 0, words);
+                    assert_eq!(said(&w), None, "it is repaired");
+                } else {
+                    let text = "Millryte 1.3.0 is installed. Not checked: floor.";
+                    w.soon("the menu says it", S(10), || {
+                        said(&w).is_some_and(|s| s.text == text)
+                    });
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn after_a_bad_version_the_menu_says_so_and_where_the_newer_data_is() {
+    let w = World::new(BAD, "");
+    let written = w.while_an_agent_writes(|| {
+        w.go();
+        w.soon("a result", S(60), || w.report().is_some());
+        w.soon("it is over", S(60), || over(&w));
+    });
+    w.is_whole("1.2.0", 1, written, BAD);
+    let s = said(&w).expect("the menu says how it ended");
+    let start = "Millryte 1.3.0 did not work, so you have the version from before.";
+    assert!(s.text.starts_with(start), "{}", s.text);
+    assert!(s
+        .text
+        .contains("It is not offered again. floor has its data from before the update again."));
+    let [at] = &s.kept[..] else {
+        panic!("{:?}", s.kept)
+    };
+    let c = rusqlite::Connection::open(at).unwrap();
+    let v: i64 = c
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 2, "what the new version left");
+    let place = at.display().to_string();
+    assert!(w.log().contains(&place), "the log names it\n{}", w.log());
+    let status = ask(&w.home(), &Ask::Status).unwrap();
+    assert!(status.text().contains(&place), "{}", status.text());
+    assert!(millryte::update::is_bad(&w.home(), "1.3.0"));
+    assert!(!millryte::update::is_bad(&w.home(), "1.3.1"));
+}
+
+/// A line of a script that sees each call of `launchctl` first.
+fn in_front_of_launchctl(w: &World, line: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let file = |name: &str| w.root().join(name);
+    std::fs::rename(file("launchctl"), file("launchctl.real")).unwrap();
+    let real = file("launchctl.real");
+    let script = format!("#!/bin/sh\n{line}\nexec {} \"$@\"\n", real.display());
+    std::fs::write(file("launchctl.new"), script).unwrap();
+    std::fs::set_permissions(file("launchctl.new"), PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::rename(file("launchctl.new"), file("launchctl")).unwrap();
+}
+
+/// macOS may not list everything that is switched off. Then nobody claims that it is.
+#[test]
+fn with_the_helper_switched_off_no_update_begins_and_the_menu_says_why() {
+    for listed in [true, false] {
+        let w = World::new(GOOD, "");
+        if !listed {
+            in_front_of_launchctl(&w, "[ \"$1\" = print-disabled ] && exit 0");
+        }
+        w.jobs.switch(&helper_job(APP), false);
+        w.go();
+        w.soon("it was called off", S(60), || {
+            w.root().join("go.why").exists() && said(&w).is_some()
+        });
+        let s = said(&w).unwrap();
+        let start = if listed {
+            "Millryte the new version was not installed. Millryte is switched off under Login Items"
+        } else {
+            "Millryte the new version was not installed. macOS did not take Millryte's helper: "
+        };
+        assert!(s.text.starts_with(start), "{}", s.text);
+        assert!(s.login_items && s.text.contains("Login Items"));
+        assert!(w.report().is_none(), "no update was begun");
+        w.is_whole("1.2.0", 1, 0, "switched off");
+        // On again, it goes.
+        w.jobs.switch(&helper_job(APP), true);
+        w.go();
+        w.soon("a result", S(60), || w.report().is_some());
+        w.is_whole("1.3.0", 2, 0, "switched on again");
+    }
+}
+
+/// The look before the trial went well.
+#[test]
+fn a_helper_that_is_switched_off_during_the_trial_is_said_the_same_way() {
+    for listed in [true, false] {
+        let w = World::new(GOOD, "");
+        let off = w.root().join("off");
+        let line = format!(
+            "cd {0}\nif [ \"$1\" = bootstrap ]; then echo >> boots; [ $(wc -l < boots) -ge 2 ] && touch off && exit 5; fi\n\
+             [ \"$1\" = print-disabled ] && {listed} && [ -e off ] && printf '\\t\"%s\" => disabled\\n' {1} && exit 0",
+            w.root().display(),
+            helper_job(APP)
+        );
+        in_front_of_launchctl(&w, &line);
+        let written = w.while_an_agent_writes(|| {
+            w.go();
+            w.soon("it was called off", S(60), || {
+                w.root().join("go.why").exists() && said(&w).is_some()
+            });
+        });
+        assert!(off.exists(), "it was the second one that macOS refused");
+        let s = said(&w).unwrap();
+        let start = if listed {
+            "Millryte the new version was not installed. Millryte is switched off under Login Items"
+        } else {
+            "Millryte the new version was not installed. macOS did not take Millryte's helper: "
+        };
+        assert!(s.text.starts_with(start), "{}", s.text);
+        assert!(s.login_items && s.text.contains("Login Items"));
+        assert!(w.report().is_none(), "no update was begun");
+        w.is_whole("1.2.0", 1, written, "switched off during the trial");
+    }
+}
+
+/// macOS keeps a job whose program is gone, and never gets it to run.
+#[test]
+fn a_helper_that_macos_takes_and_never_runs_stops_the_update_before_it_begins() {
+    let w = World::new(GOOD, "");
+    let program = begin::helper_copy(&w.home());
+    let away = format!(
+        "[ \"$1\" = bootstrap ] && mv {0} {0}.away",
+        program.display()
+    );
+    in_front_of_launchctl(&w, &away);
+    let written = w.while_an_agent_writes(|| {
+        w.go();
+        w.soon("it was called off", S(60), || {
+            w.root().join("go.why").exists() && said(&w).is_some()
+        });
+    });
+    let s = said(&w).unwrap();
+    assert_eq!(
+        s.text,
+        "Millryte the new version was not installed. macOS did not start Millryte's helper within two minutes. Check that \
+         Millryte is switched on under Login Items, then install again. Nothing was changed."
+    );
+    assert!(s.login_items && w.report().is_none());
+    w.is_whole("1.2.0", 1, written, "never run");
 }

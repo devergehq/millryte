@@ -4,17 +4,43 @@
 #   scripts/test.sh          on a disk in memory, where a forced write costs nothing. The update forces each step onto the disk,
 #                            and a Mac does only a few hundred of those in a second.
 #   scripts/test.sh --disk   on the real disk, as GitHub does
+#   scripts/test.sh --changed   only what the changes since origin/main can affect, for while you work. It says what it left out.
+#                               Before a pull request, run everything.
 #
 # No more than 40 processes run at once: see tests/budget.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 where=memory
+only=
 case "${1:-}" in
   "") ;;
   --disk) where=disk ;;
-  *) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 64 ;;
+  --changed) only=" " ;;
+  *) sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 64 ;;
 esac
+
+# The slow test files that a change can affect. The quick ones always run. A file that is not here can affect everything.
+affects() {
+  case "$1" in
+    *.md | docs/* | LICENSE | .github/* | tests/again.rs | tests/handover.rs | tests/jobs.rs | tests/links.rs | tests/restore.rs) ;;
+    src/bin/app/* | scripts/*) ;;
+    tests/service/*) echo helper program ;;
+    tests/budget/*) affects everything ;;
+    tests/*.rs) basename "$1" .rs ;;
+    src/bin/launcher.rs | src/bin/launcher/* | src/links.rs | src/commands.rs) echo launcher mcp app program ;;
+    src/names.rs) echo names program ;;
+    src/bin/helper.rs) echo program ;;
+    src/update/lock.rs) echo update helper program app launcher mcp ;;
+    src/update/* | src/place.rs) echo update helper program app ;;
+    *) echo app launcher mcp names tools update helper program ;;
+  esac
+}
+if [ -n "$only" ]; then
+  base=$(git merge-base HEAD origin/main)
+  changed=$({ git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u)
+  for f in $changed; do only+="$(affects "$f" | tr '\n' ' ') "; done
+fi
 began=$SECONDS
 
 cargo test --locked --no-run 2>&1 | tee target/test-programs.txt | grep -v Executable || true
@@ -54,7 +80,7 @@ if [ $where = memory ]; then
   diskutil mount -mountOptions nobrowse -mountPoint "$dir" "$volume" >/dev/null
 fi
 mkdir "$dir/t"
-export MILLRYTE_TEST_DIR="$dir" TMPDIR="$dir/t/" LOGS="$logs"
+export ONLY="$only" MILLRYTE_TEST_DIR="$dir" TMPDIR="$dir/t/" LOGS="$logs"
 
 # The longest first, six at a time. In Perl, because it is one process where a shell takes one for each file. Not with `&`, which would
 # make the tests deaf to Ctrl-C.
@@ -63,18 +89,35 @@ sort -k1,1 target/test-programs | perl -e '
   my @all = map { [split] } <STDIN>;
   @all = sort { ($first{$a->[0]} // 9) <=> ($first{$b->[0]} // 9) } @all;
   my %runs; my $failed = 0;
+  my $only = $ENV{ONLY};
+  # Whole updates, one of each kind. Those that are killed at every step take minutes.
+  my @few = qw(a_good_version_stays after_a_bad_version an_app_that_is_not_ours no_update_goes_on);
+  if ($only) {
+    my %slow = map { ("tests/$_.rs" => 1) } qw(app launcher mcp names tools update helper program);
+    my @out = grep { $slow{$_->[0]} && $only !~ / \Q@{[$_->[0] =~ m{([a-z]+)\.rs}]}\E / } @all;
+    my %out = map { ($_->[0] => 1) } @out;
+    @all = grep { !$out{$_->[0]} } @all;
+    print "Left out: ", join(", ", map { $_->[0] } @out), "\n" if @out;
+    print "Of tests/program.rs only: @few\n" if grep { $_->[0] eq "tests/program.rs" } @all;
+  }
+  my $script = getppid;
   while (@all || %runs) {
+    # The script was killed, and its disk is gone.
+    if (getppid != $script) { kill "KILL", keys %runs; exit 1 }
     while (@all && keys %runs < 6) {
       my ($name, $program) = @{shift @all};
       $name =~ s/\.rs$//; $name =~ s{^tests/}{}; $name =~ s{/}{-}g;
       my $pid = fork // die "fork: $!";
       if (!$pid) {
         open STDIN, "<", "/dev/null"; open STDOUT, ">", "$ENV{LOGS}/$name.txt"; open STDERR, ">&STDOUT";
-        exec $program or die "$program: $!";
+        my @args = $only && $name eq "program" ? @few : ();
+        exec $program, @args or die "$program: $!";
       }
       $runs{$pid} = [$name, time];
     }
-    my $pid = wait; my ($name, $began) = @{delete $runs{$pid}};
+    my $pid = waitpid -1, 1;
+    if ($pid <= 0) { select undef, undef, undef, 0.1; next }
+    my ($name, $began) = @{delete $runs{$pid}};
     $failed = 1 if $?;
     printf "%-7s %4d s  %s\n", $? ? "FAILED" : "ok", time - $began, $name;
     $| = 1;

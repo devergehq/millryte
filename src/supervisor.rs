@@ -1,17 +1,18 @@
 //! All the tools together.
 
 use crate::config::{Config, Timing};
-use crate::status::{Notice, Status, ToolStatus};
+use crate::status::{Notice, State, Status, ToolStatus};
 use crate::tool::{Msg, Runner, Shared};
 use crate::update;
 use crate::update::helper::{Answer, Told};
+use crate::update::words::{self, Said};
 use serde::{Deserialize, Serialize};
 use std::io::Result;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// What a person can ask of a tool, from the menu or with the command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +39,8 @@ pub struct Supervisor {
     commands: Mutex<Vec<String>>,
     /// Why the local names are off.
     names: Mutex<Vec<String>>,
+    /// About the last update.
+    update: Mutex<Option<Said>>,
 }
 
 impl Supervisor {
@@ -58,6 +61,7 @@ impl Supervisor {
             notice: Mutex::new(Some(why)),
             commands: Mutex::default(),
             names: Mutex::default(),
+            update: Mutex::default(),
         }
     }
 
@@ -141,6 +145,7 @@ impl Supervisor {
             notice: Mutex::default(),
             commands: Mutex::default(),
             names: Mutex::default(),
+            update: Mutex::default(),
         })
     }
 
@@ -155,12 +160,23 @@ impl Supervisor {
             .iter()
             .map(|t| t.shared.lock().unwrap().now())
             .collect();
+        let mut update = self.update.lock().unwrap();
+        // One that runs has answered its health check.
+        let of = |name: &str| tools.iter().find(|t| t.name == name);
+        words::still(
+            &mut update,
+            SystemTime::now(),
+            |t| of(t).is_some_and(|t| t.state == State::Running),
+            |t| of(t).map_or_else(|| t.into(), |t| t.title.clone()),
+        );
+        let update = update.clone();
         Status {
             version: crate::version(),
             test_copy: !self.real || tools.iter().any(|t| t.stand_in),
             notice: self.notice.lock().unwrap().clone(),
             commands: self.commands.lock().unwrap().clone(),
             names: self.names.lock().unwrap().clone(),
+            update,
             tools,
         }
     }
@@ -175,6 +191,16 @@ impl Supervisor {
             let _ = heard.recv_timeout(Duration::from_secs(1));
         }
         true
+    }
+
+    /// About an update that is over, or was not begun. In the menu and in the status.
+    pub fn update(&self, said: Option<Said>) {
+        *self.update.lock().unwrap() = said;
+    }
+
+    /// What the menu calls a tool.
+    pub fn title(&self, tool: &str) -> String {
+        self.tool(tool).map_or_else(|| tool.into(), |t| t.title)
     }
 
     pub(crate) fn commands(&self, wrong: Vec<String>) {

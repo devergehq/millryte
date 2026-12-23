@@ -9,7 +9,7 @@ use std::time::Duration;
 /// Fewer than 40, because the test programs themselves count, too. On a small Mac it is less, or everything there is late.
 fn all() -> usize {
     let cores = std::thread::available_parallelism().map_or(4, usize::from);
-    (cores * 4).clamp(12, 30)
+    (cores * 4).clamp(16, 30)
 }
 
 /// Where tests put their folders. The path of a socket must be short, and the usual temporary folder is not. `scripts/test.sh` names

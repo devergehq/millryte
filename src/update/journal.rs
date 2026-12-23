@@ -35,7 +35,7 @@ pub enum Owner {
     Helper,
 }
 
-/// A store that the update takes from one version to another.
+/// A store that the update takes from one version to another. If both are the same, it may: nobody could find out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Change {
     pub tool: String,
@@ -58,7 +58,7 @@ pub struct Journal {
     pub from: Option<String>,
     #[serde(default)]
     pub to: Option<String>,
-    /// Only the stores whose version changes.
+    /// Only the stores whose version changes, or may change.
     pub stores: Vec<Change>,
 }
 

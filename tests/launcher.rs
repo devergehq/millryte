@@ -569,11 +569,16 @@ fn another_folder_counts_in_safe_mode_only() {
 fn a_waiting_command_ends_at_once_when_it_is_told_to() {
     let m = Mac::new();
     let end = |signal: i32| {
-        let mut c = m
-            .floor("echo ran")
-            .env("LAUNCHER_PATIENCE_MS", "20000")
-            .spawn()
-            .unwrap();
+        let mut c = m.floor("echo ran");
+        c.env("LAUNCHER_PATIENCE_MS", "20000");
+        // A shell ignores SIGINT for what it starts with `&`, such as a whole run of the tests, and that is passed on.
+        unsafe {
+            c.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            })
+        };
+        let mut c = c.spawn().unwrap();
         assert!(waits(&mut c, MS(300)));
         let start = Instant::now();
         unsafe { libc::kill(c.id() as i32, signal) };

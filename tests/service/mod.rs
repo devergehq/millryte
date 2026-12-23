@@ -166,6 +166,12 @@ impl Pretend {
                 Found::There(None) => (0, "x = {\n}\n".into()),
                 _ => (113, String::new()),
             },
+            ["print-disabled", _] => {
+                let off = &self.0.lock().unwrap().off;
+                let lines = off.iter().map(|l| format!("\t\"{l}\" => disabled\n"));
+                let lines: String = lines.collect();
+                (0, format!("disabled services = {{\n{lines}}}\n"))
+            }
             ["kickstart", "-k", job] => done(self.restart(&label(job))),
             ["bootout", job] => done(self.remove(&label(job))),
             ["bootstrap", _, file] => {
@@ -261,6 +267,10 @@ impl Jobs for Pretend {
         };
         a.jobs.insert(job.label.clone(), entry);
         Ok(())
+    }
+
+    fn off(&self, label: &str) -> bool {
+        self.0.lock().unwrap().off.iter().any(|l| l == label)
     }
 
     fn restart(&self, label: &str) -> Result<()> {

@@ -20,6 +20,7 @@ use objc2_foundation::{
     NSArray, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, NSURL,
 };
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -124,6 +125,17 @@ fn answer(tools: &Supervisor, told: &Told, a: Answer) -> bool {
     done.is_ok()
 }
 
+fn show(files: &[PathBuf]) {
+    let all: Vec<_> = files
+        .iter()
+        .filter_map(|p| Some(NSURL::fileURLWithPath(&NSString::from_str(p.to_str()?))))
+        .collect();
+    if !all.is_empty() {
+        let all = NSArray::from_retained_slice(&all);
+        NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&all);
+    }
+}
+
 fn act(a: Action, i: &Inside) {
     let tools = i.tools.clone();
     match a {
@@ -157,14 +169,11 @@ fn act(a: Action, i: &Inside) {
         Action::PutBackByHand(told) => {
             // Written first: the helper then leaves the app down.
             if answer(&tools, &told, Answer::ByHand) {
-                if let Some(at) = told.other.as_ref().and_then(|p| p.to_str()) {
-                    let u = NSURL::fileURLWithPath(&NSString::from_str(at));
-                    NSWorkspace::sharedWorkspace()
-                        .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[u]));
-                }
+                show(told.other.as_slice());
                 quit(tools);
             }
         }
+        Action::Show(files) => show(&files),
         Action::AllowInSettings => open_in_browser(ALLOW),
         Action::LoginItems => unsafe {
             objc2_service_management::SMAppService::openSystemSettingsLoginItems();
