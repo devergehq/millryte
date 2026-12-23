@@ -62,6 +62,19 @@ ABOUT="$(codesign -dvv "$APP" 2>&1)"
 that "hardened runtime" grep -q "flags=.*runtime" <<<"$ABOUT"
 that "with no exceptions" eval '[[ -z "$(codesign -d --entitlements - --xml "$APP" 2>/dev/null)" ]]'
 
+# From a disk image it must say so and leave nothing. Finder does not show this one.
+mkdir "$DIR/disk" "$DIR/in" && ditto "$APP" "$DIR/in/Millryte.app"
+hdiutil create -quiet -srcfolder "$DIR/in" -format UDZO "$DIR/a.dmg"
+if hdiutil attach -quiet -nobrowse -mountpoint "$DIR/disk" "$DIR/a.dmg"; then
+  SAYS="$("$DIR/disk/Millryte.app/Contents/MacOS/Millryte" 2>&1)"; CODE=$?
+  hdiutil detach -quiet "$DIR/disk"
+  that "on a disk image, it asks to be moved" eval '[[ $CODE == 1 && "$SAYS" == *"in your Applications folder"* ]]'
+  that "and macOS was not told about that one" gone
+  that "and it wrote nothing" test ! -e "$DIR/home"
+else
+  no "a disk image to try"
+fi
+
 # Changed after signing, it must end before macOS hears of it. (The program alone still passes the tools' check.)
 mkdir "$DIR/changed" && ditto "$APP" "$DIR/changed/Millryte.app"
 change() { sed -i '' 's/"Rulebook"/"Rulebock"/' "$1/Contents/Resources/millryte.json"; }

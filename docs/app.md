@@ -18,6 +18,16 @@ The bundle holds a launch agent, which the app registers with `SMAppService.agen
 on macOS starts it at login. It starts it again after a crash, and leaves it down after exit code 0, which is how Quit works.
 Opened by hand, the app only asks macOS to start that job, and ends. So macOS is always watching the one that runs.
 
+## Where the app has to be
+
+In Applications: `/Applications`, or the one in the user's home. **Anywhere else it does nothing but say so** (`src/place.rs`). It
+starts no tool, tells macOS nothing, and writes no file, a log included.
+
+macOS may run an app that was downloaded and not moved from a temporary, read-only path. Its start at login and the commands on
+PATH would point there, and an update could not replace it. A disk image has the same problem.
+
+A test copy may be in any folder that can be written to.
+
 ## Starting, watching and stopping a tool
 
 One thread looks after each tool (`src/tool.rs`). The table of tools is `resources/millryte.json`,
