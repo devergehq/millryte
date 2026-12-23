@@ -602,8 +602,11 @@ fn the_user_can_put_the_old_app_back_by_hand() {
             30 if moved => std::fs::rename(&other, &at).unwrap(),
             // Copied, slowly, and not whole for a while.
             30 => {
-                bundle(&at, "1.2.0");
-                std::fs::remove_file(at.join("Contents/MacOS/Millryte")).unwrap();
+                // Never whole in between: the helper would rightly take that one.
+                let part = home.join("part.app");
+                bundle(&part, "1.2.0");
+                std::fs::remove_file(part.join("Contents/MacOS/Millryte")).unwrap();
+                std::fs::rename(&part, &at).unwrap();
             }
             80 if !moved => bundle(&at, "1.2.0"),
             _ => {}
