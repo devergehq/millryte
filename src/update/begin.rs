@@ -74,7 +74,6 @@ impl Begin<'_> {
     /// `Ok` means that the update is the helper's now. **The app must then stop its tools and end with 0, and do nothing
     /// else.** After an error nothing real has changed, and the tools run again.
     pub fn run(&self) -> std::result::Result<(), CalledOff> {
-        let home = &self.now.home;
         let me = helper_job(&self.now.identifier);
         let gone = || jobs::removed(self.jobs, &me, Duration::from_secs(10));
         gone().map_err(later("An earlier update is not quite finished"))?;

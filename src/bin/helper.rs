@@ -179,7 +179,7 @@ fn limits() -> Limits {
             term: ms(4000),
             quiet: ms(3000),
             whole: ms(1500),
-            healthy: ms(12000),
+            healthy: ms(5000),
             between: ms(200),
             again: ms(300),
             by_hand: ms(3000),

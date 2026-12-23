@@ -336,6 +336,7 @@ fn stay(home: &Path, helper: impl Fn() -> Helper) -> Option<Notice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spawn;
     use journal::Change;
 
     #[test]

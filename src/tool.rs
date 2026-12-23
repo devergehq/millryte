@@ -776,6 +776,7 @@ mod tests {
             .unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
             let mut m = Machine::new(Runner {
+                changes: true,
                 shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
                 tool,
                 timing: Timing::default(),
@@ -812,6 +813,7 @@ mod tests {
         .unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut m = Machine::new(Runner {
+            changes: true,
             shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
             tool,
             timing: Timing {
@@ -853,6 +855,7 @@ mod tests {
         .unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut m = Machine::new(Runner {
+            changes: true,
             shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
             tool,
             timing: Timing::default(),

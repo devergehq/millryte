@@ -10,6 +10,7 @@
 //! | `exit=78` | Says why on standard error and ends with this code, before it answers anything |
 //! | `crash=500` | Ends with code 1 after so many milliseconds |
 //! | `once` | With `crash` or `deaf`: only at the first start. Needs `STAND_IN_DB` |
+//! | `outside` | With any of these: only outside safe mode, so that a trial does not find it |
 //! | `deaf` | Accepts connections and never answers |
 //! | `half` | Answers on `127.0.0.1` only |
 //! | `failing` | Says `failing` in `/health` |
@@ -209,7 +210,8 @@ fn main() {
         Ok(c) => Mutex::new(c),
         Err(e) => end(78, &format!("stand-in: {e}")),
     });
-    if again && words.iter().any(|w| w == "once") {
+    let hidden = safe && words.iter().any(|w| w == "outside");
+    if hidden || again && words.iter().any(|w| w == "once") {
         words.clear();
     }
     let number = |w: &str| {

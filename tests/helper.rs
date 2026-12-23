@@ -144,6 +144,7 @@ impl World {
         .unwrap();
         let lock = changes.then(|| alone(&home));
         let plan = Plan {
+            tools: vec![],
             id,
             old: App::at(&at).unwrap(),
             code: "code of 1.2.0".into(),

@@ -27,15 +27,21 @@ pub struct Lock(File);
 
 impl Lock {
     /// Made if it is missing, and never replaced: a new file in its place would be a second lock.
+    ///
+    /// Open for reading only when writing is refused, as in an agent's sandbox. It locks just as well.
     pub fn open(home: &Path) -> Result<Lock> {
-        let f = OpenOptions::new()
+        let made = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .open(path(home))?;
-        Ok(Lock(f))
+            .open(path(home));
+        match made {
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => File::open(path(home)).or(Err(e)),
+            other => other,
+        }
+        .map(Lock)
     }
 
     fn flock(&self, how: i32) -> bool {
@@ -125,16 +131,39 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    /// A process that another test is just starting has our open files for a moment, so a lock that was closed can be
+    /// held a little longer.
+    fn soon(mut free: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            if free() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the lock is still held");
+    }
+
     #[test]
     fn an_update_and_commands_keep_each_other_out() {
         let d = tempfile::tempdir().unwrap();
         let open = || Lock::open(d.path()).unwrap();
         let (a, b) = (open(), open());
         assert!(a.try_shared() && b.try_shared());
-        let c = open().try_alone().unwrap_err();
+        let mut c = Some(open().try_alone().unwrap_err());
         a.unlock();
         drop(b);
-        let c = c.try_alone().unwrap();
+        let mut alone = None;
+        soon(|| match c.take().unwrap().try_alone() {
+            Ok(l) => {
+                alone = Some(l);
+                true
+            }
+            Err(l) => {
+                c = Some(l);
+                false
+            }
+        });
+        let c = alone.unwrap();
         assert!(!a.try_shared());
         c.unlock();
         assert!(a.try_shared());
@@ -162,7 +191,7 @@ mod tests {
         let command = Lock::open(d.path()).unwrap();
         assert!(!command.try_shared());
         drop(helper);
-        assert!(command.try_shared());
+        soon(|| command.try_shared());
     }
 
     #[test]

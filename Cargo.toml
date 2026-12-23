@@ -1,6 +1,6 @@
 [package]
 name = "millryte"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.90"
 license = "Apache-2.0"
@@ -16,6 +16,12 @@ path = "src/bin/app/main.rs"
 [[bin]]
 name = "millryte-helper"
 path = "src/bin/helper.rs"
+
+# It takes in two files of the library, whose tests already run there.
+[[bin]]
+name = "launcher"
+path = "src/bin/launcher.rs"
+test = false
 
 [dependencies]
 libc = "0.2.192"

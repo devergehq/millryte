@@ -6,6 +6,9 @@
 //! For tests, and for trying a tool against the app before there is a release. The table has the form of
 //! resources/millryte.json. Use ports and a `home` of your own. It is not part of the bundle.
 //!
+//! `headless <table.json> --update-when <file>` begins the update to the app in the update's folder once the file is there, and
+//! takes it away. It must run in a bundle. Why an update was called off is then in `<file>.why`.
+//!
 //! `headless <table.json> --try <new table.json> [--stop-at <step>]` also tries the tools of the new table on copies, once
 //! its own tools run, and holds everything for a moment if a store changes version. It prints what came of it, and goes on
 //! running. Nothing is swapped. With `--stop-at` it prints the step and goes no further, so that it can be killed there.
@@ -14,6 +17,8 @@ use millryte::config::{Config, Timing};
 use millryte::links::Links;
 use millryte::status::State;
 use millryte::supervisor::Supervisor;
+use millryte::update::begin::Begin;
+use millryte::update::jobs::Launchd;
 use millryte::update::{hold, look::Looker, trial, CalledOff, Patience};
 use std::io::Write;
 use std::path::Path;
@@ -25,7 +30,12 @@ fn main() {
     millryte::app::end_on_panic();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut when = None;
     let (file, opened, new, at) = match args[..] {
+        [file, "--update-when", f] => {
+            when = Some(Path::new(f).to_owned());
+            (file, None, None, "")
+        }
         [file] => (file, None, None, ""),
         [file, "--open", to] => (file, Some(to.to_owned()), None, ""),
         [file, "--try", new] => (file, None, Some(new), ""),
@@ -58,14 +68,28 @@ fn main() {
             Err(why) => println!("called off: {why}"),
         }
     }
+    while let Some(when) = &when {
+        std::thread::sleep(Duration::from_millis(50));
+        if std::fs::remove_file(when).is_ok() {
+            match really(&config, &app.tools) {
+                Ok(()) => {
+                    app.tools.quit();
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    let _ = std::fs::write(when.with_extension("why"), e.to_string());
+                }
+            }
+        }
+    }
     loop {
         std::thread::park();
     }
 }
 
-fn update(now: &Config, new: &Config, tools: &Supervisor, at: &str) -> Result<String, CalledOff> {
+fn healthy(tools: &Supervisor) -> Vec<String> {
     let until = Instant::now() + Duration::from_secs(60);
-    let healthy = loop {
+    loop {
         let all = tools.status().tools;
         let runs = |s: State| s == State::Running;
         if all.iter().all(|t| runs(t.state)) || Instant::now() > until {
@@ -76,7 +100,28 @@ fn update(now: &Config, new: &Config, tools: &Supervisor, at: &str) -> Result<St
                 .collect::<Vec<_>>();
         }
         std::thread::sleep(Duration::from_millis(50));
-    };
+    }
+}
+
+fn really(config: &Config, tools: &Supervisor) -> Result<(), CalledOff> {
+    let place = Config::bundle().map_err(|e| CalledOff::Later(e.to_string()))?;
+    Begin {
+        now: config,
+        place: &place,
+        tools,
+        healthy: &healthy(tools),
+        jobs: &Launchd {
+            files: millryte::env::home().join("Library/LaunchAgents"),
+        },
+        sealed: &|p| millryte::seal::sealed(p).ok(),
+        patience: Patience::default(),
+        step: &|s| millryte::kill_here("app", s, || {}),
+    }
+    .run()
+}
+
+fn update(now: &Config, new: &Config, tools: &Supervisor, at: &str) -> Result<String, CalledOff> {
+    let healthy = healthy(tools);
     let step = |s: &str| {
         println!("step: {s}");
         if s == at {
