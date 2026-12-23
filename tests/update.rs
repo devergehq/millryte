@@ -13,7 +13,7 @@ use millryte::update::lock::{Alone, Lock};
 use millryte::update::look::{Looker, NotQuiet, Program, LIMIT};
 use millryte::update::store::{self, Problem};
 use millryte::update::trial::{self, Attempt, Tried};
-use millryte::update::{CalledOff, Patience};
+use millryte::update::{words, CalledOff, Patience};
 use rusqlite::Connection;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -621,6 +621,8 @@ struct World {
     healthy: Vec<String>,
     agreed: Vec<String>,
     helper: PathBuf,
+    /// Of made-up sessions. None, if a test makes none.
+    records: PathBuf,
     _budget: Budget,
 }
 
@@ -673,6 +675,7 @@ impl World {
             healthy: vec![],
             agreed: vec![],
             helper: HELPER.into(),
+            records: home.join("records"),
             _budget: budget,
         }
     }
@@ -1071,7 +1074,7 @@ fn held_or<'a>(
     w: &World,
     s: &'a Supervisor,
 ) -> Result<millryte::update::hold::Held<'a>, CalledOff> {
-    let l = Looker::new(&w.helper);
+    let l = Looker::with_records(&w.helper, &w.records);
     hold(w.try_it()?, &w.now.home, s, &l, &w.patience, &|_| {})
 }
 
@@ -1182,7 +1185,7 @@ fn a_program_with_a_store_open_is_named_and_the_tools_start_again() {
     let s = w.supervisor();
     let open = File::open(w.store(0)).unwrap();
     let e = held_or(&w, &s).err().unwrap();
-    let CalledOff::Open(who) = &e else {
+    let CalledOff::Open(NotQuiet::Open(who), _) = &e else {
         panic!("{e:?}")
     };
     // Beside it there can be a program that another test is just starting.
@@ -1206,6 +1209,51 @@ fn a_program_with_a_store_open_is_named_and_the_tools_start_again() {
         h.let_go();
     });
     w.all_run(&s);
+    s.quit();
+}
+
+#[test]
+fn the_session_that_holds_an_update_up_is_named_and_goes_on() {
+    let mut w = World::new("store=2");
+    w.patience.hold = S(3);
+    let s = w.supervisor();
+    // Plays the look. The names come from the real one, with a record of this test as the session.
+    let me = std::process::id() as i32;
+    let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    let pid = child.id();
+    let look = format!("echo ask {pid}; echo name {pid} floor; echo open {pid} 0; echo end");
+    // By then commands run again: the lock is free, and the journal is clear. Every time that somebody asks is noted.
+    let (home, then) = (w.now.home.display(), w.dir.path().join("then"));
+    let notes = format!(
+        "{{ cat '{home}/journal.json'; /usr/bin/lockf -k -s -t 0 '{home}/lock' echo free; }} >> '{}'",
+        then.display()
+    );
+    let real = format!("[ \"$1\" = whose ] && {{ {notes}; exec '{HELPER}' \"$@\"; }}");
+    w.helper = fake(w.dir.path(), &format!("{real}\n{look}"));
+    let mut ps = Command::new("/bin/ps");
+    ps.args(["-o", "lstart=", "-p", &me.to_string()]);
+    let ps = ps.env("TZ", "UTC").env("LC_ALL", "C").output().unwrap();
+    let start = String::from_utf8(ps.stdout).unwrap();
+    let r = serde_json::json!({"pid": me, "name": "Fix the login", "procStart": start.trim(), "cwd": "/a/website"});
+    std::fs::create_dir(&w.records).unwrap();
+    std::fs::write(w.records.join(format!("{me}.json")), r.to_string()).unwrap();
+    let e = held_or(&w, &s).err().unwrap();
+    let then = std::fs::read_to_string(then).unwrap();
+    let journal = then.strip_suffix("free\n").expect("the lock is still held");
+    let journal: serde_json::Value = serde_json::from_str(journal).unwrap();
+    assert_eq!(journal["state"], "none", "commands still wait");
+    assert!(!e.to_string().contains("login"), "no name in the log: {e}");
+    let said = words::called_off("0.9.0", &e, |t| t.to_uppercase());
+    assert_eq!(
+        said.text,
+            "Millryte 0.9.0 was not installed. The session “Fix the login” (website) still has FLOOR's data open. Close it, \
+             then install again. Nothing was changed."
+    );
+    assert!(child.try_wait().unwrap().is_none(), "nobody ended it");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    w.all_run(&s);
+    w.is_clean();
     s.quit();
 }
 

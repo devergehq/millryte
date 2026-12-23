@@ -26,17 +26,36 @@ pub struct App {
     _only_one: File,
 }
 
+/// The user reads this, so it says where, and not what macOS calls the error. That is for the log.
+fn no_folder(home: &Path, e: &Error) -> Error {
+    if e.raw_os_error().is_none() {
+        return Error::new(e.kind(), e.to_string());
+    }
+    eprintln!("millryte: {}: {e}", home.display());
+    if e.kind() == ErrorKind::StorageFull {
+        return Error::new(e.kind(), "the disk is full");
+    }
+    let short = match home.strip_prefix(crate::env::home()) {
+        Ok(rest) => Path::new("~").join(rest),
+        Err(_) => home.into(),
+    };
+    let text = format!("Millryte cannot write to its folder {}", short.display());
+    Error::new(e.kind(), text)
+}
+
 pub fn start(config: &Config, timing: Timing) -> Result<App> {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&config.home)?;
+        .create(&config.home)
+        .map_err(|e| no_folder(&config.home, &e))?;
     // Not `lock`, which belongs to updates and commands (part 4).
     let only_one = File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(config.home.join("app.lock"))?;
+        .open(config.home.join("app.lock"))
+        .map_err(|e| no_folder(&config.home, &e))?;
     // An app that is just ending may still have it.
     let until = Instant::now() + Duration::from_secs(5);
     while only_one.try_lock().is_err() {
@@ -48,6 +67,13 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    // The lock can be opened in a folder that is closed, if it was there before. Without this, the tools would start first, and then
+    // the app would fail. On a full disk it can go on.
+    let probe = config.home.join("app.probe");
+    match File::create(&probe).and_then(|_| std::fs::remove_file(&probe)) {
+        Err(e) if e.kind() != ErrorKind::StorageFull => return Err(no_folder(&config.home, &e)),
+        _ => {}
+    }
     // Only the one app of this folder may, and before the journal is written. The tools do not need it.
     let written = commands::write(config);
     // Before any port, tool or menu (part 4).
@@ -57,7 +83,8 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
     let watch = Watch::new(config);
     // First: with a helper, this app may be the one that is being checked.
     let went = watch.as_ref().map_or(Went::Fine, Watch::look);
-    let start = update::at_start(&config.home, &helper, leftovers)?;
+    let start = update::at_start(&config.home, &helper, leftovers)
+        .map_err(|e| no_folder(&config.home, &e))?;
     let start = match (start, update::no_helper(&went)) {
         (Start::Stay(_), Some(why)) => Start::Stay(why),
         (other, _) => other,
@@ -98,7 +125,7 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
             let tools = tools.clone();
             std::thread::spawn(move || {
                 update::verdict(&home, |t| {
-                    tools.say(Some(Notice::from_helper(t)));
+                    tools.say(Some(Notice::from_helper(t, |n| tools.title(n))));
                 });
                 tools.accept_changes();
                 say_the_end(&home, &tools);
@@ -125,7 +152,8 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
                     std::process::exit(1);
                 }
                 // What the helper waits for says more than that it is there.
-                let told = update::helper::told(&home).map(Notice::from_helper);
+                let told = update::helper::told(&home);
+                let told = told.map(|t| Notice::from_helper(t, |n| tools.title(n)));
                 // Without a helper, what it said last may not be so any more.
                 let now = missing.clone().or(told);
                 tools.say(Some(now.unwrap_or_else(|| why.clone())));

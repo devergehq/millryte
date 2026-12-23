@@ -280,9 +280,18 @@ fn manage(tools: &[ToolStatus]) -> Vec<Entry> {
     all
 }
 
+/// Everybody who has a tool's data open, if a sentence would be too long.
+fn everybody(open: &[String]) -> Option<Entry> {
+    (!open.is_empty()).then(|| Entry {
+        children: open.iter().map(|o| entry(&short(o), None)).collect(),
+        ..entry(&format!("Show All {}", open.len()), None)
+    })
+}
+
 /// About an update that is over, or was not begun.
 fn update(u: &Said) -> Vec<Entry> {
     let mut all = rows(&u.text);
+    all.extend(everybody(&u.open));
     if u.refused {
         all.push(entry("Open System Settings", Some(Action::AllowInSettings)));
     }
@@ -324,6 +333,7 @@ pub fn menu(s: &Status) -> Vec<Entry> {
     if let Some(n) = &s.notice {
         // No tool can be started, so there is nothing to click.
         all.extend(rows(&n.text));
+        all.extend(everybody(&n.open));
         if n.login_items {
             all.push(entry(LOGIN_ITEMS, Some(Action::LoginItems)));
         }
@@ -545,7 +555,7 @@ mod tests {
     fn update_waits(told: Told) -> Vec<Entry> {
         let mut s = status(State::Stopped, None);
         s.version = "1.3.0".into();
-        s.notice = Some(millryte::status::Notice::from_helper(told));
+        s.notice = Some(millryte::status::Notice::from_helper(told, |t| t.into()));
         menu(&s)
     }
 
@@ -699,7 +709,7 @@ mod tests {
             refused: true,
             login_items: true,
             kept: vec!["/b/floor.db".into()],
-            unchecked: None,
+            ..Said::default()
         });
         let m = menu(&s);
         let labels: Vec<_> = m.iter().map(|e| e.label.as_str()).collect();
@@ -721,6 +731,58 @@ mod tests {
             s.text().contains("kept: /b/floor.db"),
             "the command names the place"
         );
+    }
+
+    #[test]
+    fn everybody_who_has_data_open_is_in_a_submenu_and_in_the_status() {
+        let mut s = status(State::Running, None);
+        let all: Vec<String> = (1..=5).map(|n| format!("“{n}” (website)")).collect();
+        s.update = Some(Said {
+            text: "5 sessions still have Floor's data open.".into(),
+            open: all.clone(),
+            ..Said::default()
+        });
+        let m = menu(&s);
+        let sub = m.iter().find(|e| e.label == "Show All 5").unwrap();
+        let names: Vec<_> = sub.children.iter().map(|e| e.label.clone()).collect();
+        assert_eq!(names, all);
+        for o in &all {
+            assert!(s.text().contains(&format!("open: {o}\n")));
+        }
+        s.update.as_mut().unwrap().open.clear();
+        assert!(!menu(&s).iter().any(|e| e.label.starts_with("Show All")));
+    }
+
+    #[test]
+    fn who_holds_up_the_way_back_is_said_with_the_tools_title() {
+        use millryte::update::look::Program;
+        use millryte::update::sessions::{Holder, Holding};
+        let by = |pid| Holder {
+            program: Program {
+                pid,
+                name: "floor".into(),
+            },
+            session: None,
+            restart: false,
+        };
+        let told = |n| Told {
+            text: "for the log".into(),
+            open: Some(Holding {
+                tools: vec!["floor".into()],
+                by: (1..=n).map(by).collect(),
+            }),
+            ..Told::default()
+        };
+        let mut s = status(State::Running, None);
+        let of = |n| millryte::status::Notice::from_helper(told(n), |_| "Floor".into());
+        s.notice = Some(of(1));
+        let labels = |s: &Status| menu(s).into_iter().map(|e| e.label).collect::<Vec<_>>();
+        let has = |l: &str, s: &Status| labels(s).contains(&l.to_owned());
+        assert!(has("floor (pid 1) still has Floor's data open.", &s) && has("Quit it.", &s));
+        assert!(!has("Show All 1", &s));
+        s.notice = Some(of(4));
+        assert!(has("Show All 4", &s), "{:?}", labels(&s));
+        assert!(s.text().contains("open: floor (pid 4)\n"));
     }
 
     #[test]

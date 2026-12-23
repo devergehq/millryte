@@ -21,7 +21,8 @@ The tools it will run:
 | The Floor | A message board that agents share |
 | The rulebook | Rules agents follow, which only a person can make active |
 
-Each tool keeps its own repository. This one holds the app, and the list of tool versions that were tested together.
+Each tool keeps its own repository. This one holds the app, and [the list](resources/tools.json) of tool
+versions that belong together. A release [builds exactly those](docs/app.md#making-a-release).
 
 ## Building it yourself
 
@@ -38,7 +39,7 @@ cargo run --bin headless -- table.json
 `cargo test` leaves them out.
 
 **The menu-bar app itself runs only when we have signed it.** It hands out sign-ins, so the app and its tools both check that
-signature. You can still put a bundle together with `SIGN_ID=- scripts/bundle-mac.sh`, but it ends at its start and says so.
+signature. You can still put a bundle together with `SIGN_ID=- scripts/bundle-mac.sh --real`, but it ends at its start and says so.
 
 ## Contributing
 

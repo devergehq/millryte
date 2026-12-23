@@ -62,11 +62,11 @@ hooks() { LC_ALL=C grep -aq "$1" "$DIR/out/Millryte.app/Contents/MacOS/Millryte"
 that "a debug build has the hooks for tests, so the next check can fail" eval 'hooks MILLRYTE_TEST_FAST && hooks test-github && hooks test-click'
 updates() { test "$("$DIR/out/Millryte.app/Contents/MacOS/Millryte" --updates-itself)" = "$1"; }
 that "an app never updates itself unless that was asked for" updates false
-that "a debug build that updates itself is refused" eval '! UPDATES=1 bundle && grep -q "has to be a release build" "$DIR/said"'
-that "a release build that updates itself is made" eval 'UPDATES=1 PROFILE=release bundle'
-that "and it does" updates true
-that "a test copy never does" eval '! UPDATES=1 "$ROOT/scripts/bundle-mac.sh" --test test.millryte.icon "$DIR/test.json" "$DIR/tools" "$DIR/test" >"$DIR/said" 2>&1 && grep -q "a test copy never updates itself" "$DIR/said"'
-that "and has none of them" eval '! hooks MILLRYTE_TEST && ! hooks test-github && ! hooks test-click'
+that "UPDATES=1 is refused: only --release makes one that updates itself" eval '! UPDATES=1 bundle && grep -q "UPDATES is no longer used" "$DIR/said"'
+that "programs from a folder are never signed as a release" eval '! SIGN_ID="Developer ID Application" bundle && grep -q "is not signed as one" "$DIR/said"'
+that "a release build of one's own is made" eval 'PROFILE=release bundle'
+that "and does not update itself, whatever the environment says" eval 'MILLRYTE_UPDATES=1 PROFILE=release bundle && updates false'
+that "and has no hooks for tests" eval '! hooks MILLRYTE_TEST && ! hooks test-github && ! hooks test-click'
 
 printf '#!/bin/sh\necho floor 98.7.6\n' > "$DIR/tools/floor"; chmod +x "$DIR/tools/floor"
 that "a bundle with another version of a tool is made" bundle

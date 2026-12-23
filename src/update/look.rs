@@ -2,7 +2,9 @@
 //! signal ends that. So each look is a program of its own, the asker: `millryte store-holders <store>...`.
 
 use super::lock::Alone;
+use super::sessions::{self, Holding};
 use crate::spawn::{self, Program as Start};
+use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Result, Write};
 use std::marker::PhantomData;
 use std::mem::size_of;
@@ -16,7 +18,7 @@ use std::time::{Duration, Instant};
 /// How long one look may take.
 pub const LIMIT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Program {
     pub pid: i32,
     pub name: String,
@@ -40,6 +42,24 @@ pub enum NotQuiet {
     Open(Vec<(Program, PathBuf)>),
     /// macOS did not answer. **This never means "nobody".** With the program that was asked about, if there was one yet.
     NoAnswer(Option<Program>),
+}
+
+impl std::fmt::Display for NotQuiet {
+    /// With numbers only, for the log.
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            NotQuiet::Open(all) => {
+                let mut names: Vec<String> = all.iter().map(|(p, _)| p.to_string()).collect();
+                names.dedup();
+                let have = if names.len() == 1 { "has" } else { "have" };
+                write!(f, "{} still {have} a tool's data open", names.join(", "))
+            }
+            NotQuiet::NoAnswer(Some(p)) => write!(f, "macOS gave no answer about {p}"),
+            NotQuiet::NoAnswer(None) => {
+                f.write_str("macOS did not say which programs have a tool's data open")
+            }
+        }
+    }
 }
 
 /// Whom to name while one look follows the other. A program that is just starting has for a moment all that its parent has
@@ -89,6 +109,8 @@ impl Quiet<'_> {
 pub struct Looker {
     /// The `millryte` command.
     helper: PathBuf,
+    /// Where the agents' sessions are written down.
+    records: PathBuf,
     /// Set until the last asker has really ended: what it was asking about.
     busy: Arc<Mutex<Option<Option<Program>>>>,
 }
@@ -97,8 +119,30 @@ impl Looker {
     pub fn new(helper: &Path) -> Looker {
         Looker {
             helper: helper.into(),
+            records: sessions::records(),
             busy: Arc::default(),
         }
+    }
+
+    /// The same with other records, for a test.
+    pub fn with_records(helper: &Path, records: &Path) -> Looker {
+        Looker {
+            records: records.into(),
+            ..Looker::new(helper)
+        }
+    }
+
+    /// Whose the programs are that a look has found, for the text. Only after everything is decided.
+    pub fn holding(
+        &self,
+        open: &[(Program, PathBuf)],
+        home: &Path,
+        stores: &[(String, PathBuf)],
+    ) -> Holding {
+        let pids: Vec<i32> = open.iter().map(|(p, _)| p.pid).collect();
+        let limit = sessions::LIMIT;
+        let whose = sessions::whose(&self.helper, &self.records, home, &pids, limit);
+        Holding::new(open, stores, &whose)
     }
 
     /// One look. One is not enough for an update: a program without the lock may be just closing its store.

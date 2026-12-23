@@ -3,15 +3,18 @@
 #
 #   scripts/bundle-mac.sh --test <identifier> <table.json> <tools folder> <where to put it>
 #   scripts/bundle-mac.sh --real <tools folder> <where to put it>
+#   scripts/bundle-mac.sh --release <where to put it>
 #
 # --test makes a copy that shares nothing with the real app: its own identifier, ports and folder, from the table.
-# --real must be asked for, because opening that bundle makes macOS run it at every login.
+# --real is for whoever builds Millryte for themselves, with tools of their own: only with SIGN_ID=-, so that such an app is never
+# taken for a release. PROFILE=release makes a release build.
+# --release is the only way to one that we give out, and the only one that looks for new versions at GitHub and takes one from a
+# file. It takes no programs: scripts/build-tools.sh builds those that resources/tools.json lists, and Millryte is built from a
+# fresh copy of its commit. See "Making a release" in docs/app.md.
 #
-# SIGN_ID is the signing identity. The default is "Developer ID Application"; "-" is no certificate, to check a build
-# without the key. The app then ends at its start: it runs only when it is signed with the company's certificate. PROFILE=release makes a release build.
-#
-# UPDATES=1 makes an app that looks for new versions at GitHub and takes one from a file. Only with --real and PROFILE=release:
-# an app that somebody builds for themselves is never replaced by another one.
+# SIGN_ID is the signing identity. The default is "Developer ID Application"; --release needs the certificate's fingerprint, because
+# two can have one name. "-" is no certificate, to check a build without the key. The app then ends at its start: it runs only when
+# it is signed with the company's certificate.
 #
 #   Contents/MacOS/Millryte                             the app
 #   Contents/Helpers/millryte                           the command. Not in MacOS/, where it would be the same file
@@ -21,43 +24,68 @@
 #   Contents/Library/LaunchAgents/<identifier>.plist    how macOS runs the app
 #   Contents/Resources/millryte.json                    a copy of the table of tools that is built into the app, with the
 #                                                       version each tool says it is
+#   Contents/Resources/built-from.json                  only with --release: every commit and version that it was built from
 #   Contents/Resources/Millryte.icns                    the icon. A test copy has one that says TEST
 #
 # A tool that is missing, or does not say its version, stops the build: the app could not tell a wrong one later.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REAL=au.com.deverge.millryte
-fail() { echo "bundle: $*" >&2; exit 64; }
+. "$ROOT/scripts/release-lib.sh"
 
-case "${1:-}" in
+MODE="${1:-}"
+case "$MODE" in
   --test) [[ $# == 5 ]] || fail "see the top of this file"
           ID="$2" TABLE="$3" TOOLS="$4" OUT="$5" ICON=icon-test
           [[ "$ID" != "$REAL" ]] || fail "a test must not use the real identifier" ;;
   --real) [[ $# == 3 ]] || fail "see the top of this file"
+          [[ "${SIGN_ID:-}" == - ]] || fail "with programs from a folder it is no release, and is not signed as one: SIGN_ID=-"
           ID="$REAL" TABLE="$ROOT/resources/millryte.json" TOOLS="$2" OUT="$3" ICON=icon ;;
+  --release) [[ $# == 2 ]] || fail "--release takes no tools: it builds those in resources/tools.json"
+          [[ "${SIGN_ID:-}" =~ ^(-|[0-9A-F]{40})$ ]] \
+            || fail "SIGN_ID has to be the certificate's fingerprint: security find-identity -v -p codesigning"
+          ID="$REAL" TABLE="$ROOT/resources/millryte.json" TOOLS="" OUT="$2" ICON=icon PROFILE=release ;;
   *) fail "see the top of this file" ;;
 esac
 [[ "$ID" =~ ^[A-Za-z0-9.-]+$ ]] || fail "not an identifier: $ID"
-[[ "$(plutil -extract identifier raw "$TABLE")" == "$ID" ]] || fail "$TABLE is for another identifier"
+[[ "$(field "$TABLE" identifier)" == "$ID" ]] || fail "$TABLE is for another identifier"
 
-N="$(plutil -extract tools raw "$TABLE")"
+[[ -z "${UPDATES:-}" ]] || fail "UPDATES is no longer used: only --release makes an app that updates itself"
+[[ -d "$OUT" ]] || fail "no folder $OUT"
+APP="$OUT/Millryte.app"; C="$APP/Contents"
+
+EMPTY="$(new_folder)" WORK="" UNFINISHED=""
+# Only what this script made. An app that was not finished goes, too.
+tidy() { rm -rf "$EMPTY" ${WORK:+"$WORK"}; [[ -z "$UNFINISHED" ]] || rm -rf "$APP"; }
+trap tidy EXIT
+trap 'exit 130' INT TERM HUP
+
+if [[ "$MODE" == --release ]]; then
+  [[ ! -e "$APP" ]] || fail "$APP is there already, and is not replaced"
+  one_commit "$ROOT"
+  COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
+  WORK="$(new_folder)"
+  OWN="$WORK/own"; TOOLS="$WORK/tools"
+  mkdir "$TOOLS" "$WORK/build" "$OWN"
+  # A copy again, and from here on everything comes from it: no ignored file and nothing from an earlier build gets in.
+  git clone -q --no-local --no-checkout --template= "$ROOT" "$OWN/src"
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git -C "$OWN/src" checkout -q --detach "$COMMIT"
+  ROOT="$OWN/src" TABLE="$OWN/src/resources/millryte.json"
+  RUST_IS="$(rust_version "$ROOT")"; RUST="$(rust_folder "$RUST_IS")"
+  "$ROOT/scripts/build-tools.sh" "$ROOT/resources/tools.json" "$RUST_IS" "$WORK/build" "$TOOLS"
+fi
+
+N="$(field "$TABLE" tools)" || fail "$TABLE has no tools"
 for ((i = 0; i < N; i++)); do
-  P="$(basename "$(plutil -extract "tools.$i.program" raw "$TABLE")")"
+  P="$(field "$TABLE" "tools.$i.program")" && field "$TABLE" "tools.$i.name" >/dev/null || fail "tool $i in $TABLE needs a program and a name"
+  P="${P##*/}"
   [[ -f "$TOOLS/$P" ]] || fail "no $P in $TOOLS"
 done
 
-# Never taken from the environment as it is: only UPDATES=1 counts.
-SWITCH=(env -u MILLRYTE_UPDATES)
-if [[ "${UPDATES:-}" == 1 ]]; then
-  [[ "$1" == --real ]] || fail "a test copy never updates itself"
-  # A debug build has hooks for tests, and one of them says where new versions come from.
-  [[ "${PROFILE:-}" == release ]] || fail "one that updates itself has to be a release build: PROFILE=release"
-  SWITCH=(env MILLRYTE_UPDATES=1)
-fi
 PROFILE="${PROFILE:-debug}"; FLAG=()
 [[ "$PROFILE" == release ]] && FLAG=(--release)
-APP="$OUT/Millryte.app"; C="$APP/Contents"
 rm -rf "$APP"
+[[ "$MODE" != --release ]] || UNFINISHED=1
 mkdir -p "$C/MacOS" "$C/Helpers" "$C/Resources" "$C/Library/LaunchAgents"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
 BUILD="$(git -C "$ROOT" rev-list --count HEAD)"
@@ -75,11 +103,9 @@ cp "$ROOT/resources/$ICON.icns" "$C/Resources/Millryte.icns"
 # the app and be given a sign-in link. Every program has an identifier of its own, and only the app has the app's.
 SIGN=(codesign --force --options runtime --sign "${SIGN_ID:-Developer ID Application}")
 if [[ "$PROFILE" == release && "${SIGN_ID:-}" != "-" ]]; then SIGN+=(--timestamp); else SIGN+=(--timestamp=none); fi
-EMPTY="$(mktemp -d)"
-trap 'rm -rf "$EMPTY"' EXIT
 for ((i = 0; i < N; i++)); do
-  P="$(plutil -extract "tools.$i.program" raw "$TABLE")"
-  NAME="$(plutil -extract "tools.$i.name" raw "$TABLE")"
+  P="$(field "$TABLE" "tools.$i.program")"
+  NAME="$(field "$TABLE" "tools.$i.name")"
   cp "$TOOLS/$(basename "$P")" "$C/$P"
   "${SIGN[@]}" --identifier "$ID.tool.$NAME" "$C/$P"
   # Such as "floor 0.4.3". Asked in an empty home folder, so that it can reach nobody's data.
@@ -91,8 +117,23 @@ for ((i = 0; i < N; i++)); do
 done
 
 # The app uses the table that it is built with, so this comes after the versions. The one in Resources is a copy.
-MILLRYTE_TABLE="$(cd "$C/Resources" && pwd)/millryte.json" "${SWITCH[@]}" cargo build --manifest-path "$ROOT/Cargo.toml" ${FLAG[@]+"${FLAG[@]}"} --bin millryte-app --bin millryte --bin launcher --bin millryte-helper
-BIN="${CARGO_TARGET_DIR:-$ROOT/target}/$PROFILE"
+BUILT_IN="$(cd "$C/Resources" && pwd)/millryte.json"
+BINS=(--bin millryte-app --bin millryte --bin launcher --bin millryte-helper)
+if [[ "$MODE" == --release ]]; then
+  (cd "$ROOT" && clean "$OWN" "$RUST" MILLRYTE_UPDATES=1 MILLRYTE_TABLE="$BUILT_IN" \
+    cargo build -q --release --locked --target-dir "$OWN/target" "${BINS[@]}")
+  BIN="$OWN/target/release"
+  # Under the app's signature: the script that packs it can come hours later, and has only the app.
+  printf '{\n  "version": "%s", "commit": "%s", "build": "%s",\n  "rust": "%s", "clang": "%s", "cargo_lock": "%s",\n  "tools": %s\n}\n' \
+    "$VERSION" "$COMMIT" "$BUILD" "$RUST_IS" "$(xcrun clang --version | sed -n '1s/.*(\(.*\)).*/\1/p')" "$(sum_of "$ROOT/Cargo.lock")" \
+    "$(cat "$TOOLS/built-from.json")" > "$C/Resources/built-from.json"
+  plutil -convert json -o /dev/null "$C/Resources/built-from.json"
+else
+  # Never taken from the environment: only a release updates itself.
+  env -u MILLRYTE_UPDATES MILLRYTE_TABLE="$BUILT_IN" \
+    cargo build --manifest-path "$ROOT/Cargo.toml" ${FLAG[@]+"${FLAG[@]}"} "${BINS[@]}"
+  BIN="${CARGO_TARGET_DIR:-$ROOT/target}/$PROFILE"
+fi
 cp "$BIN/millryte-app" "$C/MacOS/Millryte"
 cp "$BIN/millryte" "$C/Helpers/millryte"
 cp "$BIN/launcher" "$C/Helpers/launcher"
@@ -108,4 +149,9 @@ fi
 "${SIGN[@]}" --identifier "$ID.helper" "$C/Helpers/millryte-helper"
 "${SIGN[@]}" "$APP"
 codesign --verify --deep --strict "$APP"
+if [[ "$MODE" == --release ]]; then
+  # Not every part goes through a compiler that replaces them.
+  no_traces "$APP" "$WORK"
+fi
+UNFINISHED=""
 echo "$APP"

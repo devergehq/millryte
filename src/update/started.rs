@@ -18,17 +18,23 @@ struct Process {
 
 impl Process {
     fn of(pid: i32) -> Option<Process> {
-        let mut i: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = size_of::<libc::proc_bsdinfo>() as i32;
-        let to = (&raw mut i).cast();
-        let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, to, size) };
+        let i = about(pid)?;
         let began = i.pbi_start_tvsec * 1_000_000 + i.pbi_start_tvusec;
-        (n == size).then_some(Process { pid, began })
+        Some(Process { pid, began })
     }
 
     fn runs(&self) -> bool {
         Process::of(self.pid) == Some(*self)
     }
+}
+
+/// What macOS says about a program, if it still runs and is not another user's.
+pub(super) fn about(pid: i32) -> Option<libc::proc_bsdinfo> {
+    let mut i: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<libc::proc_bsdinfo>() as i32;
+    let to = (&raw mut i).cast();
+    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, to, size) };
+    (n == size).then_some(i)
 }
 
 /// When it began, if it still runs.

@@ -21,6 +21,8 @@ soon() { local n="$1"; shift; for ((k = 0; k < n * 5; k++)); do "$@" && return 0
 APP="$DIR/Millryte.app"
 M() { "$APP/Contents/Helpers/millryte" "$@"; }
 finish() {
+  # It may have been stopped while its folder was closed.
+  if [[ -d "$DIR/home" ]]; then chmod 700 "$DIR/home"; fi
   if [[ -x "$APP/Contents/MacOS/Millryte" ]]; then "$APP/Contents/MacOS/Millryte" --unregister; fi
   soon 15 gone || launchctl bootout "$JOB"
   that "removed: macOS has no such job" gone
@@ -164,6 +166,28 @@ launchctl kickstart "$JOB"
 refused() { grep -q "$APP is not as it was signed" "$DIR/home/logs/app.log"; }
 that "changed while it was down, it says why in its log" soon 10 refused
 that "and does not run" eval '! M status >/dev/null 2>&1'
+# A test copy writes the message down and shows nothing.
+messages() { grep -c "^Millryte cannot start.$" "$DIR/home/logs/not-started.log" 2>/dev/null; }
+once() { test "$(messages)" = 1; }
+that "it has a message for the user" soon 15 once
+that "and ends" soon 5 no_pid
+sleep 12 # Longer than the 10 seconds macOS waits between two starts.
+that "macOS leaves it down" no_pid
+that "and there was only one message" once
 restore "$APP"
-that "put right, macOS starts it again by itself" soon 25 running
+"$APP/Contents/MacOS/Millryte"
+that "put right and opened again, all four tools run" soon 25 running
+# It cannot write to its folder.
+OLD="$(pid)"; [[ -n "$OLD" ]] || { no "a process to stop"; exit 1; }
+kill -TERM "$OLD"
+that "asked to stop once more, it ends" soon 12 no_pid
+chmod 500 "$DIR/home"
+launchctl kickstart "$JOB"
+could_not() { test "$(grep -c "^Millryte could not start.$" "$DIR/home/logs/not-started.log")" = 1; }
+that "it says that it could not start" soon 15 could_not
+that "and names its folder" grep -q "cannot write to its folder .*It keeps trying by itself.$" "$DIR/home/logs/not-started.log"
+sleep 25 # Two more starts.
+that "only once, although macOS starts it again" could_not
+chmod 700 "$DIR/home"
+that "once it can write, all four tools run by themselves" soon 40 running
 if [[ -n "${KEEP_OPEN:-}" ]]; then echo "open for $KEEP_OPEN s: $APP"; sleep "$KEEP_OPEN"; fi
