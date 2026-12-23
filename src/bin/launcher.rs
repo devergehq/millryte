@@ -50,7 +50,16 @@ fn main() {
 
 /// Where the app is. It writes this link at its start.
 fn app(home: &Path) -> std::io::Result<PathBuf> {
-    std::fs::read_link(home.join("app"))
+    let start = std::time::Instant::now();
+    loop {
+        match std::fs::read_link(home.join("app")) {
+            // On macOS this can fail with "Invalid argument" at the moment when the app puts a new link in its place.
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && start.elapsed().as_secs() < 1 => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            other => return other,
+        }
+    }
 }
 
 fn never_opened(name: &str, home: &Path) -> ! {

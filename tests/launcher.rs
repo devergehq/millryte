@@ -133,6 +133,25 @@ fn waits(c: &mut Child, how_long: Duration) -> bool {
 }
 
 #[test]
+fn a_command_that_starts_while_the_app_replaces_its_link_runs() {
+    let m = Mac::new();
+    // macOS checks a new program at its first start, which takes longer than this test waits.
+    assert!(m.floor("true").status().unwrap().success());
+    let link = m.at(".millryte/app");
+    // Reading what is no link fails as it does at that moment.
+    std::fs::remove_file(&link).unwrap();
+    std::fs::write(&link, "").unwrap();
+    let mut c = m.floor("echo ran").spawn().unwrap();
+    std::thread::sleep(MS(300));
+    assert!(c.try_wait().unwrap().is_none(), "it gave up at once");
+    symlink(m.at("M.app"), m.at(".millryte/new")).unwrap();
+    std::fs::rename(m.at(".millryte/new"), &link).unwrap();
+    let o = c.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && o.stdout == b"ran\n", "{said}");
+}
+
+#[test]
 fn it_is_as_if_the_tool_had_been_started_itself() {
     let m = Mac::new();
     let script = r#"printf '[%s]' "$0" "$@"; echo; pwd; echo $PPID; cat; echo oops >&2; env | grep -v '^_=' | sort; exit 7"#;
