@@ -69,10 +69,10 @@ restore() { sed -i '' 's/"Rulebock"/"Rulebook"/' "$1/Contents/Resources/millryte
 change "$DIR/changed/Millryte.app"
 SAYS="$("$DIR/changed/Millryte.app/Contents/MacOS/Millryte" 2>&1)"; CODE=$?
 that "with a changed table, it ends and says why" eval '[[ $CODE == 1 && "$SAYS" == *"not as it was signed"* ]]'
-# The signature is what it must complain about, so the table was not read before the check.
+# The app has its own table built in, so what is in this file makes no difference.
 echo "not a table" > "$DIR/changed/Millryte.app/Contents/Resources/millryte.json"
 SAYS="$("$DIR/changed/Millryte.app/Contents/MacOS/Millryte" 2>&1)"; CODE=$?
-that "it checks before it reads the table" eval '[[ $CODE == 1 && "$SAYS" == *"not as it was signed"* ]]'
+that "with a table that cannot be read, the same" eval '[[ $CODE == 1 && "$SAYS" == *"not as it was signed"* ]]'
 that "and macOS was not told about it" gone
 
 "$APP/Contents/MacOS/Millryte" || { no "opened by hand, it hands over to macOS"; exit 1; }

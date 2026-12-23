@@ -20,7 +20,8 @@ Opened by hand, the app only asks macOS to start that job, and ends. So macOS is
 
 ## Starting, watching and stopping a tool
 
-One thread looks after each tool (`src/tool.rs`). The table of tools is `resources/millryte.json`.
+One thread looks after each tool (`src/tool.rs`). The table of tools is `resources/millryte.json`,
+and it is built into the app.
 
 | What happens | What the app does |
 |---|---|
@@ -31,8 +32,8 @@ One thread looks after each tool (`src/tool.rs`). The table of tools is `resourc
 | The user stops it | Answers "not running" on its port, until it is started or the app starts again |
 
 The table names the version each tool must report, and one that reports another is not healthy. `scripts/bundle-mac.sh`
-fills the versions in: it asks each tool it bundles, before the app is signed, and stops if a tool is missing or does not
-say. The table in this repository names none, so without a bundle any version is healthy.
+fills the versions in: it asks each tool it bundles, builds the app with that table, and stops if a tool is missing or does
+not say. `Contents/Resources/millryte.json` is a copy for people and scripts. The app does not read it. The table in this repository names none, so without a bundle any version is healthy.
 
 The app never asks macOS about other programs itself. A question about one that is stuck in the kernel gets the one who asks
 stuck too. `millryte port-holder <port>` asks, as a process of its own, and the app stops waiting for it after 3 seconds.
@@ -113,9 +114,10 @@ of [part 7 of the agreement](tool-agreement.md#7-the-sign-in-link).
 - **One page for each click.** A second click takes the place of the first, and a second link for one click is ignored.
 - **No link within 10 seconds:** the plain page is opened, and the menu says "Opened without signing in. Click again to retry"
   under the tool until a link works.
-- **The app checks its own bundle first** (`src/seal.rs`), before it reads its table of tools or macOS registers it, and
-  at every start. If any file was changed after signing, the table included, it ends and says so in `app.log`. If the table
-  can no longer be read, it cannot find that log, and says so only in a terminal.
+- **The app checks its own bundle first** (`src/seal.rs`), before it starts a tool or macOS registers it, and at every start.
+  The bundle has to be signed by us, by the same requirement that the tools have for the app. If it is not, or any file was
+  changed after signing, the app ends and says so in `app.log`.
+- **So a bundle made without the company's certificate does not run.** Use `headless` instead, as described below.
 
 The app never changes a page that is already open. The browser decides which tab a link opens in.
 
