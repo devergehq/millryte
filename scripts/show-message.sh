@@ -12,22 +12,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ID="test.millryte.message-$$"
 JOB="gui/$(id -u)/$ID"
 
-cat <<'T'
-In a moment macOS shows ONE message in the middle of the screen. It is only a test:
-
-    TEST: Millryte could not finish an update
-
-    This is only a test. Nothing is wrong, and there is nothing to do.
-    Millryte is not running now, and neither are its tools. Your data is safe.
-    Please download Millryte 1.2.0 and put it into Applications. The rest then happens by itself.
-
-Click its button. If you don't, it goes away after two minutes. Your tools go on running as before.
-
-Please watch for one thing: does macOS ask you for a permission, or show a note such as "Background Items Added"?
-
-T
-read -r -p "Press Return to show it, or Ctrl-C to stop here. " _
-
+# All of it before the question, so that the message comes at once after it.
+echo "Building and signing the helper. This can take a minute, and shows nothing yet."
 DIR="$(mktemp -d /tmp/millryte-message.XXXXXX)"
 gone() { ! launchctl print "$JOB" >/dev/null 2>&1; }
 finish() {
@@ -53,7 +39,25 @@ cat > "$DIR/job.plist" <<P
 </dict></plist>
 P
 plutil -lint -s "$DIR/job.plist"
+
+cat <<'T'
+In a moment macOS shows ONE message in the middle of the screen. It is only a test:
+
+    TEST: Millryte could not finish an update
+
+    This is only a test. Nothing is wrong, and there is nothing to do.
+    Millryte is not running now, and neither are its tools. Your data is safe.
+    Please download Millryte 1.2.0 and put it into Applications. The rest then happens by itself.
+
+Click its button. If you don't, it goes away after two minutes. Your tools go on running as before.
+
+Please watch for one thing: does macOS ask you for a permission, or show a note such as "Background Items Added"?
+
+T
+read -r -p "Press Return to show it, or Ctrl-C to stop here. " _
 launchctl bootstrap "gui/$(id -u)" "$DIR/job.plist"
 for ((k = 0; k < 50; k++)); do [[ -s "$DIR/said" ]] && break; sleep 0.2; done
 echo "The helper says: $(cat "$DIR/said" 2>/dev/null || echo nothing)"
+# A Return that was pressed while waiting must not count as the answer.
+while read -r -t 1 _; do :; done
 read -r -p "Press Return once you have clicked the message away. " _

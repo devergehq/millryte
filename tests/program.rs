@@ -373,7 +373,10 @@ fn the_user_is_told_in_the_app_or_by_one_message_and_a_download_ends_it() {
         std::fs::remove_file(&message).unwrap();
         std::thread::sleep(S(5));
         assert!(!message.exists(), "only once");
-        bundle(&w.place(), "1.2.0", &w.table);
+        // Whole, as the Finder does it. In an app that macOS has started, it does not let every program change something.
+        let download = w.root().join("Millryte.app");
+        bundle(&download, "1.2.0", &w.table);
+        std::fs::rename(&download, w.place()).unwrap();
         w.soon("it is over", S(60), || over(&w));
     });
     w.is_whole("1.2.0", 1, written, "downloaded");

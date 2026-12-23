@@ -62,6 +62,27 @@ struct World {
     said: RefCell<Vec<Told>>,
     /// Stopped after so many waits.
     waits: Cell<usize>,
+    /// macOS removes no job.
+    stuck: Cell<bool>,
+    /// The app in place does not say where the stores are.
+    no_table: Cell<bool>,
+}
+
+struct Stuck<'a>(&'a Pretend);
+
+impl Jobs for Stuck<'_> {
+    fn find(&self, l: &str) -> Found {
+        self.0.find(l)
+    }
+    fn add(&self, j: &Job) -> Result<()> {
+        self.0.add(j)
+    }
+    fn restart(&self, l: &str) -> Result<()> {
+        self.0.restart(l)
+    }
+    fn remove(&self, _: &str) -> Result<()> {
+        Err(Error::other("not now"))
+    }
 }
 
 fn bundle(at: &Path, version: &str) {
@@ -167,6 +188,8 @@ impl World {
             works: Cell::new(works),
             said: RefCell::default(),
             waits: Cell::new(usize::MAX),
+            stuck: Cell::new(false),
+            no_table: Cell::new(false),
         }
     }
 
@@ -212,11 +235,12 @@ impl World {
                 Seen::Bad("Floor does not answer".into())
             }
         };
+        let stuck = Stuck(&self.jobs);
         let h = Helper {
             home: &home,
             app: APP,
             me: ME,
-            jobs: &self.jobs,
+            jobs: if self.stuck.get() { &stuck } else { &self.jobs },
             exchange,
             sealed: &|p| sealed(p),
             seen: &seen,
@@ -235,7 +259,13 @@ impl World {
                 settled: MS(60),
             },
             place: &self.plan.at,
-            stores: &|| vec![("floor".into(), self.store())],
+            stores: &|| {
+                let known = !self.no_table.get();
+                known
+                    .then(|| ("floor".into(), self.store()))
+                    .into_iter()
+                    .collect()
+            },
             waits: &|w: Option<&Told>| {
                 let Some(t) = w else { return };
                 self.said.borrow_mut().push(t.clone());
@@ -761,6 +791,61 @@ fn the_new_version_is_kept_only_if_the_user_says_so_and_it_is_whole() {
     }
 }
 
+#[test]
+fn a_version_that_was_kept_unchecked_is_not_called_bad() {
+    let w = World::new(true, true);
+    assert!(w
+        .run(w.first(), "new app started", &swap::exchange)
+        .is_err());
+    lose_the_plan(&w);
+    std::fs::remove_dir_all(&w.plan.other).unwrap();
+    Answer::Keep.write(&w.home(), &w.plan.id, &[]).unwrap();
+    w.run(From::CutOff, 0, &swap::exchange).unwrap();
+    let r = w.report();
+    assert_eq!(r.outcome, Outcome::Kept);
+    let why = r.why.unwrap();
+    assert!(
+        !why.contains("did not pass") && !why.contains("taken back"),
+        "{why}"
+    );
+}
+
+#[test]
+fn stores_that_cannot_be_found_are_never_passed_over() {
+    let w = World::new(true, false);
+    assert!(w.run(w.first(), "not healthy", &swap::exchange).is_err());
+    lose_the_plan(&w);
+    w.no_table.set(true);
+    w.waits.set(5);
+    assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
+    assert!(!w.ended_or_open("no table") && w.told("does not say where"));
+    w.no_table.set(false);
+    w.waits.set(usize::MAX);
+    w.run(From::CutOff, 0, &swap::exchange).unwrap();
+    assert!(w.ended_or_open("no table"));
+    w.fits("no table");
+}
+
+#[test]
+fn an_app_that_the_user_quits_stays_down_although_the_job_cannot_be_removed() {
+    let w = World::new(true, true);
+    w.stuck.set(true);
+    // The update is over, and the user quits before the job tries again.
+    assert!(w.run(w.first(), "cleared", &swap::exchange).is_err());
+    let Found::There(Some(pid)) = w.jobs.find(APP) else {
+        panic!("no app runs");
+    };
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    while w.jobs.find(APP) != Found::There(None) {
+        std::thread::sleep(MS(10));
+    }
+    w.said.borrow_mut().clear();
+    w.run(From::CutOff, 0, &swap::exchange).unwrap();
+    std::thread::sleep(MS(200));
+    assert_eq!(w.jobs.find(APP), Found::There(None));
+    assert!(w.said.borrow().is_empty(), "there is nothing to say");
+}
+
 /// The way out when nothing else can tell the user: download Millryte and put it into Applications. Whichever version that
 /// is, it ends with that app, or offers the answers, and the data fit the app.
 #[test]
@@ -772,7 +857,7 @@ fn any_millryte_that_the_user_puts_there_is_a_way_out() {
         (false, "going back"),
         (false, "kept"),
     ] {
-        for version in ["1.1.0", "1.2.0", "1.3.0", "1.4.0"] {
+        for version in ["1.1.0", "1.2.0", "1.2.5", "1.3.0", "1.4.0"] {
             for plan in [true, false] {
                 for other in [true, false] {
                     all.push((works, after, version, plan, other));
@@ -833,7 +918,7 @@ fn any_millryte_that_the_user_puts_there_is_a_way_out() {
                     let old = (n, text.as_str()) == (4, "mine");
                     let new = (n, text.as_str()) == (5, "upgraded");
                     // In `ready` no new version has run.
-                    if after == "ready" || now.as_str() <= "1.2.0" {
+                    if after == "ready" || now.as_str() < "1.3.0" {
                         assert!(old, "{what}: {n} {text}");
                     } else {
                         assert!(new, "{what}: {n} {text}");

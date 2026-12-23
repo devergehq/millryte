@@ -287,17 +287,31 @@ impl Helper<'_> {
     /// Returns when nothing is left to do. An error is only possible while the journal is not the helper's.
     pub fn run(&self, from: From) -> Result<()> {
         let mut from = from;
+        let mut tries = 0;
         loop {
             let e = match self.once(from) {
                 Ok(()) => return Ok(()),
                 Err(e) => e,
             };
+            from = From::CutOff;
+            // The update is over, and only this job is left. The app is the user's again: they may have quit it. macOS starts no
+            // job again that ends well. At the next login, or before the next update, it is removed.
+            if journal::read(self.home).is_ok_and(|j| j.owner == Owner::App) {
+                tries += 1;
+                if tries == 3 {
+                    eprintln!(
+                        "millryte: the update is over, but its job could not be removed: {e}"
+                    );
+                    return Ok(());
+                }
+                std::thread::sleep(self.limits.again);
+                continue;
+            }
             // It is not known what is wrong. The app in place may still be able to show it.
             if let Found::There(None) = self.jobs.find(self.app) {
                 let _ = self.jobs.restart(self.app);
             }
             self.wait(&format!("An update could not be finished yet: {e}"));
-            from = From::CutOff;
         }
     }
 
@@ -369,11 +383,11 @@ impl Left {
 
 /// Which app is in place in the end.
 enum Stays {
-    /// The one from before the update, or an older one: it gets the data from before the update.
+    /// The one from before the update, or any that is older than the new one: it gets the data from before the update.
     Old(Left),
     /// The new one, because the user said so.
     Kept,
-    /// Another one that is newer. It upgrades the data itself, so they stay as they are.
+    /// One that is later than the new one. It upgrades the data itself, so they stay as they are.
     Newer,
 }
 
@@ -468,6 +482,27 @@ impl Run<'_> {
             Some(p) => p.stores.clone(),
             None if self.j.stores.is_empty() => vec![],
             None => (self.h.stores)(),
+        }
+    }
+
+    /// The same, but never none when the journal names some. Without a plan the app in place has to say where they are.
+    fn known_stores(&self) -> Result<Vec<(String, PathBuf)>> {
+        let version = || App::at(self.h.place).ok().map(|a| a.version);
+        let before = version();
+        loop {
+            let stores = self.stores();
+            if !stores.is_empty() || self.j.stores.is_empty() {
+                return Ok(stores);
+            }
+            self.step("stores not known");
+            self.wait(&format!(
+                "The Millryte in Applications does not say where the tools' data is, so it could not be put back. {}",
+                self.download()
+            ));
+            // Another app: which data it gets is decided again.
+            if version() != before {
+                return Err(Error::other("another Millryte was put in its place"));
+            }
         }
     }
 
@@ -586,11 +621,11 @@ impl Run<'_> {
         if let Some(l) = lock {
             l.unlock();
         }
-        let stores = self.stores();
-        let r = self.put_back(&stores);
         let left = match stays {
             Stays::Old(left) => left,
             Stays::Kept | Stays::Newer => {
+                let stores = self.known_stores()?;
+                let r = self.put_back(&stores);
                 // Not before the stores that were emptied have their contents again.
                 if !stores.is_empty() {
                     self.give_up(&r)?;
@@ -603,6 +638,8 @@ impl Run<'_> {
         self.pen.insist(|p| p.swapped(State::GoingBack))?;
         self.start_old();
         self.step("old app started");
+        let stores = self.known_stores()?;
+        let r = self.put_back(&stores);
         if !stores.is_empty() {
             if let End::NoBackup { tool, why } = r.run()? {
                 self.step("no backup");
@@ -666,10 +703,11 @@ impl Run<'_> {
         }
     }
 
-    /// Whether this app reads the stores as they were before the update, or is older still. It gets the backup.
+    /// Whether this app is older than the new version, and so may not read what that one left. It gets the backup. A later one
+    /// reads both.
     fn reads_old_stores(&self) -> Result<bool> {
         let now = App::at(self.h.place)?.version;
-        Ok(self.j.from.as_deref().is_some_and(|f| !newer(&now, f)))
+        Ok(self.j.to.as_deref().is_some_and(|to| newer(to, &now)))
     }
 
     /// Goes on until an app is in place that can stay. Meanwhile the app in place tells the user what is in the way.
@@ -737,7 +775,7 @@ impl Run<'_> {
                 }
             }
             // First what was wrong with the new version, because that is what the user decides about.
-            let bad = self.written().and_then(|r| r.why).filter(|_| whole);
+            let bad = self.not_passed().filter(|_| whole);
             let bad = bad.map(|b| {
                 let to = self.j.to.as_deref().unwrap_or_default();
                 format!(
@@ -796,8 +834,11 @@ impl Run<'_> {
     fn end_another(&self, stays: Stays) -> Result<()> {
         let how = match stays {
             Stays::Kept => {
-                let bad = self.last_report().1.unwrap_or_default();
-                (Outcome::Kept, format!("You kept this version, although it did not pass its check. {bad}"))
+                let why = match self.not_passed() {
+                    Some(bad) => format!("You kept this version, although it did not pass its check. {bad}"),
+                    None => "You kept this version. Its check was cut off.".to_owned(),
+                };
+                (Outcome::Kept, why)
             }
             _ => (
                 Outcome::TryLater,
@@ -1043,6 +1084,12 @@ impl Run<'_> {
         let text = std::fs::read(report_file(self.h.home)).ok()?;
         let r: Report = serde_json::from_slice(&text).ok()?;
         (r.update == self.j.update).then_some(r)
+    }
+
+    /// What was wrong with the new version, if it was checked.
+    fn not_passed(&self) -> Option<String> {
+        let r = self.written()?;
+        (r.outcome == Outcome::Bad).then_some(r.why).flatten()
     }
 
     /// Why it goes back, as it was written when that was decided.
