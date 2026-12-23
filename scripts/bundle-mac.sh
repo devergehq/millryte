@@ -25,7 +25,13 @@
 #   Contents/Resources/millryte.json                    a copy of the table of tools that is built into the app, with the
 #                                                       version each tool says it is
 #   Contents/Resources/built-from.json                  only with --release: every commit and version that it was built from
+#   Contents/Resources/LICENSE, NOTICE                  Millryte's own
+#   Contents/Resources/Licences.html                    the page that the menu opens. With --release it has the licences of
+#                                                       everything inside, by scripts/notices.pl, and Licences-Rust.html beside it
 #   Contents/Resources/Millryte.icns                    the icon. A test copy has one that says TEST
+#
+# If the licence of anything inside is missing or not decided on, a release is still built, for our own Macs. It says why it may not
+# be given to others, on the page, in built-from.json and at the end, and scripts/pack-release.sh does not pack it for the public.
 #
 # A tool that is missing, or does not say its version, stops the build: the app could not tell a wrong one later.
 set -euo pipefail
@@ -98,6 +104,12 @@ plutil -lint -s "$C/Info.plist" "$C/Library/LaunchAgents/$ID.plist"
   || fail "Info.plist has an NSUpdateSecurityPolicy, so this version could not be taken back"
 cp "$TABLE" "$C/Resources/millryte.json"
 cp "$ROOT/resources/$ICON.icns" "$C/Resources/Millryte.icns"
+cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$C/Resources"
+if [[ "$MODE" != --release ]]; then
+  # Nobody knows what the programs from a folder are made of.
+  { echo '<!DOCTYPE html><meta charset="utf-8"><title>Millryte: licences</title><p>This is not a release. Only a release lists the licences of everything inside it. Millryte itself:<pre>'
+    cat "$ROOT/NOTICE" "$ROOT/LICENSE" | sed -e 's/&/\&amp;/g; s/</\&lt;/g'; echo '</pre>'; } > "$C/Resources/Licences.html"
+fi
 
 # Inside out, never --deep. The hardened runtime with no exceptions: otherwise another program could run inside
 # the app and be given a sign-in link. Every program has an identifier of its own, and only the app has the app's.
@@ -123,10 +135,13 @@ if [[ "$MODE" == --release ]]; then
   (cd "$ROOT" && clean "$OWN" "$RUST" MILLRYTE_UPDATES=1 MILLRYTE_TABLE="$BUILT_IN" \
     cargo build -q --release --locked --target-dir "$OWN/target" "${BINS[@]}")
   BIN="$OWN/target/release"
+  inside "$ROOT" "$TOOLS/inside/millryte" clean "$OWN" "$RUST"
+  /usr/bin/perl "$ROOT/scripts/notices.pl" "$TOOLS/inside" "${RUST%/bin}/share/doc/rust/COPYRIGHT-library.html" "$C/Resources" \
+    > "$WORK/not-for-others" || fail "the licences cannot be collected"
   # Under the app's signature: the script that packs it can come hours later, and has only the app.
-  printf '{\n  "version": "%s", "commit": "%s", "build": "%s",\n  "rust": "%s", "clang": "%s", "cargo_lock": "%s",\n  "tools": %s\n}\n' \
+  printf '{\n  "version": "%s", "commit": "%s", "build": "%s",\n  "rust": "%s", "clang": "%s", "cargo_lock": "%s",\n  "not_for_others": %s,\n  "tools": %s\n}\n' \
     "$VERSION" "$COMMIT" "$BUILD" "$RUST_IS" "$(xcrun clang --version | sed -n '1s/.*(\(.*\)).*/\1/p')" "$(sum_of "$ROOT/Cargo.lock")" \
-    "$(cat "$TOOLS/built-from.json")" > "$C/Resources/built-from.json"
+    "$(cat "$WORK/not-for-others")" "$(cat "$TOOLS/built-from.json")" > "$C/Resources/built-from.json"
   plutil -convert json -o /dev/null "$C/Resources/built-from.json"
 else
   # Never taken from the environment: only a release updates itself.
@@ -154,4 +169,5 @@ if [[ "$MODE" == --release ]]; then
   no_traces "$APP" "$WORK"
 fi
 UNFINISHED=""
+[[ "$MODE" != --release ]] || not_for_others "$C/Resources/built-from.json" >&2
 echo "$APP"

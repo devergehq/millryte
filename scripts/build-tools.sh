@@ -7,13 +7,15 @@
 # --release does both.
 #
 # It stops if a commit is not on the main branch of its repository, a program says another version, a dashboard is missing or a
-# version of Rust, Node or pnpm is not on this Mac. It installs none of them. Beside the programs it writes built-from.json.
+# version of Rust, Node or pnpm is not on this Mac. It installs none of them. Beside the programs it writes built-from.json, and into
+# the folder `inside` what they are made of, for scripts/notices.pl.
 set -euo pipefail
 . "$(dirname "$0")/release-lib.sh"
 [[ $# == 4 ]] || fail "see the top of this file"
 LIST="$1" RUST_IS="$2" W="$(cd "$3" && pwd -P)" OUT="$(cd "$4" && pwd -P)"
 [[ -z "$(ls -A "$W")" ]] || fail "$W is not empty"
 no_settings_above "$W"
+mkdir "$OUT/inside"
 RUST="$(rust_folder "$RUST_IS")"
 
 # Shows the end of the log if it goes wrong.
@@ -62,8 +64,13 @@ for ((i = 0; i < N; i++)); do
   WEB=""
   if NODE="$(get web.node)" && PNPM="$(get web.pnpm)"; then
     web_programs "$NODE" "$PNPM"
-    (cd "$SRC/web" && quietly clean "$W" "$RUST" pnpm install --frozen-lockfile \
-      && quietly clean "$W" "$RUST" pnpm run generate) || fail "$NAME: its dashboard cannot be built"
+    # Nuxt also reads the settings in the home folder, which is this build's own.
+    cp "$(dirname "$0")/pages-of.mjs" "$W/pages-of.mjs"
+    mkdir -p "$W/home"; echo "modules[]=$W/pages-of.mjs" > "$W/home/.nuxtrc"
+    # If nobody fills it, the notices say so.
+    : > "$OUT/inside/$NAME.packages"
+    (cd "$SRC/web" && quietly clean "$W" "$RUST" MILLRYTE_PACKAGES=/dev/null pnpm install --frozen-lockfile \
+      && quietly clean "$W" "$RUST" MILLRYTE_PACKAGES="$OUT/inside/$NAME.packages" pnpm run generate) || fail "$NAME: its dashboard cannot be built"
     [[ -s "$SRC/web/.output/public/index.html" ]] || fail "$NAME: there is no dashboard after building it"
     WEB=", \"node\": \"$NODE\", \"pnpm\": \"$PNPM\", \"pnpm_lock\": \"$(sum_of "$SRC/web/pnpm-lock.yaml")\""
   elif get web >/dev/null; then
@@ -82,6 +89,7 @@ for ((i = 0; i < N; i++)); do
   SAYS="$(clean "$W" "$RUST" MILLRYTE_SAFE_MODE=1 "$P" --version </dev/null)" || fail "$NAME does not say its version"
   [[ "${SAYS##* }" == "$VERSION" ]] || fail "$NAME says its version is ${SAYS##* }, and the list says $VERSION"
   cp "$P" "$OUT/$NAME"
+  inside "$SRC" "$OUT/inside/$NAME" clean "$W" "$RUST"
   BUILT+="${BUILT:+,}
     { \"name\": \"$NAME\", \"version\": \"$VERSION\", \"commit\": \"$COMMIT\", \"repository\": \"$FROM\",
       \"cargo_lock\": \"$(sum_of "$SRC/Cargo.lock")\"$WEB }"

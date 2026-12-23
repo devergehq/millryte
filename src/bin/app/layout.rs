@@ -34,6 +34,8 @@ pub enum Action {
     AllowInSettings,
     /// The page where the user switches Millryte on.
     LoginItems,
+    /// The page in the bundle with the licences of everything inside.
+    Licences,
     Quit,
 }
 
@@ -376,7 +378,11 @@ pub fn menu(s: &Status) -> Vec<Entry> {
     } else {
         entry("Quit Millryte", Some(Action::Quit))
     };
-    all.extend([line(), Entry { key: "q", ..quit }]);
+    all.extend([
+        line(),
+        entry("Licences", Some(Action::Licences)),
+        Entry { key: "q", ..quit },
+    ]);
     all
 }
 
@@ -543,10 +549,12 @@ mod tests {
             "",
             "Floor",
             "",
+            "Licences",
             "Quit Millryte",
         ];
         assert_eq!(labels[2..], want);
-        assert!(m[..m.len() - 1].iter().all(|e| e.action.is_none()));
+        assert!(m[..m.len() - 2].iter().all(|e| e.action.is_none()));
+        assert_eq!(m[m.len() - 2].action, Some(Action::Licences));
         assert!(s.needs_attention());
         s.notice.as_mut().unwrap().wrong = false;
         assert!(!s.needs_attention(), "an update that is being finished");
@@ -592,6 +600,7 @@ mod tests {
             "",
             "Floor",
             "",
+            "Licences",
             "Quit Millryte",
         ];
         assert_eq!(labels, want);
@@ -696,6 +705,7 @@ mod tests {
             "Local names are off",
             "To close it",
             "",
+            "Licences",
             "Quit Millryte",
         ];
         assert!(labels.ends_with(&end.map(String::from)), "{labels:?}");
@@ -721,6 +731,7 @@ mod tests {
             "Open Login Items in System Settings",
             "Show the Kept Data in the Finder",
             "",
+            "Licences",
             "Quit Millryte",
         ];
         assert!(labels.ends_with(&end), "{labels:?}");
@@ -791,9 +802,9 @@ mod tests {
         let last = |s: &Status| {
             let m = menu(s);
             let n = m.len();
-            assert_eq!(m[n - 2], line());
-            assert_eq!(m[n - 4], line(), "a group of its own");
-            m[n - 3].clone()
+            assert_eq!(m[n - 3], line());
+            assert_eq!(m[n - 5], line(), "a group of its own");
+            m[n - 4].clone()
         };
         s.offer = Some(Offer {
             version: "0.9.0".into(),

@@ -23,7 +23,8 @@ commit() { git -C "$1" add -A && git -C "$1" commit -q --allow-empty -m "$2"; }
 R="$DIR/repos"
 tool() { # <name> <version> [web]
   local at="$R/$1"; mkdir -p "$at/src"; git init -q "$at"
-  printf '[package]\nname = "%s"\nversion = "%s"\nedition = "2021"\n' "$1" "$2" > "$at/Cargo.toml"
+  printf '[package]\nname = "%s"\nversion = "%s"\nedition = "2021"\nlicense = "Apache-2.0"\n' "$1" "$2" > "$at/Cargo.toml"
+  cp "$ROOT/LICENSE" "$at/"
   printf 'version = 4\n\n[[package]]\nname = "%s"\nversion = "%s"\n' "$1" "$2" > "$at/Cargo.lock"
   { echo '#[cfg(from_outside)] compile_error!("a setting from outside got in");'
     echo '#[cfg(debug_assertions)] compile_error!("the settings of a release are not the usual ones");'
@@ -34,12 +35,14 @@ tool() { # <name> <version> [web]
   if [[ -n "${3:-}" ]]; then
     # A package whose install script leaves a file, to see whether it was run.
     mkdir -p "$at/web/nosy"
-    printf '{ "name": "nosy", "version": "1.0.0", "scripts": { "postinstall": "touch \\"$INIT_CWD/nosy-ran\\"" } }' > "$at/web/nosy/package.json"
+    printf '{ "name": "nosy", "version": "1.0.0", "license": "MIT", "author": "Nosy Parker <nosy@example.com>", "scripts": { "postinstall": "touch \\"$INIT_CWD/nosy-ran\\"" } }' > "$at/web/nosy/package.json"
     cat > "$at/web/package.json" <<'P'
 { "name": "page", "private": true, "scripts": { "generate": "node make.mjs" }, "dependencies": { "nosy": "file:./nosy" } }
 P
     echo 'import fs from "fs"; fs.mkdirSync(".output/public", { recursive: true });
-fs.writeFileSync(".output/public/index.html", "<p>the page, nosy: " + fs.existsSync("nosy-ran") + "</p>")' > "$at/web/make.mjs"
+fs.writeFileSync(".output/public/index.html", "<p>the page, nosy: " + fs.existsSync("nosy-ran") + "</p>");
+// As scripts/pages-of.mjs does in a dashboard of Nuxt.
+fs.writeFileSync(process.env.MILLRYTE_PACKAGES, JSON.stringify({ packages: [fs.realpathSync("node_modules/nosy")], unknown: [] }))' > "$at/web/make.mjs"
     printf 'node_modules\n.output\n' > "$at/web/.gitignore"
     (cd "$at/web" && COREPACK_HOME="${COREPACK_HOME:-$HOME/.cache/node/corepack}" corepack "pnpm@$PNPM" install --lockfile-only) \
       > "$DIR/said" 2>&1 || { cat "$DIR/said"; exit 1; }
@@ -130,6 +133,39 @@ list > "$DIR/list.json"
 # So that the check above can fail.
 [[ "$PNPM" != 10.* ]] || that "the install script of a package that the tool allows is run" eval 'build "$DIR/list.json"; [[ "$(page)" == *"nosy: true"* ]]'; undo
 
+# ---- The licences.
+NOTES="$DIR/notes"; mkdir "$NOTES"
+notices() { /usr/bin/perl "$ROOT/scripts/notices.pl" "$DIR/out/inside" "$(rust_folder "$RUST")/../share/doc/rust/COPYRIGHT-library.html" "$NOTES" > "$DIR/said" 2>&1; }
+# Said both to the scripts and on the page.
+says() { notices && grep -qF -- "$1" "$DIR/said" && grep -qF -- "$1" "$NOTES/Licences.html" && grep -q "may not be given to others" "$NOTES/Licences.html"; }
+fine() { notices && [[ "$(cat "$DIR/said")" == "[]" ]] && ! grep -q "may not be given" "$NOTES/Licences.html"; }
+with() { list > "$DIR/list.json"; build "$DIR/list.json" && "$@"; }
+that "with every licence there, nothing speaks against giving it to others" with fine
+that "the page names what is in a dashboard, with its text and its author" eval '
+  grep -q "<td>nosy<td>1.0.0<td>MIT<td>Drafting Desk, Review Desk<td><a" "$NOTES/Licences.html" && grep -q "^Copyright (c) Nosy Parker$" "$NOTES/Licences.html"'
+that "and Rust has its own page" test -s "$NOTES/Licences-Rust.html"
+change floor Cargo.toml "sed -i '' -e 's/Apache-2.0/UNLICENSED/'"
+that "a tool without a licence is built, and it is said" with says "floor has no licence yet"; undo
+change floor LICENSE "rm"
+that "also if only its text is missing" with says "floor has no licence yet"; undo
+nosy() { change review-desk web/nosy/package.json "sed -i '' -e 's/\"MIT\"/\"$1\"/'"; }
+nosy EPL-2.0; that "a licence that nobody has decided on is said" with says "nosy 1.0.0 has a licence that nobody has decided on yet: EPL-2.0"; undo
+nosy "MIT AND GPL-3.0-only"; that "also as a part of one" with says "decided on yet: MIT AND GPL-3.0-only"; undo
+nosy "(GPL-3.0-only OR MIT)"; that "but not if we can choose another" with fine; undo
+nosy ISC; that "a missing text is said" with says "nosy 1.0.0 comes without the text of its licence"; undo
+change review-desk web/make.mjs "sed -i '' -e '/MILLRYTE_PACKAGES/d'"
+that "and a dashboard that does not say what is in it" with says "nobody knows which libraries are in the dashboard of review-desk"; undo
+# elkjs, which was decided on. Its licence asks us to say where the source is.
+elk() { # <the rest of its package.json>
+  mkdir -p "$DIR/elk"; echo "Eclipse Public License" > "$DIR/elk/LICENSE.md"
+  echo "{ \"name\": \"elkjs\", \"version\": \"9.9.9\", \"license\": \"EPL-2.0\"$1 }" > "$DIR/elk/package.json"
+  echo "{ \"packages\": [\"$DIR/elk\"], \"unknown\": [] }" > "$DIR/out/inside/review-desk.packages"
+}
+elk ', "repository": { "url": "git+https://github.com/kieler/elkjs.git" }'
+that "elkjs may stay, and the page says where its source is" eval 'fine && grep -q "source code is available .* <a href=\"https://github.com/kieler/elkjs\">" "$NOTES/Licences.html"'
+elk ""; that "but not if nobody knows where" says "elkjs 9.9.9 does not say where its source is"
+rm "$DIR/out/inside/floor.tree"; that "a list that is not there is no empty one" eval '! notices'
+
 mkdir "$DIR/traces"; echo "nothing" > "$DIR/traces/a"
 that "a file with nothing of this Mac in it is fine" eval '(no_traces "$DIR/traces") 2>"$DIR/said"'
 printf 'x\0%s/y' "$HOME" > "$DIR/traces/b"
@@ -202,6 +238,10 @@ that "it updates itself" eval '[[ "$("$APP/Contents/MacOS/Millryte" --updates-it
 that "it has no hooks for tests" eval '! LC_ALL=C grep -aq MILLRYTE_TEST "$APP/Contents/MacOS/Millryte"'
 that "it says which commit it is" eval '[[ "$(plutil -extract commit raw "$APP/Contents/Resources/built-from.json")" == "$(git -C "$M" rev-parse HEAD)" ]]'
 that "its table has the versions of the list" eval '[[ "$(plutil -extract tools.2.version raw "$APP/Contents/Resources/millryte.json")" == 3.0.0 ]]'
+that "it has the licences of everything inside" eval '
+  grep -q "<td>objc2<td>" "$APP/Contents/Resources/Licences.html" && grep -q "SQLite is inside" "$APP/Contents/Resources/Licences.html" &&
+  [[ -s "$APP/Contents/Resources/Licences-Rust.html" && -s "$APP/Contents/Resources/NOTICE" && -s "$APP/Contents/Resources/LICENSE" ]]'
+that "and may be given to others" eval '[[ "$(plutil -extract not_for_others raw "$APP/Contents/Resources/built-from.json")" == 0 ]]'
 that "a finished app is not replaced" no "is not replaced" release
 
 if [[ "$SIGN_ID" == - ]]; then
@@ -225,6 +265,13 @@ REAL_ONE=0 that "nor one with a made-up answer of Apple's" refused "Apple has no
 forged; echo x >> "$J"; that "nor one that was changed" refused "not whole" "$G"
 forged; codesign --force --options runtime --sign - "$G" 2>/dev/null; that "nor one that somebody else signed" refused "not signed by Deverge" "$G"
 forged; rm "$J"; sign "$G"; that "nor one that was not built with --release" refused "not built with --release" "$G"
+# A licence is missing. Nobody can make public files of such an app by mistake.
+forged; plutil -insert not_for_others.0 -string "floor has no licence yet" "$J"; sign "$G"
+that "nor one that may not be given to others, and it says why" refused "floor has no licence yet" "$G"
+PRIVATE=1 that "but for our own Macs it is packed" pack "$G"
+that "under names that no Millryte looks for" eval '[[ -n "$(ls -A "$F")" ]] && ! ls -A "$F" | grep -v -e -private'
+find "$F" -type f -delete
+forged; plutil -remove not_for_others "$J"; sign "$G"; that "nor one that does not say whether it may" refused "does not say whether" "$G"
 forged; plutil -replace tools.1.commit -string "$(head_of floor)" "$J"; sign "$G"; that "nor one from another list" refused "other tools than the list" "$G"
 (cd "$M" && cargo build -q --bin millryte-app)
 forged; cp "$M/target/debug/millryte-app" "$G/Contents/MacOS/Millryte"; sign "$G"; that "nor one that does not update itself" refused "does not update itself" "$G"
