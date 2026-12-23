@@ -293,7 +293,15 @@ fn the_last_five_backups_are_kept_for_the_user_only() {
     // Nobody looked who has this one open.
     let not = [("rulebook".to_string(), other.clone())];
     assert!(store::back_up(home, "x", &not, &quiet).is_err());
-    assert!(store::put_back(&last.join("floor.db"), &other, &quiet).is_err());
+    let floor = last.join("floor.db");
+    assert!(store::keep(&floor, &other, &quiet).is_err());
+    let kept = store::keep(&floor, &stores[0].1, &quiet).unwrap();
+    assert!(store::put_back(&floor, &other, &quiet, &kept).is_err());
+    // Somebody looked, but nothing was kept of it.
+    let both = [stores[0].1.clone(), other.clone()];
+    let quiet = l.look(&lock, &both, S(60)).unwrap();
+    let e = store::put_back(&floor, &other, &quiet, &kept).unwrap_err();
+    assert!(e.to_string().starts_with("nothing was kept of"), "{e}");
     assert_eq!(store::about(&other).unwrap().0, 1);
 }
 
@@ -340,7 +348,8 @@ fn a_store_put_back_holds_what_the_backup_held_with_readers_connected() {
             busy.execute_batch("BEGIN").unwrap();
             assert_eq!(count(&busy), (5, 300));
         }
-        store::put_back(&backup, &s, &quiet).unwrap();
+        let copy = store::keep(&backup, &s, &quiet).unwrap();
+        store::put_back(&backup, &s, &quiet, &copy).unwrap();
         assert_eq!(count(&idle), (4, 0), "{mode}: a reader sees the old data");
         if mode == "WAL" {
             assert_eq!(count(&busy), (5, 300), "what it began with, whole");
@@ -355,9 +364,180 @@ fn a_store_put_back_holds_what_the_backup_held_with_readers_connected() {
         assert_eq!(std::fs::read(&backup).unwrap(), kept, "to be used again");
         assert_eq!(
             std::fs::read_dir(backup.parent().unwrap()).unwrap().count(),
-            1
+            2
         );
+        let copy = Connection::open(copy.at.unwrap()).unwrap();
+        assert_eq!(count(&copy), (5, 300), "what was there is kept");
     }
+}
+
+/// What a bad version, or anything else, can have done to a store.
+#[test]
+fn a_store_that_sqlite_refuses_is_put_back_all_the_same() {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let garbage = |f: &Path, at: u64, n: usize| {
+        let f = std::fs::File::options().write(true).open(f).unwrap();
+        f.write_all_at(&vec![0xA5; n], at).unwrap();
+    };
+    let beside = |s: &Path, end: &str| PathBuf::from(format!("{}{end}", s.display()));
+    type Harm<'a> = (&'a str, &'a dyn Fn(&Path));
+    let harms: [Harm; 12] = [
+        ("nothing", &|_| {}),
+        ("the header", &|s| garbage(s, 0, 100)),
+        ("the first page", &|s| garbage(s, 100, 3996)),
+        ("the middle", &|s| garbage(s, 8192, 4096)),
+        ("cut in half", &|s| {
+            let f = std::fs::File::options().write(true).open(s).unwrap();
+            f.set_len(f.metadata().unwrap().len() / 2 + 100).unwrap();
+        }),
+        ("empty", &|s| std::fs::write(s, "").unwrap()),
+        ("missing", &|s| std::fs::remove_file(s).unwrap()),
+        ("missing, with its -wal", &|s| {
+            std::fs::remove_file(s).unwrap();
+            std::fs::write(beside(s, "-wal"), [0xA5; 5000]).unwrap();
+        }),
+        ("a -wal of garbage", &|s| {
+            std::fs::write(beside(s, "-wal"), [0xA5; 5000]).unwrap()
+        }),
+        ("a bad header and a -wal that is whole", &|s| {
+            let c = Connection::open(s).unwrap();
+            c.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))
+                .unwrap();
+            c.execute_batch("UPDATE notes SET text='in the -wal'")
+                .unwrap();
+            let wal = std::fs::read(beside(s, "-wal")).unwrap();
+            drop(c);
+            std::fs::write(beside(s, "-wal"), wal).unwrap();
+            garbage(s, 0, 100);
+        }),
+        ("a -journal of garbage and a bad header", &|s| {
+            garbage(s, 0, 100);
+            std::fs::write(beside(s, "-journal"), [0xA5; 5000]).unwrap()
+        }),
+        ("another page size", &|s| {
+            let c = Connection::open(s).unwrap();
+            let mode = |m: &str| {
+                let q = format!("PRAGMA journal_mode={m}");
+                c.query_row(&q, [], |r| r.get::<_, String>(0)).unwrap()
+            };
+            let was: String = c
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            mode("DELETE");
+            c.execute_batch("PRAGMA page_size=8192; VACUUM;").unwrap();
+            mode(&was);
+        }),
+    ];
+    for mode in ["WAL", "DELETE"] {
+        for (what, harm) in &harms {
+            let d = tempfile::tempdir().unwrap();
+            let s = d.path().join("s.db");
+            make_store(&s, 4, 3000);
+            let c = Connection::open(&s).unwrap();
+            c.query_row(&format!("PRAGMA journal_mode={mode}"), [], |_| Ok(()))
+                .unwrap();
+            drop(c);
+            let had = notes(&s);
+            let lock = alone(d.path());
+            let l = Looker::new(Path::new(HELPER));
+            let paths = [s.clone()];
+            let quiet = l.look(&lock, &paths, S(60)).unwrap();
+            let stores = [("floor".to_string(), s.clone())];
+            let folder = store::back_up(d.path(), "x", &stores, &quiet).unwrap();
+            let backup = folder.join("floor.db");
+
+            let c = Connection::open(&s).unwrap();
+            c.execute_batch("UPDATE notes SET text='changed'; PRAGMA user_version=5;")
+                .unwrap();
+            drop(c);
+            harm(&s);
+            let before = std::fs::read(&s).ok();
+            let ino = std::fs::metadata(&s).map(|m| m.ino()).ok();
+            let kept = store::keep(&backup, &s, &quiet).unwrap();
+            assert_eq!(kept.at.is_some(), before.is_some(), "{mode}, {what}");
+            store::put_back(&backup, &s, &quiet, &kept)
+                .unwrap_or_else(|e| panic!("{mode}, {what}: {e}"));
+
+            assert_eq!(notes(&s), had, "{mode}, {what}");
+            assert_eq!(store::about(&s).unwrap().0, 4);
+            let c = Connection::open(&s).unwrap();
+            let now: String = c
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert!(now.eq_ignore_ascii_case(mode), "{mode}, {what}: {now}");
+            drop(c);
+            let m = std::fs::metadata(&s).unwrap();
+            match ino {
+                Some(i) => assert_eq!(m.ino(), i, "{mode}, {what}: never another file"),
+                None => assert_eq!(m.permissions().mode() & 0o777, 0o600),
+            }
+            if ["the header", "the first page", "cut in half"].contains(what) {
+                let copy = std::fs::read(kept.at.unwrap()).unwrap();
+                assert_eq!(Some(copy), before, "{mode}, {what}: kept as it was");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_copy_is_kept_only_when_there_is_something_new_in_it() {
+    let d = tempfile::tempdir().unwrap();
+    let s = d.path().join("s.db");
+    make_store(&s, 4, 300);
+    let lock = alone(d.path());
+    let l = Looker::new(Path::new(HELPER));
+    let paths = [s.clone()];
+    let quiet = l.look(&lock, &paths, S(60)).unwrap();
+    let stores = [("floor".to_string(), s.clone())];
+    let folder = store::back_up(d.path(), "x", &stores, &quiet).unwrap();
+    let backup = folder.join("floor.db");
+    let keep = || store::keep(&backup, &s, &quiet).unwrap();
+    let write = |sql: &str| Connection::open(&s).unwrap().execute_batch(sql).unwrap();
+    assert!(keep().at.is_none(), "the backup has it");
+
+    write("UPDATE notes SET text='changed'; PRAGMA user_version=5;");
+    let first = keep().at.unwrap();
+    assert!(first.ends_with("floor.before-going-back-1.db"));
+    let was = std::fs::read(&first).unwrap();
+    // A helper that crashes each time, just before or just after the backup is back.
+    for n in 0..10 {
+        let kept = keep();
+        assert!(kept.at.is_none(), "again, {n}");
+        if n > 4 {
+            store::put_back(&backup, &s, &quiet, &kept).unwrap();
+        }
+    }
+    // Another program writes in between.
+    write("INSERT INTO notes (text) VALUES ('from outside')");
+    let second = keep().at.unwrap();
+    assert!(second.ends_with("floor.before-going-back-2.db"));
+    assert_eq!(std::fs::read(&first).unwrap(), was, "never overwritten");
+    assert_eq!(notes(&second), notes(&s));
+    let names = std::fs::read_dir(&folder).unwrap().count();
+    assert_eq!(names, 3, "nothing else is left there");
+}
+
+#[test]
+fn a_damaged_backup_leaves_the_store_alone() {
+    let d = tempfile::tempdir().unwrap();
+    let s = d.path().join("s.db");
+    make_store(&s, 4, 300);
+    let lock = alone(d.path());
+    let l = Looker::new(Path::new(HELPER));
+    let paths = [s.clone()];
+    let quiet = l.look(&lock, &paths, S(60)).unwrap();
+    let stores = [("floor".to_string(), s.clone())];
+    let backup = store::back_up(d.path(), "x", &stores, &quiet).unwrap();
+    let backup = backup.join("floor.db");
+    std::fs::write(&backup, [0xA5; 9000]).unwrap();
+    let had = std::fs::read(&s).unwrap();
+    let kept = store::keep(&backup, &s, &quiet).unwrap();
+    let e = store::put_back(&backup, &s, &quiet, &kept).unwrap_err();
+    assert!(
+        e.to_string().starts_with("the backup cannot be used"),
+        "{e}"
+    );
+    assert_eq!(std::fs::read(&s).unwrap(), had);
 }
 
 #[test]

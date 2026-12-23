@@ -27,6 +27,8 @@ pub enum Problem {
         need: u64,
         free: u64,
     },
+    /// SQLite will not work with the file as it is: not a database, damaged, not there, or not to be written to.
+    Refused(String),
     Other(String),
 }
 
@@ -41,7 +43,7 @@ impl std::fmt::Display for Problem {
                 let (need, free) = (mb(need), free / 1_000_000);
                 write!(f, "the disk needs {need} MB free, and has {free} MB")
             }
-            Problem::Other(s) => f.write_str(s),
+            Problem::Refused(s) | Problem::Other(s) => f.write_str(s),
         }
     }
 }
@@ -53,7 +55,16 @@ impl From<rusqlite::Error> for Problem {
         // SQLITE_READONLY_ROLLBACK and SQLITE_READONLY_RECOVERY.
         match e.sqlite_error().map(|e| e.extended_code) {
             Some(776 | 264) => Problem::NeedsRecovery,
-            _ => Problem::Other(e.to_string()),
+            _ => match e.sqlite_error_code() {
+                // The last one is also the answer for another page size in WAL mode.
+                Some(
+                    ErrorCode::NotADatabase
+                    | ErrorCode::DatabaseCorrupt
+                    | ErrorCode::CannotOpen
+                    | ErrorCode::ReadOnly,
+                ) => Problem::Refused(e.to_string()),
+                _ => Problem::Other(e.to_string()),
+            },
         }
     }
 }
@@ -153,7 +164,7 @@ fn check(c: &Connection) -> Result<()> {
     if says == "ok" {
         return Ok(());
     }
-    Err(Problem::Other(format!("the copy is damaged: {says}")))
+    Err(Problem::Refused(format!("it is damaged: {says}")))
 }
 
 /// Back up these stores, each a tool's name with its path, into a new folder under `~/.millryte/backups`. The folder has
@@ -229,20 +240,163 @@ pub(super) fn version_of_copy(copy: &Path) -> Result<i64> {
     Ok(about(copy)?.0)
 }
 
+/// The store as it was just before a backup is put back, on the disk. A program that knows nothing of the lock can have
+/// written to it since the backup was made.
+#[derive(Debug)]
+pub struct Kept {
+    store: PathBuf,
+    /// The new copy. None if the store holds what the last copy or the backup holds, or is not there.
+    pub at: Option<PathBuf>,
+}
+
+/// Copy a store beside its backup, before that is put back. A damaged store is copied file by file.
+pub fn keep(backup: &Path, store: &Path, quiet: &Quiet) -> Result<Kept> {
+    quiet.covers(store)?;
+    let kept = |at| Kept {
+        store: store.into(),
+        at,
+    };
+    if !store.exists() {
+        return Ok(kept(None));
+    }
+    let folder = backup.parent().unwrap_or(Path::new("."));
+    let tool = backup.file_stem().unwrap_or_default().to_string_lossy();
+    let numbered = |n: usize| folder.join(format!("{tool}.before-going-back-{n}.db"));
+    let next = (1..).find(|n| !numbered(*n).exists()).unwrap_or(1);
+    let part = folder.join(format!("{tool}.before-going-back.part"));
+    remove_store(&part)?;
+    let mut size = std::fs::metadata(store)?.len();
+    size += std::fs::metadata(beside(store, "-wal")).map_or(0, |m| m.len());
+    room(folder, size)?;
+    match recover(store).and_then(|()| copy(store, &part)) {
+        Ok(()) => {}
+        Err(Problem::Refused(_) | Problem::NeedsRecovery) => {
+            remove_store(&part)?;
+            // Nobody has it open, this process included, so the files themselves may be opened.
+            for end in ["-wal", "-journal", ""] {
+                let from = beside(store, end);
+                if from.exists() {
+                    let to = beside(&part, end);
+                    std::fs::copy(from, &to)?;
+                    std::fs::set_permissions(&to, Permissions::from_mode(0o600))?;
+                    File::open(&to)?.sync_all()?;
+                }
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    let mut same = same(&part, backup)?;
+    if !same && next > 1 {
+        same = self::same(&part, &numbered(next - 1))?;
+    }
+    if same {
+        remove_store(&part)?;
+        return Ok(kept(None));
+    }
+    // The store itself comes last: a number is taken once it is there.
+    for end in ["-wal", "-journal", ""] {
+        let from = beside(&part, end);
+        if from.exists() {
+            std::fs::rename(from, beside(&numbered(next), end))?;
+        }
+    }
+    File::open(folder)?.sync_all()?;
+    Ok(kept(Some(numbered(next))))
+}
+
+fn beside(store: &Path, end: &str) -> PathBuf {
+    let mut name = store.as_os_str().to_owned();
+    name.push(end);
+    name.into()
+}
+
+fn gone(r: std::io::Result<()>) -> std::io::Result<()> {
+    match r {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+fn remove_store(at: &Path) -> std::io::Result<()> {
+    for end in ["-wal", "-shm", "-journal", ""] {
+        gone(std::fs::remove_file(beside(at, end)))?;
+    }
+    Ok(())
+}
+
+/// Whether two copies hold the same. Each is made the same way in a new file, so the same content gives the same bytes, however
+/// often the store was written.
+fn same(a: &Path, b: &Path) -> std::io::Result<bool> {
+    for end in ["-wal", "-journal", ""] {
+        let (mut x, mut y) = (vec![], vec![]);
+        for (bytes, of) in [(&mut x, a), (&mut y, b)] {
+            let file = beside(of, end);
+            if file.exists() {
+                *bytes = std::fs::read(file)?;
+            }
+        }
+        if x != y {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Put a backup back into the store, through SQLite and in one transaction. Never by replacing the file: a program that
 /// has it open would go on writing to the old one, and be told that it worked.
-pub fn put_back(backup: &Path, store: &Path, quiet: &Quiet) -> Result<()> {
+///
+/// A store that SQLite refuses is emptied first, in place, and made again if it is not there. That is not one step, so the
+/// journal must say `going_back` until this has returned. What was in the store is in `kept`.
+pub fn put_back(backup: &Path, store: &Path, quiet: &Quiet, kept: &Kept) -> Result<()> {
     quiet.covers(store)?;
-    // Opened to write, because reading alone would leave a -wal and a -shm beside the backup.
-    let from = open(backup, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    check(&from)?;
+    if kept.store != store {
+        let what = format!("nothing was kept of {}", store.display());
+        return Err(Problem::Other(what));
+    }
+    // Opened to write, because reading alone would leave a -wal and a -shm beside the backup. If the backup is what is
+    // damaged, the store must not be touched.
+    let from = open(backup, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .and_then(|c| check(&c).map(|()| c))
+        .map_err(|e| Problem::Other(format!("the backup cannot be used: {e}")))?;
+    match write_all(&from, store) {
+        Err(Problem::Refused(_) | Problem::NeedsRecovery) => {}
+        other => return other,
+    }
+    // What is beside the store belongs to what was in it. SQLite drops it by itself when the store is empty, so this only
+    // makes sure.
+    for end in ["-wal", "-shm", "-journal"] {
+        gone(std::fs::remove_file(beside(store, end)))?;
+    }
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(store)?
+        .sync_all()?;
+    if let Some(folder) = store.parent() {
+        File::open(folder)?.sync_all()?;
+    }
+    write_all(&from, store)
+}
+
+fn write_all(from: &Connection, store: &Path) -> Result<()> {
     let mut to = open(store, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    all_pages(&from, &mut to)?;
-    let want = number(&from, "user_version")?;
+    all_pages(from, &mut to)?;
+    let want = number(from, "user_version")?;
     let got = number(&to, "user_version")?;
     if want != got {
         let what = format!("the store is version {got} after putting back version {want}");
-        return Err(Problem::Other(what));
+        return Err(Problem::Refused(what));
+    }
+    // A -wal that does not belong to the store turns this on.
+    let mode = |c: &Connection| -> Result<String> {
+        Ok(c.query_row("PRAGMA journal_mode", [], |r| r.get(0))?)
+    };
+    let (want, got) = (mode(from)?, mode(&to)?);
+    if want != got {
+        let what = format!("the store works in {got} mode after putting back one in {want} mode");
+        return Err(Problem::Refused(what));
     }
     check(&to)
 }
