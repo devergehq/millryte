@@ -18,13 +18,16 @@ fn fail(why: &str) -> ! {
     std::process::exit(1)
 }
 
+fn table() -> Config {
+    Config::in_bundle().unwrap_or_else(|e| fail(&format!("no table of tools: {e}")))
+}
+
 fn main() {
     // Before any thread, so that all of them leave these signals to the one that waits for them.
     millryte::signals::block();
-    let config = Config::in_bundle().unwrap_or_else(|e| fail(&format!("no table of tools: {e}")));
     match std::env::args().nth(1).as_deref() {
         // For removing the app, and for tests.
-        Some("--unregister") => match service::unregister(&config.identifier) {
+        Some("--unregister") => match service::unregister(&table().identifier) {
             Ok(()) => return,
             Err(e) => fail(&e),
         },
@@ -32,13 +35,18 @@ fn main() {
         Some("--draw-icon") => return icon::write_png(std::env::args().nth(2)),
         _ => {}
     }
-    // Before macOS is told about this copy, and before it can be sent a link: a changed table could name any program.
+    // Before the table is read, macOS is told about this copy, or it can be sent a link: a changed table could name
+    // any program.
     if let Err(e) = Config::bundle().map_or_else(|e| Err(e.to_string()), |b| seal::check(&b)) {
-        // For a person at a terminal, and then for the log.
-        eprintln!("millryte: {e}");
-        log_to_file(&config);
+        // The table is only for finding the log here. It may be what was changed.
+        if let Ok(config) = Config::in_bundle() {
+            // For a person at a terminal, and then for the log.
+            eprintln!("millryte: {e}");
+            log_to_file(&config);
+        }
         fail(&e);
     }
+    let config = table();
     if !service::is_job(&config.identifier) {
         match service::hand_over(&config.identifier) {
             Ok(()) => return,

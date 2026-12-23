@@ -55,8 +55,9 @@ of [part 7 of the agreement](tool-agreement.md#7-the-sign-in-link).
 - **One page for each click.** A second click takes the place of the first, and a second link for one click is ignored.
 - **No link within 10 seconds:** the plain page is opened, and the menu says "Opened without signing in. Try Open again"
   under the tool until a link works.
-- **The app checks its own bundle first** (`src/seal.rs`), before macOS registers it and at every start. If any file was
-  changed after signing, the table of tools included, it ends and says so in `app.log`.
+- **The app checks its own bundle first** (`src/seal.rs`), before it reads its table of tools or macOS registers it, and
+  at every start. If any file was changed after signing, the table included, it ends and says so in `app.log`. If the table
+  can no longer be read, it cannot find that log, and says so only in a terminal.
 
 The app never changes a page that is already open. The browser decides which tab a link opens in.
 
