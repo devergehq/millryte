@@ -21,6 +21,7 @@ case "${1:-}" in
 esac
 
 # The slow test files that a change can affect. The quick ones always run. A file that is not here can affect everything.
+# "program" is a few tests of tests/program.rs, "whole" is all of them.
 affects() {
   case "$1" in
     *.md | docs/* | LICENSE | .github/* | scripts/*) ;;
@@ -28,18 +29,19 @@ affects() {
     src/bin/app/*) ;;
     src/bin/helper.rs) echo program ;;
     src/bin/launcher.rs | src/bin/launcher/*) echo app launcher mcp program ;;
-    tests/service/*) echo helper program ;;
-    tests/github/*) echo program ;;
+    tests/service/*) echo helper program whole ;;
+    tests/github/* | tests/program.rs) echo program whole ;;
     # Another folder that tests share. The line after this one would match it, too.
-    tests/*/*) echo app launcher mcp names tools update helper program ;;
+    tests/*/*) echo app launcher mcp names tools update helper program whole ;;
     tests/*.rs) basename "$1" .rs ;;
     # The library, too: most tests use the supervisor, which uses most of it, or start the whole app.
-    *) echo app launcher mcp names tools update helper program ;;
+    src/*) echo app launcher mcp names tools update helper program ;;
+    *) echo app launcher mcp names tools update helper program whole ;;
   esac
 }
 if [ -n "$only" ]; then
   base=$(git merge-base HEAD "${2:-origin/main}")
-  changed=$({ git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u)
+  changed=$({ git diff --no-renames --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u)
   for f in $changed; do only+="$(affects "$f" | tr '\n' ' ') "; done
 fi
 began=$SECONDS
@@ -92,15 +94,16 @@ sort -k1,1 target/test-programs | perl -e '
   @all = sort { ($first{$a->[0]} // 9) <=> ($first{$b->[0]} // 9) } @all;
   my %runs; my $failed = 0; my $alone = 0;
   my $only = $ENV{ONLY};
-  # Whole updates, one of each kind. Those that are killed at every step take minutes.
+  # Whole updates, one of each kind, for a change in src. Those that are killed at every step take minutes.
   my @few = qw(a_good_version_stays after_a_bad_version an_app_that_is_not_ours no_update_goes_on);
+  my $few = $only && $only !~ / whole /;
   if ($only) {
     my %slow = map { ("tests/$_.rs" => 1) } qw(app launcher mcp names tools update helper program);
     my @out = grep { $slow{$_->[0]} && $only !~ / \Q@{[$_->[0] =~ m{([a-z]+)\.rs}]}\E / } @all;
     my %out = map { ($_->[0] => 1) } @out;
     @all = grep { !$out{$_->[0]} } @all;
     print "Left out: ", join(", ", map { $_->[0] } @out), "\n" if @out;
-    print "Of tests/program.rs only: @few\n" if grep { $_->[0] eq "tests/program.rs" } @all;
+    print "Of tests/program.rs only: @few\n" if $few && grep { $_->[0] eq "tests/program.rs" } @all;
   }
   my $script = getppid;
   while (@all || %runs) {
@@ -112,7 +115,7 @@ sort -k1,1 target/test-programs | perl -e '
       my $pid = fork // die "fork: $!";
       if (!$pid) {
         open STDIN, "<", "/dev/null"; open STDOUT, ">", "$ENV{LOGS}/$name.txt"; open STDERR, ">&STDOUT";
-        my @args = $only && $name eq "program" ? @few : ();
+        my @args = $few && $name eq "program" ? @few : ();
         exec $program, @args or die "$program: $!";
       }
       $runs{$pid} = [$name, time];
