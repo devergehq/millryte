@@ -33,15 +33,33 @@ pub fn holder(port: u16) -> Option<String> {
     // The number of programs, not of bytes.
     let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), room) };
     pids.truncate(n.max(0) as usize);
-    // One on this Mac's own address before one on every address, and a program before those it has started.
-    let (_, pid) = pids
+    let all: Vec<_> = pids
         .into_iter()
-        .filter_map(|pid| Some((!listens(pid, port)?, pid)))
-        .min()?;
+        .filter_map(|pid| Some((pid, listens(pid, port)?)))
+        .collect();
+    let pid = first(&all, parent)?;
     let mut name = [0u8; 64];
     let n = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
     let name = String::from_utf8_lossy(&name[..n.max(0) as usize]).into_owned();
     Some(format!("{name} (pid {pid})"))
+}
+
+/// Of the programs that listen, each with whether it does so on a loopback address: one on this Mac's own address before
+/// one on every address, and a program before those it has started. While a program starts, it has for a moment all
+/// that its parent has open. Its number says nothing: after 99999 macOS begins again with low ones.
+fn first(all: &[(i32, bool)], parent: impl Fn(i32) -> Option<i32>) -> Option<i32> {
+    let started_by_one = |pid| parent(pid).is_some_and(|p| all.iter().any(|(a, _)| *a == p));
+    all.iter()
+        .min_by_key(|(pid, loopback)| (!loopback, started_by_one(*pid), *pid))
+        .map(|(pid, _)| *pid)
+}
+
+fn parent(pid: i32) -> Option<i32> {
+    let mut i: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<libc::proc_bsdinfo>() as i32;
+    let to = (&raw mut i).cast();
+    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, to, size) };
+    (n == size).then_some(i.pbi_ppid as i32)
 }
 
 /// Have the command `helper` look up who has the port, and give the answer to `then` on another thread: `None` if
@@ -197,7 +215,7 @@ impl Drop for Placeholder {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn free() -> u16 {
@@ -219,6 +237,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         true
+    }
+
+    /// `hold`, for a test that has just let go of the port to know its number.
+    pub(crate) fn hold_again(port: u16) -> Listeners {
+        let mut l = None;
+        assert!(soon(|| {
+            l = hold(port).ok();
+            l.is_some()
+        }));
+        l.unwrap()
     }
 
     #[test]
@@ -252,6 +280,31 @@ mod tests {
             assert!(who.ends_with(&me) && !who.starts_with(' '), "{who}");
         }
         assert_eq!(holder(1), None);
+    }
+
+    #[test]
+    fn a_program_is_named_before_those_it_has_started() {
+        // 3622 has started 1861, after macOS began again with low numbers, and 4000 before that.
+        let parent = |pid| match pid {
+            1861 | 4000 => Some(3622),
+            _ => Some(1),
+        };
+        assert_eq!(first(&[(1861, true), (3622, true)], parent), Some(3622));
+        assert_eq!(first(&[(3622, true), (4000, true)], parent), Some(3622));
+        assert_eq!(first(&[(1861, true)], parent), Some(1861));
+        assert_eq!(first(&[(900, false), (3622, true)], parent), Some(3622));
+        assert_eq!(first(&[], parent), None);
+    }
+
+    #[test]
+    fn the_parent_of_a_program_is_known() {
+        let mut c = std::process::Command::new("/bin/sleep")
+            .arg("20")
+            .spawn()
+            .unwrap();
+        assert_eq!(parent(c.id() as i32), Some(std::process::id() as i32));
+        c.kill().unwrap();
+        c.wait().unwrap();
     }
 
     #[test]

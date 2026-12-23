@@ -878,7 +878,7 @@ mod tests {
         });
         let line = serde_json::json!({ "open": "0".repeat(32) });
         assert!(!m.tell(&line), "it does not run");
-        m.ports = Some(ports::hold(port).unwrap());
+        m.ports = Some(ports::tests::hold_again(port));
         let child = m.start("/usr/bin:/bin").unwrap();
         let pid = child.pid;
         m.phase = Phase::Up(child);
