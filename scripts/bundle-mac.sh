@@ -17,6 +17,7 @@
 #   Contents/Library/LaunchAgents/<identifier>.plist    how macOS runs the app
 #   Contents/Resources/millryte.json                    a copy of the table of tools that is built into the app, with the
 #                                                       version each tool says it is
+#   Contents/Resources/Millryte.icns                    the icon. A test copy has one that says TEST
 #
 # A tool that is missing, or does not say its version, stops the build: the app could not tell a wrong one later.
 set -euo pipefail
@@ -26,10 +27,10 @@ fail() { echo "bundle: $*" >&2; exit 64; }
 
 case "${1:-}" in
   --test) [[ $# == 5 ]] || fail "see the top of this file"
-          ID="$2" TABLE="$3" TOOLS="$4" OUT="$5"
+          ID="$2" TABLE="$3" TOOLS="$4" OUT="$5" ICON=icon-test
           [[ "$ID" != "$REAL" ]] || fail "a test must not use the real identifier" ;;
   --real) [[ $# == 3 ]] || fail "see the top of this file"
-          ID="$REAL" TABLE="$ROOT/resources/millryte.json" TOOLS="$2" OUT="$3" ;;
+          ID="$REAL" TABLE="$ROOT/resources/millryte.json" TOOLS="$2" OUT="$3" ICON=icon ;;
   *) fail "see the top of this file" ;;
 esac
 [[ "$ID" =~ ^[A-Za-z0-9.-]+$ ]] || fail "not an identifier: $ID"
@@ -52,6 +53,7 @@ sed -e "s/IDENTIFIER/$ID/; s/VERSION/$VERSION/; s/>BUILD</>$BUILD</" "$ROOT/reso
 sed -e "s/IDENTIFIER/$ID/g" "$ROOT/resources/agent.plist" > "$C/Library/LaunchAgents/$ID.plist"
 plutil -lint -s "$C/Info.plist" "$C/Library/LaunchAgents/$ID.plist"
 cp "$TABLE" "$C/Resources/millryte.json"
+cp "$ROOT/resources/$ICON.icns" "$C/Resources/Millryte.icns"
 
 # Inside out, never --deep. The hardened runtime with no exceptions: otherwise another program could run inside
 # the app and be given a sign-in link. Every program has an identifier of its own, and only the app has the app's.
