@@ -137,7 +137,7 @@ a store open asks for a `Quiet`, and only a look with the lock held alone gives 
 
 ### Finding a new version
 
-**Only an app that was built with `UPDATES=1 PROFILE=release scripts/bundle-mac.sh --real` does this.** One that you build yourself never looks
+**Only an app that was built with `scripts/bundle-mac.sh --release` does this.** One that you build yourself never looks
 for a version and never replaces itself.
 
 | | |
@@ -282,15 +282,46 @@ top of `src/bin/stand-in.rs`.
 ```
 cargo fmt --check && cargo clippy --all-targets && cargo test
 scripts/check-bundle.sh <folder with the four tools>
+scripts/check-release.sh
 cargo test --test links -- --ignored --test-threads 4
 scripts/check-launchd.sh
 ```
 
-The third has macOS run the app's link code under different signatures, with nothing on the screen. The last one signs a
+`check-release.sh` needs Node and pnpm. With `SIGN_ID=<fingerprint of the certificate>` it also checks the packing.
+The one with `--test links` has macOS run the app's link code under different signatures, with nothing on the screen. The last one signs a
 test app with an identifier of its own, has macOS run it, kills it, quits it, opens it again, changes it and removes it.
 Both need a "Developer ID Application" certificate, so they do not run in CI. With one,
 `MILLRYTE_TEST_SIGN="Developer ID Application" cargo test --test program` runs whole updates that ask for the real signature. `scripts/bundle-mac.sh` makes the
 bundle; the real identifier has to be asked for with `--real`, because opening that bundle adds it to your login items.
+
+## Making a release
+
+`resources/tools.json` names the version and the commit of each tool, and the Node and pnpm that build its dashboard. Rust is the
+one in `rust-toolchain.toml`, for all of them. **The four on the list have to be tested together before a release.**
+
+| Step | What it does |
+|---|---|
+| 1. The last commit before the release raises `version` in `Cargo.toml` | Only that commit can be packed, so a version is always one commit. A fix after it needs a new number |
+| 2. `SIGN_ID=<fingerprint> scripts/bundle-mac.sh --release <folder>` | Builds the tools and Millryte from fresh copies of their commits, and puts the signed app into the folder |
+| 3. `scripts/notarize.sh <Millryte.app> <name of the stored sign-in>` | Uploads the app to Apple, and puts Apple's answer into it. A person does this |
+| 4. `scripts/pack-release.sh <Millryte.app> <folder>` | Makes the zip, its `.sha256`, and a `.built-from.json` that says what is in it. Uploads nothing |
+
+`security find-identity -v -p codesigning` shows the fingerprint. A name is not enough, because two certificates can have the same.
+
+Each step stops instead of guessing:
+
+- **A tool's commit** has to be on the main branch of its repository, so a proposal that nobody has agreed to cannot get in.
+  Millryte's own has to be on main at GitHub when it is packed, whatever `origin` is.
+- **No program is taken from outside.** A tool can also be built without its dashboard and say nothing, so every file of the
+  dashboard is looked for in the finished program.
+- **Nothing of the Mac gets in:** no variables, no settings of cargo, git or npm. Only the npm packages that a tool allows run a
+  script when they are installed. At the end the app is searched for the user's name and home folder.
+- **Versions are never installed** by these scripts. If Rust, Node or pnpm is missing in the version that is listed, they say which.
+- **The packed file goes through the updater's own check**, the one that a user's Millryte makes.
+
+"Repeatable" means the same commits, libraries, compilers and settings. It does not mean the same bytes: a signature has the time in
+it, and a dashboard has a random number in the names of some files. `NOT_NOTARIZED=1 scripts/pack-release.sh` is for trying it
+without Apple. The files then say so in their names.
 
 ## At each release, the first one too: from a second device
 

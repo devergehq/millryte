@@ -82,7 +82,7 @@ impl Releases {
     }
 }
 
-/// The script that makes a release uses the same name.
+/// `scripts/pack-release.sh` asks the app for it, so there is no second place that knows the name.
 pub fn zip_name(version: &str) -> String {
     format!("Millryte-v{version}-macos.zip")
 }
