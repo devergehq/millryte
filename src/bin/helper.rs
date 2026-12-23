@@ -235,7 +235,7 @@ fn limits() -> Limits {
             healthy: ms(5000),
             between: ms(200),
             again: ms(300),
-            by_hand: ms(3000),
+            by_hand: ms(15_000),
             copying: ms(3000),
             settled: ms(500),
         };

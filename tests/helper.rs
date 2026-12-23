@@ -70,6 +70,8 @@ struct World {
     no_table: Cell<bool>,
     /// What the user does, one after the other: each is asked at every wait until it says that it is done.
     acts: RefCell<Vec<Act>>,
+    /// The user quits the app to replace it while the helper checks signatures.
+    quits_late: Cell<bool>,
     /// At the next wait the user opens the app.
     opens: Cell<bool>,
     /// So long the app stays down for the user.
@@ -201,6 +203,7 @@ impl World {
             stuck: Cell::new(false),
             no_table: Cell::new(false),
             acts: RefCell::new(vec![]),
+            quits_late: Cell::new(false),
             opens: Cell::new(false),
             by_hand: Cell::new(MS(600)),
             put: Cell::new(None),
@@ -256,7 +259,14 @@ impl World {
             me: ME,
             jobs: if self.stuck.get() { &stuck } else { &self.jobs },
             exchange,
-            sealed: &|p| sealed(p),
+            sealed: &|p| {
+                // After the helper has looked for a click, and before it starts an app that is down.
+                if p == self.plan.other && self.quits_late.take() {
+                    let told = self.said.borrow().last().cloned();
+                    self.quit(&told.unwrap());
+                }
+                sealed(p)
+            },
             seen: &seen,
             end_tools: &|| {},
             looker: &Looker::new(Path::new(env!("CARGO_BIN_EXE_millryte"))),
@@ -1322,5 +1332,54 @@ fn a_second_quit_is_about_the_copy_that_is_there_then() {
     assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
     assert_eq!(w.acts.borrow().len(), 0, "not all of it happened");
     assert!(w.said.borrow().last().unwrap().by_hand, "and it stays so");
+    assert_eq!(w.jobs.find(APP), Found::There(None));
+}
+
+/// Whatever the helper does at that moment, and also when it cannot find out what is in place.
+#[test]
+fn an_app_that_was_quit_to_replace_it_is_not_started_again() {
+    let w = World::new(true, false);
+    assert!(w.run(w.first(), "going back", &swap::exchange).is_err());
+    std::fs::remove_dir_all(&w.plan.other).unwrap();
+    w.by_hand.set(MS(60_000));
+    let down = |w: &World, _: &Told| {
+        assert_eq!(w.jobs.find(APP), Found::There(None), "it was started again");
+        true
+    };
+    let offered = |w: &World, t: &Told| {
+        w.quits_late.set(t.answers.contains(&Answer::ByHand));
+        w.quits_late.get()
+    };
+    // Then macOS does not say what is in place.
+    let may_look = |w: &World, mode: u32| {
+        let folder = w.plan.at.parent().unwrap();
+        std::fs::set_permissions(folder, std::os::unix::fs::PermissionsExt::from_mode(mode))
+            .unwrap();
+    };
+    let closed = move |w: &World, t: &Told| {
+        assert!(!w.quits_late.get(), "it has quit");
+        down(w, t);
+        may_look(w, 0o000);
+        true
+    };
+    let unknown =
+        move |w: &World, t: &Told| t.text.contains("could not be finished yet") && down(w, t);
+    let open_again = move |w: &World, t: &Told| {
+        may_look(w, 0o700);
+        down(w, t)
+    };
+    *w.acts.borrow_mut() = vec![
+        Box::new(offered),
+        Box::new(closed),
+        Box::new(unknown),
+        Box::new(unknown),
+        Box::new(open_again),
+        Box::new(down),
+        Box::new(down),
+    ];
+    w.said.borrow_mut().clear();
+    w.waits.set(12);
+    assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
+    assert_eq!(w.acts.borrow().len(), 0, "not all of it happened");
     assert_eq!(w.jobs.find(APP), Found::There(None));
 }

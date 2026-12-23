@@ -356,11 +356,41 @@ impl Helper<'_> {
                 continue;
             }
             // It is not known what is wrong. The app in place may still be able to show it.
-            if let Found::There(None) = self.jobs.find(self.app) {
-                let _ = self.jobs.restart(self.app);
+            if let Ok(j) = journal::read(self.home) {
+                self.starts_to_tell(j.update.as_deref(), None);
             }
             self.wait(&format!("An update could not be finished yet: {e}"));
         }
+    }
+
+    /// Start an app that does not run, so that its menu can say what is in the way. **Never one that the user quit to replace
+    /// it.** That is asked after it was seen to be down: the menu writes the click before the app quits, so it is there by then.
+    /// `known` is a click that was about an app that is not there any more.
+    fn starts_to_tell(&self, update: Option<&str>, known: Option<SystemTime>) {
+        if self.jobs.find(self.app) != Found::There(None) {
+            return;
+        }
+        let click = self.clicked(update);
+        if click.is_none() || click == known {
+            let _ = self.jobs.restart(self.app);
+        }
+    }
+
+    /// When the user quit the app to replace it, as long as that counts.
+    fn clicked(&self, update: Option<&str>) -> Option<SystemTime> {
+        let asked = Answer::ByHand.read(self.home, update);
+        asked.map(|(_, t)| t).filter(|&t| {
+            // The user has opened it again, or logged in. It is in the way of the Finder then, and has to offer the same again. One
+            // that is just quitting began before.
+            if let Found::There(Some(pid)) = self.jobs.find(self.app) {
+                if super::started::began(pid).is_some_and(|b| b > t) {
+                    return false;
+                }
+            }
+            // After a restart of the Mac, macOS has started the app already.
+            let since_start = SystemTime::now() - Time::now().all;
+            t > since_start && t.elapsed().is_ok_and(|e| e < self.limits.by_hand)
+        })
     }
 
     fn wait(&self, text: &str) {
@@ -543,7 +573,7 @@ impl Run<'_> {
             self.step("stores not known");
             let mut answers = vec![];
             if !self.by_hand() {
-                self.somebody_tells();
+                self.somebody_tells(None);
                 answers.push(Answer::ByHand);
             }
             let text = format!(
@@ -789,7 +819,8 @@ impl Run<'_> {
         let mut quit: Option<(SystemTime, (u64, u64))> = None;
         loop {
             let now = self.in_place()?;
-            let by_hand = self.clicked().is_some_and(|click| {
+            let click = self.clicked();
+            let by_hand = click.is_some_and(|click| {
                 // Once another one is there, that one is looked at like any other.
                 let is = which(at);
                 if quit.is_none_or(|(when, _)| when != click) {
@@ -851,7 +882,7 @@ impl Run<'_> {
             self.step("could not go back");
             let mut answers = vec![];
             if now == InPlace::New && !by_hand {
-                self.somebody_tells();
+                self.somebody_tells(click);
                 if whole {
                     answers.push(Answer::Keep);
                 }
@@ -897,31 +928,16 @@ impl Run<'_> {
     }
 
     /// Have the app in place run, so that its menu can say what is in the way. It starts no tool.
-    fn somebody_tells(&self) {
-        if let Found::There(None) = self.h.jobs.find(self.h.app) {
-            let _ = self.h.jobs.restart(self.h.app);
-        }
+    fn somebody_tells(&self, known: Option<SystemTime>) {
+        self.h.starts_to_tell(self.j.update.as_deref(), known);
+    }
+
+    fn clicked(&self) -> Option<SystemTime> {
+        self.h.clicked(self.j.update.as_deref())
     }
 
     fn by_hand(&self) -> bool {
         self.clicked().is_some()
-    }
-
-    /// When the user quit the app to replace it, as long as that counts.
-    fn clicked(&self) -> Option<SystemTime> {
-        let asked = self.answer(Answer::ByHand);
-        asked.map(|(_, t)| t).filter(|&t| {
-            // The user has opened it again, or logged in. It is in the way of the Finder then, and has to offer the same again. One
-            // that is just quitting began before.
-            if let Found::There(Some(pid)) = self.h.jobs.find(self.h.app) {
-                if super::started::began(pid).is_some_and(|b| b > t) {
-                    return false;
-                }
-            }
-            // After a restart of the Mac, macOS has started the app already.
-            let since_start = SystemTime::now() - Time::now().all;
-            t > since_start && t.elapsed().is_ok_and(|e| e < self.h.limits.by_hand)
-        })
     }
 
     fn not_back(&self, e: &Error) -> String {

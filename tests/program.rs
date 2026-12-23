@@ -441,7 +441,8 @@ fn the_user_is_told_in_the_app_or_by_one_message_and_a_download_ends_it() {
         assert_eq!(
             w.jobs.find(APP),
             Found::There(None),
-            "the Finder can replace it"
+            "the Finder can replace it\n{}",
+            w.log()
         );
         w.soon("it comes back", S(30), || status().is_some());
         assert!(!message.exists(), "an app can tell it");
