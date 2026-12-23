@@ -234,7 +234,7 @@ file ends, however it ends. `MILLRYTE_HOME` moves the folder, and is obeyed in s
   twice. It is raised in the first write *after* the swap. A helper that finds `ready` or `going_back` after a restart
   cannot know whether a swap was counted, so it raises it as well. One too many only makes a command start again.
 - `owner` is `app` or `helper`: the only one that may write the journal, and the one that clears it.
-- `stores` lists only the stores whose version changes.
+- `stores` lists only the stores whose version changes, or may change. Of one that may, `from` and `to` are the same.
 - `update` is a new random name for each update. Its plan, its backup and the user's answers carry it, so that nothing of an
   earlier update is taken for this one. Tools and commands do not need it.
 - **Clearing** means writing `none`, with `owner` back to `app` and `swaps` kept. The file is never deleted.

@@ -31,7 +31,7 @@ pub struct Plan {
     /// The hash of the old app's signed code, taken after its signature was checked.
     pub code: String,
     pub new: App,
-    /// The stores that change version.
+    /// The stores that change version, or may.
     pub stores: Vec<(String, PathBuf)>,
     /// The tools that were healthy before, and must be again.
     pub tools: Vec<String>,

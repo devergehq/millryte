@@ -654,6 +654,9 @@ fn no_update_goes_on_with_a_battery_that_is_nearly_empty() {
     for battery in ["19\n", "20\n19\n"] {
         let w = World::new(GOOD, "");
         std::fs::write(w.root().join("battery"), battery).unwrap();
+        let registered = w.root().join("registered");
+        let count = format!("[ \"$1\" = bootstrap ] && echo >> {}", registered.display());
+        in_front_of_launchctl(&w, &count);
         let why = w.root().join("go.why");
         let written = w.while_an_agent_writes(|| {
             w.go();
@@ -666,9 +669,10 @@ fn no_update_goes_on_with_a_battery_that_is_nearly_empty() {
         });
         let asked = std::fs::read_to_string(w.root().join("asked")).unwrap();
         assert_eq!(asked.lines().count(), battery.lines().count());
-        // Its program is there only if the app has looked whether macOS runs it, and that comes after the first question.
-        let program = begin::helper_copy(&w.home());
-        assert_eq!(program.exists(), battery != "19\n", "{battery}");
+        // Once is the look whether macOS runs it, which comes after the first question. The update's own would be the second.
+        let times = std::fs::read_to_string(&registered).unwrap_or_default();
+        let want = battery.lines().count() - 1;
+        assert_eq!(times.lines().count(), want, "{battery}");
         assert_eq!(w.jobs.find(&helper_job(APP)), Found::Gone, "no helper");
         assert!(w.report().is_none(), "no update was begun");
         assert!(!w.home().join("trial").exists(), "the copies are deleted");
@@ -1053,7 +1057,12 @@ fn floor_is_broken(w: &World) {
 #[test]
 fn a_tool_that_was_broken_before_is_repaired_or_named_after_the_update() {
     std::thread::scope(|s| {
-        for (words, works) in [(GOOD, true), ("store=2,exit=78", false)] {
+        for (words, works) in [
+            (GOOD, true),
+            ("store=2,exit=78", false),
+            // Nobody knows whether this one would change its data.
+            ("store=1,exit=78", false),
+        ] {
             s.spawn(move || {
                 let w = World::new(words, "");
                 floor_is_broken(&w);
@@ -1067,6 +1076,9 @@ fn a_tool_that_was_broken_before_is_repaired_or_named_after_the_update() {
                 });
                 let r = w.report().unwrap();
                 assert_eq!(r.outcome, Outcome::Worked, "{words}\n{}", w.log());
+                let backup =
+                    millryte::update::store::backup_of(&w.home(), r.update.as_ref().unwrap());
+                assert!(backup.unwrap().join("floor.db").exists(), "{words}");
                 let status = ask(&w.home(), &Ask::Status).unwrap();
                 assert_eq!(status.version, "1.3.0");
                 assert_eq!(status.tools[1].state, Tool::Running);
@@ -1157,6 +1169,39 @@ fn with_the_helper_switched_off_no_update_begins_and_the_menu_says_why() {
         w.go();
         w.soon("a result", S(60), || w.report().is_some());
         w.is_whole("1.3.0", 2, 0, "switched on again");
+    }
+}
+
+/// The look before the trial went well.
+#[test]
+fn a_helper_that_is_switched_off_during_the_trial_is_said_the_same_way() {
+    for listed in [true, false] {
+        let w = World::new(GOOD, "");
+        let off = w.root().join("off");
+        let line = format!(
+            "cd {0}\nif [ \"$1\" = bootstrap ]; then echo >> boots; [ $(wc -l < boots) -ge 2 ] && touch off && exit 5; fi\n\
+             [ \"$1\" = print-disabled ] && {listed} && [ -e off ] && printf '\\t\"%s\" => disabled\\n' {1} && exit 0",
+            w.root().display(),
+            helper_job(APP)
+        );
+        in_front_of_launchctl(&w, &line);
+        let written = w.while_an_agent_writes(|| {
+            w.go();
+            w.soon("it was called off", S(60), || {
+                w.root().join("go.why").exists() && said(&w).is_some()
+            });
+        });
+        assert!(off.exists(), "it was the second one that macOS refused");
+        let s = said(&w).unwrap();
+        let start = if listed {
+            "Millryte the new version was not installed. Millryte is switched off under Login Items"
+        } else {
+            "Millryte the new version was not installed. macOS did not take Millryte's helper: "
+        };
+        assert!(s.text.starts_with(start), "{}", s.text);
+        assert!(s.login_items && s.text.contains("Login Items"));
+        assert!(w.report().is_none(), "no update was begun");
+        w.is_whole("1.2.0", 1, written, "switched off during the trial");
     }
 }
 

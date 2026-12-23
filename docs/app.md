@@ -101,7 +101,8 @@ one, and loses the helper for good at each one, while an agent writes.
 
 - **A tool that does not work already** does not stop an update. If its current version does not run on its copy, only the
   new one is tried, on a fresh copy, and it need not work. Afterwards the menu names the tool as not checked. If the update
-  changes how that tool's data is stored, the user has to agree first.
+  changes how that tool's data is stored, the user has to agree first. That is also so if the new version does not run on
+  the copy either, because then nobody knows. Going back puts such a store back only if its version has changed.
 - **A store that cannot be copied does stop it.** The menu names the tool, and nothing was changed. This is a limit of the
   first release.
 - **How it ended** is in `~/.millryte/update-result.json`. The app reads it at its start and after the check. It can be

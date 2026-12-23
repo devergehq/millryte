@@ -25,6 +25,7 @@ const READY: Duration = Duration::from_secs(10);
 /// Until macOS has started the helper once, to see that it does. Much longer than it takes on a busy Mac: a program that macOS
 /// checks first has a process by then.
 const RUNS: Duration = Duration::from_secs(120);
+const CANNOT: &str = "The helper could not be started";
 
 fn runs() -> Duration {
     #[cfg(debug_assertions)]
@@ -166,7 +167,7 @@ impl Begin<'_> {
             Ok(m) => m,
             Err(e) => {
                 tried.end();
-                return Err(later("The helper could not be started")(e));
+                return Err(e);
             }
         };
         (self.step)("helper connected");
@@ -177,23 +178,13 @@ impl Begin<'_> {
     /// may not name everything, so the helper is also run once. No update is open yet, so the helper
     /// has nothing to do, and takes its own job away.
     fn helper_runs(&self, me: &str) -> std::result::Result<(), CalledOff> {
-        let cannot = "The helper could not be started";
         if self.jobs.off(me) {
             return Err(CalledOff::SwitchedOff);
         }
-        // It can have been switched off just now.
-        let why = |what: String| match self.jobs.off(me) {
-            true => CalledOff::SwitchedOff,
-            false => CalledOff::NoHelper(what),
-        };
         let home = &self.now.home;
-        store::folder(&helper::folder(home)).map_err(later(cannot))?;
-        put_helper(self.place, home).map_err(later(cannot))?;
-        let job = job(home, &self.now.identifier, self.place);
-        self.jobs.add(&job).map_err(|e| match jobs::refused(&e) {
-            true => why(format!("macOS did not take Millryte's helper: {e}")),
-            false => later(cannot)(e),
-        })?;
+        store::folder(&helper::folder(home)).map_err(later(CANNOT))?;
+        put_helper(self.place, home).map_err(later(CANNOT))?;
+        self.register(me)?;
         let until = Instant::now() + runs();
         let ran = loop {
             match self.jobs.find(me) {
@@ -203,9 +194,30 @@ impl Begin<'_> {
             }
         };
         let gone = jobs::removed(self.jobs, me, Duration::from_secs(10));
-        gone.map_err(later(cannot))?;
-        ran.then_some(())
-            .ok_or_else(|| why("macOS did not start Millryte's helper within two minutes".into()))
+        gone.map_err(later(CANNOT))?;
+        ran.then_some(()).ok_or_else(|| {
+            let what = "macOS did not start Millryte's helper within two minutes";
+            self.off_or(me, CalledOff::NoHelper(what.into()))
+        })
+    }
+
+    /// It can have been switched off just now, also while a trial ran.
+    fn off_or(&self, me: &str, other: CalledOff) -> CalledOff {
+        match self.jobs.off(me) {
+            true => CalledOff::SwitchedOff,
+            false => other,
+        }
+    }
+
+    fn register(&self, me: &str) -> std::result::Result<(), CalledOff> {
+        let job = job(&self.now.home, &self.now.identifier, self.place);
+        self.jobs.add(&job).map_err(|e| match jobs::refused(&e) {
+            true => {
+                let what = format!("macOS did not take Millryte's helper: {e}");
+                self.off_or(me, CalledOff::NoHelper(what))
+            }
+            false => later(CANNOT)(e),
+        })
     }
 
     /// Everything that can be known without running anything.
@@ -233,16 +245,16 @@ impl Begin<'_> {
         Ok((App::at(self.place)?, App::at(new_at)?))
     }
 
-    fn call(&self, plan: &Plan, me: &str) -> Result<super::handover::Met> {
+    fn call(&self, plan: &Plan, me: &str) -> std::result::Result<super::handover::Met, CalledOff> {
         let home = &self.now.home;
-        plan.write(home)?;
-        put_helper(self.place, home)?;
-        store::folder(&helper::folder(home))?;
-        let door = Door::open(home)?;
-        self.jobs
-            .add(&job(home, &self.now.identifier, self.place))?;
+        plan.write(home).map_err(later(CANNOT))?;
+        put_helper(self.place, home).map_err(later(CANNOT))?;
+        store::folder(&helper::folder(home)).map_err(later(CANNOT))?;
+        let door = Door::open(home).map_err(later(CANNOT))?;
+        self.register(me)?;
         (self.step)("helper registered");
         door.wait(self.jobs, me, &plan.id, CONNECT)
+            .map_err(|e| self.off_or(me, later(CANNOT)(e)))
     }
 
     fn hand(&self, tried: Tried, met: super::handover::Met) -> std::result::Result<(), CalledOff> {

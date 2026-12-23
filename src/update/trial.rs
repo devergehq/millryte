@@ -135,7 +135,7 @@ pub struct Tried {
     pub(super) pen: Pen,
     /// Of this update, also in the journal.
     pub id: String,
-    /// The stores that the new version takes to another version.
+    /// The stores that the new version takes to another version, or may.
     pub changes: Vec<Change>,
     /// Those stores, by the tool's name.
     pub stores: Vec<(String, PathBuf)>,
@@ -236,17 +236,18 @@ fn all(a: &Attempt) -> Result<All, CalledOff> {
             .collect()
     });
     let mut all = All::default();
-    let mut ask = vec![];
+    let (mut ask, mut may) = (vec![], false);
     for (r, (_, new, place, there)) in each.into_iter().zip(&found) {
         let one = r?;
         let tool = new.name.clone();
         // A store that does not exist yet has nothing that could be put back.
-        let changes = one.from != one.to && *there;
+        let changes = (one.from != one.to || one.may) && *there;
         // One that is healthy in the app is checked after the exchange, like the others.
         if one.broken && !a.healthy.contains(&tool) {
             all.unchecked.push(tool.clone());
             if changes && !a.agreed.contains(&tool) {
                 ask.push(tool.clone());
+                may |= one.may;
             }
         }
         if changes {
@@ -257,7 +258,7 @@ fn all(a: &Attempt) -> Result<All, CalledOff> {
     }
     // Last, so that nobody is asked about an update that cannot be done.
     if !ask.is_empty() {
-        return Err(CalledOff::Ask(ask));
+        return Err(CalledOff::Ask { tools: ask, may });
     }
     Ok(all)
 }
@@ -279,6 +280,8 @@ struct One {
     to: i64,
     /// Its current version does not run on the copy.
     broken: bool,
+    /// The new one does not either, and left the copy at its version. Once installed it may start and change the store.
+    may: bool,
 }
 
 /// Why a tool did not run on a copy.
@@ -348,6 +351,7 @@ fn one(
             from: after.version,
             to: after.version,
             broken: false,
+            may: false,
         });
     };
     for (what, n) in &before.counts {
@@ -364,6 +368,7 @@ fn one(
         from: before.version,
         to: after.version,
         broken: false,
+        may: false,
     })
 }
 
@@ -387,12 +392,18 @@ fn broken(
         from: 0,
         to: 0,
         broken: true,
+        may: false,
     };
     if !there {
         return Ok(same);
     }
     let real = a.now.tools.iter().find(|t| t.name == new.name);
     let real = real.unwrap_or(new).store_path().map_err(later)?;
+    // Nothing in it can be lost.
+    let healthy = a.healthy.contains(&new.name);
+    if !healthy && store::holds_nothing(&real).map_err(|e| not_now(new, e))? {
+        return Ok(same);
+    }
     let from = store::about(&real).map_err(|e| not_now(new, e))?.0;
     // Also of one that failed: it can have upgraded the store first.
     let to = store::version_of_copy(copy).map_err(|e| CalledOff::Bad {
@@ -401,11 +412,17 @@ fn broken(
     })?;
     // It runs in the app, so the copy may be to blame. Without a trial its data must not change, and it has to be healthy again
     // afterwards, which a new version that fails here would not be.
-    if a.healthy.contains(&new.name) && (!works || from != to) {
+    if healthy && (!works || from != to) {
         return Err(later(&own));
     }
     eprintln!("millryte: {}: {own}", new.title);
-    Ok(One { from, to, ..same })
+    let may = !works && from == to;
+    Ok(One {
+        from,
+        to,
+        may,
+        ..same
+    })
 }
 
 /// A port that is free on both addresses, held.
@@ -421,6 +438,12 @@ fn spare() -> std::io::Result<(Listeners, u16)> {
         }
     }
     Err(last)
+}
+
+/// Whether macOS has no process, memory or open file left for a program. That says nothing about the program.
+fn no_room(e: &std::io::Error) -> bool {
+    let short = [libc::EAGAIN, libc::ENOMEM, libc::EMFILE, libc::ENFILE];
+    e.raw_os_error().is_some_and(|n| short.contains(&n))
 }
 
 /// Run a tool on a copy until it has answered, stop it, and give what it said about the store.
@@ -493,7 +516,10 @@ fn with_port(
             (on[1].as_fd(), 4),
         ],
     })
-    .map_err(|e| Not::Works(failed(e)))?;
+    .map_err(|e| match no_room(&e) {
+        true => mine(e),
+        false => Not::Works(failed(e)),
+    })?;
     started(home, pid);
     drop(read);
     let line = serde_json::json!({
@@ -563,4 +589,20 @@ fn with_port(
     }
     store.version = real;
     Ok(store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mac_that_is_full_is_not_the_programs_fault() {
+        let e = std::io::Error::from_raw_os_error;
+        for n in [libc::EAGAIN, libc::ENOMEM, libc::EMFILE, libc::ENFILE] {
+            assert!(no_room(&e(n)), "{n}");
+        }
+        for n in [libc::ENOENT, libc::EACCES, libc::ENOEXEC, libc::EBADARCH] {
+            assert!(!no_room(&e(n)), "{n}");
+        }
+    }
 }

@@ -106,6 +106,26 @@ pub fn about(store: &Path) -> Result<(i64, u64)> {
     Ok((number(&c, "user_version")?, size.max(0) as u64))
 }
 
+/// Whether there is no table and no version in it. Nothing of the store is written.
+pub fn holds_nothing(store: &Path) -> Result<bool> {
+    nothing_in(&open(store, OpenFlags::SQLITE_OPEN_READ_ONLY)?)
+}
+
+fn nothing_in(c: &Connection) -> Result<bool> {
+    let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+    Ok(n == 0 && number(c, "user_version")? == 0)
+}
+
+/// Whether a store that an update may have changed is still at this version. Then it keeps what was written since. One that
+/// a return has emptied is not, and neither is one that cannot be read.
+pub fn is_still(store: &Path, version: i64, quiet: &Quiet) -> Result<bool> {
+    quiet.covers(store)?;
+    if !store.exists() || recover(store).is_err() || is_empty(store) {
+        return Ok(false);
+    }
+    Ok(about(store).is_ok_and(|(v, _)| v == version))
+}
+
 /// Whether the disk of this folder has room for copies of this many bytes. Twice that is asked for: a tool that upgrades
 /// its copy can write every page again.
 pub fn room(folder: &Path, bytes: u64) -> Result<()> {
@@ -351,14 +371,9 @@ pub fn keep(backup: &Path, store: &Path, quiet: &Quiet) -> Result<Kept> {
 /// Whether there is no database in this file: nothing in it, or no table and no version. Opened to write, because reading
 /// alone would leave a -wal and a -shm beside it.
 fn is_empty(store: &Path) -> bool {
-    let tables = |c: Connection| -> Result<i64> {
-        let n = c.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0));
-        let n: i64 = n?;
-        Ok(n + number(&c, "user_version")?)
-    };
     open(store, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .and_then(tables)
-        .is_ok_and(|n| n == 0)
+        .and_then(|c| nothing_in(&c))
+        .unwrap_or(false)
 }
 
 /// For an update that is given up because its backup is damaged or gone. A store that was emptied to put the backup back

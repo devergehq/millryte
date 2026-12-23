@@ -853,8 +853,7 @@ fn already_broken(now: &str, new: &str) -> World {
 fn a_tool_that_is_broken_already_does_not_stop_an_update() {
     for (now, new) in [
         ("exit=1", ""),
-        ("exit=1", "exit=1"),
-        ("deaf", "failing"),
+        // It runs, and only leaves a number out.
         ("failing", "forgets"),
         // It drops a row of the copy before it fails, and that is not held against the new version.
         ("loses,failing", ""),
@@ -903,7 +902,9 @@ fn the_store_of_a_tool_that_is_broken_already_changes_only_if_the_user_says_so()
         for agreed in [vec![], vec!["rulebook".to_string()]] {
             w.agreed = agreed;
             match w.try_it() {
-                Err(CalledOff::Ask(tools)) => assert_eq!(tools, ["floor"], "{new}"),
+                Err(CalledOff::Ask { tools, may }) => {
+                    assert_eq!((&tools[..], may), (&["floor".into()][..], false), "{new}")
+                }
                 other => panic!("{new}: {other:?}"),
             }
             assert!(w.bytes() == before);
@@ -919,6 +920,74 @@ fn the_store_of_a_tool_that_is_broken_already_changes_only_if_the_user_says_so()
         assert!(w.bytes() == before);
         w.is_clean();
     }
+}
+
+#[test]
+fn a_store_may_change_if_the_new_version_of_a_broken_tool_does_not_run_either() {
+    for (now, new) in [("exit=1", "exit=1"), ("deaf", "failing")] {
+        let mut w = already_broken(now, new);
+        let before = w.bytes();
+        match w.try_it() {
+            Err(e @ CalledOff::Ask { .. }) => {
+                let text = e.to_string();
+                assert!(
+                    text.contains("floor, and the new one may change how"),
+                    "{text}"
+                );
+            }
+            other => panic!("{now}, {new}: {other:?}"),
+        }
+        w.is_clean();
+        w.agreed = vec!["floor".into()];
+        let t = w.try_it().unwrap();
+        assert_eq!(t.unchecked, ["floor"], "{now}, {new}");
+        assert_eq!(t.stores, [("floor".to_string(), w.store(0))]);
+        assert_eq!((t.changes[0].from, t.changes[0].to), (1, 1));
+        t.end();
+        assert!(w.bytes() == before, "{now}, {new}");
+        w.is_clean();
+    }
+}
+
+#[test]
+fn nobody_is_asked_about_a_broken_tool_that_has_no_data() {
+    for new in ["exit=1", "store=2", "store=2,failing"] {
+        for empty in [false, true] {
+            let w = already_broken("exit=1", new);
+            std::fs::remove_file(w.store(0)).unwrap();
+            if empty {
+                std::fs::write(w.store(0), "").unwrap();
+            }
+            let t = w.try_it().unwrap_or_else(|e| panic!("{new}, {empty}: {e}"));
+            assert_eq!(t.unchecked, ["floor"]);
+            assert!(t.changes.is_empty() && t.stores.is_empty());
+            t.end();
+            w.is_clean();
+        }
+    }
+}
+
+#[test]
+fn one_question_is_true_for_a_store_that_changes_and_one_that_may() {
+    let mut w = already_broken("exit=1", "store=2");
+    for table in [&mut w.now, &mut w.new] {
+        table.tools[1]
+            .env
+            .insert("STAND_IN".into(), "exit=1".into());
+    }
+    match w.try_it() {
+        Err(CalledOff::Ask { tools, may }) => {
+            assert_eq!(tools, ["floor", "rulebook"]);
+            assert!(may);
+        }
+        other => panic!("{other:?}"),
+    }
+    w.agreed = vec!["floor".into(), "rulebook".into()];
+    let t = w.try_it().unwrap();
+    let versions: Vec<_> = t.changes.iter().map(|c| (c.from, c.to)).collect();
+    assert_eq!(versions, [(1, 2), (1, 1)]);
+    t.end();
+    w.is_clean();
 }
 
 #[test]

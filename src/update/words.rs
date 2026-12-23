@@ -129,7 +129,7 @@ pub fn called_off(to: &str, why: &CalledOff, title: impl Fn(&str) -> String) -> 
             ..Said::default()
         },
         // The user is asked, and that says it.
-        CalledOff::Ask(_) => Said::default(),
+        CalledOff::Ask { .. } => Said::default(),
         other => Said {
             text: format!("{not} {} Nothing was changed.", stop(&other.to_string())),
             ..Said::default()
