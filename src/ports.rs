@@ -46,9 +46,10 @@ pub fn holder(port: u16) -> Option<String> {
 
 /// Of the programs that listen, each with whether it does so on a loopback address: one on this Mac's own address before
 /// one on every address, and a program before those it has started. While a program starts, it has for a moment all
-/// that its parent has open. Its number says nothing: after 99999 macOS begins again with low ones.
+/// that its parent has open, and macOS names no parent for it yet. Its number says nothing: after 99999 macOS begins
+/// again with low ones.
 fn first(all: &[(i32, bool)], parent: impl Fn(i32) -> Option<i32>) -> Option<i32> {
-    let started_by_one = |pid| parent(pid).is_some_and(|p| all.iter().any(|(a, _)| *a == p));
+    let started_by_one = |pid| parent(pid).is_none_or(|p| all.iter().any(|(a, _)| *a == p));
     all.iter()
         .min_by_key(|(pid, loopback)| (!loopback, started_by_one(*pid), *pid))
         .map(|(pid, _)| *pid)
@@ -287,11 +288,15 @@ pub(crate) mod tests {
         // 3622 has started 1861, after macOS began again with low numbers, and 4000 before that.
         let parent = |pid| match pid {
             1861 | 4000 => Some(3622),
+            // Just starting.
+            2810 => None,
             _ => Some(1),
         };
         assert_eq!(first(&[(1861, true), (3622, true)], parent), Some(3622));
         assert_eq!(first(&[(3622, true), (4000, true)], parent), Some(3622));
+        assert_eq!(first(&[(2810, true), (3622, true)], parent), Some(3622));
         assert_eq!(first(&[(1861, true)], parent), Some(1861));
+        assert_eq!(first(&[(2810, true)], parent), Some(2810));
         assert_eq!(first(&[(900, false), (3622, true)], parent), Some(3622));
         assert_eq!(first(&[], parent), None);
     }
