@@ -30,6 +30,7 @@ pub mod offers;
 pub mod power;
 pub mod release;
 pub mod restore;
+pub mod sessions;
 pub mod started;
 pub mod store;
 pub mod swap;
@@ -42,7 +43,7 @@ use crate::status::Notice;
 use journal::{Journal, Owner, Pen, State};
 use look::{NotQuiet, Program};
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 /// Hears of each step once it is done. For tests, which kill the app there.
@@ -95,22 +96,13 @@ pub enum CalledOff {
     SwitchedOff,
     /// macOS does not run the helper, and does not say that it was switched off.
     NoHelper(String),
-    /// These programs have a store open.
-    Open(Vec<(Program, PathBuf)>),
+    /// These programs have a store open, and whose they are.
+    Open(NotQuiet, sessions::Holding),
     /// These tools are broken already, and the new version changes how their data is stored. Only the user can decide that.
     /// `may`: of one of them nobody knows, because its new version did not run on a copy either.
     Ask { tools: Vec<String>, may: bool },
     /// macOS did not say who has a store open, with the program it was asked about.
     NoAnswer(Option<Program>),
-}
-
-impl From<NotQuiet> for CalledOff {
-    fn from(n: NotQuiet) -> CalledOff {
-        match n {
-            NotQuiet::Open(p) => CalledOff::Open(p),
-            NotQuiet::NoAnswer(p) => CalledOff::NoAnswer(p),
-        }
-    }
 }
 
 impl std::fmt::Display for CalledOff {
@@ -128,18 +120,8 @@ impl std::fmt::Display for CalledOff {
                 helper::and(tools),
                 if *may { "may change" } else { "changes" }
             ),
-            CalledOff::Open(all) => {
-                let mut names: Vec<String> = all.iter().map(|(p, _)| p.to_string()).collect();
-                names.dedup();
-                let have = if names.len() == 1 { "has" } else { "have" };
-                write!(f, "{} still {have} a tool's data open", names.join(", "))
-            }
-            CalledOff::NoAnswer(Some(p)) => {
-                write!(f, "macOS gave no answer about {p}")
-            }
-            CalledOff::NoAnswer(None) => {
-                f.write_str("macOS did not say which programs have a tool's data open")
-            }
+            CalledOff::Open(who, _) => who.fmt(f),
+            CalledOff::NoAnswer(p) => NotQuiet::NoAnswer(p.clone()).fmt(f),
         }
     }
 }
@@ -630,7 +612,7 @@ mod tests {
             name: name.into(),
         };
         let open = |all: &[Program]| {
-            CalledOff::Open(all.iter().map(|p| (p.clone(), "/s".into())).collect()).to_string()
+            NotQuiet::Open(all.iter().map(|p| (p.clone(), "/s".into())).collect()).to_string()
         };
         assert_eq!(
             open(&[p(1, "floor")]),

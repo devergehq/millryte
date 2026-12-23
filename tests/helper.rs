@@ -82,6 +82,8 @@ struct World {
     /// How long it tries to write how it ended, how many times that still fails, and each try: what, when, and whether the app ran.
     late: Cell<Duration>,
     fails: Cell<usize>,
+    /// Nobody may have a store open for so long before the backup.
+    quiet: Cell<Duration>,
     puts: RefCell<Vec<(Outcome, State, bool)>>,
 }
 
@@ -304,6 +306,7 @@ impl World {
             put: Cell::new(None),
             late: Cell::new(MS(20_000)),
             fails: Cell::new(0),
+            quiet: Cell::new(Duration::from_secs(20)),
             puts: RefCell::default(),
         }
     }
@@ -368,11 +371,14 @@ impl World {
             },
             seen: &seen,
             end_tools: &|| {},
-            looker: &Looker::new(Path::new(env!("CARGO_BIN_EXE_millryte"))),
+            looker: &Looker::with_records(
+                Path::new(env!("CARGO_BIN_EXE_millryte")),
+                &self.home().join("records"),
+            ),
             limits: Limits {
                 quit: MS(100),
                 term: MS(500),
-                quiet: Duration::from_secs(20),
+                quiet: self.quiet.get(),
                 whole: MS(200),
                 healthy: MS(600),
                 between: MS(20),
@@ -1027,6 +1033,105 @@ fn an_app_put_in_while_the_stores_are_not_known_gets_the_data_that_it_can_read()
         assert_eq!(App::at(&w.plan.at).unwrap().version, version);
         assert_eq!(store_is(&w.store()), (data.0, data.1.into()), "{version}");
     }
+}
+
+/// This test itself is the session.
+fn a_session(w: &World) {
+    let me = std::process::id();
+    let mut ps = std::process::Command::new("/bin/ps");
+    ps.args(["-o", "lstart=", "-p", &me.to_string()]);
+    let ps = ps.env("TZ", "UTC").env("LC_ALL", "C").output().unwrap();
+    let start = String::from_utf8(ps.stdout).unwrap();
+    let r = serde_json::json!({
+        "pid": me, "name": "Fix the login", "procStart": start.trim(), "cwd": "/a/website",
+    });
+    let at = w.home().join("records");
+    std::fs::create_dir(&at).unwrap();
+    std::fs::write(at.join(format!("{me}.json")), r.to_string()).unwrap();
+}
+
+fn names_it(h: &Option<millryte::update::sessions::Holding>) -> bool {
+    let h = h.as_ref().unwrap();
+    assert_eq!(h.tools, ["floor"]);
+    let mut all = h.by.iter().filter_map(|b| b.session.as_ref());
+    all.any(|s| s.name == "Fix the login" && s.project.as_deref() == Some("website"))
+}
+
+#[test]
+fn a_session_with_a_store_open_before_the_backup_is_named_in_the_report() {
+    let w = World::new(true, true);
+    a_session(&w);
+    w.quiet.set(MS(100));
+    let open = std::fs::File::open(w.store()).unwrap();
+    w.run(w.first(), 0, &swap::exchange).unwrap();
+    drop(open);
+    assert_eq!(w.is_whole("called off"), "1.2.0");
+    let r = w.report();
+    assert_eq!(r.outcome, Outcome::TryLater);
+    assert!(names_it(&r.open), "{r:?}");
+    let why = r.why.unwrap();
+    let me = format!("(pid {})", std::process::id());
+    assert!(why.contains(&me) && !why.contains("login"), "{why}");
+}
+
+#[test]
+fn the_names_are_not_forgotten_when_the_helper_is_stopped_after_done() {
+    for stop in ["done", "app runs", "cleared"] {
+        let w = World::new(true, true);
+        a_session(&w);
+        w.quiet.set(MS(100));
+        let open = std::fs::File::open(w.store()).unwrap();
+        let stopped = w.run(w.first(), stop, &swap::exchange);
+        assert_eq!(stopped.unwrap_err(), stop);
+        // The one that is started again finds nobody.
+        drop(open);
+        w.run(From::CutOff, 0, &swap::exchange).unwrap();
+        let r = w.report();
+        assert!(names_it(&r.open), "{stop}: {r:?}");
+    }
+}
+
+/// Word for word as version 0.11.0 writes them. A new app can find both.
+#[test]
+fn the_files_of_the_version_before_are_read() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(helper::folder(d.path())).unwrap();
+    let report = r#"{"update":"u","outcome":"try_later","from":"1.2.0","to":"1.3.0","why":"Millryte did not quit","unchecked":[],"kept":[]}"#;
+    std::fs::write(helper::report_file(d.path()), report).unwrap();
+    let r = Report::read(d.path()).unwrap();
+    assert_eq!((r.outcome, r.open), (Outcome::TryLater, None));
+    let told = r#"{"update":"u","version":"1.3.0","text":"Waiting","answers":[],"tools":[],"safe":true,"by_hand":false,"bad":null,"backup":true,"other":null,"refused":false}"#;
+    std::fs::write(helper::folder(d.path()).join("waiting.json"), told).unwrap();
+    let t = helper::told(d.path()).unwrap();
+    assert_eq!((t.text.as_str(), t.open), ("Waiting", None));
+}
+
+#[test]
+fn a_session_with_a_store_open_on_the_way_back_is_named_and_waited_for() {
+    let w = World::new(true, false);
+    a_session(&w);
+    // Opened when the new version is in place.
+    let open = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (opens, closes, store) = (open.clone(), open.clone(), w.store());
+    let exchange = move |a: &Path, b: &Path| {
+        let mut o = opens.lock().unwrap();
+        o.get_or_insert_with(|| std::fs::File::open(&store).unwrap());
+        swap::exchange(a, b)
+    };
+    // Closed at the first word about it, also if that names nobody, or this would never end.
+    *w.acts.borrow_mut() = vec![Box::new(move |_: &World, t: &Told| {
+        let waits = t.text.contains("data open");
+        if waits {
+            drop(closes.lock().unwrap().take());
+        }
+        waits
+    })];
+    w.run(w.first(), 0, &exchange).unwrap();
+    let said = w.said.borrow().clone();
+    let t = said.iter().find(|t| t.text.contains("data open")).unwrap();
+    assert!(names_it(&t.open), "{t:?}");
+    assert!(t.text.contains("(pid ") && !t.text.contains("login"));
+    assert_eq!(w.is_whole("after it was closed"), "1.2.0");
 }
 
 #[test]

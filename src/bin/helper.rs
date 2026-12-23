@@ -14,7 +14,7 @@ use millryte::update::journal::{self, Owner, State};
 use millryte::update::lock::Alone;
 use millryte::update::look::{self, Looker};
 use millryte::update::message::{self, Need, AFTER};
-use millryte::update::{helper_job, started, swap};
+use millryte::update::{helper_job, sessions, started, swap};
 use std::io::{Error, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -33,6 +33,11 @@ fn main() {
         ["store-holders", ..] => {
             let stores: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
             if look::store_holders(&stores, &mut std::io::stdout()).is_err() {
+                std::process::exit(1);
+            }
+        }
+        ["whose", ref rest @ ..] => {
+            if sessions::say_whose(rest, &mut std::io::stdout()).is_err() {
                 std::process::exit(1);
             }
         }

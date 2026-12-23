@@ -3,6 +3,7 @@
 
 use super::helper::{and, Outcome, Report};
 use super::offers::Offer;
+use super::sessions::{Holding, Session};
 use super::CalledOff;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -22,6 +23,9 @@ pub struct Said {
     /// What stores held before they were put back.
     #[serde(default)]
     pub kept: Vec<PathBuf>,
+    /// Everybody who has a tool's data open, if the text does not name them all.
+    #[serde(default)]
+    pub open: Vec<String>,
     /// Only for the app itself, to know when this need not be said any more.
     #[serde(skip)]
     pub unchecked: Option<Box<Unchecked>>,
@@ -110,6 +114,82 @@ pub fn although(version: &str, tools: &[String], may: bool) -> (String, String) 
     )
 }
 
+/// More than these are a list of their own.
+const NAMED: usize = 3;
+
+/// Who has data open, as a sentence, what the user can do about it, and all of them if the sentence leaves some out.
+fn holding(h: &Holding, title: impl Fn(&str) -> String) -> (String, &'static str, Vec<String>) {
+    let mut sessions: Vec<&Session> = vec![];
+    let mut programs = vec![];
+    for b in &h.by {
+        match &b.session {
+            Some(s) if sessions.iter().any(|o| o.pid == s.pid) => {}
+            Some(s) => sessions.push(s),
+            None => programs.push(b.program.to_string()),
+        }
+    }
+    let session = |s: &&Session| match &s.project {
+        Some(p) => format!("“{}” ({p})", s.name),
+        None => format!("“{}”", s.name),
+    };
+    let (ours, others) = (sessions.len(), programs.len());
+    let mut all: Vec<String> = sessions.iter().map(session).collect();
+    all.append(&mut programs);
+    let data: Vec<String> = h.tools.iter().map(|t| title(t) + "'s").collect();
+    let data = if data.is_empty() {
+        "a tool's".into()
+    } else {
+        and(&data)
+    };
+    let text = if let [one] = &all[..] {
+        let the = if ours == 1 { "The session " } else { "" };
+        format!("{the}{one} still has {data} data open")
+    } else {
+        let count = |n: usize, what: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {what}")),
+            n => Some(format!("{n} {what}s")),
+        };
+        let who = [count(ours, "session"), count(others, "program")];
+        let who = and(&who.into_iter().flatten().collect::<Vec<_>>());
+        let names = if all.len() > NAMED {
+            format!("{} and {} more", all[..NAMED].join(", "), all.len() - NAMED)
+        } else {
+            and(&all)
+        };
+        format!("{who} still have {data} data open: {names}")
+    };
+    // Said only if it is true for each one. Otherwise the old program would come back.
+    let restart = h.by.iter().all(|b| b.restart);
+    let what = match (ours, others) {
+        (1, 0) if restart => "Close or restart it",
+        (1, 0) => "Close it",
+        (_, 0) if restart => "Close or restart them",
+        (0, 1) => "Quit it",
+        (0, _) => "Quit them",
+        _ => "Close them",
+    };
+    let all = if all.len() > NAMED { all } else { vec![] };
+    (text, what, all)
+}
+
+/// While data is put back. It goes on by itself.
+pub fn waits_for(h: &Holding, title: impl Fn(&str) -> String) -> (String, Vec<String>) {
+    let (text, what, all) = holding(h, title);
+    (format!("{text}. {what}."), all)
+}
+
+fn open(to: &str, h: &Holding, title: impl Fn(&str) -> String) -> Said {
+    let (text, what, open) = holding(h, title);
+    Said {
+        text: format!(
+            "Millryte {to} was not installed. {text}. {what}, then install again. Nothing was changed."
+        ),
+        open,
+        ..Said::default()
+    }
+}
+
 fn stop(s: &str) -> String {
     format!("{}.", s.trim_end().trim_end_matches('.'))
 }
@@ -117,6 +197,9 @@ fn stop(s: &str) -> String {
 /// How the last update ended. `None` if there is nothing to say. That one is installed is said `until` then.
 pub fn ended(r: &Report, until: SystemTime, title: impl Fn(&str) -> String) -> Option<Said> {
     let to = r.to.as_deref()?;
+    if let (Outcome::TryLater, Some(h)) = (r.outcome, &r.open) {
+        return Some(open(to, h, title));
+    }
     let why = r.why.as_deref().map(|w| format!(" {}", stop(w)));
     let why = why.unwrap_or_default();
     let all = |names: &[String]| names.iter().map(|n| title(n)).collect::<Vec<_>>();
@@ -184,6 +267,7 @@ pub fn called_off(to: &str, why: &CalledOff, title: impl Fn(&str) -> String) -> 
         },
         // The user is asked, and that says it.
         CalledOff::Ask { .. } => Said::default(),
+        CalledOff::Open(_, h) => open(to, h, title),
         other => Said {
             text: format!("{not} {} Nothing was changed.", stop(&other.to_string())),
             ..Said::default()
@@ -193,6 +277,8 @@ pub fn called_off(to: &str, why: &CalledOff, title: impl Fn(&str) -> String) -> 
 
 #[cfg(test)]
 mod tests {
+    use super::super::look::{NotQuiet, Program};
+    use super::super::sessions::Holder;
     use super::*;
 
     fn title(name: &str) -> String {
@@ -208,6 +294,7 @@ mod tests {
             why: Some("Floor: it does not answer".into()),
             unchecked: vec![],
             kept: vec![],
+            open: None,
         }
     }
 
@@ -323,6 +410,91 @@ mod tests {
         let may = "\n\nThis update may change how the data of Floor and Rulebook is stored. A backup is made first. If";
         assert!(text.contains(may), "{text}");
         assert!(text.contains("checked for them") && text.contains("If they still do not work"));
+    }
+
+    fn by(pid: i32, session: Option<(i32, &str)>, restart: bool) -> Holder {
+        let project = |n: &str| if n == "B" { "shop" } else { "website" }.to_owned();
+        Holder {
+            program: Program {
+                pid,
+                name: "floor".into(),
+            },
+            session: session.map(|(pid, n)| Session {
+                pid,
+                name: n.into(),
+                project: Some(project(n)),
+            }),
+            restart,
+        }
+    }
+
+    #[test]
+    fn who_holds_up_an_update_is_named_with_what_to_do() {
+        let says = |tools: &[&str], by: Vec<Holder>| {
+            let tools = tools.iter().map(|t| (*t).to_owned()).collect();
+            let h = Holding { tools, by };
+            let who = NotQuiet::Open(vec![]);
+            let said = called_off("0.9.0", &CalledOff::Open(who, h.clone()), title);
+            // The helper's report says the same.
+            let mut r = report(Outcome::TryLater);
+            r.open = Some(h.clone());
+            assert_eq!(ended(&r, SystemTime::now(), title).unwrap(), said);
+            // While data is put back, nobody has to install again.
+            let (waits, all) = waits_for(&h, title);
+            assert_eq!(all, said.open);
+            let text = said.text.strip_prefix("Millryte 0.9.0 was not installed. ");
+            let text = text
+                .unwrap()
+                .strip_suffix(", then install again. Nothing was changed.");
+            assert_eq!(waits, format!("{}.", text.unwrap()));
+            (waits, all)
+        };
+        let one = |by| says(&["floor"], by).0;
+        let login = Some((7, "Fix the login"));
+        assert_eq!(
+            one(vec![by(1, login, true)]),
+            "The session “Fix the login” (website) still has Floor's data open. Close or restart it."
+        );
+        let two = vec![by(1, login, true), by(2, login, false)];
+        assert_eq!(
+            one(two),
+            "The session “Fix the login” (website) still has Floor's data open. Close it.",
+            "two programs of one session, and one of them would come back as it was"
+        );
+        assert_eq!(
+            one(vec![by(123, None, false)]),
+            "floor (pid 123) still has Floor's data open. Quit it."
+        );
+        let same = vec![by(1, Some((7, "A")), true), by(2, Some((8, "A")), true)];
+        assert_eq!(
+            one(same),
+            "2 sessions still have Floor's data open: “A” (website) and “A” (website). Close or restart them.",
+            "two with the same name"
+        );
+        assert_eq!(
+            says(&["floor", "rulebook"], vec![by(1, Some((7, "A")), true), by(2, None, true)]).0,
+            "1 session and 1 program still have Floor's and Rulebook's data open: “A” (website) and floor (pid 2). Close \
+             them."
+        );
+        let many = |n: i32| -> Vec<Holder> {
+            let name = |i| ["A", "B", "C", "D"][i as usize % 4];
+            (0..n)
+                .map(|i| by(i, Some((100 + i, name(i))), true))
+                .collect()
+        };
+        let (text, all) = says(&["floor"], many(3));
+        assert!(
+            text.ends_with(": “A” (website), “B” (shop) and “C” (website). Close or restart them.")
+        );
+        assert!(all.is_empty(), "the sentence has them all");
+        let (text, all) = says(&["floor"], many(24));
+        assert_eq!(
+            text,
+            "24 sessions still have Floor's data open: “A” (website), “B” (shop), “C” (website) and 21 more. Close or \
+             restart them."
+        );
+        assert_eq!(all.len(), 24);
+        assert_eq!(all[3], "“D” (website)");
     }
 
     #[test]
