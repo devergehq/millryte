@@ -13,7 +13,16 @@
 //! | `deaf` | Accepts connections and never answers |
 //! | `half` | Answers on `127.0.0.1` only |
 //! | `failing` | Says `failing` in `/health` |
+//! | `opening=500` | Says `failing` for so many milliseconds, and then is well |
 //! | `stubborn` | Ignores the end of its input, and SIGTERM |
+//!
+//! | `store=2` | Knows this version of the store, and upgrades an older one. Without it, 1 |
+//! | `loses` | Drops a row of its store at each start |
+//! | `forgets` | Leaves the number of notes out of `/health` |
+//! | `lies` | Reports a version of its store that is not so |
+//! | `slow=500` | Takes so many milliseconds before it does anything |
+//! | `tells` | Prints its address and a link, and ends with code 1 |
+//! | `real` | Says in `/health` that it is not in safe mode |
 //!
 //! `STAND_IN_APP` is the identifier of the app that may have its sign-in link. Without it, it sends none. A real tool
 //! has the app's name built in, and never takes it from its environment. For the link there are more words:
@@ -23,7 +32,7 @@
 //! | `elsewhere` | Sends a link to another tool's page |
 //! | `two-links` | Sends two links for one ticket |
 //!
-//! `STAND_IN_DB` names its store, a file that holds a version number.
+//! `STAND_IN_DB` names its store: SQLite, in WAL mode, with one table of notes. It stays open while the tool runs.
 
 use millryte::http::{self, Message};
 use serde_json::{json, Value};
@@ -34,14 +43,20 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Not the app's own, so that the two cannot be mixed up.
+const VERSION: &str = "0.0.1";
+
 struct Tool {
     name: String,
     address: String,
     host: String,
     hostname: Option<String>,
     db: Option<String>,
+    store: Option<Mutex<rusqlite::Connection>>,
     words: Vec<String>,
     changes: AtomicBool,
+    /// Until then it says that it is failing.
+    opening: Instant,
     busy: AtomicUsize,
     stopping: AtomicBool,
     used: Mutex<(Option<String>, bool)>,
@@ -93,9 +108,46 @@ fn accepts(name: &str, safe: bool, changes: bool, hostname: bool) -> bool {
     }
 }
 
+/// Refuses a store that is newer than it knows, before anything is written, and upgrades an older one.
+fn open(at: &str, knows: i64, loses: bool) -> Result<rusqlite::Connection, String> {
+    let bad = |e: rusqlite::Error| format!("the store cannot be opened: {e}");
+    let c = rusqlite::Connection::open(at).map_err(bad)?;
+    let found: i64 = c
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(bad)?;
+    if found > knows {
+        return Err(format!(
+            "this store is version {found}, and I read up to {knows}. Nothing was changed."
+        ));
+    }
+    if found < knows {
+        c.execute_batch(&format!(
+            "PRAGMA journal_mode=WAL;
+             BEGIN IMMEDIATE;
+             CREATE TABLE IF NOT EXISTS notes(text TEXT);
+             INSERT INTO notes SELECT 'made by version {knows}' WHERE {found} = 0;
+             PRAGMA user_version={knows};
+             COMMIT;"
+        ))
+        .map_err(bad)?;
+    }
+    if loses {
+        c.execute(
+            "DELETE FROM notes WHERE rowid = (SELECT max(rowid) FROM notes)",
+            [],
+        )
+        .map_err(bad)?;
+    }
+    Ok(c)
+}
+
 fn main() {
     millryte::signals::block();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--version"] {
+        println!("stand-in {VERSION}");
+        return;
+    }
     if args != ["serve", "--from-app"] {
         end(64, "usage: stand-in serve --from-app");
     }
@@ -140,20 +192,34 @@ fn main() {
         .split(',')
         .map(str::to_owned)
         .collect();
-    if let Some(db) = &db {
-        let again = std::path::Path::new(db).exists();
-        if !again && std::fs::write(db, "1").is_err() {
-            end(78, "stand-in: the store cannot be made");
-        }
-        if again && words.iter().any(|w| w == "once") {
-            words.clear();
-        }
+    let number = |w: &str| {
+        words
+            .iter()
+            .find_map(|x| x.strip_prefix(w)?.parse::<u64>().ok())
+    };
+    if let Some(ms) = number("slow=") {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    let knows = number("store=").unwrap_or(1) as i64;
+    let loses = words.iter().any(|w| w == "loses");
+    let again = db
+        .as_ref()
+        .is_some_and(|d| std::path::Path::new(d).exists());
+    let store = db.as_ref().map(|d| match open(d, knows, loses) {
+        Ok(c) => Mutex::new(c),
+        Err(e) => end(78, &format!("stand-in: {e}")),
+    });
+    if again && words.iter().any(|w| w == "once") {
+        words.clear();
     }
     let number = |w: &str| {
         words
             .iter()
             .find_map(|x| x.strip_prefix(w)?.parse::<u64>().ok())
     };
+    if words.iter().any(|w| w == "tells") {
+        end(1, &format!("stand-in: open {address}/#ticket=secret"));
+    }
     if let Some(code) = number("exit=") {
         end(
             code as i32,
@@ -173,7 +239,9 @@ fn main() {
         address,
         hostname: text("hostname"),
         db,
+        store,
         changes: AtomicBool::new(changes),
+        opening: Instant::now() + Duration::from_millis(number("opening=").unwrap_or(0)),
         busy: AtomicUsize::new(0),
         stopping: AtomicBool::new(false),
         used: Mutex::new((None, false)),
@@ -339,23 +407,37 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
     }
     match path {
         "/health" => {
-            let store = t.db.as_ref().map(|p| {
-                std::fs::read_to_string(p)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u32>().ok())
+            let store = t.store.as_ref().map(|c| {
+                let c = c.lock().unwrap();
+                let one = |q| c.query_row(q, [], |r| r.get::<_, i64>(0)).ok();
+                Some((
+                    one("PRAGMA user_version")? + i64::from(t.is("lies")),
+                    one("SELECT count(*) FROM notes")?,
+                ))
             });
             let (last_use, unsent) = t.used.lock().unwrap().clone();
-            let failing = t.is("failing") || store == Some(None);
+            let failing = t.is("failing") || Instant::now() < t.opening || store == Some(None);
             let mut v = json!({
-                "agreement": 1, "tool": t.name, "version": "0.0.1", "stand_in": true, "pid": std::process::id(),
+                "agreement": 1, "tool": t.name, "version": VERSION, "stand_in": true, "pid": std::process::id(),
                 "status": if failing { "failing" } else { "ok" },
-                "store": { "path": t.db, "version": store.flatten(), "counts": {} },
+                "store": { "path": t.db, "version": null, "counts": {} },
                 "safe_mode": false, "changes": t.changes.load(SeqCst),
                 "last_use": last_use, "unsent": unsent,
             });
             v["safe_mode"] = std::env::var("MILLRYTE_SAFE_MODE")
-                .is_ok_and(|v| !v.is_empty() && v != "0")
+                .is_ok_and(|v| !v.is_empty() && v != "0" && !t.is("real"))
                 .into();
+            match store {
+                Some(Some((version, notes))) => {
+                    v["store"]["version"] = version.into();
+                    if !t.is("forgets") {
+                        v["store"]["counts"]["notes"] = notes.into();
+                    }
+                }
+                // It has no store.
+                None => v["store"]["version"] = 0.into(),
+                Some(None) => {}
+            }
             if failing {
                 v["error"] = "the store cannot be read".into();
                 return json("503 Service Unavailable", v);

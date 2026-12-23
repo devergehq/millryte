@@ -12,9 +12,11 @@
 #
 #   Contents/MacOS/Millryte                             the app
 #   Contents/Helpers/millryte                           the command. Not in MacOS/, where it would be the same file
-#   Contents/Helpers/<tool>                             each tool of the table that is in the tools folder
+#   Contents/Helpers/<tool>                             each tool of the table, from the tools folder
 #   Contents/Library/LaunchAgents/<identifier>.plist    how macOS runs the app
-#   Contents/Resources/millryte.json                    the table of tools
+#   Contents/Resources/millryte.json                    the table of tools, with the version each one says it is
+#
+# A tool that is missing, or does not say its version, stops the build: the app could not tell a wrong one later.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REAL=au.com.deverge.millryte
@@ -30,6 +32,12 @@ case "${1:-}" in
 esac
 [[ "$ID" =~ ^[A-Za-z0-9.-]+$ ]] || fail "not an identifier: $ID"
 [[ "$(plutil -extract identifier raw "$TABLE")" == "$ID" ]] || fail "$TABLE is for another identifier"
+
+N="$(plutil -extract tools raw "$TABLE")"
+for ((i = 0; i < N; i++)); do
+  P="$(basename "$(plutil -extract "tools.$i.program" raw "$TABLE")")"
+  [[ -f "$TOOLS/$P" ]] || fail "no $P in $TOOLS"
+done
 
 PROFILE="${PROFILE:-debug}"; FLAG=()
 [[ "$PROFILE" == release ]] && FLAG=(--release)
@@ -53,15 +61,19 @@ cp "$BIN/millryte" "$C/Helpers/millryte"
 SIGN=(codesign --force --options runtime --sign "${SIGN_ID:-Developer ID Application}")
 if [[ "$PROFILE" == release && "${SIGN_ID:-}" != "-" ]]; then SIGN+=(--timestamp); else SIGN+=(--timestamp=none); fi
 "${SIGN[@]}" --identifier "$ID.command" "$C/Helpers/millryte"
-N="$(plutil -extract tools raw "$TABLE")"
+EMPTY="$(mktemp -d)"
+trap 'rm -rf "$EMPTY"' EXIT
 for ((i = 0; i < N; i++)); do
   P="$(plutil -extract "tools.$i.program" raw "$TABLE")"
-  if [[ -f "$TOOLS/$(basename "$P")" ]]; then
-    cp "$TOOLS/$(basename "$P")" "$C/$P"
-    "${SIGN[@]}" --identifier "$ID.tool.$(plutil -extract "tools.$i.name" raw "$TABLE")" "$C/$P"
-  else
-    echo "bundle: no $(basename "$P") in $TOOLS; the menu will say that it is missing" >&2
-  fi
+  NAME="$(plutil -extract "tools.$i.name" raw "$TABLE")"
+  cp "$TOOLS/$(basename "$P")" "$C/$P"
+  "${SIGN[@]}" --identifier "$ID.tool.$NAME" "$C/$P"
+  # Such as "floor 0.4.3". Asked in an empty home folder, so that it can reach nobody's data.
+  SAYS="$(env -i HOME="$EMPTY" PATH=/usr/bin:/bin MILLRYTE_SAFE_MODE=1 "$C/$P" --version </dev/null)" \
+    || fail "$NAME does not say its version"
+  [[ "$SAYS" =~ ^[^[:space:]]+\ ([0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*)$ ]] || fail "$NAME says its version is: $SAYS"
+  # -replace also adds one that is not there.
+  plutil -replace "tools.$i.version" -string "${BASH_REMATCH[1]}" "$C/Resources/millryte.json"
 done
 "${SIGN[@]}" "$APP"
 codesign --verify --deep --strict "$APP"

@@ -16,6 +16,7 @@ pub mod spawn;
 pub mod status;
 pub mod supervisor;
 mod tool;
+pub mod update;
 mod xpc;
 
 /// The version of docs/tool-agreement.md that this app follows.

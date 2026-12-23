@@ -1,0 +1,469 @@
+//! Updates (part 4 of the agreement), as far as they cannot change anything real: trying the new version on a copy, and
+//! holding everything still for a store that changes version. Swapping the app comes with the helper (DEV-1672).
+//!
+//! | Module | Used by |
+//! |---|---|
+//! | `lock`, `journal` | The app, the helper, and the launcher behind every command. Neither needs SQLite |
+//! | `look`, `store` | The app and the helper |
+//! | `trial`, `hold` | The app |
+
+pub mod hold;
+pub mod journal;
+pub mod lock;
+pub mod look;
+pub mod store;
+pub mod trial;
+
+use crate::config::{Config, ToolConfig};
+use crate::spawn::{self, Exit};
+use crate::status::Notice;
+use journal::{Journal, Owner, Pen, State};
+use look::{NotQuiet, Program};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Hears of each step once it is done. For tests, which kill the app there.
+pub type Step<'a> = &'a (dyn Fn(&str) + Sync);
+
+/// Every wait of a trial and a hold.
+#[derive(Debug, Clone, Copy)]
+pub struct Patience {
+    /// Until a tool in a trial answers for the first time. macOS checks a new program at its first start, which has taken
+    /// tens of seconds.
+    pub first_answer: Duration,
+    /// For one health check, and between two.
+    pub health_wait: Duration,
+    pub between: Duration,
+    /// How long a wrong answer must last before it counts. A tool may answer before its store is open.
+    pub wrong: Duration,
+    /// As for any tool (part 2).
+    pub stop_term: Duration,
+    pub stop_kill: Duration,
+    /// Until the four tools have stopped.
+    pub stop: Duration,
+    /// For the lock and the looks together.
+    pub hold: Duration,
+}
+
+impl Default for Patience {
+    fn default() -> Self {
+        let s = Duration::from_secs;
+        Patience {
+            first_answer: s(120),
+            health_wait: s(5),
+            between: Duration::from_millis(250),
+            wrong: s(10),
+            stop_term: s(5),
+            stop_kill: s(2),
+            stop: s(15),
+            hold: s(30),
+        }
+    }
+}
+
+/// Why an update did not go on. Nothing real has changed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CalledOff {
+    /// The new version failed on the copy. Trying it again gives the same.
+    Bad { tool: String, why: String },
+    /// Not the new version's fault. Try again later.
+    Later(String),
+    /// These programs have a store open.
+    Open(Vec<(Program, PathBuf)>),
+    /// macOS did not say who has a store open, with the program it was asked about.
+    NoAnswer(Option<Program>),
+}
+
+impl From<NotQuiet> for CalledOff {
+    fn from(n: NotQuiet) -> CalledOff {
+        match n {
+            NotQuiet::Open(p) => CalledOff::Open(p),
+            NotQuiet::NoAnswer(p) => CalledOff::NoAnswer(p),
+        }
+    }
+}
+
+impl std::fmt::Display for CalledOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            CalledOff::Bad { why, .. } => write!(f, "The new version does not work. {why}"),
+            CalledOff::Later(why) => f.write_str(why),
+            CalledOff::Open(all) => {
+                let mut names: Vec<String> = all.iter().map(|(p, _)| p.to_string()).collect();
+                names.dedup();
+                let have = if names.len() == 1 { "has" } else { "have" };
+                write!(f, "{} still {have} a tool's data open", names.join(", "))
+            }
+            CalledOff::NoAnswer(Some(p)) => {
+                write!(f, "macOS gave no answer about {p}")
+            }
+            CalledOff::NoAnswer(None) => {
+                f.write_str("macOS did not say which programs have a tool's data open")
+            }
+        }
+    }
+}
+
+/// Clear the journal, however long that takes: while it says `holding`, commands wait.
+fn clear(pen: &Pen) {
+    while let Err(e) = pen.clear() {
+        // It belongs to the helper now, or cannot be read. Then it is not ours to clear.
+        if matches!(
+            e.kind(),
+            ErrorKind::PermissionDenied | ErrorKind::InvalidData
+        ) {
+            eprintln!("millryte: the journal was not cleared: {e}");
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// The helper's launchd job.
+pub fn helper_job(identifier: &str) -> String {
+    format!("{identifier}.helper")
+}
+
+/// What an app does when it starts, before ports, tools and the menu.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Start {
+    /// As usual. What an earlier update left behind is gone.
+    Go,
+    /// Hold no port, start no tool, change nothing, and say this.
+    Stay(Notice),
+}
+
+/// What macOS says of the helper's job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Helper {
+    /// There is no such job, so no process of it either.
+    Gone,
+    There,
+    /// No clear answer. Never taken for `Gone`: a helper may be taking the journal over at this moment.
+    Unknown,
+}
+
+pub fn helper(identifier: &str) -> Helper {
+    let job = format!(
+        "gui/{}/{}",
+        unsafe { libc::getuid() },
+        helper_job(identifier)
+    );
+    let ctl = Path::new("/bin/launchctl");
+    match spawn::run(ctl, &["print", &job], Duration::from_secs(5), || {}) {
+        Some((Exit::Code(0), _)) => Helper::There,
+        // "Could not find specified service". It has other codes for what it could not find out.
+        Some((Exit::Code(113), _)) => Helper::Gone,
+        _ => Helper::Unknown,
+    }
+}
+
+/// `helper` is asked only if the answer matters. `leftovers` ends what a trial left running, while its copies are there.
+pub fn at_start(
+    home: &Path,
+    helper: impl Fn() -> Helper,
+    leftovers: impl Fn(),
+) -> std::io::Result<Start> {
+    if let Some(why) = stay(home, &helper) {
+        return Ok(Start::Stay(why));
+    }
+    let j = journal::read(home)?;
+    if j.owner == Owner::App {
+        // Nothing real has changed. The journal goes first, because commands wait for it. The copies are looked for at
+        // every start, whatever the journal says: the app can have ended between the two.
+        let old = (j.state != State::None).then_some(j);
+        let clear = || old.as_ref().map_or(Ok(()), |j| clear_old(home, j));
+        let first = clear();
+        leftovers();
+        let removed = store::remove(&trial::folder(home), store::PATIENCE);
+        // Without the copies there may be room for it.
+        let cleared = first.or_else(|_| clear());
+        for (what, r) in [("journal", &cleared), ("copies of a trial", &removed)] {
+            if let Err(e) = r {
+                eprintln!("millryte: the {what} could not be cleared, trying again: {e}");
+            }
+        }
+        if let Err(e) = &cleared {
+            match helper() {
+                Helper::Gone => {}
+                Helper::There => return Ok(Start::Stay(finishing())),
+                Helper::Unknown => {
+                    let text = format!(
+                        "An update was cut off, and what it left cannot be cleared: {e}. {SAFE} Millryte keeps trying. \
+                         If this stays, make room on the disk or restart the Mac."
+                    );
+                    return Ok(Start::Stay(Notice { text, wrong: true }));
+                }
+            }
+        }
+        if cleared.is_err() || removed.is_err() {
+            let home = home.to_owned();
+            std::thread::spawn(move || keep_clearing(&home, old.filter(|_| cleared.is_err())));
+        }
+    }
+    Ok(Start::Go)
+}
+
+/// For `at_start`.
+pub fn end_leftovers(config: &Config) {
+    let file = |t: &ToolConfig| Some(t.program.file_name()?.to_str()?.to_owned());
+    let names: Vec<String> = config.tools.iter().filter_map(file).collect();
+    trial::end_leftovers(&config.home, &look::Looker::new(&config.helper), &names);
+}
+
+/// For an app that stays: whether it still has to. It tries again to clear what is its own.
+pub fn in_the_way(home: &Path, helper: impl Fn() -> Helper) -> bool {
+    if stay(home, || Helper::There).is_some() {
+        return true;
+    }
+    let Ok(j) = journal::read(home) else {
+        return true;
+    };
+    let mine = j.owner == Owner::App && j.state != State::None;
+    mine && clear_old(home, &j).is_err() && helper() != Helper::Gone
+}
+
+fn clear_old(home: &Path, old: &Journal) -> std::io::Result<()> {
+    Pen::take(home, Owner::App)?.clear_old(old)
+}
+
+/// What could not be done at the start. A new update that begins meanwhile is left alone, and cleans up itself.
+fn keep_clearing(home: &Path, old: Option<Journal>) {
+    if let Some(old) = old {
+        while clear_old(home, &old).is_err() {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+    let done = || {
+        // No trial can begin while this looks and deletes.
+        journal::before_the_end(home, || match journal::read(home) {
+            Ok(j) if j.owner == Owner::App && j.state == State::None => {
+                store::remove(&trial::folder(home), Duration::ZERO).is_ok()
+            }
+            _ => true,
+        })
+    };
+    while !done() {
+        std::thread::sleep(Duration::from_secs(10));
+    }
+}
+
+/// The app is quitting: no update goes on from here, and commands need not wait for this app to come back. Before the
+/// tools are stopped.
+pub fn quitting(home: &Path) {
+    if let Err(e) = journal::end(home) {
+        eprintln!("millryte: the journal could not be cleared: {e}");
+    }
+    trial::ask_to_stop(home);
+}
+
+/// The last thing before the app ends: no copy of the user's data stays behind.
+pub fn ended(home: &Path) {
+    trial::stop(home, Duration::from_secs(1));
+    if !journal::read(home).is_ok_and(|j| j.owner == Owner::App) {
+        return;
+    }
+    // macOS gives the app 15 seconds in all, and stopping the tools can take 7.
+    if let Err(e) = store::remove(&trial::folder(home), Duration::from_secs(3)) {
+        eprintln!("millryte: the copies of a trial could not be deleted: {e}");
+    }
+}
+
+const SAFE: &str = "No tool was started, so that no data is at risk.";
+
+fn finishing() -> Notice {
+    let text = "An update is being finished. The tools start by themselves afterwards.".into();
+    Notice { text, wrong: false }
+}
+
+/// Why the tools must not start, if so, and what the user can do about it.
+fn stay(home: &Path, helper: impl Fn() -> Helper) -> Option<Notice> {
+    let why = match journal::read(home) {
+        Ok(j) if j.owner == Owner::App => return None,
+        Ok(j) if matches!(j.state, State::Done | State::None) => return None,
+        Ok(_) => None,
+        Err(e) => Some(e),
+    };
+    if helper() == Helper::There {
+        return Some(finishing());
+    }
+    let text = match why {
+        None => format!(
+            "An update was cut off, and nothing is finishing it. {SAFE} Restart the Mac. If this stays, install the \
+             newest Millryte."
+        ),
+        Some(e) => format!(
+            "The file that says how far an update got cannot be read. {SAFE} Install the newest Millryte. If this \
+             stays, move the file to the Bin, and the tools start. The file is {}. What is wrong with it: {e}.",
+            home.join("journal.json").display()
+        ),
+    };
+    Some(Notice { text, wrong: true })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use journal::Change;
+
+    #[test]
+    fn what_an_app_does_with_a_journal_that_is_not_its_own() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path();
+        let asked = std::cell::Cell::new(0);
+        let start = |working| {
+            let helper = || {
+                asked.set(asked.get() + 1);
+                [Helper::Unknown, Helper::There][usize::from(working)]
+            };
+            at_start(home, helper, || {}).unwrap()
+        };
+        let file = home.join("journal.json");
+        assert_eq!(start(true), Start::Go);
+        assert!(!file.exists(), "no file means no update, and none is made");
+
+        let helper = Pen::take_over(home, Owner::Helper).unwrap();
+        let one = [Change {
+            tool: "floor".into(),
+            from: 1,
+            to: 2,
+        }];
+        helper.hold(&one).unwrap();
+        for state in [
+            State::Holding,
+            State::BackingUp,
+            State::Ready,
+            State::Swapped,
+            State::GoingBack,
+        ] {
+            helper.write(state).unwrap();
+            let before = std::fs::read(&file).unwrap();
+            let Start::Stay(n) = start(true) else {
+                panic!("{state:?}")
+            };
+            assert!(!n.wrong && n.text.contains("is being finished"), "{n:?}");
+            let Start::Stay(n) = start(false) else {
+                panic!("{state:?}")
+            };
+            assert!(n.wrong && n.text.contains("Restart the Mac"), "{n:?}");
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+        }
+        asked.set(0);
+        helper.write(State::Done).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        assert_eq!(start(true), Start::Go);
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            before,
+            "the helper clears it"
+        );
+        assert_eq!(asked.get(), 0, "macOS is asked only when it matters");
+
+        std::fs::write(&file, r#"{"format":2}"#).unwrap();
+        let Start::Stay(n) = start(true) else {
+            panic!()
+        };
+        assert!(!n.wrong);
+        let Start::Stay(n) = start(false) else {
+            panic!()
+        };
+        assert!(n.wrong && n.text.contains("its format is 2") && n.text.contains("to the Bin"));
+        assert_eq!(std::fs::read(&file).unwrap(), br#"{"format":2}"#);
+    }
+
+    #[test]
+    fn copies_are_deleted_also_when_the_journal_is_clear() {
+        let d = tempfile::tempdir().unwrap();
+        let copy = d.path().join("trial/floor/copy.db");
+        for begun in [false, true] {
+            std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            std::fs::write(&copy, "x").unwrap();
+            if begun {
+                let pen = Pen::take(d.path(), Owner::App).unwrap();
+                pen.begin("1", "2").unwrap();
+                pen.clear().unwrap();
+            }
+            let start = at_start(d.path(), || panic!("nobody needs to know"), || {});
+            assert_eq!(start.unwrap(), Start::Go);
+            assert!(!d.path().join("trial").exists());
+        }
+    }
+
+    #[test]
+    fn if_the_journal_cannot_be_cleared_the_tools_start_only_without_a_helper() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path();
+        let one = Change {
+            tool: "floor".into(),
+            from: 1,
+            to: 2,
+        };
+        let pen = Pen::take(home, Owner::App).unwrap();
+        pen.hold(&[one]).unwrap();
+        // Nothing can be written there, as on a full disk.
+        let may = |m| std::fs::set_permissions(home, std::fs::Permissions::from_mode(m)).unwrap();
+        may(0o500);
+        let start = |h| at_start(home, move || h, || {}).unwrap();
+        let Start::Stay(n) = start(Helper::There) else {
+            panic!()
+        };
+        assert!(!n.wrong && n.text.contains("is being finished"), "{n:?}");
+        let Start::Stay(n) = start(Helper::Unknown) else {
+            panic!()
+        };
+        assert!(n.wrong && n.text.contains("cannot be cleared"), "{n:?}");
+        for (h, stays) in [
+            (Helper::There, true),
+            (Helper::Unknown, true),
+            (Helper::Gone, false),
+        ] {
+            assert_eq!(in_the_way(home, || h), stays, "{h:?}");
+        }
+        assert_eq!(journal::read(home).unwrap().state, State::Holding);
+        assert_eq!(start(Helper::Gone), Start::Go);
+        may(0o700);
+        // It has gone on trying.
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while journal::read(home).unwrap().state != State::None {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!in_the_way(home, || Helper::Unknown));
+    }
+
+    #[test]
+    fn macos_says_clearly_that_there_is_no_such_job() {
+        let me = unsafe { libc::getuid() };
+        // Not every test machine has a user who is logged in at the screen.
+        let ctl = Path::new("/bin/launchctl");
+        let there = ["print", &format!("gui/{me}")];
+        if spawn::output(ctl, &there, Duration::from_secs(20)).is_some() {
+            assert_eq!(helper("millryte.test.no-such"), Helper::Gone);
+        }
+    }
+
+    #[test]
+    fn why_it_was_called_off_is_a_sentence_with_names() {
+        let p = |pid, name: &str| Program {
+            pid,
+            name: name.into(),
+        };
+        let open = |all: &[Program]| {
+            CalledOff::Open(all.iter().map(|p| (p.clone(), "/s".into())).collect()).to_string()
+        };
+        assert_eq!(
+            open(&[p(1, "floor")]),
+            "floor (pid 1) still has a tool's data open"
+        );
+        assert_eq!(
+            open(&[p(1, "floor"), p(1, "floor"), p(2, "")]),
+            "floor (pid 1), a program (pid 2) still have a tool's data open"
+        );
+        assert_eq!(
+            CalledOff::NoAnswer(Some(p(3, "x"))).to_string(),
+            "macOS gave no answer about x (pid 3)"
+        );
+    }
+}

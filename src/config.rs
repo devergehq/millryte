@@ -50,12 +50,41 @@ pub struct ToolConfig {
     /// The version that `/health` must report. `null` accepts any.
     #[serde(default)]
     pub version: Option<String>,
+    /// Where its data is (part 5). Updates need it.
+    #[serde(default)]
+    pub store: Option<StorePlace>,
     /// Added to the tool's environment, after the app has cleaned it.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorePlace {
+    /// The variable that names another store.
+    pub variable: String,
+    /// The default. `~/` is the user's home.
+    pub path: PathBuf,
+}
+
 impl ToolConfig {
+    /// The store it uses when the app runs it.
+    pub fn store_path(&self) -> std::result::Result<PathBuf, &'static str> {
+        let place = self
+            .store
+            .as_ref()
+            .ok_or("the table does not say where its store is")?;
+        let path = match self.env.get(&place.variable) {
+            Some(p) => PathBuf::from(p),
+            None => place.path.clone(),
+        };
+        if path.is_absolute() {
+            Ok(path)
+        } else {
+            Err("the path of its store is not a full one")
+        }
+    }
+
     /// What the browser sends as `Host`.
     pub fn host(&self) -> String {
         format!("{}.localhost:{}", self.name, self.port)
@@ -75,9 +104,12 @@ impl Config {
         // As written, before any path is filled in. A program name in it is then the bundle's own Helpers.
         c.real = file.ends_with("Contents/Resources/millryte.json")
             && serde_json::from_str(SHIPPED).is_ok_and(|s| same(&c, &s));
-        if let Ok(rest) = c.home.strip_prefix("~") {
-            c.home = crate::env::home().join(rest);
-        }
+        let from_home = |p: &mut PathBuf| {
+            if let Ok(rest) = p.strip_prefix("~") {
+                *p = crate::env::home().join(rest);
+            }
+        };
+        from_home(&mut c.home);
         if !c.home.is_absolute() {
             return Err(bad("home must be a full path, or start with ~/".into()));
         }
@@ -96,6 +128,9 @@ impl Config {
         };
         for (i, t) in c.tools.iter_mut().enumerate() {
             t.program = base.join(&t.program);
+            if let Some(s) = &mut t.store {
+                from_home(&mut s.path);
+            }
             if t.port == 0 || t.name.is_empty() {
                 return Err(bad(format!("tool {i} needs a name and a port")));
             }
@@ -250,5 +285,20 @@ mod tests {
                 ("rulebook", 4778)
             ]
         );
+        // As in part 5 of the agreement.
+        let home = crate::env::home();
+        let stores = c.tools.iter().map(|t| {
+            let s = t.store.as_ref().unwrap();
+            assert_eq!(t.store_path().unwrap(), s.path);
+            let p = s.path.strip_prefix(&home).unwrap().display().to_string();
+            (s.variable.clone(), p)
+        });
+        let want = [
+            ("DRAFTING_DESK_DB", ".drafting-desk/desk.db"),
+            ("REVIEW_DESK_DB", ".review-desk/review-desk.db"),
+            ("FLOOR_DB", ".floor/floor.db"),
+            ("RULEBOOK_DB", ".rulebook/rulebook.db"),
+        ];
+        assert!(stores.eq(want.map(|(a, b)| (a.to_string(), b.to_string()))));
     }
 }

@@ -27,6 +27,10 @@ const LOG_LIMIT: u64 = 5 * 1024 * 1024;
 pub enum Msg {
     /// The sender hears back once the tool's state shows it.
     Act(Act, Sender<()>),
+    /// Stop the tool and start it no more until `Release`: an update needs its store closed. The sender hears back once
+    /// there is no process.
+    Hold(Sender<()>),
+    Release,
     Quit,
     /// Send a sign-in link for this ticket. The sender hears whether the tool was told.
     Open(String, Sender<bool>),
@@ -66,6 +70,14 @@ impl Shared {
             },
             retry_at: None,
         }
+    }
+
+    /// For an app that starts no tool.
+    pub fn waiting(t: &ToolConfig, logs: &Path) -> Self {
+        let mut s = Shared::new(t, logs);
+        s.status.state = State::Stopped;
+        s.status.summary = "Not started".into();
+        s
     }
 
     pub fn note(&mut self, note: Option<&str>) {
@@ -153,6 +165,11 @@ struct Machine {
     answer_due: bool,
     /// Counts processes, so that news of an earlier one is not taken for news of this one.
     run: u64,
+    held: bool,
+    /// Who waits for the process to be gone, during a hold.
+    still: Option<Sender<()>>,
+    /// Whether a start was put off by a hold.
+    put_off: bool,
     /// The app's last line in the tool's log, so that a port that stays taken is not written every 10 seconds.
     logged: RefCell<String>,
 }
@@ -186,6 +203,14 @@ impl Runner {
                     let _ = heard.send(());
                     false
                 }
+                Some(Msg::Hold(still)) => {
+                    m.hold(still);
+                    false
+                }
+                Some(Msg::Release) => {
+                    m.release();
+                    false
+                }
                 Some(Msg::Open(ticket, told)) => {
                     let _ = told.send(m.tell(&serde_json::json!({ "open": ticket })));
                     false
@@ -211,6 +236,7 @@ impl Runner {
             if done {
                 return;
             }
+            m.say_still();
         }
     }
 }
@@ -231,6 +257,9 @@ impl Machine {
             asking: Arc::default(),
             answer_due: false,
             run: 0,
+            held: false,
+            still: None,
+            put_off: false,
             logged: RefCell::default(),
         }
     }
@@ -299,6 +328,37 @@ impl Machine {
             // It is starting already.
             (Phase::Shell, _) => {}
             (Phase::Down | Phase::Wait(_), _) => self.launch(),
+        }
+    }
+
+    // ------------------------------------------------------------ holding still for an update
+
+    fn hold(&mut self, still: Sender<()>) {
+        self.held = true;
+        self.still = Some(still);
+        match self.phase {
+            Phase::Up(_) => self.stop(Then::Start),
+            // Puts the start off, and says so.
+            Phase::Shell | Phase::Wait(_) => self.launch(),
+            // One that is stopping gets there when it has ended. The app keeps its port, or keeps trying for it.
+            Phase::Stopping { .. } | Phase::Port { .. } | Phase::Down => {}
+        }
+    }
+
+    fn say_still(&mut self) {
+        if !matches!(self.phase, Phase::Up(_) | Phase::Stopping { .. }) {
+            if let Some(s) = self.still.take() {
+                let _ = s.send(());
+            }
+        }
+    }
+
+    /// Only a tool whose start was put off starts now: not one that the user stopped, or that would not run.
+    fn release(&mut self) {
+        self.held = false;
+        self.still = None;
+        if std::mem::take(&mut self.put_off) && self.wanted && matches!(self.phase, Phase::Down) {
+            self.launch();
         }
     }
 
@@ -398,6 +458,11 @@ impl Machine {
     // ------------------------------------------------------------ the process
 
     fn launch(&mut self) {
+        if self.held {
+            self.put_off = true;
+            self.phase = Phase::Down;
+            return self.set(State::Stopped, "Stopped for an update", None);
+        }
         if self.ports.is_none() {
             let now = Instant::now();
             self.phase = Phase::Port {
@@ -673,7 +738,7 @@ fn open_log(path: &Path) -> Result<(File, u64)> {
 }
 
 /// The last line written since `from`, cut to a length that fits a menu.
-fn last_line(path: &Path, from: u64) -> Option<String> {
+pub(crate) fn last_line(path: &Path, from: u64) -> Option<String> {
     let mut f = File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     f.seek(SeekFrom::Start(from.max(len.saturating_sub(4096))))
@@ -689,6 +754,40 @@ fn last_line(path: &Path, from: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_that_waits_for_its_path_or_its_next_try_does_not_start_during_a_hold() {
+        for phase in [Phase::Shell, Phase::Wait(Instant::now())] {
+            let d = tempfile::tempdir().unwrap();
+            let tool: ToolConfig = serde_json::from_value(serde_json::json!({
+                "name": "floor", "title": "Floor", "port": 1, "program": "/no/such/tool"
+            }))
+            .unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut m = Machine::new(Runner {
+                shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
+                tool,
+                timing: Timing::default(),
+                home: d.path().into(),
+                helper: "/no/such/helper".into(),
+                tx,
+                rx,
+            });
+            m.phase = phase;
+            let (tell, still) = std::sync::mpsc::channel();
+            m.hold(tell);
+            m.say_still();
+            still.try_recv().unwrap();
+            // Its PATH, when it comes, finds nobody waiting for it, and there is no next try.
+            assert!(matches!(m.phase, Phase::Down) && m.due().is_none());
+            let now = m.r.shared.lock().unwrap().now();
+            assert_eq!(now.summary, "Stopped for an update");
+            let link = serde_json::json!({ "open": "a ticket" });
+            assert!(!m.tell(&link), "nobody is there to send a sign-in link");
+            m.release();
+            assert!(!matches!(m.phase, Phase::Down), "it starts now");
+        }
+    }
 
     #[test]
     fn a_taken_port_is_said_also_while_an_earlier_helper_is_stuck() {

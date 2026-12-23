@@ -9,7 +9,18 @@ pub struct Status {
     pub version: String,
     /// Not the user's own app: another identifier, folder, port or program, or a stand-in for a tool.
     pub test_copy: bool,
+    /// Why no tool runs, when that is so for all of them, and what to do about it.
+    #[serde(default)]
+    pub notice: Option<Notice>,
     pub tools: Vec<ToolStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notice {
+    /// A few sentences.
+    pub text: String,
+    /// Whether something is wrong. An update that is being finished is not.
+    pub wrong: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -75,7 +86,8 @@ impl State {
 
 impl Status {
     pub fn needs_attention(&self) -> bool {
-        self.tools.iter().any(|t| t.needs_attention)
+        self.notice.as_ref().is_some_and(|n| n.wrong)
+            || self.tools.iter().any(|t| t.needs_attention)
     }
 
     /// The first line of the menu, and of `millryte status`.
@@ -92,6 +104,9 @@ impl Status {
     pub fn text(&self) -> String {
         let wide = self.tools.iter().map(|t| t.name.len()).max().unwrap_or(0);
         let mut s = format!("{}\n", self.heading());
+        if let Some(n) = &self.notice {
+            s += &format!("  {}\n", n.text);
+        }
         for t in &self.tools {
             s += &format!("  {:wide$}  {}  {}\n", t.name, t.address, t.summary);
             for r in t.reason.iter().chain(&t.note) {

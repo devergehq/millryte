@@ -92,6 +92,13 @@ fn main() {
             Some(who) => println!("{who}"),
             None => std::process::exit(1),
         },
+        // The same, about the stores (part 4). Without its last line, there was no answer.
+        ["store-holders", ref stores @ ..] => {
+            let stores: Vec<PathBuf> = stores.iter().map(PathBuf::from).collect();
+            if let Err(e) = millryte::update::look::store_holders(&stores, &mut std::io::stdout()) {
+                fail(1, &e.to_string());
+            }
+        }
         ["version" | "--version" | "-V"] => println!("millryte {}", env!("CARGO_PKG_VERSION")),
         ["help" | "--help" | "-h"] => print!("{HELP}"),
         _ => {
