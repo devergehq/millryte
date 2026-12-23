@@ -1075,13 +1075,17 @@ fn real_tools_go_forward_and_back_and_everything_signed_off_stays() {
         assert!(over(&w), "{:?}\n{}", journal::read(&w.home()), w.log());
         assert_eq!(w.runs().as_deref(), Some(version), "{}", w.log());
 
+        assert!(notes > 0, "the agent wrote nothing during the update");
         let next = before.0.map(|v| v + 1);
         let now = if version == "1.2.0" {
             // The new versions had raised them, and that is kept.
             let backups = std::fs::read_dir(w.home().join("backups"));
             let backups =
                 backups.expect("no newer store was kept: did the new versions raise anything?");
-            let folder = backups.last().unwrap().unwrap().path();
+            let folders: Vec<_> = backups.map(|f| f.unwrap().path()).collect();
+            let [folder] = &folders[..] else {
+                panic!("{folders:?}")
+            };
             let kept = REAL.map(|(n, _)| folder.join(format!("{n}.before-going-back-1.db")));
             assert_eq!(kept.each_ref().map(|k| at(k)), next);
             for (kept, before) in kept.iter().zip(&before.2) {
