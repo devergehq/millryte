@@ -74,7 +74,6 @@ impl Tickets {
 }
 
 /// Only the tool's own address, `/`, and a short fragment. Otherwise a tool could have any page opened.
-/// DEV-1651 adds the tool's local name.
 fn is_own(link: &str, address: &str) -> bool {
     let Some(rest) = link.strip_prefix(address).and_then(|r| r.strip_prefix('/')) else {
         return false;
@@ -117,7 +116,9 @@ impl Links {
     }
 
     fn order(&self, tool: &str) {
-        let Some(address) = self.0.tools.address(tool) else {
+        // Asked again after the wait: the local names may have gone on or off by then.
+        let page = || self.0.tools.tool(tool).map(|t| t.page());
+        let Some(now_at) = page() else {
             return;
         };
         let ticket = match new_ticket() {
@@ -125,7 +126,7 @@ impl Links {
             Err(e) => {
                 eprintln!("millryte: {tool}: no ticket for a sign-in link: {e}");
                 self.0.tools.note(tool, Some(UNSIGNED));
-                return (self.0.open)(&address);
+                return (self.0.open)(&now_at);
             }
         };
         self.0.tickets.lock().unwrap().give(tool, &ticket, now());
@@ -139,7 +140,7 @@ impl Links {
                 "millryte: {tool}: no sign-in link {why}, so its page was opened without one"
             );
             self.0.tools.note(tool, Some(UNSIGNED));
-            (self.0.open)(&address);
+            (self.0.open)(&page().unwrap_or(now_at));
         }
     }
 
@@ -148,7 +149,11 @@ impl Links {
     }
 
     fn arrived(&self, tool: &str, ticket: &str, link: &str) {
-        let own = self.0.tools.address(tool).is_some_and(|a| is_own(link, &a));
+        let own = self
+            .0
+            .tools
+            .tool(tool)
+            .is_some_and(|t| is_own(link, &t.address) || is_own(link, &t.page()));
         if !own {
             // `order` opens the plain page once it has waited long enough.
             eprintln!("millryte: {tool}: it sent a link that is not to its own page, which was not opened");
@@ -271,7 +276,7 @@ mod tests {
         let note = || tools.status().tools[0].note.clone();
         assert_eq!(note(), None);
 
-        let address = tools.address("floor").unwrap();
+        let address = tools.tool("floor").unwrap().address;
         links.order("floor");
         assert_eq!(opened.try_recv().unwrap(), address);
         assert_eq!(note().as_deref(), Some(UNSIGNED));
@@ -285,6 +290,77 @@ mod tests {
         links.arrived("floor", "a", &link);
         assert_eq!(opened.try_recv().unwrap(), link);
         assert_eq!(note(), None);
+        tools.quit();
+    }
+
+    #[test]
+    fn a_link_to_the_local_name_is_opened_only_while_the_tool_has_that_name() {
+        let d = tempfile::tempdir().unwrap();
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        // Never healthy, which does not matter here. It ignores the first signal, so that its stopping can be seen.
+        let program = d.path().join("tool");
+        std::fs::write(&program, "#!/bin/sh\ntrap '' TERM\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let table = serde_json::json!({ "identifier": "test", "home": d.path(), "tools": [
+            { "name": "floor", "title": "Floor", "port": port, "program": program }] });
+        let file = d.path().join("table.json");
+        std::fs::write(&file, table.to_string()).unwrap();
+        let config = crate::config::Config::load(&file).unwrap();
+        let timing = crate::config::Timing {
+            stop_term: S,
+            ..Default::default()
+        };
+        let tools = Arc::new(Supervisor::start(&config, timing).unwrap());
+        let (tx, opened) = std::sync::mpsc::channel();
+        let links = Links(Arc::new(Inside {
+            tools: tools.clone(),
+            tickets: Mutex::default(),
+            open: Box::new(move |a| tx.send(a.to_string()).unwrap()),
+        }));
+        let at_name = "https://app.floor.local/#sign-in=A".to_string();
+        let own = format!("http://floor.localhost:{port}/#sign-in=A");
+        let is_opened = |link: &String| {
+            links.0.tickets.lock().unwrap().give("floor", "a", now());
+            links.arrived("floor", "a", link);
+            opened.try_recv().ok().as_ref() == Some(link)
+        };
+        let has = |name: Option<&str>| {
+            tools.name("floor", name.map(Into::into));
+            let until = std::time::Instant::now() + 20 * S;
+            let is = || {
+                let t = tools.tool("floor").unwrap();
+                t.pid.is_some() && t.hostname.as_deref() == name
+            };
+            while !is() {
+                assert!(std::time::Instant::now() < until);
+                std::thread::sleep(S / 100);
+            }
+        };
+        has(None);
+        assert!(!is_opened(&at_name) && is_opened(&own));
+        has(Some("app.floor.local"));
+        assert!(is_opened(&at_name) && is_opened(&own));
+        assert!(!is_opened(&"https://app.rulebook.local/#sign-in=A".into()));
+        tools.name("floor", None);
+        let until = std::time::Instant::now() + 20 * S;
+        let stopping = loop {
+            let t = tools.tool("floor").unwrap();
+            if t.state == crate::status::State::Stopping {
+                break t;
+            }
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(S / 100);
+        };
+        assert_eq!(stopping.hostname, None, "gone before the tool is");
+        has(None);
+        assert!(!is_opened(&at_name));
         tools.quit();
     }
 
