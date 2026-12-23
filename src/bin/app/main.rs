@@ -11,7 +11,13 @@ mod service;
 
 use millryte::config::{Config, Timing};
 use millryte::links::Links;
+use millryte::update::offers;
+use millryte::update::release::Releases;
 use millryte::{place, seal};
+
+/// Whether this app looks for new versions and takes one from a file. Only `scripts/bundle-mac.sh` can say so, for a release: an
+/// app that somebody builds for themselves is never replaced.
+const UPDATES: bool = option_env!("MILLRYTE_UPDATES").is_some();
 
 fn fail(why: &str) -> ! {
     eprintln!("millryte: {why}");
@@ -74,7 +80,12 @@ fn main() {
     });
     let service = format!("{}.links", config.identifier);
     let links = Links::listen(&service, app.tools.clone(), Box::new(menu::open_in_browser));
-    menu::run(app.tools.clone(), links)
+    let offers = (UPDATES && config.real).then(|| {
+        let offers = millryte::app::offers(&config, &bundle, &app.tools, Releases::real(), |_| {});
+        offers.clone().run(offers::FIRST, offers::EVERY);
+        offers
+    });
+    menu::run(app.tools.clone(), offers, links)
 }
 
 /// launchd gives a job nowhere to write. Best effort: the app is worth more than its log.

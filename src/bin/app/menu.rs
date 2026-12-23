@@ -7,6 +7,7 @@ use dispatch2::DispatchQueue;
 use millryte::links::Links;
 use millryte::supervisor::{Act, Supervisor};
 use millryte::update::helper::{Answer, Told};
+use millryte::update::offers::Offers;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
@@ -19,7 +20,7 @@ use objc2_app_kit::{
 use objc2_foundation::{
     NSArray, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, NSURL,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -27,6 +28,10 @@ use std::time::{Duration, Instant};
 
 struct Inside {
     tools: Arc<Supervisor>,
+    /// Not in an app that does not update itself.
+    offers: Option<Arc<Offers>>,
+    /// How many times the menu has asked about tools that do not work.
+    asked: Cell<u32>,
     links: Links,
     item: Retained<NSStatusItem>,
     menu: Retained<NSMenu>,
@@ -173,6 +178,18 @@ fn act(a: Action, i: &Inside) {
                 quit(tools);
             }
         }
+        Action::Install(agreed, question) => {
+            let Some(offers) = i.offers.clone() else {
+                return;
+            };
+            // As for `Decide`.
+            DispatchQueue::main().exec_async(move || {
+                let mtm = MainThreadMarker::new().expect("main thread");
+                if question.is_none_or(|q| ask(&q, mtm)) {
+                    offers.install(agreed);
+                }
+            });
+        }
         Action::Show(files) => show(&files),
         Action::AllowInSettings => open_in_browser(ALLOW),
         Action::LoginItems => unsafe {
@@ -183,7 +200,12 @@ fn act(a: Action, i: &Inside) {
 }
 
 impl Menu {
-    fn new(tools: Arc<Supervisor>, links: Links, mtm: MainThreadMarker) -> Retained<Self> {
+    fn new(
+        tools: Arc<Supervisor>,
+        offers: Option<Arc<Offers>>,
+        links: Links,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         let menu = NSMenu::new(mtm);
         // Otherwise AppKit decides what is grey.
@@ -191,6 +213,8 @@ impl Menu {
         item.setMenu(Some(&menu));
         let inside = Inside {
             tools,
+            offers,
+            asked: Cell::new(0),
             links,
             item,
             menu,
@@ -208,6 +232,13 @@ impl Menu {
         let now = i.tools.status();
         for tool in layout::ready(&mut i.waiting.borrow_mut(), &now) {
             i.links.open(&tool);
+        }
+        // The trial has just found it out, after a click. So this is no window out of nowhere.
+        if let Some(o) = now.offer.as_ref().filter(|o| o.asked > i.asked.get()) {
+            i.asked.set(o.asked);
+            if let Some(q) = layout::although(&now) {
+                act(Action::Install(o.ask.clone(), Some(q)), i);
+            }
         }
         let icon = (layout::says(&now), layout::beside_icon(&now));
         if *i.icon.borrow() != icon {
@@ -313,11 +344,11 @@ fn symbol(m: Mark) -> Option<Retained<NSImage>> {
 }
 
 /// Does not return.
-pub fn run(tools: Arc<Supervisor>, links: Links) -> ! {
+pub fn run(tools: Arc<Supervisor>, offers: Option<Arc<Offers>>, links: Links) -> ! {
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let menu = Menu::new(tools, links, mtm);
+    let menu = Menu::new(tools, offers, links, mtm);
     app.setDelegate(Some(ProtocolObject::from_ref(&*menu)));
     menu.refresh(mtm);
     let each_second = RcBlock::new(move |_: NonNull<NSTimer>| menu.refresh(mtm));

@@ -2,7 +2,8 @@
 //! say different things.
 
 use crate::update::helper::Told;
-use crate::update::words::Said;
+use crate::update::offers::Offer;
+use crate::update::words::{self, Said};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -23,6 +24,9 @@ pub struct Status {
     /// About an update that is over, or was not begun.
     #[serde(default)]
     pub update: Option<Said>,
+    /// A newer version, which waits for a click in the menu.
+    #[serde(default)]
+    pub offer: Option<Offer>,
     pub tools: Vec<ToolStatus>,
 }
 
@@ -166,6 +170,9 @@ impl Status {
         }
         for c in self.commands.iter().chain(&self.names) {
             s += &format!("  {c}\n");
+        }
+        if let Some(o) = &self.offer {
+            s += &format!("  {}\n", words::offer(o).0);
         }
         if let Some(u) = &self.update {
             s += &format!("  {}\n", u.text);

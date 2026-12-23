@@ -11,6 +11,7 @@
 //! | `helper`, `healthy`, `swap` | The helper. The app asks `swap` which one is in place |
 //! | `restore` | The helper, and the app in its place |
 //! | `trial`, `hold`, `power` | The app |
+//! | `offers`, `release`, `fetch` | The app, to find, get, check and offer a new version |
 //! | `words` | The app, for what it says about an update |
 
 pub mod again;
@@ -25,6 +26,7 @@ pub mod journal;
 pub mod lock;
 pub mod look;
 pub mod message;
+pub mod offers;
 pub mod power;
 pub mod release;
 pub mod restore;

@@ -18,7 +18,9 @@ use millryte::links::Links;
 use millryte::status::State;
 use millryte::supervisor::Supervisor;
 use millryte::update::begin::Begin;
+use millryte::update::fetch::Fetch;
 use millryte::update::jobs::Launchd;
+use millryte::update::release::Releases;
 use millryte::update::{hold, look::Looker, trial, words, CalledOff, Patience};
 use std::io::Write;
 use std::path::Path;
@@ -86,11 +88,36 @@ fn main() {
             Err(why) => println!("called off: {why}"),
         }
     }
+    // For tests: the address of a server that plays GitHub. This app then looks for new versions each second, and the file is
+    // the user's click.
+    let github = Config::bundle().map(|b| b.join("Contents/Resources/test-github"));
+    let github = github.ok().and_then(|f| std::fs::read_to_string(f).ok());
+    let offers = github.map(|at| {
+        let releases = Releases {
+            page: format!("{at}/o/r"),
+            fetch: Fetch {
+                origins: vec![at],
+                agent: "Millryte".into(),
+            },
+        };
+        let place = Config::bundle().unwrap_or_else(|e| fail(e));
+        let step = |s: &str| {
+            millryte::kill_here("app", s, || {});
+            quit_here(s);
+        };
+        let offers = millryte::app::offers(&config, &place, &app.tools, releases, step);
+        offers.clone().run(Duration::ZERO, Duration::from_secs(1));
+        offers
+    });
     while let Some(when) = &when {
         std::thread::sleep(Duration::from_millis(50));
         let agreed = std::fs::read_to_string(when).unwrap_or_default();
         if std::fs::remove_file(when).is_ok() {
             let agreed: Vec<String> = agreed.lines().map(str::to_owned).collect();
+            if let Some(o) = &offers {
+                o.install(agreed);
+                continue;
+            }
             match really(&config, &app.tools, &agreed) {
                 Ok(()) => {
                     app.tools.quit();

@@ -2,6 +2,7 @@
 
 use super::fetch::{Fetch, Why};
 use super::helper::newer;
+use super::store;
 use super::swap::{App, Sealed};
 use crate::spawn::{self, Exit};
 use std::ffi::c_void;
@@ -149,6 +150,9 @@ pub fn accept(
         let text = p.to_str().map(str::to_owned);
         text.ok_or_else(|| Not::Read("a path that is not UTF-8".into()))
     };
+    let size = std::fs::metadata(&files.zip).map_err(read)?.len();
+    // Unpacked, it is two to three times as large.
+    store::room(into, size * 4).map_err(|e| Not::Read(e.to_string()))?;
     // Unlike `ditto`, `tar` is documented to write nothing outside the folder, neither through `..` nor through a link.
     let (zip, to) = (text(&files.zip)?, text(into)?);
     let args = ["-x", "-f", &zip, "-C", &to];

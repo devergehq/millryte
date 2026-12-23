@@ -2,6 +2,7 @@
 //! agreed to these words, so a change goes to them first. Tools come in by name, and `title` gives what the menu calls them.
 
 use super::helper::{and, Outcome, Report};
+use super::offers::Offer;
 use super::CalledOff;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -54,6 +55,57 @@ pub fn still(
     } else {
         s.text = installed(&u.to, &u.tools, &title);
     }
+}
+
+pub const NO_UPDATES: &str = "This build of Millryte does not update itself.";
+/// By the command. The version waits once, however often it is handed over.
+pub const NO_ANSWER: &str =
+    "Millryte did not answer. Look in its menu: if the version is not there, run this command again.";
+
+pub fn accepted(version: &str) -> String {
+    format!("Millryte {version} passed the checks and waits in the menu.")
+}
+
+pub fn not_accepted(why: &str) -> String {
+    format!("This file was not accepted: {why}. Nothing was changed.")
+}
+
+pub fn unsound(version: &str) -> Said {
+    Said {
+        text: format!(
+            "Millryte {version} is not offered, because its download did not pass the checks."
+        ),
+        ..Said::default()
+    }
+}
+
+/// The line in the menu, and the one below it.
+pub fn offer(o: &Offer) -> (String, &'static str) {
+    let v = &o.version;
+    if o.trying {
+        let below = "Your tools keep running";
+        return (format!("Trying Millryte {v} on a copy of your data"), below);
+    }
+    let more = if o.ask.is_empty() { "" } else { "…" };
+    let below = "The tools restart and accept no changes for about a minute";
+    (format!("Install Millryte {v}{more}"), below)
+}
+
+/// Before the data of tools changes that do not work already: the title and the text. `tools` are what the menu calls them.
+pub fn although(version: &str, tools: &[String]) -> (String, String) {
+    let all = and(tools);
+    let (does, them, still) = match tools {
+        [one] => ("does", "it", format!("{one} still does")),
+        _ => ("do", "them", "they still do".into()),
+    };
+    (
+        format!("Install Millryte {version} although {all} {does} not work?"),
+        format!(
+            "{all} {does} not work with the version you have now, so the update cannot be checked for {them}.\n\nThis update \
+             changes how the data of {all} is stored. A backup is made first. If {still} not work afterwards, the new \
+             version stays."
+        ),
+    )
 }
 
 fn stop(s: &str) -> String {
@@ -240,6 +292,33 @@ mod tests {
             "Floor and Rulebook have their data from before the update again. Copies of what they held after the update are \
              kept."
         ));
+    }
+
+    #[test]
+    fn the_offer_and_its_question() {
+        let mut o = Offer {
+            version: "0.9.0".into(),
+            ..Offer::default()
+        };
+        assert_eq!(offer(&o).0, "Install Millryte 0.9.0");
+        o.ask = vec!["floor".into()];
+        assert_eq!(offer(&o).0, "Install Millryte 0.9.0…");
+        o.trying = true;
+        assert_eq!(offer(&o).0, "Trying Millryte 0.9.0 on a copy of your data");
+        let (t, text) = although("0.9.0", &["Floor".into()]);
+        assert_eq!(t, "Install Millryte 0.9.0 although Floor does not work?");
+        assert_eq!(
+            text,
+            "Floor does not work with the version you have now, so the update cannot be checked for it.\n\nThis update changes \
+             how the data of Floor is stored. A backup is made first. If Floor still does not work afterwards, the new \
+             version stays."
+        );
+        let (t, text) = although("0.9.0", &["Floor".into(), "Rulebook".into()]);
+        assert_eq!(
+            t,
+            "Install Millryte 0.9.0 although Floor and Rulebook do not work?"
+        );
+        assert!(text.contains("checked for them") && text.contains("If they still do not work"));
     }
 
     #[test]

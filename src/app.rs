@@ -4,12 +4,15 @@ use crate::commands;
 use crate::config::{Config, Timing};
 use crate::control;
 use crate::names;
-use crate::status::Notice;
+use crate::status::{self, Notice, ToolStatus};
 use crate::supervisor::Supervisor;
 use crate::update::again::{Again, Seen, Went, NO_PROCESS};
+use crate::update::begin::Begin;
 use crate::update::jobs::Launchd;
 use crate::update::journal::{self, Owner, State};
-use crate::update::{self, Helper, Start};
+use crate::update::offers::{Offers, With};
+use crate::update::release::Releases;
+use crate::update::{self, Helper, Patience, Start};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Result};
 use std::os::unix::fs::DirBuilderExt;
@@ -146,6 +149,51 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
     Ok(App {
         tools,
         _only_one: only_one,
+    })
+}
+
+/// Offers new versions of this app, once it is told to `run`. `step` is for tests, as in `Begin`.
+pub fn offers(
+    config: &Config,
+    place: &Path,
+    tools: &Arc<Supervisor>,
+    releases: Releases,
+    step: impl Fn(&str) + Send + Sync + 'static,
+) -> Arc<Offers> {
+    let (id, home) = (config.identifier.clone(), config.home.clone());
+    let (config, place, all) = (config.clone(), place.to_owned(), tools.clone());
+    let begin = move |agreed: &[String]| {
+        let runs = |t: &&ToolStatus| t.state == status::State::Running;
+        let now = all.status().tools;
+        let healthy: Vec<_> = now.iter().filter(runs).map(|t| t.name.clone()).collect();
+        Begin {
+            now: &config,
+            place: &place,
+            tools: &all,
+            healthy: &healthy,
+            agreed,
+            jobs: &Launchd {
+                files: crate::env::home().join("Library/LaunchAgents"),
+            },
+            sealed: &|p| crate::seal::ours(p, &config.identifier).ok(),
+            patience: Patience::default(),
+            step: &step,
+        }
+        .run()
+    };
+    let all = tools.clone();
+    Offers::new(With {
+        home,
+        version: crate::version(),
+        releases,
+        sealed: Box::new(move |p| crate::seal::ours(p, &id).ok()),
+        tools: tools.clone(),
+        begin: Box::new(begin),
+        leave: Box::new(move || {
+            all.quit();
+            // 0, or macOS would start this one again. The helper starts the new one.
+            std::process::exit(0);
+        }),
     })
 }
 

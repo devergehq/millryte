@@ -15,15 +15,27 @@ use std::time::Duration;
 #[serde(rename_all = "snake_case", tag = "do")]
 pub enum Ask {
     Status,
-    Act { act: Act, tool: String },
+    Act {
+        act: Act,
+        tool: String,
+    },
+    /// A new version, in this folder of `update::offers`.
+    Update {
+        folder: String,
+    },
 }
 
 /// Every request is answered with the state of all tools, or with why not.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Answer {
-    Status(Status),
+    Status(Box<Status>),
     Error(String),
+    /// About a new version.
+    Said {
+        accepted: bool,
+        text: String,
+    },
 }
 
 fn socket(home: &Path) -> PathBuf {
@@ -62,13 +74,20 @@ fn one(mut c: UnixStream, s: &Supervisor) {
         return;
     }
     let a = match serde_json::from_str(&line) {
-        Ok(Ask::Status) => Answer::Status(s.status()),
+        Ok(Ask::Status) => Answer::Status(Box::new(s.status())),
         Ok(Ask::Act { act, tool }) => {
             if s.act(&tool, act) {
-                Answer::Status(s.status())
+                Answer::Status(Box::new(s.status()))
             } else {
                 Answer::Error(format!("there is no tool named {tool}"))
             }
+        }
+        Ok(Ask::Update { folder }) => {
+            let (accepted, text) = match s.file(&folder) {
+                Ok(t) => (true, t),
+                Err(t) => (false, t),
+            };
+            Answer::Said { accepted, text }
         }
         Err(e) => Answer::Error(format!("not understood: {e}")),
     };
@@ -77,18 +96,32 @@ fn one(mut c: UnixStream, s: &Supervisor) {
 
 /// Ask the app that runs in this folder.
 pub fn ask(home: &Path, a: &Ask) -> Result<Status> {
+    match exchange(home, a, Duration::from_secs(10))? {
+        Answer::Status(s) => Ok(*s),
+        Answer::Error(e) => Err(Error::new(ErrorKind::InvalidInput, e)),
+        Answer::Said { text, .. } => Err(Error::other(text)),
+    }
+}
+
+/// Hand it a new version. The app checks it first, and an update that is being tried has to end, which can take minutes.
+pub fn hand_over(home: &Path, folder: &str) -> Result<(bool, String)> {
+    let folder = folder.into();
+    match exchange(home, &Ask::Update { folder }, Duration::from_secs(15 * 60))? {
+        Answer::Said { accepted, text } => Ok((accepted, text)),
+        _ => Err(Error::other("another answer than expected")),
+    }
+}
+
+fn exchange(home: &Path, a: &Ask, limit: Duration) -> Result<Answer> {
     let mut c = UnixStream::connect(socket(home)).map_err(|e| match e.kind() {
         ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
             Error::new(ErrorKind::NotConnected, "Millryte is not running")
         }
         _ => e,
     })?;
-    c.set_read_timeout(Some(Duration::from_secs(10)))?;
+    c.set_read_timeout(Some(limit))?;
     writeln!(c, "{}", serde_json::to_string(a)?)?;
     let mut line = String::new();
     BufReader::new(c).read_line(&mut line)?;
-    match serde_json::from_str(&line)? {
-        Answer::Status(s) => Ok(s),
-        Answer::Error(e) => Err(Error::new(ErrorKind::InvalidInput, e)),
-    }
+    Ok(serde_json::from_str(&line)?)
 }
