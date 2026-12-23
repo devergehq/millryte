@@ -6,7 +6,7 @@ use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy,
-    NSBitmapImageFileType, NSBitmapImageRep,
+    NSBitmapImageFileType, NSBitmapImageRep, NSImage,
 };
 use objc2_foundation::{NSDictionary, NSString};
 use std::path::Path;
@@ -133,10 +133,19 @@ fn open(app: &Path) -> bool {
     millryte::spawn::output(Path::new("/usr/bin/open"), &args, Duration::from_secs(30)).is_some()
 }
 
+/// From the bundle, at once. macOS loads the icon of an app that it has not seen before only after the first window is
+/// there, which then has an empty frame.
+fn icon() -> Option<Retained<NSImage>> {
+    NSImage::imageNamed(&NSString::from_str("Millryte"))
+}
+
 fn alert(w: &Window, mtm: MainThreadMarker) -> Retained<NSAlert> {
     let a = NSAlert::new(mtm);
     a.setMessageText(&NSString::from_str(w.says));
     a.setInformativeText(&NSString::from_str(&w.more));
+    if let Some(icon) = icon() {
+        unsafe { a.setIcon(Some(&icon)) };
+    }
     for b in w.buttons {
         let b = a.addButtonWithTitle(&NSString::from_str(b));
         if b.title().to_string() == QUIT {
@@ -168,6 +177,8 @@ pub fn draw(folder: Option<String>) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
+    // For scripts/check-bundle.sh: only a bundle has one.
+    println!("icon: {}", if icon().is_some() { "yes" } else { "no" });
     let p = || "/Applications/Millryte.app".into();
     for (name, w) in [
         ("move", window(&There::Nothing)),

@@ -7,6 +7,7 @@
 use std::ffi::CString;
 use std::io::{Error, ErrorKind, Result};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -166,8 +167,10 @@ fn copy_to(bundle: &Path, to: &Path) -> Result<()> {
     let args = ["--noextattr", "--noqtn", from, into];
     crate::spawn::output(Path::new("/usr/bin/ditto"), &args, Duration::from_secs(120))
         .ok_or_else(|| Error::other("it could not be copied"))?;
-    // `ditto` leaves a folder that is there as it is, and other accounts have to be able to open the app.
-    std::fs::set_permissions(to, std::fs::metadata(bundle)?.permissions())
+    // `ditto` leaves a folder that is there as it is, and other accounts have to be able to open the app. What cannot be
+    // written to could not be removed either, if the move fails.
+    let mode = std::fs::metadata(bundle)?.permissions().mode();
+    std::fs::set_permissions(to, PermissionsExt::from_mode(mode | 0o700))
 }
 
 const MARK: &std::ffi::CStr = c"com.apple.quarantine";
@@ -471,6 +474,23 @@ mod tests {
             let is = to.metadata().unwrap().permissions().mode() & 0o7777;
             assert_eq!(is, mode, "{is:o}");
         }
+    }
+
+    #[test]
+    fn a_failed_move_of_one_that_is_read_only_leaves_nothing() {
+        let m = Mac::new();
+        let from = m.0.path().join("Downloads/Millryte.app");
+        let mode = |m| std::fs::set_permissions(&from, PermissionsExt::from_mode(m)).unwrap();
+        std::fs::write(from.join("signed"), "no").unwrap();
+        mode(0o555);
+        assert_eq!(m.go(), Moved::Damaged);
+        assert!(m.names("all").is_empty(), "{:?}", m.names("all"));
+        mode(0o755);
+        std::fs::write(from.join("signed"), "yes").unwrap();
+        mode(0o555);
+        let Moved::To(to) = m.go() else { panic!() };
+        assert_eq!(to.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+        mode(0o755);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check what scripts/bundle-mac.sh does with the tools' versions: scripts/check-bundle.sh <folder with the four tools>
-# It signs with no certificate, writes only to a folder of its own, and never opens the app.
+# It signs with no certificate, writes only to a folder of its own, and never opens the app: that one only draws pictures.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TOOLS="$(cd "$1" && pwd)" || exit 64
@@ -46,6 +46,9 @@ sed 's/"au.com.deverge.millryte"/"test.millryte.icon"/' "$ROOT/resources/millryt
 mkdir "$DIR/test"
 that "a test copy is made" eval '"$ROOT/scripts/bundle-mac.sh" --test test.millryte.icon "$DIR/test.json" "$DIR/tools" "$DIR/test" >"$DIR/said" 2>&1'
 that "and its icon says TEST" cmp -s "$(icon "$DIR/test/Millryte.app")" "$ROOT/resources/icon-test.icns"
+mkdir "$DIR/pictures"
+SAYS="$("$DIR/test/Millryte.app/Contents/MacOS/Millryte" --draw-windows "$DIR/pictures")"
+that "and its windows find the icon in the bundle" grep -q "^icon: yes$" <<<"$SAYS"
 
 printf '#!/bin/sh\necho floor 98.7.6\n' > "$DIR/tools/floor"; chmod +x "$DIR/tools/floor"
 that "a bundle with another version of a tool is made" bundle
