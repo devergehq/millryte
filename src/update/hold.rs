@@ -19,6 +19,7 @@ const AGAIN: Duration = Duration::from_millis(200);
 pub struct Held<'a> {
     pub lock: Alone,
     pub pen: Pen,
+    pub id: String,
     pub changes: Vec<Change>,
     pub stores: Vec<(String, PathBuf)>,
     tools: &'a Supervisor,
@@ -52,6 +53,7 @@ pub fn hold<'a>(
 ) -> Result<Held<'a>, CalledOff> {
     let Tried {
         pen,
+        id,
         changes,
         stores,
     } = tried;
@@ -90,6 +92,7 @@ pub fn hold<'a>(
         Ok(lock) => Ok(Held {
             lock,
             pen,
+            id,
             changes,
             stores,
             tools,

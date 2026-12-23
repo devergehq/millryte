@@ -5,12 +5,14 @@
 //! |---|---|
 //! | `lock`, `journal` | The app, the helper, and the launcher behind every command. Neither needs SQLite |
 //! | `look`, `store` | The app and the helper |
+//! | `restore` | The helper, and the app in its place |
 //! | `trial`, `hold` | The app |
 
 pub mod hold;
 pub mod journal;
 pub mod lock;
 pub mod look;
+pub mod restore;
 pub mod store;
 pub mod trial;
 
@@ -323,7 +325,8 @@ mod tests {
         assert_eq!(start(true), Start::Go);
         assert!(!file.exists(), "no file means no update, and none is made");
 
-        let helper = Pen::take_over(home, Owner::Helper).unwrap();
+        Pen::take(home, Owner::App).unwrap().sign_over().unwrap();
+        let helper = Pen::take(home, Owner::Helper).unwrap();
         let one = [Change {
             tool: "floor".into(),
             from: 1,

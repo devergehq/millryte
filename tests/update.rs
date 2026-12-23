@@ -454,7 +454,8 @@ fn a_store_that_sqlite_refuses_is_put_back_all_the_same() {
             let before = std::fs::read(&s).ok();
             let ino = std::fs::metadata(&s).map(|m| m.ino()).ok();
             let kept = store::keep(&backup, &s, &quiet).unwrap();
-            assert_eq!(kept.at.is_some(), before.is_some(), "{mode}, {what}");
+            let something = before.as_ref().is_some_and(|b| !b.is_empty());
+            assert_eq!(kept.at.is_some(), something, "{mode}, {what}");
             store::put_back(&backup, &s, &quiet, &kept)
                 .unwrap_or_else(|e| panic!("{mode}, {what}: {e}"));
 
@@ -1326,7 +1327,8 @@ fn an_update_that_is_the_helpers_is_left_to_it() {
     let dir = App::dir();
     let home = dir.path().join("home");
     std::fs::create_dir(&home).unwrap();
-    let helper = Pen::take_over(&home, Owner::Helper).unwrap();
+    Pen::take(&home, Owner::App).unwrap().sign_over().unwrap();
+    let helper = Pen::take(&home, Owner::Helper).unwrap();
     helper.write(journal::State::GoingBack).unwrap();
     std::fs::create_dir(home.join("trial")).unwrap();
     let a = App::start(dir, &[]);

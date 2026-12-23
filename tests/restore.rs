@@ -1,0 +1,315 @@
+//! Putting the changed stores back, the last part of going back, killed at every step. On throwaway stores.
+
+use millryte::update::journal::{self, Change, Commands, Owner, Pen, State};
+use millryte::update::lock::{Alone, Lock};
+use millryte::update::look::{Looker, NotQuiet};
+use millryte::update::restore::{End, Return, Waits};
+use millryte::update::store::{self, Problem};
+use rusqlite::Connection;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+const S: fn(u64) -> Duration = Duration::from_secs;
+const HELPER: &str = env!("CARGO_BIN_EXE_millryte");
+
+/// A store as the tools make it, with some notes.
+fn make_store(at: &Path, version: i64, notes: usize) {
+    let c = Connection::open(at).unwrap();
+    c.execute_batch(&format!(
+        "PRAGMA journal_mode=WAL; CREATE TABLE notes(text TEXT); PRAGMA user_version={version};"
+    ))
+    .unwrap();
+    for i in 0..notes {
+        c.execute("INSERT INTO notes VALUES (?)", [format!("note {i}")])
+            .unwrap();
+    }
+}
+
+fn notes(at: &Path) -> Vec<String> {
+    let c = Connection::open(at).unwrap();
+    let mut q = c.prepare("SELECT text FROM notes ORDER BY rowid").unwrap();
+    let all = q.query_map([], |r| r.get(0)).unwrap();
+    all.map(Result::unwrap).collect()
+}
+
+fn alone(home: &Path) -> Alone {
+    Lock::open(home).unwrap().try_alone().unwrap()
+}
+
+/// Two stores of version 4, backed up, and since then at version 5. The journal says `going_back` and is the helper's.
+struct GoingBack {
+    dir: tempfile::TempDir,
+    stores: Vec<(String, PathBuf)>,
+    had: Vec<Vec<String>>,
+    id: String,
+}
+
+impl GoingBack {
+    fn new() -> GoingBack {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let stores: Vec<(String, PathBuf)> = ["floor", "rulebook"]
+            .iter()
+            .map(|t| (t.to_string(), home.join(format!("{t}-store.db"))))
+            .collect();
+        let app = Pen::take(home, Owner::App).unwrap();
+        let id = app.begin("1", "2").unwrap();
+        for (_, s) in &stores {
+            make_store(s, 4, 200);
+        }
+        let lock = alone(home);
+        let l = Looker::new(Path::new(HELPER));
+        let paths: Vec<PathBuf> = stores.iter().map(|(_, p)| p.clone()).collect();
+        let quiet = l.look(&lock, &paths, S(60)).unwrap();
+        store::back_up(home, &id, &stores, &quiet).unwrap();
+        let had = stores.iter().map(|(_, s)| notes(s)).collect();
+        for (_, s) in &stores {
+            let c = Connection::open(s).unwrap();
+            c.execute_batch("UPDATE notes SET text='changed'; PRAGMA user_version=5;")
+                .unwrap();
+        }
+        let change = |t: &(String, PathBuf)| Change {
+            tool: t.0.clone(),
+            from: 4,
+            to: 5,
+        };
+        app.hold(&stores.iter().map(change).collect::<Vec<_>>())
+            .unwrap();
+        app.sign_over().unwrap();
+        let helper = Pen::take(home, Owner::Helper).unwrap();
+        helper.swapped(State::GoingBack).unwrap();
+        GoingBack {
+            dir,
+            stores,
+            had,
+            id,
+        }
+    }
+
+    fn home(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// In a process of its own, which kills itself at the step of this number, or at a place with this name.
+    fn killed_at(&self, step: usize, place: &str) -> std::process::ExitStatus {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "in_a_process_of_its_own", "--ignored"])
+            .env("GOING_BACK", self.home())
+            .env("STEP", step.to_string())
+            .env("MILLRYTE_TEST_CUT", place)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+    }
+
+    fn backup(&self, tool: &str) -> PathBuf {
+        let f = store::backup_of(self.home(), &self.id).unwrap();
+        f.join(format!("{tool}.db"))
+    }
+
+    fn all_back(&self, what: &str) {
+        for ((_, s), had) in self.stores.iter().zip(&self.had) {
+            assert_eq!(&notes(s), had, "{what}");
+            assert_eq!(store::about(s).unwrap().0, 4, "{what}");
+        }
+        let j = journal::read(self.home()).unwrap();
+        assert_eq!((j.state, j.owner), (State::Done, Owner::Helper), "{what}");
+        assert!(Lock::open(self.home()).unwrap().try_shared(), "{what}");
+    }
+
+    fn damage(&self, tool: usize) {
+        let f = std::fs::File::options()
+            .write(true)
+            .open(&self.stores[tool].1);
+        std::os::unix::fs::FileExt::write_all_at(&f.unwrap(), &[0xA5; 100], 0).unwrap();
+    }
+}
+
+fn go_back<T>(
+    home: &Path,
+    stores: &[(String, PathBuf)],
+    step: &(dyn Fn(&str) + Sync),
+    waits: &dyn Fn(&Waits),
+    f: impl FnOnce(&Return) -> T,
+) -> T {
+    f(&Return {
+        home,
+        stores,
+        looker: &Looker::new(Path::new(HELPER)),
+        again: Duration::from_millis(200),
+        waits,
+        kept: &|_, _| {},
+        step,
+    })
+}
+
+#[test]
+#[ignore = "only started by the tests that kill it"]
+fn in_a_process_of_its_own() {
+    let Some(home) = std::env::var_os("GOING_BACK").map(PathBuf::from) else {
+        return;
+    };
+    let at: usize = std::env::var("STEP").unwrap().parse().unwrap();
+    let stores = ["floor", "rulebook"]
+        .map(|t| (t.to_string(), home.join(format!("{t}-store.db"))))
+        .to_vec();
+    let n = std::sync::atomic::AtomicUsize::new(0);
+    let step = |_: &str| {
+        if n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == at {
+            unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+        }
+    };
+    go_back(&home, &stores, &step, &|_| {}, |r| r.run()).unwrap();
+}
+
+#[test]
+fn stores_come_back_whole_wherever_it_was_killed() {
+    let mut steps = 0;
+    for at in 1.. {
+        let g = GoingBack::new();
+        let ended = g.killed_at(at, "");
+        if ended.success() {
+            break;
+        }
+        steps += 1;
+        // While it is not finished, the journal keeps everybody out, and an app that starts or quits leaves it alone.
+        if journal::read(g.home()).unwrap().state != State::Done {
+            assert_eq!(journal::commands(g.home()), Commands::Wait);
+            assert!(Pen::take(g.home(), Owner::App).is_err());
+            go_back(g.home(), &g.stores, &|_| {}, &|_| {}, |r| r.run()).unwrap();
+        }
+        g.all_back(&format!("killed at step {at}"));
+    }
+    assert_eq!(steps, 7, "locked, looked, two each for two stores, done");
+}
+
+#[test]
+fn a_store_that_was_just_emptied_comes_back() {
+    let g = GoingBack::new();
+    g.damage(0);
+    assert!(!g.killed_at(0, "emptied").success());
+    assert_eq!(std::fs::metadata(&g.stores[0].1).unwrap().len(), 0);
+    assert_eq!(journal::commands(g.home()), Commands::Wait);
+    let j = journal::read(g.home()).unwrap();
+    assert_eq!(j.owner, Owner::Helper, "so no app clears it");
+    // Again, just before the backup goes in.
+    assert!(!g.killed_at(3, "").success());
+    go_back(g.home(), &g.stores, &|_| {}, &|_| {}, |r| r.run()).unwrap();
+    g.all_back("after it was emptied");
+    let folder = g.backup("floor").parent().unwrap().to_owned();
+    let copies = std::fs::read_dir(folder).unwrap();
+    let names = copies.map(|e| e.unwrap().file_name().into_string().unwrap());
+    let floor: Vec<_> = names.filter(|n| n.starts_with("floor.before")).collect();
+    assert_eq!(
+        floor,
+        ["floor.before-going-back-1.db"],
+        "the empty one is not kept"
+    );
+}
+
+#[test]
+fn with_a_damaged_backup_it_can_be_given_up_and_no_store_is_left_empty() {
+    for how in ["damaged", "gone"] {
+        let g = GoingBack::new();
+        g.damage(0);
+        let was = std::fs::read(&g.stores[0].1).unwrap();
+        assert!(!g.killed_at(0, "emptied").success());
+        let b = g.backup("floor");
+        if how == "gone" {
+            std::fs::remove_file(&b).unwrap();
+        } else {
+            std::fs::write(&b, [0xA5; 9000]).unwrap();
+        }
+        let end = go_back(g.home(), &g.stores, &|_| {}, &|_| {}, |r| r.run()).unwrap();
+        assert!(
+            matches!(&end, End::NoBackup { tool, why: Problem::NoBackup(_) } if tool == "floor"),
+            "{how}: {end:?}"
+        );
+        assert_eq!(
+            notes(&g.stores[1].1),
+            g.had[1],
+            "the other tool has its data"
+        );
+        let state = || journal::read(g.home()).unwrap().state;
+        assert_eq!(state(), State::GoingBack, "nobody is let in");
+
+        let end = go_back(g.home(), &g.stores, &|_| {}, &|_| {}, |r| r.give_up());
+        assert_eq!(end.unwrap(), End::Done);
+        assert_eq!(state(), State::Done);
+        let now = std::fs::read(&g.stores[0].1).unwrap();
+        assert!(now == was, "{how}: as it was, so its tool refuses it");
+        assert_eq!(notes(&g.stores[1].1), g.had[1], "left alone");
+    }
+}
+
+#[test]
+fn whoever_does_not_get_the_lock_writes_nothing() {
+    let g = GoingBack::new();
+    let held = alone(g.home());
+    let home = g.home().to_owned();
+    let stores = g.stores.clone();
+    let before: Vec<_> = stores
+        .iter()
+        .map(|(_, s)| std::fs::read(s).unwrap())
+        .collect();
+    let (tell, told) = std::sync::mpsc::channel();
+    let second = std::thread::spawn(move || {
+        let waits = |w: &Waits| tell.send(w.clone()).unwrap();
+        go_back(&home, &stores, &|_| {}, &waits, |r| r.run())
+    });
+    assert_eq!(told.recv_timeout(S(10)), Ok(Waits::Lock));
+    for ((_, s), b) in g.stores.iter().zip(&before) {
+        assert!(&std::fs::read(s).unwrap() == b);
+    }
+    // The first one finishes, and the second has nothing left to do.
+    let first = Pen::take(g.home(), Owner::Helper).unwrap();
+    first.write(State::Done).unwrap();
+    drop(held);
+    assert!(second.join().unwrap().is_err());
+    for ((_, s), b) in g.stores.iter().zip(&before) {
+        assert!(&std::fs::read(s).unwrap() == b);
+    }
+}
+
+#[test]
+fn it_waits_for_a_program_that_has_a_store_open_and_names_it() {
+    let g = GoingBack::new();
+    let open = Connection::open(&g.stores[0].1).unwrap();
+    let n: i64 = open
+        .query_row("SELECT count(*) FROM notes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 200);
+    let (home, stores) = (g.home().to_owned(), g.stores.clone());
+    let (tell, told) = std::sync::mpsc::channel();
+    let going = std::thread::spawn(move || {
+        let waits = |w: &Waits| tell.send(w.clone()).unwrap();
+        go_back(&home, &stores, &|_| {}, &waits, |r| r.run())
+    });
+    let me = std::process::id() as i32;
+    match told.recv_timeout(S(30)).unwrap() {
+        Waits::Open(NotQuiet::Open(who)) => assert!(who.iter().any(|(p, _)| p.pid == me)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(store::about(&g.stores[0].1).unwrap().0, 5, "not touched");
+    drop(open);
+    assert_eq!(going.join().unwrap().unwrap(), End::Done);
+    g.all_back("after it was closed");
+}
+
+#[test]
+fn a_backup_is_found_by_its_id_also_after_the_clock_was_set_back() {
+    let g = GoingBack::new();
+    let mine = g.backup("floor").parent().unwrap().to_owned();
+    for other in [
+        "20991231T000000.000Z-0011223344556677",
+        "19990101T000000.000Z-aabb",
+    ] {
+        std::fs::create_dir(mine.parent().unwrap().join(other)).unwrap();
+    }
+    let part = format!("{}.part", mine.display());
+    std::fs::create_dir(part).unwrap();
+    assert_eq!(store::backup_of(g.home(), &g.id).unwrap(), mine);
+    assert!(store::backup_of(g.home(), "ffff").is_err());
+}

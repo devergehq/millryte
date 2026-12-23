@@ -1,0 +1,196 @@
+//! Putting the changed stores back, the last part of going back. The helper does this, and the app in its place when there
+//! can be no helper. Everything in it can be cut off and done again.
+//!
+//! **The journal says `going_back` and belongs to the helper until the end**, also when the app does it. A journal of the app
+//! means that nothing real has changed: the app would clear it when it starts or quits, and a tool would open a store that
+//! has just been emptied.
+
+use super::journal::{Owner, Pen, State};
+use super::lock::{self, Alone, Lock};
+use super::look::{Looker, NotQuiet, Quiet, LIMIT};
+use super::store::{self, Problem};
+use std::io::{Error, ErrorKind, Result};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// What it is waiting for, for the menu and the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Waits {
+    /// A command, or another one who does the same.
+    Lock,
+    /// Somebody has a store open, or macOS does not say.
+    Open(NotQuiet),
+    /// A store could not be written, for lack of room most likely.
+    Store { tool: String, why: Problem },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum End {
+    Done,
+    /// The backup of this tool cannot be used. The journal still says `going_back`; the user can give the update up.
+    NoBackup {
+        tool: String,
+        why: Problem,
+    },
+}
+
+pub struct Return<'a> {
+    pub home: &'a Path,
+    /// Every tool that the journal can name, with its store.
+    pub stores: &'a [(String, PathBuf)],
+    pub looker: &'a Looker,
+    /// Between two tries of something that failed.
+    pub again: Duration,
+    /// Hears what is waited for, each time that changes.
+    pub waits: &'a dyn Fn(&Waits),
+    /// Hears where a store was kept that held something new.
+    pub kept: &'a dyn Fn(&str, &Path),
+    pub step: super::Step<'a>,
+}
+
+impl Return<'_> {
+    /// Put back every store that the journal names, and write `done`. The lock comes first: whoever does not get it writes
+    /// nothing. It is let go of once `done` is safely on the disk.
+    pub fn run(&self) -> Result<End> {
+        self.alone(|id, stores, quiet| {
+            // The other tools get theirs all the same.
+            let mut bad = None;
+            for (tool, store) in stores {
+                let backup = match store::backup_of(self.home, id) {
+                    Ok(f) => f.join(format!("{tool}.db")),
+                    Err(why) => {
+                        bad = bad.or_else(|| no_backup(tool, why));
+                        continue;
+                    }
+                };
+                let mut said = None;
+                loop {
+                    let put = store::keep(&backup, store, quiet).and_then(|kept| {
+                        if let Some(at) = &kept.at {
+                            (self.kept)(tool, at);
+                        }
+                        (self.step)("kept");
+                        store::put_back(&backup, store, quiet, &kept)
+                    });
+                    match put {
+                        Ok(()) => break,
+                        Err(why @ Problem::NoBackup(_)) => {
+                            bad = bad.or_else(|| no_backup(tool, why));
+                            break;
+                        }
+                        Err(why) => self.say(
+                            &mut said,
+                            Waits::Store {
+                                tool: tool.clone(),
+                                why,
+                            },
+                        ),
+                    }
+                    std::thread::sleep(self.again);
+                }
+                (self.step)("put back");
+            }
+            bad.unwrap_or(End::Done)
+        })
+    }
+
+    /// The user gives up on a backup that cannot be used. Stores that were emptied get their contents again, so that their
+    /// tool refuses them and makes no new one.
+    pub fn give_up(&self) -> Result<End> {
+        self.alone(|id, stores, quiet| {
+            for (tool, store) in stores {
+                let mut said = None;
+                while let Err(why) = store::put_kept_back(self.home, id, tool, store, quiet) {
+                    self.say(
+                        &mut said,
+                        Waits::Store {
+                            tool: tool.clone(),
+                            why,
+                        },
+                    );
+                    std::thread::sleep(self.again);
+                }
+                (self.step)("contents back");
+            }
+            End::Done
+        })
+    }
+
+    fn say(&self, said: &mut Option<Waits>, what: Waits) {
+        if said.as_ref() != Some(&what) {
+            (self.waits)(&what);
+            *said = Some(what);
+        }
+    }
+
+    fn alone(&self, f: impl FnOnce(&str, &[(String, PathBuf)], &Quiet) -> End) -> Result<End> {
+        let lock = self.lock()?;
+        (self.step)("locked");
+        // Read under the lock: another one may have finished meanwhile.
+        let pen = Pen::take(self.home, Owner::Helper)?;
+        let j = pen.read()?;
+        let wrong = |s: &str| Error::new(ErrorKind::InvalidData, s.to_owned());
+        if j.state != State::GoingBack {
+            return Err(wrong(
+                "the journal does not say that an update is going back",
+            ));
+        }
+        let id = j
+            .update
+            .ok_or_else(|| wrong("the journal names no update"))?;
+        let mut stores = vec![];
+        for c in &j.stores {
+            let known = self.stores.iter().find(|(t, _)| *t == c.tool);
+            stores.push(
+                known
+                    .cloned()
+                    .ok_or_else(|| wrong("the journal names an unknown tool"))?,
+            );
+        }
+        let paths: Vec<PathBuf> = stores.iter().map(|(_, p)| p.clone()).collect();
+        let end = if paths.is_empty() {
+            End::Done
+        } else {
+            let quiet = self.quiet(&lock, &paths);
+            (self.step)("nobody has them open");
+            f(&id, &stores, &quiet)
+        };
+        if end == End::Done {
+            pen.insist(|p| p.write(State::Done))?;
+            (self.step)("done");
+        }
+        lock.unlock();
+        Ok(end)
+    }
+
+    fn lock(&self) -> Result<Alone> {
+        let mut lock = Lock::open(self.home)?;
+        let (began, mut said) = (Instant::now(), None);
+        loop {
+            match lock.try_alone() {
+                Ok(a) => return Ok(a),
+                Err(l) => lock = l,
+            }
+            if began.elapsed() > self.again {
+                self.say(&mut said, Waits::Lock);
+            }
+            std::thread::sleep(lock::TRY);
+        }
+    }
+
+    fn quiet<'l>(&self, lock: &'l Alone, stores: &[PathBuf]) -> Quiet<'l> {
+        let mut said = None;
+        loop {
+            match self.looker.look(lock, stores, LIMIT) {
+                Ok(q) => return q,
+                Err(e) => self.say(&mut said, Waits::Open(e)),
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+fn no_backup(tool: &str, why: Problem) -> Option<End> {
+    let tool = tool.into();
+    Some(End::NoBackup { tool, why })
+}

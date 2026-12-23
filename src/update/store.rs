@@ -18,7 +18,7 @@ pub(super) const PATIENCE: Duration = Duration::from_secs(10);
 /// Left free on the disk, whatever is copied.
 const SPARE: u64 = 100 << 20;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Problem {
     /// A write was cut off, and only a program that may write to the store can put that right. Its tool does so the next
     /// time it opens it.
@@ -29,6 +29,8 @@ pub enum Problem {
     },
     /// SQLite will not work with the file as it is: not a database, damaged, not there, or not to be written to.
     Refused(String),
+    /// The backup is damaged or gone. The store was not touched.
+    NoBackup(String),
     Other(String),
 }
 
@@ -44,6 +46,7 @@ impl std::fmt::Display for Problem {
                 write!(f, "the disk needs {need} MB free, and has {free} MB")
             }
             Problem::Refused(s) | Problem::Other(s) => f.write_str(s),
+            Problem::NoBackup(s) => write!(f, "the backup cannot be used: {s}"),
         }
     }
 }
@@ -170,10 +173,10 @@ fn check(c: &Connection) -> Result<()> {
 /// Back up these stores, each a tool's name with its path, into a new folder under `~/.millryte/backups`. The folder has
 /// its name only when everything in it is whole and on the disk. The last five are kept.
 ///
-/// `label` says which update it is for, such as `1.2.0-to-1.3.0`.
+/// `id` is the update's: a backup is found by it, and never by being the newest, because the clock can be set back.
 pub fn back_up(
     home: &Path,
-    label: &str,
+    id: &str,
     stores: &[(String, PathBuf)],
     quiet: &Quiet,
 ) -> Result<PathBuf> {
@@ -189,7 +192,7 @@ pub fn back_up(
         bytes += about(store)?.1;
     }
     room(&all, bytes)?;
-    let name = format!("{}-{label}", now());
+    let name = format!("{}-{id}", now());
     let (part, whole) = (all.join(format!("{name}.part")), all.join(&name));
     folder(&part)?;
     for (tool, store) in stores {
@@ -208,6 +211,15 @@ pub fn back_up(
         std::fs::remove_dir_all(p)?;
     }
     Ok(whole)
+}
+
+/// The folder of an update's backup, if it was finished.
+pub fn backup_of(home: &Path, id: &str) -> Result<PathBuf> {
+    let mut all = list(&home.join("backups"), false).unwrap_or_default();
+    let end = format!("-{id}");
+    all.retain(|p| p.to_str().is_some_and(|p| p.ends_with(&end)));
+    all.pop()
+        .ok_or_else(|| Problem::NoBackup("it is not there any more".into()))
 }
 
 fn list(all: &Path, unfinished: bool) -> std::io::Result<Vec<PathBuf>> {
@@ -268,8 +280,10 @@ pub fn keep(backup: &Path, store: &Path, quiet: &Quiet) -> Result<Kept> {
     let mut size = std::fs::metadata(store)?.len();
     size += std::fs::metadata(beside(store, "-wal")).map_or(0, |m| m.len());
     room(folder, size)?;
+    let mut nothing_new = false;
     match recover(store).and_then(|()| copy(store, &part)) {
-        Ok(()) => {}
+        // An empty one is what a return that was cut off leaves.
+        Ok(()) => nothing_new = is_empty(&part),
         Err(Problem::Refused(_) | Problem::NeedsRecovery) => {
             remove_store(&part)?;
             // Nobody has it open, this process included, so the files themselves may be opened.
@@ -285,15 +299,16 @@ pub fn keep(backup: &Path, store: &Path, quiet: &Quiet) -> Result<Kept> {
         }
         Err(e) => return Err(e),
     }
-    let mut same = same(&part, backup)?;
-    if !same && next > 1 {
-        same = self::same(&part, &numbered(next - 1))?;
+    nothing_new = nothing_new || same(&part, backup)?;
+    if !nothing_new && next > 1 {
+        nothing_new = same(&part, &numbered(next - 1))?;
     }
-    if same {
+    if nothing_new {
         remove_store(&part)?;
         return Ok(kept(None));
     }
-    // The store itself comes last: a number is taken once it is there.
+    // The store itself comes last: a number is taken once it is there. So one that was cut off can have left a -wal.
+    remove_store(&numbered(next))?;
     for end in ["-wal", "-journal", ""] {
         let from = beside(&part, end);
         if from.exists() {
@@ -302,6 +317,85 @@ pub fn keep(backup: &Path, store: &Path, quiet: &Quiet) -> Result<Kept> {
     }
     File::open(folder)?.sync_all()?;
     Ok(kept(Some(numbered(next))))
+}
+
+/// Whether there is no database in this file: nothing in it, or no table and no version. Opened to write, because reading
+/// alone would leave a -wal and a -shm beside it.
+fn is_empty(store: &Path) -> bool {
+    let tables = |c: Connection| -> Result<i64> {
+        let n = c.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0));
+        let n: i64 = n?;
+        Ok(n + number(&c, "user_version")?)
+    };
+    open(store, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .and_then(tables)
+        .is_ok_and(|n| n == 0)
+}
+
+/// For an update that is given up because its backup is damaged or gone. A store that was emptied to put the backup back
+/// gets again what was in it, file by file, as it was kept. Otherwise its tool would make a new and empty one. A store with
+/// anything in it is left alone.
+pub fn put_kept_back(home: &Path, id: &str, tool: &str, store: &Path, quiet: &Quiet) -> Result<()> {
+    quiet.covers(store)?;
+    let there = store.exists();
+    if there {
+        // A write that was cut off is undone first: it may be all there is.
+        let _ = recover(store);
+        if !is_empty(store) {
+            return Ok(());
+        }
+    }
+    let Ok(folder) = backup_of(home, id) else {
+        return Ok(());
+    };
+    let copy = |n: usize| folder.join(format!("{tool}.before-going-back-{n}.db"));
+    let Some(last) = (1..).take_while(|n| copy(*n).exists()).last() else {
+        return Ok(());
+    };
+    make_empty(store)?;
+    for end in ["-wal", "-journal", ""] {
+        let from = beside(&copy(last), end);
+        if from.exists() {
+            let mut to = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(beside(store, end))?;
+            std::io::copy(&mut File::open(from)?, &mut to)?;
+            to.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+/// For tests that kill the program here, where no step is told.
+fn cut_here(_at: &str) {
+    #[cfg(debug_assertions)]
+    if std::env::var("MILLRYTE_TEST_CUT").is_ok_and(|at| at == _at) {
+        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+    }
+}
+
+/// In place, and never as another file. Made if it is not there.
+fn make_empty(store: &Path) -> Result<()> {
+    // What is beside the store belongs to what was in it. SQLite drops it by itself when the store is empty, so this only
+    // makes sure.
+    for end in ["-wal", "-shm", "-journal"] {
+        gone(std::fs::remove_file(beside(store, end)))?;
+    }
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(store)?
+        .sync_all()?;
+    cut_here("emptied");
+    if let Some(folder) = store.parent() {
+        File::open(folder)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn beside(store: &Path, end: &str) -> PathBuf {
@@ -357,26 +451,12 @@ pub fn put_back(backup: &Path, store: &Path, quiet: &Quiet, kept: &Kept) -> Resu
     // damaged, the store must not be touched.
     let from = open(backup, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .and_then(|c| check(&c).map(|()| c))
-        .map_err(|e| Problem::Other(format!("the backup cannot be used: {e}")))?;
+        .map_err(|e| Problem::NoBackup(e.to_string()))?;
     match write_all(&from, store) {
         Err(Problem::Refused(_) | Problem::NeedsRecovery) => {}
         other => return other,
     }
-    // What is beside the store belongs to what was in it. SQLite drops it by itself when the store is empty, so this only
-    // makes sure.
-    for end in ["-wal", "-shm", "-journal"] {
-        gone(std::fs::remove_file(beside(store, end)))?;
-    }
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(store)?
-        .sync_all()?;
-    if let Some(folder) = store.parent() {
-        File::open(folder)?.sync_all()?;
-    }
+    make_empty(store)?;
     write_all(&from, store)
 }
 
