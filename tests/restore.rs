@@ -327,6 +327,44 @@ fn it_waits_for_a_program_that_has_a_store_open_and_names_it() {
     g.all_back("after it was closed");
 }
 
+/// It has for a moment all that the one that starts it has open.
+#[test]
+fn a_program_that_is_just_starting_is_not_named() {
+    let g = GoingBack::new();
+    // Plays the look: another one at every look, and before the one that stays. Nobody, once `closed` is there.
+    let (asker, closed) = (g.home().join("asker"), g.home().join("closed"));
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = warm ] && exit\nif [ ! -e '{}' ]; then\n\
+         echo ask $$; echo name $$ starting; echo open $$ 0; echo ask 812; echo name 812 real; echo open 812 0\n\
+         fi; echo end\n",
+        closed.display()
+    );
+    std::fs::write(&asker, script).unwrap();
+    let may_run = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&asker, may_run).unwrap();
+    // macOS scans it before its first start.
+    assert!(Command::new(&asker).arg("warm").status().unwrap().success());
+    let named = std::cell::RefCell::new(vec![]);
+    let waits = |w: &Waits| {
+        if let Waits::Open(NotQuiet::Open(who)) = w {
+            let pids: Vec<i32> = who.iter().map(|(p, _)| p.pid).collect();
+            named.borrow_mut().push(pids);
+            std::fs::write(&closed, "").unwrap();
+        }
+    };
+    let end = Return {
+        home: g.home(),
+        stores: &g.stores,
+        looker: &Looker::new(&asker),
+        again: Duration::from_millis(200),
+        waits: &To(&waits),
+        step: &|_| {},
+    }
+    .run();
+    assert_eq!(end.unwrap(), End::Done);
+    assert_eq!(*named.borrow(), [[812]]);
+}
+
 #[test]
 fn a_backup_is_found_by_its_id_also_after_the_clock_was_set_back() {
     let g = GoingBack::new();

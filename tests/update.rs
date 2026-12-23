@@ -974,11 +974,12 @@ fn a_program_with_a_store_open_is_named_and_the_tools_start_again() {
     let CalledOff::Open(who) = &e else {
         panic!("{e:?}")
     };
-    // Beside it there can be a program that another test is just starting. The text names the first one.
+    // Beside it there can be a program that another test is just starting.
     let me = std::process::id() as i32;
     assert!(who.iter().any(|(p, _)| p.pid == me), "{who:?}");
-    let first = format!("(pid {}) still has a tool's data open", who[0].0.pid);
-    assert!(e.to_string().ends_with(&first), "{e}");
+    let text = e.to_string();
+    assert!(text.contains(&format!("(pid {me})")), "{text}");
+    assert!(text.ends_with(" a tool's data open"), "{text}");
     w.all_run(&s);
     w.is_clean();
 
@@ -993,6 +994,23 @@ fn a_program_with_a_store_open_is_named_and_the_tools_start_again() {
         let Ok(h) = held_or(&w, &s) else { panic!() };
         h.let_go();
     });
+    w.all_run(&s);
+    s.quit();
+}
+
+/// It has for a moment all that the one that starts it has open.
+#[test]
+fn a_program_that_is_just_starting_is_not_named() {
+    let mut w = World::new("store=2");
+    w.patience.hold = S(2);
+    let s = w.supervisor();
+    // Another one at every look, and before the one that stays.
+    w.helper = fake(
+        w.dir.path(),
+        "echo ask $$; echo name $$ starting; echo open $$ 0; echo ask 812; echo name 812 real; echo open 812 0; echo end",
+    );
+    let e = held_or(&w, &s).err().unwrap();
+    assert_eq!(e.to_string(), "real (pid 812) still has a tool's data open");
     w.all_run(&s);
     s.quit();
 }

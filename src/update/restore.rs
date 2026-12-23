@@ -7,7 +7,7 @@
 
 use super::journal::{Owner, Pen, State};
 use super::lock::{self, Alone, Lock};
-use super::look::{Looker, NotQuiet, Quiet, LIMIT};
+use super::look::{Looker, Named, NotQuiet, Quiet, LIMIT};
 use super::store::{self, Problem};
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
@@ -187,11 +187,15 @@ impl Return<'_> {
 
     fn quiet<'l>(&self, lock: &'l Alone, stores: &[(String, PathBuf)]) -> Quiet<'l> {
         let paths: Vec<PathBuf> = stores.iter().map(|(_, p)| p.clone()).collect();
-        let mut said = None;
+        let (mut said, mut named) = (None, Named::default());
         loop {
             match self.looker.look(lock, &paths, LIMIT) {
                 Ok(q) => return q,
-                Err(e) => self.say(&mut said, Waits::Open(e)),
+                Err(e) => {
+                    if let Some(e) = named.of(&e) {
+                        self.say(&mut said, Waits::Open(e));
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(200));
         }

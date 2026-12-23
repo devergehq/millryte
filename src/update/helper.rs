@@ -662,11 +662,17 @@ impl Run<'_> {
     fn back_up(&self, lock: &Alone, plan: &Plan) -> std::result::Result<(), String> {
         let paths: Vec<PathBuf> = plan.stores.iter().map(|(_, p)| p.clone()).collect();
         let until = Instant::now() + self.h.limits.quiet;
+        let mut named = super::look::Named::default();
         let quiet = loop {
             match self.h.looker.look(lock, &paths, super::look::LIMIT) {
                 Ok(q) => break q,
-                Err(e) if Instant::now() > until => return Err(CalledOff::from(e).to_string()),
-                Err(_) => std::thread::sleep(Duration::from_millis(200)),
+                Err(e) => {
+                    let e = named.of(&e).unwrap_or(e);
+                    if Instant::now() > until {
+                        return Err(CalledOff::from(e).to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
             }
         };
         store::back_up(self.h.home, &plan.id, &plan.stores, &quiet)
