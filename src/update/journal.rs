@@ -11,6 +11,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const FORMAT: u32 = 1;
+/// Between two tries of a write that must be made.
+const AGAIN: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,6 +48,9 @@ pub struct Journal {
     format: u32,
     pub state: State,
     pub owner: Owner,
+    /// The update's own id. Its plan, helper and backup carry the same one, and those of another update are not used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<String>,
     /// How often the app in place has changed, in either direction.
     pub swaps: u64,
     /// The app's versions.
@@ -63,6 +68,7 @@ impl Journal {
             format: FORMAT,
             state: State::None,
             owner: Owner::App,
+            update: None,
             swaps,
             from: None,
             to: None,
@@ -158,7 +164,16 @@ pub(super) fn end(home: &Path) -> Result<()> {
     }
 }
 
+fn new_id() -> String {
+    let mut b = [0u8; 8];
+    unsafe { libc::arc4random_buf(b.as_mut_ptr().cast(), b.len()) };
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The only way to write the journal.
+///
+/// **A write that returns an error may have been made all the same:** the new file is there, and only the last sync failed.
+/// So whoever gets an error reads the journal before it decides anything, or writes again until there is none.
 #[derive(Debug)]
 pub struct Pen {
     home: PathBuf,
@@ -176,15 +191,16 @@ impl Pen {
         Ok(pen)
     }
 
-    /// For the hand-over only: the helper when it starts, and the app when the helper it registered did not answer and
-    /// has ended.
-    pub fn take_over(home: &Path, me: Owner) -> Result<Pen> {
-        before_the_end(home, || {
-            let mut j = read(home)?;
-            j.owner = me;
-            write(home, &j)
-        })?;
-        Pen::take(home, me)
+    /// The app's last write of an update: from here on the journal is the helper's. The app does this itself, so that there
+    /// is never a second one who writes. After an error the journal is still the app's.
+    pub fn sign_over(&self) -> Result<()> {
+        self.change(|j| j.owner = Owner::Helper).or_else(|e| {
+            let signed = read(&self.home).is_ok_and(|j| j.owner == Owner::Helper);
+            if signed {
+                return Ok(());
+            }
+            Err(e)
+        })
     }
 
     pub fn read(&self) -> Result<Journal> {
@@ -208,13 +224,16 @@ impl Pen {
         })
     }
 
-    /// The first write of an update.
-    pub fn begin(&self, from: &str, to: &str) -> Result<()> {
+    /// The first write of an update. Returns its id.
+    pub fn begin(&self, from: &str, to: &str) -> Result<String> {
+        let id = new_id();
         self.change(|j| {
             j.state = State::Trying;
+            j.update = Some(id.clone());
             (j.from, j.to) = (Some(from.into()), Some(to.into()));
             j.stores = vec![];
-        })
+        })?;
+        Ok(id)
     }
 
     /// From here on commands wait, if a store changes. Written before the lock is asked for, or new commands would keep
@@ -236,6 +255,28 @@ impl Pen {
             j.state = state;
             j.swaps += 1;
         })
+    }
+
+    /// Write until there is no error, however long that takes. For what must not be left half done. An error means that the
+    /// journal is not ours, or cannot be read.
+    pub fn insist(&self, write: impl Fn(&Pen) -> Result<()>) -> Result<()> {
+        let mut said = false;
+        loop {
+            match write(self) {
+                Err(e)
+                    if !matches!(
+                        e.kind(),
+                        ErrorKind::PermissionDenied | ErrorKind::InvalidData
+                    ) =>
+                {
+                    if !std::mem::replace(&mut said, true) {
+                        eprintln!("millryte: the journal could not be written, trying again: {e}");
+                    }
+                    std::thread::sleep(AGAIN);
+                }
+                other => return other,
+            }
+        }
     }
 
     /// The end of an update. The file stays, and so does the number of swaps.
@@ -266,12 +307,80 @@ fn write(home: &Path, j: &Journal) -> Result<()> {
     // F_FULLFSYNC on macOS.
     f.sync_all()?;
     std::fs::rename(&new, path(home))?;
+    #[cfg(test)]
+    tests::fail_here()?;
     File::open(home)?.sync_all()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local!(static FAILS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+
+    /// As when the disk is full or failing just after the rename.
+    pub(super) fn fail_here() -> Result<()> {
+        match FAILS.get() {
+            0 => Ok(()),
+            n => {
+                FAILS.set(n - 1);
+                Err(Error::from(ErrorKind::StorageFull))
+            }
+        }
+    }
+
+    fn helpers(home: &Path) -> Pen {
+        Pen::take(home, Owner::App).unwrap().sign_over().unwrap();
+        Pen::take(home, Owner::Helper).unwrap()
+    }
+
+    #[test]
+    fn a_write_that_fails_after_the_rename_is_not_taken_for_none() {
+        let d = tempfile::tempdir().unwrap();
+        let app = Pen::take(d.path(), Owner::App).unwrap();
+        app.begin("1", "2").unwrap();
+        app.hold(&one()).unwrap();
+        // Signed over, whatever the disk says of it. Then the app must not call the update off.
+        FAILS.set(1);
+        app.sign_over().unwrap();
+        assert!(app.clear().is_err());
+        let helper = Pen::take(d.path(), Owner::Helper).unwrap();
+
+        FAILS.set(1);
+        assert!(helper.write(State::Done).is_err());
+        assert_eq!(
+            read(d.path()).unwrap().state,
+            State::Done,
+            "but it is there"
+        );
+        FAILS.set(3);
+        helper.insist(|p| p.write(State::Done)).unwrap();
+        assert_eq!(FAILS.get(), 0, "again until there is no error");
+        // Not ours: it does not try for ever.
+        assert!(app.insist(|p| p.write(State::Done)).is_err());
+
+        // Not signed over when nothing could be written at all.
+        let d = tempfile::tempdir().unwrap();
+        let app = Pen::take(d.path(), Owner::App).unwrap();
+        app.begin("1", "2").unwrap();
+        std::fs::create_dir(d.path().join("journal.new")).unwrap();
+        assert!(app.sign_over().is_err());
+        assert_eq!(read(d.path()).unwrap().owner, Owner::App);
+    }
+
+    #[test]
+    fn each_update_has_an_id_of_its_own_until_it_is_cleared() {
+        let d = tempfile::tempdir().unwrap();
+        let app = Pen::take(d.path(), Owner::App).unwrap();
+        let a = app.begin("1", "2").unwrap();
+        app.hold(&one()).unwrap();
+        assert_eq!(read(d.path()).unwrap().update, Some(a.clone()));
+        app.clear().unwrap();
+        assert_eq!(read(d.path()).unwrap().update, None);
+        let text = std::fs::read_to_string(path(d.path())).unwrap();
+        assert!(!text.contains("update"), "as an older version writes it");
+        assert_ne!(app.begin("1", "2").unwrap(), a, "the same versions again");
+    }
 
     fn one() -> Vec<Change> {
         vec![Change {
@@ -339,7 +448,6 @@ mod tests {
             assert_eq!(commands(d.path()), Commands::Wait, "{bad}");
             for me in [Owner::App, Owner::Helper] {
                 assert!(Pen::take(d.path(), me).is_err());
-                assert!(Pen::take_over(d.path(), me).is_err());
             }
             assert_eq!(std::fs::read_to_string(path(d.path())).unwrap(), bad);
         }
@@ -358,7 +466,7 @@ mod tests {
         app.hold(&one()).unwrap();
         assert_eq!(commands(d.path()), Commands::Wait);
 
-        let helper = Pen::take_over(d.path(), Owner::Helper).unwrap();
+        let helper = helpers(d.path());
         let before = read(d.path()).unwrap();
         assert_eq!(
             (before.state, before.owner),
@@ -403,7 +511,7 @@ mod tests {
 
         // The helper's is left to it.
         let d = tempfile::tempdir().unwrap();
-        let helper = Pen::take_over(d.path(), Owner::Helper).unwrap();
+        let helper = helpers(d.path());
         helper.hold(&one()).unwrap();
         end(d.path()).unwrap();
         assert_eq!(read(d.path()).unwrap().state, State::Holding);

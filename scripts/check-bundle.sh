@@ -23,6 +23,7 @@ for i in 0 1 2 3; do
 done
 that "the table is still JSON" plutil -convert json -o /dev/null "$T"
 that "and is not a property list" grep -q '^ *{' "$T"
+that "macOS lets the helper take this version back (no update policy of its own)" eval '! plutil -extract NSUpdateSecurityPolicy raw "$DIR/out/Millryte.app/Contents/Info.plist" >/dev/null 2>&1'
 # The exact text, in the program itself.
 built_in() { perl -0777 -e 'local (@ARGV) = @ARGV; my ($t, $p) = map { open my $f, "<", $_ or die; <$f> } @ARGV; exit(index($p, $t) < 0)' "$T" "$1"; }
 that "that table is built into the app" built_in "$DIR/out/Millryte.app/Contents/MacOS/Millryte"
@@ -32,6 +33,13 @@ SAYS="$(codesign -dv "$L" 2>&1)"
 that "the launcher has an identifier of its own" grep -q "^Identifier=au.com.deverge.millryte.launcher$" <<<"$SAYS"
 SAYS="$(otool -L "$L"; strings "$L")"
 that "and brings neither SQLite nor AppKit" eval '[[ "$SAYS" == *libSystem* ]] && ! grep -qi "sqlite\|AppKit" <<<"$SAYS"'
+H="$DIR/out/Millryte.app/Contents/Helpers/millryte-helper"
+SAYS="$(codesign -dv "$H" 2>&1)"
+that "the helper has an identifier of its own" grep -q "^Identifier=au.com.deverge.millryte.helper$" <<<"$SAYS"
+cp "$H" "$DIR/helper"
+that "and is still signed when it is copied out of the app" codesign --verify --strict "$DIR/helper"
+SAYS="$(otool -L "$H")"
+that "and does without AppKit" eval '[[ "$SAYS" == *libSystem* && "$SAYS" != *AppKit* ]]'
 that "nothing changed after the app was signed" codesign --verify --deep --strict "$DIR/out/Millryte.app"
 # The icon that Info.plist names.
 icon() { echo "$1/Contents/Resources/$(plutil -extract CFBundleIconFile raw "$1/Contents/Info.plist").icns"; }

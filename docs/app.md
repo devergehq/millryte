@@ -9,6 +9,7 @@ How the menu-bar app is put together. What it agrees with the tools is in [tool-
 | `millryte-app` | The menu-bar app: `Contents/MacOS/Millryte` | Yes |
 | `millryte` | The command: the state of every tool, and start, stop, restart | Yes |
 | `launcher` | What the commands on PATH start. The app copies it to `~/.millryte/launcher` | Yes |
+| `millryte-helper` | Finishes an update, or takes it back. The app copies it out, and macOS runs the copy as a job of its own | Yes |
 | `headless` | The app without its menu, for tests and for trying a tool | No |
 | `stand-in` | A small tool that follows the agreement, and misbehaves when told to | No |
 
@@ -72,14 +73,33 @@ Logs are in `~/.millryte/logs`: `<tool>.log` is the tool's standard error, with 
 
 ## Updates
 
-Built so far, in `src/update/`: the part that cannot change anything real. Nothing in the app starts it yet.
+In `src/update/`. Nothing in the app starts an update yet: that comes with looking for new versions. What holds between
+the app, its helper and the tools is in [part 4 of the agreement](tool-agreement.md#4-the-lock-and-the-journal).
 
 | Step | What happens | If it fails |
 |---|---|---|
 | Try | Copies each store into `~/.millryte/trial`, runs the current version of each tool on its copy, then the new one. Safe mode, spare ports. Each must answer, and count the same rows | The copies are deleted. Says whether the new version is bad, or to try again later |
 | Hold, only if a store changes version | Commands wait, the tools stop, the app takes the lock, and looks until nobody has these stores open. 30 seconds in all | Lets everything go, starts the tools again, and names the program that was in the way |
+| Hand over | The helper says that it is ready, the app signs the journal over and quits | As above, and the helper's job is removed |
+| Back up, swap | The helper copies each store that changes, and exchanges the two apps in one step | The old app is started again |
+| Check | The new app and its tools must be healthy for 30 seconds without a break, within two minutes. Time asleep does not count. The tools refuse changes until then | Goes back: the old app, and the backup of each store that changed |
+| Done | The old app is deleted, and the helper removes itself | It is done again at the next start of the helper |
 
-- A new program gets two minutes for its first answer. macOS checks it at its first start, which has taken tens of seconds.
+A crash at any step, of the app, the helper or the Mac, leads on from that step. `tests/program.rs` kills them at each
+one, and loses the helper for good at each one, while an agent writes.
+
+| File | What it does |
+|---|---|
+| `begin.rs`, `handover.rs` | The app's part, up to the signature |
+| `helper.rs`, `src/bin/helper.rs` | Everything after it, from whichever step the journal names |
+| `swap.rs`, `healthy.rs`, `restore.rs` | The exchange, the check, and putting a store back |
+| `again.rs` | Gives macOS the helper's job again when it is gone |
+| `message.rs` | The helper's one message, for when no app can say what is in the way |
+| `power.rs` | No update on battery power below 20% |
+
+
+- In a trial, a new program gets two minutes for its first answer. macOS checks it at its first start, which has taken
+  tens of seconds.
 - Before anything is copied, and again before anything is held, the disk must have room for twice the copies and 100 MB.
 - The copies and the backups can be read by the user only. The last five backups are kept, in `~/.millryte/backups`.
 - A trial's tools are not among the app's tools, so the menu and `millryte status` cannot show one. If what such a tool says
@@ -225,7 +245,8 @@ scripts/check-launchd.sh
 
 The third has macOS run the app's link code under different signatures, with nothing on the screen. The last one signs a
 test app with an identifier of its own, has macOS run it, kills it, quits it, opens it again, changes it and removes it.
-Both need a "Developer ID Application" certificate, so they do not run in CI. `scripts/bundle-mac.sh` makes the
+Both need a "Developer ID Application" certificate, so they do not run in CI. With one,
+`MILLRYTE_TEST_SIGN="Developer ID Application" cargo test --test program` runs whole updates that ask for the real signature. `scripts/bundle-mac.sh` makes the
 bundle; the real identifier has to be asked for with `--real`, because opening that bundle adds it to your login items.
 
 ## At each release, the first one too: from a second device
@@ -264,4 +285,4 @@ LAUNCHER=<new Millryte.app>/Contents/Helpers/launcher cargo test --manifest-path
 
 ## Not built yet
 
-Swapping the app, going back, downloading, and putting the commands on PATH.
+Looking for new versions and downloading them, and putting the commands on PATH.

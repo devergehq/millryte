@@ -1,6 +1,6 @@
 [package]
 name = "millryte"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 rust-version = "1.90"
 license = "Apache-2.0"
@@ -12,6 +12,10 @@ description = "A menu-bar app that runs a set of local developer tools and keeps
 [[bin]]
 name = "millryte-app"
 path = "src/bin/app/main.rs"
+
+[[bin]]
+name = "millryte-helper"
+path = "src/bin/helper.rs"
 
 # It takes in two files of the library, whose tests already run there.
 [[bin]]

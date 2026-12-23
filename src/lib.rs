@@ -24,3 +24,34 @@ mod xpc;
 
 /// The version of docs/tool-agreement.md that this app follows.
 pub const AGREEMENT: u32 = 1;
+
+/// The app's own version. In a test build, a bundle can say that it is another one, so that one build can play two versions.
+pub fn version() -> String {
+    #[cfg(debug_assertions)]
+    if let Some(v) = config::Config::bundle()
+        .ok()
+        .and_then(|b| std::fs::read_to_string(b.join("Contents/Resources/test-version")).ok())
+    {
+        return v.trim().into();
+    }
+    env!("CARGO_PKG_VERSION").into()
+}
+
+/// For tests, in debug builds only: the program kills itself with SIGKILL when it gets here, once. `MILLRYTE_TEST_KILL` is
+/// `<who>:<step>`, and `MILLRYTE_TEST_KILLED` names a file that is made then.
+pub fn kill_here(_who: &str, _step: &str, _first: impl FnOnce()) {
+    #[cfg(debug_assertions)]
+    if let (Ok(at), Some(done)) = (
+        std::env::var("MILLRYTE_TEST_KILL"),
+        std::env::var_os("MILLRYTE_TEST_KILLED"),
+    ) {
+        if at == format!("{_who}:{_step}") && std::fs::File::create_new(done).is_ok() {
+            _first();
+            unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+            // The signal is for the process, and this thread could go on for a moment.
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+}
