@@ -35,7 +35,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup show
-      - run: cargo test --locked
+      # Every test file, also after one that fails: a second fault would otherwise cost a second run.
+      - run: cargo test --locked --no-fail-fast
       # The bundle without the company's certificate, so that its script cannot break unnoticed.
       # scripts/check-launchd.sh needs the certificate and a person's login, so it runs on a developer's Mac.
       # The stand-in plays the four tools, which are not in this repository.

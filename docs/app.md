@@ -252,13 +252,24 @@ top of `src/bin/stand-in.rs`.
 ## Checks
 
 ```
-cargo fmt --check && cargo clippy --all-targets && cargo test
+cargo fmt --check && cargo clippy --all-targets && scripts/test.sh
 scripts/check-bundle.sh <folder with the four tools>
 cargo test --test links -- --ignored --test-threads 4
 scripts/check-launchd.sh
 ```
 
-The third has macOS run the app's link code under different signatures, with nothing on the screen. The last one signs a
+**`scripts/test.sh` runs the same tests as `cargo test`, several files side by side.** Their folders are on a disk in memory, because an
+update forces each step onto the disk, and a Mac does only a few hundred of those in a second. GitHub runs `cargo test` on a real disk.
+While you work, `scripts/test.sh --changed` runs only what your changes can affect, and says what it left out.
+
+What keeps the tests quick, and has to stay so in new ones:
+
+- A test takes its processes from `tests/budget` before it starts them. No more than 40 run at once, whichever files run together.
+- macOS checks each new program file at its first start, which takes half a second or more, one after the other. So test apps are signed once, and
+  each test gets links to them. Never write into a program in a test app: replace the file.
+- Cases of one test run side by side with `each`.
+
+The third command has macOS run the app's link code under different signatures, with nothing on the screen. The last one signs a
 test app with an identifier of its own, has macOS run it, kills it, quits it, opens it again, changes it and removes it.
 Both need a "Developer ID Application" certificate, so they do not run in CI. With one,
 `MILLRYTE_TEST_SIGN="Developer ID Application" cargo test --test program` runs whole updates that ask for the real signature. `scripts/bundle-mac.sh` makes the
