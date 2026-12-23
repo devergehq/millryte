@@ -546,7 +546,11 @@ sequenceDiagram
   `A-Z a-z 0-9 = _ -`. Otherwise an agent could have it open any page.
 - Is signed with the hardened runtime and none of its exceptions. Otherwise another program could run inside it.
 - Is the only program with this identifier. The launcher, the MCP process, the helper and the `millryte` command each have
-  their own.
+  their own: the app's, then `.launcher`, `.mcp`, `.helper` and `.command`. `millryte dev` is part of the command.
+- Checks its whole bundle against its signature before it reads its table of tools, registers or listens, and ends if
+  anything was changed. macOS checks only the program for the tool, and not the table of tools beside it.
+- Opens the tool's plain address when no link comes within 10 seconds of the click, and says so in its log and in the menu,
+  without the link.
 - Runs from a launch agent in its bundle (`SMAppService.agent`), because only that can name a service and be kept running.
   `SMAppService.mainApp` takes no settings.
 

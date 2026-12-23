@@ -7,12 +7,16 @@ pub mod control;
 pub mod env;
 pub mod health;
 pub mod http;
+pub mod links;
+pub mod offer;
 pub mod ports;
+pub mod seal;
 pub mod signals;
 pub mod spawn;
 pub mod status;
 pub mod supervisor;
 mod tool;
+mod xpc;
 
 /// The version of docs/tool-agreement.md that this app follows.
 pub const AGREEMENT: u32 = 1;

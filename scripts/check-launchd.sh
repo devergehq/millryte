@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Check the signed app as macOS runs it: registered with SMAppService, killed, quit, opened again, removed.
 #
-#   scripts/check-launchd.sh            # about a minute
+#   scripts/check-launchd.sh            # about a minute and a half
 #
 # It uses an identifier, ports and a folder of its own, with the stand-in as all four tools, and removes them at
 # the end, also when a check fails. macOS may show "Background Items Added" once. It needs the signing identity.
@@ -38,14 +38,15 @@ ended() { ! kill -0 "$1" 2>/dev/null; }
 tool_pids() { M status --json | sed -n 's/.*"pid": \([0-9]*\).*/\1/p'; }
 trap finish EXIT
 
+ENV="\"env\": { \"STAND_IN_APP\": \"$ID\" }"
 cat > "$DIR/table.json" <<T
 { "identifier": "$ID", "home": "$DIR/home", "tools": [
-  { "name": "drafting-desk", "title": "Drafting Desk", "port": 27341, "program": "Helpers/stand-in" },
-  { "name": "review-desk", "title": "Review Desk", "port": 27777, "program": "Helpers/stand-in" },
-  { "name": "floor", "title": "Floor", "port": 24777, "program": "Helpers/stand-in" },
-  { "name": "rulebook", "title": "Rulebook", "port": 24778, "program": "Helpers/stand-in" } ] }
+  { "name": "drafting-desk", "title": "Drafting Desk", "port": 27341, "program": "Helpers/stand-in", $ENV },
+  { "name": "review-desk", "title": "Review Desk", "port": 27777, "program": "Helpers/stand-in", $ENV },
+  { "name": "floor", "title": "Floor", "port": 24777, "program": "Helpers/stand-in", $ENV },
+  { "name": "rulebook", "title": "Rulebook", "port": 24778, "program": "Helpers/stand-in", $ENV } ] }
 T
-cargo build -q --manifest-path "$ROOT/Cargo.toml" --bin stand-in || exit 1
+cargo build -q --manifest-path "$ROOT/Cargo.toml" --bin stand-in || { no "build"; exit 1; }
 BIN="${CARGO_TARGET_DIR:-$ROOT/target}/debug"
 "$ROOT/scripts/bundle-mac.sh" --test "$ID" "$DIR/table.json" "$BIN" "$DIR" >/dev/null || { no "bundle and sign"; exit 1; }
 
@@ -56,6 +57,19 @@ that "the command does not pass for the app" eval '! codesign --verify -R="$RULE
 ABOUT="$(codesign -dvv "$APP" 2>&1)"
 that "hardened runtime" grep -q "flags=.*runtime" <<<"$ABOUT"
 that "with no exceptions" eval '[[ -z "$(codesign -d --entitlements - --xml "$APP" 2>/dev/null)" ]]'
+
+# Changed after signing, it must end before macOS hears of it. (The program alone still passes the tools' check.)
+mkdir "$DIR/changed" && ditto "$APP" "$DIR/changed/Millryte.app"
+change() { sed -i '' 's/"Rulebook"/"Rulebock"/' "$1/Contents/Resources/millryte.json"; }
+restore() { sed -i '' 's/"Rulebock"/"Rulebook"/' "$1/Contents/Resources/millryte.json"; }
+change "$DIR/changed/Millryte.app"
+SAYS="$("$DIR/changed/Millryte.app/Contents/MacOS/Millryte" 2>&1)"; CODE=$?
+that "with a changed table, it ends and says why" eval '[[ $CODE == 1 && "$SAYS" == *"not as it was signed"* ]]'
+# The signature is what it must complain about, so the table was not read before the check.
+echo "not a table" > "$DIR/changed/Millryte.app/Contents/Resources/millryte.json"
+SAYS="$("$DIR/changed/Millryte.app/Contents/MacOS/Millryte" 2>&1)"; CODE=$?
+that "it checks before it reads the table" eval '[[ $CODE == 1 && "$SAYS" == *"not as it was signed"* ]]'
+that "and macOS was not told about it" gone
 
 "$APP/Contents/MacOS/Millryte" || { no "opened by hand, it hands over to macOS"; exit 1; }
 if soon 25 running; then ok "macOS runs it, and all four tools run"; else
@@ -105,4 +119,14 @@ that "and then ends" soon 12 no_pid
 for p in $TOOLS; do that "and tool $p with it" ended "$p" || true; done
 if ! ended "$P"; then kill -9 "$P"; fi
 wait "$ASK"
+
+# The same when macOS starts it: no tool, no port, and nothing that listens for links.
+change "$APP"
+launchctl kickstart "$JOB"
+# Its own path: the other changed copy has written to the same log.
+refused() { grep -q "$APP is not as it was signed" "$DIR/home/logs/app.log"; }
+that "changed while it was down, it says why in its log" soon 10 refused
+that "and does not run" eval '! M status >/dev/null 2>&1'
+restore "$APP"
+that "put right, macOS starts it again by itself" soon 25 running
 if [[ -n "${KEEP_OPEN:-}" ]]; then echo "open for $KEEP_OPEN s: $APP"; sleep "$KEEP_OPEN"; fi

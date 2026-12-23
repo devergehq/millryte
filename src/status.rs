@@ -22,6 +22,8 @@ pub struct ToolStatus {
     pub summary: String,
     /// Why, when there is more to say.
     pub reason: Option<String>,
+    /// What the user should know about the last Open. The menu shows it while the tool runs.
+    pub note: Option<String>,
     /// Whether the user has to do something about it. Puts a dot on the menu-bar icon.
     pub needs_attention: bool,
     pub pid: Option<i32>,
@@ -92,7 +94,7 @@ impl Status {
         let mut s = format!("{}\n", self.heading());
         for t in &self.tools {
             s += &format!("  {:wide$}  {}  {}\n", t.name, t.address, t.summary);
-            if let Some(r) = &t.reason {
+            for r in t.reason.iter().chain(&t.note) {
                 s += &format!("  {:wide$}  {r}\n", "");
             }
             if t.needs_attention {
