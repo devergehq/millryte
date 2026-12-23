@@ -76,8 +76,14 @@ fn mode(p: &Path) -> u32 {
 /// A script in place of `millryte store-holders`.
 fn fake(dir: &Path, body: &str) -> PathBuf {
     let f = dir.join("asker");
-    std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::write(
+        &f,
+        format!("#!/bin/sh\n[ \"$1\" = warm ] && exit\n{body}\n"),
+    )
+    .unwrap();
     std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // macOS scans a new program before its first start, which takes seconds on a busy Mac.
+    assert!(Command::new(&f).arg("warm").status().unwrap().success());
     f
 }
 
@@ -1368,4 +1374,45 @@ fn an_update_that_is_the_helpers_is_left_to_it() {
         (journal::State::GoingBack, Owner::Helper)
     );
     assert!(home.join("trial").exists());
+}
+
+#[test]
+fn a_trials_tool_that_hung_before_it_opened_its_copy_is_ended_by_the_next_app() {
+    let runs = |pid| unsafe { libc::kill(pid, 0) } == 0;
+    let dir = App::dir();
+    let new = dir.path().join("new.json");
+    let table = std::fs::read_to_string(&new).unwrap();
+    // The last of the times that are noted is its.
+    std::fs::write(&new, table.replace("store=2", "store=2,slow=300000")).unwrap();
+    let a = App::trying(dir, None);
+    let noted = || -> Vec<i32> {
+        let text = std::fs::read(a.home().join("started.json")).unwrap_or_default();
+        let v: serde_json::Value = serde_json::from_slice(&text).unwrap_or_default();
+        let all = v.as_array().cloned().unwrap_or_default();
+        all.iter()
+            .map(|p| p["pid"].as_i64().unwrap() as i32)
+            .collect()
+    };
+    let sleeps = |pid: &i32| {
+        let mut args = Command::new("/bin/ps");
+        let out = args
+            .args(["-E", "-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).contains("slow=300000")
+    };
+    soon("it hangs", || noted().iter().any(sleeps));
+    let pid = noted().into_iter().find(sleeps).unwrap();
+    let copy = a.home().join("trial/floor/copy.db");
+    let who = Looker::new(Path::new(HELPER)).who(&[copy], S(60)).unwrap();
+    assert!(
+        who.iter().all(|(p, _)| p.pid != pid),
+        "it has opened its copy"
+    );
+    let dir = a.kill();
+    std::thread::sleep(S(1));
+    assert!(runs(pid), "nobody ended it");
+    let a = App::start(dir, &[]);
+    a.run();
+    assert!(!runs(pid), "{pid} still runs");
 }

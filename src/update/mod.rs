@@ -245,11 +245,15 @@ pub fn at_start(
     Ok(Start::Go)
 }
 
-/// For `at_start`.
+/// For `at_start`: no tool of an app that is gone runs on. Most end by themselves, because their input is closed.
 pub fn end_leftovers(config: &Config) {
     let file = |t: &ToolConfig| Some(t.program.file_name()?.to_str()?.to_owned());
     let names: Vec<String> = config.tools.iter().filter_map(file).collect();
     trial::end_leftovers(&config.home, &look::Looker::new(&config.helper), &names);
+    // One that hung before it opened anything is known only by the note that was made when it was started.
+    if !started::end(&config.home, Duration::from_secs(1)) {
+        eprintln!("millryte: a tool of an app that is gone does not end");
+    }
 }
 
 /// For an app that stays: whether it still has to. It tries again to clear what is its own.

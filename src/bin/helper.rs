@@ -180,7 +180,8 @@ fn message_if_needed(home: &Path, app: &str, told: Arc<Mutex<Option<Told>>>) {
     let (home, app) = (home.to_owned(), app.to_owned());
     std::thread::spawn(move || {
         let fast = cfg!(debug_assertions) && std::env::var_os("MILLRYTE_TEST_FAST").is_some();
-        let after = if fast { Duration::from_secs(2) } else { AFTER };
+        // Longer than macOS takes to scan a new program on a busy Mac.
+        let after = if fast { Duration::from_secs(8) } else { AFTER };
         let mut need = Need::new(after);
         loop {
             std::thread::sleep(after / 30);

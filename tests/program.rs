@@ -398,7 +398,7 @@ fn the_user_is_told_in_the_app_or_by_one_message_and_a_download_ends_it() {
         assert!(notice.busy, "no Quit now");
         let answers = notice.told.unwrap().answers;
         assert_eq!(answers, [helper::Answer::Keep]);
-        std::thread::sleep(S(3));
+        std::thread::sleep(S(10));
         assert!(!message.exists(), "an app can tell it");
         // Now nobody can.
         std::fs::remove_dir_all(w.place()).unwrap();
@@ -410,7 +410,7 @@ fn the_user_is_told_in_the_app_or_by_one_message_and_a_download_ends_it() {
             "{text}"
         );
         std::fs::remove_file(&message).unwrap();
-        std::thread::sleep(S(5));
+        std::thread::sleep(S(10));
         assert!(!message.exists(), "only once");
         // Whole, as the Finder does it. In an app that macOS has started, it does not let every program change something.
         let download = w.root().join("Millryte.app");
