@@ -4,6 +4,7 @@ use crate::config::{Config, Timing};
 use crate::status::{Notice, Status, ToolStatus};
 use crate::tool::{Msg, Runner, Shared};
 use crate::update;
+use crate::update::helper::{Answer, Told};
 use serde::{Deserialize, Serialize};
 use std::io::Result;
 use std::path::PathBuf;
@@ -32,7 +33,7 @@ pub struct Supervisor {
     tools: Vec<Tool>,
     home: PathBuf,
     real: bool,
-    notice: Option<Notice>,
+    notice: Mutex<Option<Notice>>,
     /// What is wrong with the commands on PATH.
     commands: Mutex<Vec<String>>,
     /// Why the local names are off.
@@ -54,7 +55,7 @@ impl Supervisor {
             tools: tools.collect(),
             home: config.home.clone(),
             real: config.real,
-            notice: Some(why),
+            notice: Mutex::new(Some(why)),
             commands: Mutex::default(),
             names: Mutex::default(),
         }
@@ -81,6 +82,33 @@ impl Supervisor {
 
     /// Take every port and start every tool. Returns at once.
     pub fn start(config: &Config, timing: Timing) -> Result<Supervisor> {
+        Supervisor::with(config, timing, true)
+    }
+
+    /// The same for a new version that is being checked: no tool accepts a change until `accept_changes`.
+    pub fn checking(config: &Config, timing: Timing) -> Result<Supervisor> {
+        let s = Supervisor::with(config, timing, false)?;
+        s.say(Some(Notice {
+            text: "This new version is being checked. The tools accept changes in a moment.".into(),
+            busy: true,
+            ..Notice::default()
+        }));
+        Ok(s)
+    }
+
+    pub fn accept_changes(&self) {
+        for t in &self.tools {
+            let _ = t.tx.send(Msg::Changes(true));
+        }
+        self.say(None);
+    }
+
+    /// Above all tools, in the menu and in the status.
+    pub fn say(&self, n: Option<Notice>) {
+        *self.notice.lock().unwrap() = n;
+    }
+
+    fn with(config: &Config, timing: Timing, changes: bool) -> Result<Supervisor> {
         let logs = config.home.join("logs");
         std::fs::create_dir_all(&logs)?;
         let tools = config.tools.iter().map(|t| {
@@ -94,6 +122,7 @@ impl Supervisor {
                 shared: shared.clone(),
                 tx: tx.clone(),
                 rx,
+                changes,
             };
             let thread = std::thread::Builder::new()
                 .name(t.name.clone())
@@ -109,10 +138,15 @@ impl Supervisor {
             tools: tools.collect::<Result<_>>()?,
             home: config.home.clone(),
             real: config.real,
-            notice: None,
+            notice: Mutex::default(),
             commands: Mutex::default(),
             names: Mutex::default(),
         })
+    }
+
+    /// What the user has decided about the update that waits. The helper looks for it every few seconds.
+    pub fn answer(&self, told: &Told, a: Answer) -> Result<()> {
+        told.answer(&self.home, a)
     }
 
     pub fn status(&self) -> Status {
@@ -122,9 +156,9 @@ impl Supervisor {
             .map(|t| t.shared.lock().unwrap().now())
             .collect();
         Status {
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: crate::version(),
             test_copy: !self.real || tools.iter().any(|t| t.stand_in),
-            notice: self.notice.clone(),
+            notice: self.notice.lock().unwrap().clone(),
             commands: self.commands.lock().unwrap().clone(),
             names: self.names.lock().unwrap().clone(),
             tools,

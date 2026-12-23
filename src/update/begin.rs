@@ -1,0 +1,231 @@
+//! The app's part of an update: look whether it can be done, try it, hold everything still, and hand it to the helper.
+
+use super::handover::Door;
+use super::helper::{self, Plan};
+use super::hold;
+use super::jobs::{self, Job, Jobs};
+use super::look::Looker;
+use super::power;
+use super::swap::{App, Sealed};
+use super::trial::{self, Attempt, Tried};
+use super::{helper_job, store, CalledOff, Patience, Step};
+use crate::config::Config;
+use crate::spawn::{self, Exit};
+use crate::supervisor::Supervisor;
+use std::ffi::CString;
+use std::io::{Error, Result};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Until macOS has started the helper and it has connected, and until it has said that it is ready.
+const CONNECT: Duration = Duration::from_secs(60);
+const READY: Duration = Duration::from_secs(10);
+/// How long the helper waits at the other end, while the tools stop and the stores become quiet.
+pub const HANDED: Duration = Duration::from_secs(120);
+
+pub struct Begin<'a> {
+    pub now: &'a Config,
+    /// The app in place, which runs this.
+    pub place: &'a Path,
+    pub tools: &'a Supervisor,
+    /// Those that run and are healthy now.
+    pub healthy: &'a [String],
+    pub jobs: &'a dyn Jobs,
+    pub sealed: Sealed<'a>,
+    pub patience: Patience,
+    pub step: Step<'a>,
+}
+
+/// Where a new version is put before `run`.
+pub fn new_app(home: &Path) -> PathBuf {
+    helper::folder(home).join("Millryte.app")
+}
+
+/// The helper of the version that is being replaced, so that it writes what that version can read. A copy, because the app
+/// that it comes from is moved.
+pub fn helper_copy(home: &Path) -> PathBuf {
+    helper::folder(home).join("helper")
+}
+
+/// Copy it out of this app. Never over a file that may still run.
+pub(super) fn put_helper(app: &Path, home: &Path) -> Result<()> {
+    let new = helper::folder(home).join("helper.new");
+    std::fs::copy(app.join("Contents/Helpers/millryte-helper"), &new)?;
+    std::fs::rename(new, helper_copy(home))
+}
+
+/// The job that finishes an update. It needs nothing but this to begin again.
+pub fn job(home: &Path, identifier: &str, place: &Path) -> Job {
+    let text = |p: &Path| p.display().to_string();
+    let args = [
+        "--home",
+        &text(home),
+        "--app",
+        identifier,
+        "--place",
+        &text(place),
+    ];
+    Job {
+        label: helper_job(identifier),
+        program: helper_copy(home),
+        args: args.map(str::to_owned).to_vec(),
+    }
+}
+
+fn later(what: &str) -> impl Fn(Error) -> CalledOff + '_ {
+    move |e| CalledOff::Later(format!("{what}: {e}"))
+}
+
+impl Begin<'_> {
+    /// `Ok` means that the update is the helper's now. **The app must then stop its tools and end with 0, and do nothing
+    /// else.** After an error nothing real has changed, and the tools run again.
+    pub fn run(&self) -> std::result::Result<(), CalledOff> {
+        let me = helper_job(&self.now.identifier);
+        let gone = || jobs::removed(self.jobs, &me, Duration::from_secs(10));
+        gone().map_err(later("An earlier update is not quite finished"))?;
+        let done = self.with(&me);
+        if done.is_err() {
+            helper::forget(&self.now.home);
+            // Its own look at the journal ends it, too.
+            if let Err(e) = gone() {
+                eprintln!(
+                    "millryte: the helper of an update that was called off is still there: {e}"
+                );
+            }
+        }
+        done
+    }
+
+    fn with(&self, me: &str) -> std::result::Result<(), CalledOff> {
+        if let Some(why) = power::too_little() {
+            return Err(CalledOff::Later(why));
+        }
+        let home = &self.now.home;
+        let new_at = new_app(home);
+        let first = "The update could not start";
+        let (old, new) = self.possible(&new_at).map_err(later(first))?;
+        let sealed = |p: &Path| {
+            (self.sealed)(p)
+                .ok_or_else(|| CalledOff::Later(format!("{} is not as it was signed", p.display())))
+        };
+        let code = sealed(self.place)?;
+        sealed(&new_at)?;
+        // The same as the one that is built into the new app, and just seen to be signed with it: see scripts/check-bundle.sh.
+        let config = Config::load(&new_at.join("Contents/Resources/millryte.json"));
+        let config = config.map_err(later(first))?;
+
+        let tried = trial::run(&Attempt {
+            now: self.now,
+            new: &config,
+            from: &old.version,
+            to: &new.version,
+            healthy: self.healthy,
+            patience: self.patience,
+            step: self.step,
+        })?;
+        // A trial can take minutes.
+        if let Some(why) = power::too_little() {
+            tried.end();
+            return Err(CalledOff::Later(why));
+        }
+        let plan = Plan {
+            id: tried.id.clone(),
+            at: self.place.into(),
+            other: new_at,
+            old,
+            code,
+            new,
+            stores: tried.stores.clone(),
+            tools: self.healthy.to_vec(),
+        };
+        let met = match self.call(&plan, me) {
+            Ok(m) => m,
+            Err(e) => {
+                tried.end();
+                return Err(later("The helper could not be started")(e));
+            }
+        };
+        (self.step)("helper connected");
+        self.hand(tried, met)
+    }
+
+    /// Everything that can be known without running anything.
+    fn possible(&self, new_at: &Path) -> Result<(App, App)> {
+        let folder = self.place.parent().unwrap_or(Path::new("/"));
+        let c = CString::new(folder.as_os_str().as_bytes())?;
+        if unsafe { libc::access(c.as_ptr(), libc::W_OK) } != 0 {
+            return Err(Error::other(format!(
+                "you may not change what is in {}",
+                folder.display()
+            )));
+        }
+        if std::fs::metadata(self.place)?.dev() != std::fs::metadata(new_at)?.dev() {
+            return Err(Error::other(
+                "Millryte is not on the same disk as your home folder",
+            ));
+        }
+        for app in [self.place, new_at] {
+            if has_a_policy(app)? {
+                return Err(Error::other(
+                    "one of the two versions does not let itself be replaced",
+                ));
+            }
+        }
+        Ok((App::at(self.place)?, App::at(new_at)?))
+    }
+
+    fn call(&self, plan: &Plan, me: &str) -> Result<super::handover::Met> {
+        let home = &self.now.home;
+        plan.write(home)?;
+        put_helper(self.place, home)?;
+        store::folder(&helper::folder(home))?;
+        let door = Door::open(home)?;
+        self.jobs
+            .add(&job(home, &self.now.identifier, self.place))?;
+        (self.step)("helper registered");
+        door.wait(self.jobs, me, &plan.id, CONNECT)
+    }
+
+    fn hand(&self, tried: Tried, met: super::handover::Met) -> std::result::Result<(), CalledOff> {
+        let looker = Looker::new(&self.now.helper);
+        let home = &self.now.home;
+        let held = hold::hold(tried, home, self.tools, &looker, &self.patience, self.step)?;
+        let signed = met.hand(held.lock.as_deref(), READY).and_then(|()| {
+            (self.step)("helper ready");
+            held.pen.sign_over()
+        });
+        match signed {
+            Ok(()) => {
+                (self.step)("signed over");
+                Ok(())
+            }
+            Err(e) => {
+                held.let_go();
+                Err(later("The update could not be handed to its helper")(e))
+            }
+        }
+    }
+}
+
+/// Whether this app decides itself who may replace it. macOS could then keep the helper from taking it back.
+fn has_a_policy(app: &Path) -> Result<bool> {
+    let list = app.join("Contents/Info.plist");
+    let list = list
+        .to_str()
+        .ok_or_else(|| Error::other("a path that is not UTF-8"))?;
+    let args = ["-convert", "json", "-o", "-", list];
+    match spawn::run(
+        Path::new("/usr/bin/plutil"),
+        &args,
+        Duration::from_secs(5),
+        || {},
+    ) {
+        Some((Exit::Code(0), text)) => {
+            let v: serde_json::Value = serde_json::from_str(&text)?;
+            Ok(!v["NSUpdateSecurityPolicy"].is_null())
+        }
+        _ => Err(Error::other(format!("{list} could not be read"))),
+    }
+}

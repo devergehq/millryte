@@ -5,17 +5,33 @@
 //! |---|---|
 //! | `lock`, `journal` | The app, the helper, and the launcher behind every command. Neither needs SQLite |
 //! | `look`, `store` | The app and the helper |
-//! | `trial`, `hold` | The app |
+//! | `jobs`, `handover` | The app and the helper |
+//! | `started` | The app notes the tools that it starts, and the helper ends them |
+//! | `again` | The app, when an update is open and its helper is gone |
+//! | `helper`, `healthy`, `swap` | The helper. The app asks `swap` which one is in place |
+//! | `restore` | The helper, and the app in its place |
+//! | `trial`, `hold`, `power` | The app |
 
+pub mod again;
+pub mod begin;
+pub mod handover;
+pub mod healthy;
+pub mod helper;
 pub mod hold;
+pub mod jobs;
 pub mod journal;
 pub mod lock;
 pub mod look;
+pub mod message;
+pub mod power;
+pub mod restore;
+pub mod started;
 pub mod store;
+pub mod swap;
 pub mod trial;
 
 use crate::config::{Config, ToolConfig};
-use crate::spawn::{self, Exit};
+
 use crate::status::Notice;
 use journal::{Journal, Owner, Pen, State};
 use look::{NotQuiet, Program};
@@ -130,6 +146,8 @@ pub fn helper_job(identifier: &str) -> String {
 pub enum Start {
     /// As usual. What an earlier update left behind is gone.
     Go,
+    /// This is the new version, and the helper is checking it: run the tools, but let them accept no change until `verdict`.
+    Check,
     /// Hold no port, start no tool, change nothing, and say this.
     Stay(Notice),
 }
@@ -145,17 +163,35 @@ pub enum Helper {
 }
 
 pub fn helper(identifier: &str) -> Helper {
-    let job = format!(
-        "gui/{}/{}",
-        unsafe { libc::getuid() },
-        helper_job(identifier)
-    );
-    let ctl = Path::new("/bin/launchctl");
-    match spawn::run(ctl, &["print", &job], Duration::from_secs(5), || {}) {
-        Some((Exit::Code(0), _)) => Helper::There,
-        // "Could not find specified service". It has other codes for what it could not find out.
-        Some((Exit::Code(113), _)) => Helper::Gone,
-        _ => Helper::Unknown,
+    // Only asked, so it needs no folder.
+    let macos = jobs::Launchd { files: "/".into() };
+    match jobs::Jobs::find(&macos, &helper_job(identifier)) {
+        jobs::Found::There(_) => Helper::There,
+        jobs::Found::Gone => Helper::Gone,
+        jobs::Found::Unknown => Helper::Unknown,
+    }
+}
+
+/// Whether the helper has just put this version in place, and has not decided about it.
+pub fn checked(home: &Path) -> bool {
+    journal::read(home).is_ok_and(|j| {
+        j.owner == Owner::Helper
+            && j.state == State::Swapped
+            && j.to.as_deref() == Some(crate::version().as_str())
+    })
+}
+
+/// Returns once the helper has decided for this version. If it decides against it, it ends this app. `say` gets what the helper
+/// waits for meanwhile.
+pub fn verdict(home: &Path, say: impl Fn(helper::Told)) {
+    loop {
+        if let Some(t) = helper::told(home) {
+            say(t);
+        }
+        match journal::read(home) {
+            Ok(j) if matches!(j.state, State::Done | State::None) => return,
+            _ => std::thread::sleep(Duration::from_millis(500)),
+        }
     }
 }
 
@@ -165,11 +201,15 @@ pub fn at_start(
     helper: impl Fn() -> Helper,
     leftovers: impl Fn(),
 ) -> std::io::Result<Start> {
+    if checked(home) && helper() != Helper::Gone {
+        return Ok(Start::Check);
+    }
     if let Some(why) = stay(home, &helper) {
         return Ok(Start::Stay(why));
     }
     let j = journal::read(home)?;
     if j.owner == Owner::App {
+        helper::forget(home);
         // Nothing real has changed. The journal goes first, because commands wait for it. The copies are looked for at
         // every start, whatever the journal says: the app can have ended between the two.
         let old = (j.state != State::None).then_some(j);
@@ -193,7 +233,7 @@ pub fn at_start(
                         "An update was cut off, and what it left cannot be cleared: {e}. {SAFE} Millryte keeps trying. \
                          If this stays, make room on the disk or restart the Mac."
                     );
-                    return Ok(Start::Stay(Notice { text, wrong: true }));
+                    return Ok(Start::Stay(wrong(text)));
                 }
             }
         }
@@ -205,11 +245,15 @@ pub fn at_start(
     Ok(Start::Go)
 }
 
-/// For `at_start`.
+/// For `at_start`: no tool of an app that is gone runs on. Most end by themselves, because their input is closed.
 pub fn end_leftovers(config: &Config) {
     let file = |t: &ToolConfig| Some(t.program.file_name()?.to_str()?.to_owned());
     let names: Vec<String> = config.tools.iter().filter_map(file).collect();
     trial::end_leftovers(&config.home, &look::Looker::new(&config.helper), &names);
+    // One that hung before it opened anything is known only by the note that was made when it was started.
+    if !started::end(&config.home, Duration::from_secs(1)) {
+        eprintln!("millryte: a tool of an app that is gone does not end");
+    }
 }
 
 /// For an app that stays: whether it still has to. It tries again to clear what is its own.
@@ -272,9 +316,39 @@ pub fn ended(home: &Path) {
 
 const SAFE: &str = "No tool was started, so that no data is at risk.";
 
-fn finishing() -> Notice {
+pub fn finishing() -> Notice {
     let text = "An update is being finished. The tools start by themselves afterwards.".into();
-    Notice { text, wrong: false }
+    Notice {
+        text,
+        busy: true,
+        ..Notice::default()
+    }
+}
+
+/// What the user has to know when the helper could not be given to macOS again.
+pub fn no_helper(went: &again::Went) -> Option<Notice> {
+    use again::Went;
+    match went {
+        Went::Fine | Went::Registered => None,
+        Went::Off => Some(Notice {
+            login_items: true,
+            ..wrong(
+                "An update was cut off. Turn Millryte on under Login Items in System Settings, and it finishes by itself."
+                    .into(),
+            )
+        }),
+        Went::Failed(e) => Some(wrong(format!(
+            "An update was cut off, and it could not be taken up again: {e}. {SAFE} Millryte keeps trying."
+        ))),
+    }
+}
+
+fn wrong(text: String) -> Notice {
+    Notice {
+        text,
+        wrong: true,
+        ..Notice::default()
+    }
 }
 
 /// Why the tools must not start, if so, and what the user can do about it.
@@ -290,7 +364,7 @@ fn stay(home: &Path, helper: impl Fn() -> Helper) -> Option<Notice> {
     }
     let text = match why {
         None => format!(
-            "An update was cut off, and nothing is finishing it. {SAFE} Restart the Mac. If this stays, install the \
+            "An update was cut off, and nothing is finishing it. {SAFE} Millryte keeps trying. If this stays, install the \
              newest Millryte."
         ),
         Some(e) => format!(
@@ -299,12 +373,13 @@ fn stay(home: &Path, helper: impl Fn() -> Helper) -> Option<Notice> {
             home.join("journal.json").display()
         ),
     };
-    Some(Notice { text, wrong: true })
+    Some(wrong(text))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spawn;
     use journal::Change;
 
     #[test]
@@ -323,7 +398,8 @@ mod tests {
         assert_eq!(start(true), Start::Go);
         assert!(!file.exists(), "no file means no update, and none is made");
 
-        let helper = Pen::take_over(home, Owner::Helper).unwrap();
+        Pen::take(home, Owner::App).unwrap().sign_over().unwrap();
+        let helper = Pen::take(home, Owner::Helper).unwrap();
         let one = [Change {
             tool: "floor".into(),
             from: 1,
@@ -346,7 +422,10 @@ mod tests {
             let Start::Stay(n) = start(false) else {
                 panic!("{state:?}")
             };
-            assert!(n.wrong && n.text.contains("Restart the Mac"), "{n:?}");
+            assert!(
+                n.wrong && n.text.contains("nothing is finishing it"),
+                "{n:?}"
+            );
             assert_eq!(std::fs::read(&file).unwrap(), before);
         }
         asked.set(0);
@@ -370,6 +449,37 @@ mod tests {
         };
         assert!(n.wrong && n.text.contains("its format is 2") && n.text.contains("to the Bin"));
         assert_eq!(std::fs::read(&file).unwrap(), br#"{"format":2}"#);
+    }
+
+    #[test]
+    fn a_version_that_is_being_checked_says_what_the_helper_waits_for() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().to_owned();
+        let app = Pen::take(&home, Owner::App).unwrap();
+        app.begin("1.2.0", "1.3.0").unwrap();
+        app.sign_over().unwrap();
+        let helper = Pen::take(&home, Owner::Helper).unwrap();
+        helper.write(State::Swapped).unwrap();
+        store::folder(&helper::folder(&home)).unwrap();
+        helper::tell(
+            &home,
+            Some(&helper::Told {
+                text: "Another program has the port".into(),
+                safe: true,
+                ..Default::default()
+            }),
+        );
+        let (tx, said) = std::sync::mpsc::channel();
+        let at = home.clone();
+        let checked = std::thread::spawn(move || verdict(&at, |t| drop(tx.send(t.text))));
+        let limit = std::time::Duration::from_secs(5);
+        assert_eq!(
+            said.recv_timeout(limit).unwrap(),
+            "Another program has the port"
+        );
+        assert!(!checked.is_finished(), "nothing is decided yet");
+        helper.write(State::Done).unwrap();
+        checked.join().unwrap();
     }
 
     #[test]

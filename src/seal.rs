@@ -13,12 +13,17 @@ extern "C" {
     fn CFURLCreateFromFileSystemRepresentation(a: Ref, path: *const u8, n: isize, dir: u8) -> Ref;
     fn CFStringCreateWithCString(a: Ref, text: *const c_char, encoding: u32) -> Ref;
     fn CFRelease(o: Ref);
+    fn CFDictionaryGetValue(d: Ref, key: Ref) -> Ref;
+    fn CFDataGetLength(d: Ref) -> isize;
+    fn CFDataGetBytePtr(d: Ref) -> *const u8;
 }
 #[link(name = "Security", kind = "framework")]
 extern "C" {
     fn SecStaticCodeCreateWithPath(url: Ref, flags: u32, code: *mut Ref) -> i32;
     fn SecRequirementCreateWithString(text: Ref, flags: u32, requirement: *mut Ref) -> i32;
     fn SecStaticCodeCheckValidity(code: Ref, flags: u32, requirement: Ref) -> i32;
+    fn SecCodeCopySigningInformation(code: Ref, flags: u32, info: *mut Ref) -> i32;
+    static kSecCodeInfoUnique: Ref;
 }
 
 /// Every architecture, the programs inside, strictly, and no link that leads out of the bundle.
@@ -40,9 +45,35 @@ pub fn requirement(app: &str) -> String {
 
 /// `rule` is what its signature has to be. `Err` says what is wrong, for a log.
 pub fn check(bundle: &Path, rule: &str) -> Result<(), String> {
+    sealed(bundle, rule).map(|_| ())
+}
+
+/// Whether it is the app with this identifier, or, if it is no folder, a copy of its helper. For updates: gives its hash.
+pub fn ours(what: &Path, app: &str) -> Result<String, String> {
+    let name = if what.is_dir() {
+        app.to_owned()
+    } else {
+        format!("{app}.helper")
+    };
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MILLRYTE_TEST_NO_CERTIFICATE").is_some() {
+        return sealed(what, &format!("identifier \"{name}\""));
+    }
+    sealed(what, &requirement(&name))
+}
+
+/// Whole, but signed by somebody else or as another app.
+pub fn foreign(what: &Path, app: &str) -> bool {
+    ours(what, app).is_err() && sealed(what, "always").is_ok()
+}
+
+/// The hash of its signed code, if it is still as it was signed and fits `rule`. Two apps with the same one, both checked here,
+/// are copies of each other. **The hash alone says nothing** about the files beside the program, nor about the programs inside.
+pub fn sealed(bundle: &Path, rule: &str) -> Result<String, String> {
     use std::os::unix::ffi::OsStrExt;
     let bytes = bundle.as_os_str().as_bytes();
     let path = CString::new(bytes).map_err(|e| e.to_string())?;
+    let mut hash = String::new();
     let text = CString::new(rule).map_err(|e| e.to_string())?;
     let status = unsafe {
         let mut rule = std::ptr::null();
@@ -73,6 +104,19 @@ pub fn check(bundle: &Path, rule: &str) -> Result<(), String> {
         CFRelease(url);
         if status == 0 {
             status = SecStaticCodeCheckValidity(code, FLAGS, rule);
+            let mut info = std::ptr::null();
+            if status == 0 {
+                status = SecCodeCopySigningInformation(code, 0, &mut info);
+            }
+            if status == 0 {
+                let d = CFDictionaryGetValue(info, kSecCodeInfoUnique);
+                if !d.is_null() {
+                    let n = CFDataGetLength(d) as usize;
+                    let bytes = std::slice::from_raw_parts(CFDataGetBytePtr(d), n);
+                    hash = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                }
+                CFRelease(info);
+            }
             CFRelease(code);
         }
         CFRelease(rule);
@@ -80,7 +124,7 @@ pub fn check(bundle: &Path, rule: &str) -> Result<(), String> {
     };
     let at = bundle.display();
     match status {
-        0 => Ok(()),
+        0 if !hash.is_empty() => Ok(hash),
         NOT_THE_RULE => Err(format!(
             "{at} is not signed by Deverge, so it does not run. If you built it yourself, use `headless`: see \
              \"Building it yourself\" in README.md. If not, install Millryte again"
@@ -93,7 +137,7 @@ pub fn check(bundle: &Path, rule: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::requirement;
+    use super::{requirement, sealed};
     use std::path::Path;
     use std::process::Command;
 
@@ -108,6 +152,40 @@ mod tests {
             .output()
             .unwrap();
         assert!(done.status.success(), "{done:?}");
+    }
+
+    #[test]
+    fn a_copy_has_the_same_hash_and_a_changed_one_has_none() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("A.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+        std::fs::copy("/usr/bin/true", app.join("Contents/MacOS/A")).unwrap();
+        std::fs::write(app.join("Contents/Resources/r"), "1").unwrap();
+        let list = "<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>A</string>\
+                    <key>CFBundleIdentifier</key><string>test.a</string></dict></plist>";
+        std::fs::write(app.join("Contents/Info.plist"), list).unwrap();
+        sign(&app);
+        let hash = sealed(&app, "identifier \"test.a\"").unwrap();
+        assert!(hash.len() >= 40, "{hash}");
+        let copy = d.path().join("B.app");
+        let done = Command::new("/usr/bin/ditto").args([&app, &copy]).status();
+        assert!(done.unwrap().success());
+        assert_eq!(sealed(&copy, "identifier \"test.a\"").unwrap(), hash);
+        std::fs::write(copy.join("Contents/Resources/r"), "2").unwrap();
+        assert!(
+            sealed(&copy, "identifier \"test.a\"").is_err(),
+            "a copy with another resource"
+        );
+        // Signed afresh with that, it is another app.
+        sign(&copy);
+        assert_ne!(sealed(&copy, "identifier \"test.a\"").unwrap(), hash);
+        assert!(
+            super::foreign(&copy, "test.a"),
+            "whole, with no certificate"
+        );
+        std::fs::write(copy.join("Contents/Resources/r"), "3").unwrap();
+        assert!(!super::foreign(&copy, "test.a"), "damaged");
     }
 
     fn bundle(app: &Path) {
@@ -137,6 +215,27 @@ mod tests {
             sign_as(who, &app);
             assert_eq!(super::check(&app, &ours).is_ok(), good, "{who}");
             assert!(super::check(&app, &requirement("test.other")).is_err());
+            assert_eq!(super::ours(&app, "test.seal").is_ok(), good, "{who}");
+            // The helper of an update runs from a copy outside the bundle.
+            let helper = d.path().join("helper");
+            std::fs::copy("/usr/bin/true", &helper).unwrap();
+            for (name, is) in [("test.seal.helper", good), ("test.seal.command", false)] {
+                let done = Command::new("/usr/bin/codesign")
+                    .args([
+                        "--force",
+                        "--sign",
+                        who,
+                        "--timestamp=none",
+                        "--identifier",
+                        name,
+                    ])
+                    .arg(&helper)
+                    .output();
+                assert!(done.unwrap().status.success());
+                let copy = d.path().join("copy");
+                std::fs::copy(&helper, &copy).unwrap();
+                assert_eq!(super::ours(&copy, "test.seal").is_ok(), is, "{who} {name}");
+            }
         }
     }
 
