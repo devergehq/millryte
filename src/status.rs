@@ -1,6 +1,7 @@
 //! What the menu shows and what `millryte status` prints: one value, made in one place, so that the two cannot
 //! say different things.
 
+use crate::update::helper::Told;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -18,12 +19,30 @@ pub struct Status {
     pub tools: Vec<ToolStatus>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notice {
     /// A few sentences.
     pub text: String,
     /// Whether something is wrong. An update that is being finished is not.
     pub wrong: bool,
+    /// Quitting now would count as a new version that does not work, or leave nobody to say what an update waits for.
+    #[serde(default)]
+    pub busy: bool,
+    /// What an update waits for, with what the user can decide.
+    #[serde(default)]
+    pub told: Option<Box<Told>>,
+}
+
+impl Notice {
+    /// From the helper of an update.
+    pub fn from_helper(t: Told) -> Notice {
+        Notice {
+            text: t.text.clone(),
+            wrong: true,
+            busy: true,
+            told: Some(Box::new(t)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

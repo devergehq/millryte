@@ -230,7 +230,7 @@ pub fn at_start(
                         "An update was cut off, and what it left cannot be cleared: {e}. {SAFE} Millryte keeps trying. \
                          If this stays, make room on the disk or restart the Mac."
                     );
-                    return Ok(Start::Stay(Notice { text, wrong: true }));
+                    return Ok(Start::Stay(wrong(text)));
                 }
             }
         }
@@ -311,7 +311,19 @@ const SAFE: &str = "No tool was started, so that no data is at risk.";
 
 fn finishing() -> Notice {
     let text = "An update is being finished. The tools start by themselves afterwards.".into();
-    Notice { text, wrong: false }
+    Notice {
+        text,
+        busy: true,
+        ..Notice::default()
+    }
+}
+
+fn wrong(text: String) -> Notice {
+    Notice {
+        text,
+        wrong: true,
+        ..Notice::default()
+    }
 }
 
 /// Why the tools must not start, if so, and what the user can do about it.
@@ -336,7 +348,7 @@ fn stay(home: &Path, helper: impl Fn() -> Helper) -> Option<Notice> {
             home.join("journal.json").display()
         ),
     };
-    Some(Notice { text, wrong: true })
+    Some(wrong(text))
 }
 
 #[cfg(test)]
@@ -424,13 +436,9 @@ mod tests {
         helper::tell(
             &home,
             Some(&helper::Told {
-                update: None,
-                version: None,
                 text: "Another program has the port".into(),
-                answers: vec![],
-                tool: None,
                 safe: true,
-                by_hand: false,
+                ..Default::default()
             }),
         );
         let (tx, said) = std::sync::mpsc::channel();

@@ -255,7 +255,7 @@ pub struct Helper<'a> {
 }
 
 /// What is in the way.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Told {
     /// The update's id, for the answer.
     pub update: Option<String>,
@@ -265,7 +265,7 @@ pub struct Told {
     pub text: String,
     /// What the user can decide now.
     pub answers: Vec<Answer>,
-    /// The tool whose store has nothing left, for `BeginEmpty`.
+    /// The tool that `GiveUp` and `BeginEmpty` are about.
     #[serde(default)]
     pub tool: Option<String>,
     /// Every store is whole, or there is a whole backup of it.
@@ -273,6 +273,34 @@ pub struct Told {
     /// The user is just putting an app into Applications.
     #[serde(default)]
     pub by_hand: bool,
+    /// Why the new version did not pass its check, for `Keep`. None if the check was cut off.
+    #[serde(default)]
+    pub bad: Option<String>,
+    /// There is a backup from before the update, because a store changed version.
+    #[serde(default)]
+    pub backup: bool,
+    /// Where the previous version is, for `ByHand`.
+    #[serde(default)]
+    pub other: Option<PathBuf>,
+    /// macOS did not allow the exchange. The user can, in System Settings.
+    #[serde(default)]
+    pub refused: bool,
+}
+
+impl Told {
+    /// The user has decided. An error if the helper does not ask that any more.
+    pub fn answer(&self, home: &Path, a: Answer) -> Result<()> {
+        let now = told(home).filter(|t| t.update == self.update && t.tool == self.tool);
+        let id = now
+            .filter(|t| t.answers.contains(&a))
+            .and_then(|t| t.update);
+        let id = id.ok_or_else(|| Error::other("the update does not wait for that any more"))?;
+        // Those that were agreed to before stay so: after a stop the helper asks for each of them again.
+        let mut tools = a.read(home, Some(&id)).map_or(vec![], |(l, _)| l);
+        tools.extend(self.tool.clone());
+        let lines: Vec<&str> = tools.iter().map(String::as_str).collect();
+        a.write(home, &id, &lines)
+    }
 }
 
 /// How the helper comes to the journal.
@@ -321,10 +349,8 @@ impl Helper<'_> {
             update: j.as_ref().and_then(|j| j.update.clone()),
             version: j.and_then(|j| j.from),
             text: text.to_owned(),
-            answers: vec![],
-            tool: None,
             safe: true,
-            by_hand: false,
+            ..Told::default()
         });
     }
 
@@ -650,6 +676,7 @@ impl Run<'_> {
                     );
                     let mut told = self.told(text, vec![Answer::GiveUp]);
                     told.safe = false;
+                    told.tool = Some(tool.clone());
                     self.h.waits_for(told);
                 }
                 self.give_up(&r)?;
@@ -697,9 +724,10 @@ impl Run<'_> {
             version: self.wanted(),
             text,
             answers,
-            tool: None,
             safe: true,
             by_hand: self.by_hand(),
+            backup: !self.j.stores.is_empty(),
+            ..Told::default()
         }
     }
 
@@ -720,7 +748,12 @@ impl Run<'_> {
             let by_hand = self.by_hand();
             // Never put in what is not the old one, or not whole.
             let (other, old) = self.other();
-            let exchange = || (self.h.exchange)(at, &other).map_err(|e| self.not_back(&e));
+            let refused = std::cell::Cell::new(false);
+            let not_back = |e: Error| {
+                refused.set(swap::refused(&e));
+                self.not_back(&e)
+            };
+            let exchange = || (self.h.exchange)(at, &other).map_err(not_back);
             let still = |what: Option<((u64, u64), Instant)>| {
                 what.is_some_and(|(_, since)| since.elapsed() >= self.h.limits.copying)
             };
@@ -755,7 +788,7 @@ impl Run<'_> {
                     Err("There is no Millryte in Applications.".to_owned())
                 }
                 _ if !old => Err(self.old_is_gone()),
-                InPlace::Nothing => std::fs::rename(&other, at).map_err(|e| self.not_back(&e)),
+                InPlace::Nothing => std::fs::rename(&other, at).map_err(not_back),
                 InPlace::New | InPlace::Damaged => exchange(),
             };
             nothing_before = now == InPlace::Nothing;
@@ -776,15 +809,18 @@ impl Run<'_> {
             }
             // First what was wrong with the new version, because that is what the user decides about.
             let bad = self.not_passed().filter(|_| whole);
-            let bad = bad.map(|b| {
+            let said = bad.as_ref().map(|b| {
                 let to = self.j.to.as_deref().unwrap_or_default();
                 format!(
                     "Version {to} did not pass its check: {}. ",
                     b.trim_end_matches('.')
                 )
             });
-            let text = bad.unwrap_or_default() + &why;
-            self.h.waits_for(self.told(text, answers));
+            let mut told = self.told(said.unwrap_or_default() + &why, answers);
+            told.bad = bad;
+            told.other = old.then(|| other.clone());
+            told.refused = refused.get();
+            self.h.waits_for(told);
         }
     }
 

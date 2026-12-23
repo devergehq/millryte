@@ -4,6 +4,7 @@ use crate::config::{Config, Timing};
 use crate::status::{Notice, Status};
 use crate::tool::{Msg, Runner, Shared};
 use crate::update;
+use crate::update::helper::{Answer, Told};
 use serde::{Deserialize, Serialize};
 use std::io::Result;
 use std::path::PathBuf;
@@ -86,7 +87,8 @@ impl Supervisor {
         let s = Supervisor::with(config, timing, false)?;
         s.say(Some(Notice {
             text: "This new version is being checked. The tools accept changes in a moment.".into(),
-            wrong: false,
+            busy: true,
+            ..Notice::default()
         }));
         Ok(s)
     }
@@ -136,6 +138,11 @@ impl Supervisor {
             notice: Mutex::default(),
             commands: Mutex::default(),
         })
+    }
+
+    /// What the user has decided about the update that waits. The helper looks for it every few seconds.
+    pub fn answer(&self, told: &Told, a: Answer) -> Result<()> {
+        told.answer(&self.home, a)
     }
 
     pub fn status(&self) -> Status {

@@ -3,6 +3,7 @@
 
 use millryte::status::{State, Status, ToolStatus};
 use millryte::supervisor::Act;
+use millryte::update::helper::{Answer, Told};
 use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -18,7 +19,21 @@ pub enum Action {
     Log(String),
     Tool(Act, String),
     RestartAll,
+    /// Ask first, and then tell the helper of an update.
+    Decide(Box<Told>, Answer, Question),
+    /// Show the previous version in the Finder, and quit for it.
+    PutBackByHand(Box<Told>),
+    /// The page of System Settings where macOS lets an app change other apps.
+    AllowInSettings,
     Quit,
+}
+
+/// Asked in a window of its own before something that cannot be taken back. Return means no.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Question {
+    pub title: String,
+    pub text: String,
+    pub yes: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,12 +79,123 @@ fn mark(s: State) -> Mark {
     }
 }
 
+/// Sentences in rows, none of them too wide and nothing left out.
+fn rows(text: &str) -> Vec<Entry> {
+    let mut all = Vec::new();
+    for sentence in text.split_inclusive(". ") {
+        let mut row = String::new();
+        for word in sentence.split_whitespace() {
+            if !row.is_empty() && row.chars().count() + 1 + word.chars().count() > WIDE {
+                all.push(entry(&row, None));
+                row.clear();
+            }
+            if !row.is_empty() {
+                row.push(' ');
+            }
+            row += word;
+        }
+        if !row.is_empty() {
+            all.push(entry(&short(&row), None));
+        }
+    }
+    all
+}
+
+fn title(s: &Status, name: &str) -> String {
+    let t = s.tools.iter().find(|t| t.name == name);
+    t.map_or(name, |t| &t.title).to_owned()
+}
+
+fn keep(s: &Status, t: &Told) -> Question {
+    let checked = match &t.bad {
+        Some(bad) => format!(
+            "This version did not pass its check: {}.",
+            bad.trim_end_matches('.')
+        ),
+        None => "The check of this version was cut off.".into(),
+    };
+    // The reason begins with the tool's title, if it is about one.
+    let bad = t.bad.as_deref().unwrap_or_default();
+    let which = s.tools.iter().find(|t| bad.starts_with(&t.title));
+    let which = which.map_or("some of its tools", |t| &t.title);
+    let nothing = if t.backup {
+        "Nothing is put back or deleted, and the backup from before the update is kept."
+    } else {
+        "Nothing is put back or deleted."
+    };
+    Question {
+        title: format!("Keep Millryte {}?", s.version),
+        text: format!(
+            "{checked}\n\nIf you keep it, it stays as it is, and {which} may not work until there is a new version. Your \
+             data stays as this version has it. {nothing}"
+        ),
+        yes: "Keep It",
+    }
+}
+
+fn give_up(tool: &str) -> Question {
+    Question {
+        title: format!("Go on without the backup of {tool}?"),
+        text: format!(
+            "The backup of {tool} from before the update cannot be used.\n\nIf you go on, {tool} does not start until there \
+             is a new version of Millryte. The other tools do. Nothing is deleted: the data of {tool} stays as it is."
+        ),
+        yes: "Go On",
+    }
+}
+
+fn begin_empty(tool: &str) -> Question {
+    Question {
+        title: format!("Start {tool} with no data?"),
+        text: format!(
+            "The data of {tool} is gone, from its own place and from the backup.\n\nIf you have a copy of your own, such as \
+             in Time Machine, choose Not Now and put it back first. If you go on, {tool} starts empty."
+        ),
+        yes: "Start Empty",
+    }
+}
+
+/// What the user can do about an update that waits.
+fn answers(s: &Status, t: &Told) -> Vec<Entry> {
+    let tool = title(s, t.tool.as_deref().unwrap_or("this tool"));
+    let ask = |label: &str, a, q| entry(label, Some(Action::Decide(Box::new(t.clone()), a, q)));
+    let mut all = Vec::new();
+    if t.refused {
+        all.push(entry("Open System Settings", Some(Action::AllowInSettings)));
+    }
+    for a in &t.answers {
+        all.extend(match a {
+            Answer::Keep => Some(ask("Keep the New Version…", *a, keep(s, t))),
+            Answer::GiveUp => Some(ask(
+                &format!("Go On without the Backup of {tool}…"),
+                *a,
+                give_up(&tool),
+            )),
+            Answer::BeginEmpty => Some(ask(
+                &format!("Start {tool} with No Data…"),
+                *a,
+                begin_empty(&tool),
+            )),
+            Answer::ByHand => t.other.as_ref().map(|_| Entry {
+                below: "Drag it into Applications. Millryte quits for that.".into(),
+                ..entry(
+                    "Show the Previous Version in the Finder",
+                    Some(Action::PutBackByHand(Box::new(t.clone()))),
+                )
+            }),
+        });
+    }
+    all
+}
+
 /// A menu is as wide as its longest line.
+const WIDE: usize = 70;
+
 fn short(s: &str) -> String {
-    if s.chars().count() <= 70 {
+    if s.chars().count() <= WIDE {
         return s.into();
     }
-    s.chars().take(69).chain(['…']).collect()
+    s.chars().take(WIDE - 1).chain(['…']).collect()
 }
 
 /// The row of a tool. A click does the most useful thing there is: open it, or else help to get there.
@@ -123,11 +249,10 @@ pub fn menu(s: &Status) -> Vec<Entry> {
     let mut all = vec![entry(&s.heading(), None), line()];
     if let Some(n) = &s.notice {
         // No tool can be started, so there is nothing to click.
-        all.extend(
-            n.text
-                .split_inclusive(". ")
-                .map(|l| entry(&short(l.trim()), None)),
-        );
+        all.extend(rows(&n.text));
+        if let Some(t) = &n.told {
+            all.extend(answers(s, t));
+        }
         all.push(line());
         all.extend(s.tools.iter().map(|t| Entry {
             action: None,
@@ -147,13 +272,15 @@ pub fn menu(s: &Status) -> Vec<Entry> {
         all.push(line());
         all.extend(s.commands.iter().map(|c| entry(&short(c), None)));
     }
-    all.extend([
-        line(),
+    let quit = if s.notice.as_ref().is_some_and(|n| n.busy) {
         Entry {
-            key: "q",
-            ..entry("Quit Millryte", Some(Action::Quit))
-        },
-    ]);
+            below: "Not before the update is finished".into(),
+            ..entry("Quit Millryte", None)
+        }
+    } else {
+        entry("Quit Millryte", Some(Action::Quit))
+    };
+    all.extend([line(), Entry { key: "q", ..quit }]);
     all
 }
 
@@ -306,6 +433,7 @@ mod tests {
         s.notice = Some(millryte::status::Notice {
             text: "One thing. Do another. ".into(),
             wrong: true,
+            ..Default::default()
         });
         let m = menu(&s);
         let labels: Vec<_> = m.iter().map(|e| e.label.as_str()).collect();
@@ -322,6 +450,91 @@ mod tests {
         assert!(s.needs_attention());
         s.notice.as_mut().unwrap().wrong = false;
         assert!(!s.needs_attention(), "an update that is being finished");
+    }
+
+    fn update_waits(told: Told) -> Vec<Entry> {
+        let mut s = status(State::Stopped, None);
+        s.version = "1.3.0".into();
+        s.notice = Some(millryte::status::Notice::from_helper(told));
+        menu(&s)
+    }
+
+    fn asked<'a>(m: &'a [Entry], label: &str) -> &'a Question {
+        let e = m.iter().find(|e| e.label == label);
+        match e.unwrap_or_else(|| panic!("{label}")).action.as_ref() {
+            Some(Action::Decide(_, _, q)) => q,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn what_an_update_waits_for_is_said_whole_with_what_the_user_can_do() {
+        let text = "Version 1.3.0 did not pass its check: Floor does not answer. The new version does not work, and macOS does \
+                    not let Millryte put the previous one back.";
+        let m = update_waits(Told {
+            text: text.into(),
+            answers: vec![Answer::Keep, Answer::ByHand],
+            bad: Some("Floor does not answer".into()),
+            backup: true,
+            other: Some("/u/Millryte.app".into()),
+            refused: true,
+            ..Told::default()
+        });
+        let end = m[2..].iter().position(|e| e.action.is_some()).unwrap() + 2;
+        let said: Vec<_> = m[2..end].iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(said.join(" "), text);
+        assert!(said.iter().all(|r| r.chars().count() <= WIDE));
+        let labels: Vec<_> = m[end..].iter().map(|e| e.label.as_str()).collect();
+        let want = [
+            "Open System Settings",
+            "Keep the New Version…",
+            "Show the Previous Version in the Finder",
+            "",
+            "Floor",
+            "",
+            "Quit Millryte",
+        ];
+        assert_eq!(labels, want);
+        assert!(
+            m.last().unwrap().action.is_none(),
+            "nobody would say it any more"
+        );
+        // The text that the user has confirmed (D-66).
+        let q = asked(&m, "Keep the New Version…");
+        assert_eq!(q.title, "Keep Millryte 1.3.0?");
+        assert_eq!(
+            q.text,
+            "This version did not pass its check: Floor does not answer.\n\nIf you keep it, it stays as it is, and Floor may \
+             not work until there is a new version. Your data stays as this version has it. Nothing is put back or deleted, \
+             and the backup from before the update is kept."
+        );
+    }
+
+    #[test]
+    fn nothing_is_said_that_is_not_so() {
+        // No check, no store that changes, and no old version to put back.
+        let m = update_waits(Told {
+            answers: vec![Answer::Keep, Answer::ByHand],
+            ..Told::default()
+        });
+        let q = asked(&m, "Keep the New Version…");
+        assert!(!q.text.contains("did not pass") && !q.text.contains("backup"));
+        assert!(q.text.contains("some of its tools"));
+        assert!(!m
+            .iter()
+            .any(|e| e.label.contains("Finder") || e.label.contains("Settings")));
+        // The tool by its title.
+        for (a, label) in [
+            (Answer::GiveUp, "Go On without the Backup of Floor…"),
+            (Answer::BeginEmpty, "Start Floor with No Data…"),
+        ] {
+            let m = update_waits(Told {
+                answers: vec![a],
+                tool: Some("floor".into()),
+                ..Told::default()
+            });
+            assert!(asked(&m, label).title.contains("Floor"));
+        }
     }
 
     #[test]

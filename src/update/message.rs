@@ -122,13 +122,9 @@ pub fn show(m: &Message, at: &Path) -> Result<(), String> {
 #[cfg(debug_assertions)]
 pub fn show_a_test() -> Result<(), String> {
     let mut m = message(&Told {
-        update: None,
         version: Some("1.2.0".into()),
-        text: String::new(),
-        answers: vec![],
-        tool: None,
         safe: true,
-        by_hand: false,
+        ..Told::default()
     });
     m.title = format!("TEST: {}", m.title);
     m.text = format!(
@@ -187,10 +183,8 @@ mod tests {
             update: Some(id.into()),
             version: Some("1.2.0".into()),
             text: "There is no Millryte in Applications.".into(),
-            answers: vec![],
-            tool: None,
             safe: true,
-            by_hand: false,
+            ..Told::default()
         }
     }
 

@@ -583,6 +583,14 @@ fn while_macos_refuses_the_new_app_runs_and_tells_the_user() {
         }
     });
     assert!(runs.load(SeqCst) > 10, "{runs:?}");
+    let said = w.said.borrow();
+    let t = said
+        .iter()
+        .find(|t| t.refused)
+        .expect("the way to System Settings");
+    assert_eq!(t.answers, [Answer::Keep, Answer::ByHand]);
+    assert_eq!(t.other.as_ref(), Some(&w.plan.other));
+    drop(said);
     assert_eq!(w.is_whole("told"), "1.2.0");
 }
 
@@ -767,9 +775,15 @@ fn the_new_version_is_kept_only_if_the_user_says_so_and_it_is_whole() {
         assert!(
             t.text.contains("Floor does not answer") && t.text.contains("Download Millryte 1.2.0")
         );
+        assert_eq!(t.bad.as_deref(), Some("Floor does not answer"));
+        assert!(t.backup && t.other.is_none() && !t.refused);
+        helper::tell(&w.home(), Some(&t));
+        assert!(t.answer(&w.home(), Answer::ByHand).is_err(), "not asked");
         // It is not whole: not offered, and an answer from before does not count.
         cut(&w.plan.at);
-        Answer::Keep.write(&w.home(), &w.plan.id, &[]).unwrap();
+        // As the menu does it.
+        helper::tell(&w.home(), Some(&t));
+        t.answer(&w.home(), Answer::Keep).unwrap();
         assert!(waits(5).answers.is_empty());
         std::fs::remove_dir_all(&w.plan.at).unwrap();
         bundle(&w.plan.at, "1.3.0");

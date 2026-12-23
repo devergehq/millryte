@@ -357,7 +357,10 @@ fn the_user_is_told_in_the_app_or_by_one_message_and_a_download_ends_it() {
                 said && s.version == "1.3.0"
             })
         });
-        let answers = helper::told(&w.home()).unwrap().answers;
+        // What the menu gets.
+        let notice = status().unwrap().notice.unwrap();
+        assert!(notice.busy, "no Quit now");
+        let answers = notice.told.unwrap().answers;
         assert_eq!(answers, [helper::Answer::Keep]);
         std::thread::sleep(S(3));
         assert!(!message.exists(), "an app can tell it");
