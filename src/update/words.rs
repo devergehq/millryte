@@ -83,7 +83,10 @@ pub fn called_off(to: &str, why: &CalledOff, title: impl Fn(&str) -> String) -> 
         },
         // It may be switched off all the same, so the way there is offered.
         CalledOff::NoHelper(why) => Said {
-            text: format!("{not} {} Nothing was changed.", stop(why)),
+            text: format!(
+                "{not} {} Check that Millryte is switched on under Login Items, then install again. Nothing was changed.",
+                stop(why)
+            ),
             login_items: true,
             ..Said::default()
         },
@@ -182,7 +185,8 @@ mod tests {
         let said = called_off("0.9.0", &CalledOff::NoHelper("macOS did not".into()), title);
         assert_eq!(
             said.text,
-            "Millryte 0.9.0 was not installed. macOS did not. Nothing was changed."
+            "Millryte 0.9.0 was not installed. macOS did not. Check that Millryte is switched on under Login Items, then \
+             install again. Nothing was changed."
         );
         assert!(said.login_items, "worth a look");
         let why = CalledOff::Later(

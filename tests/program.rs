@@ -1025,3 +1025,131 @@ fn an_app_that_is_not_ours_is_named_so_and_its_table_is_not_believed() {
     assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "somebody else's");
     w.is_whole("1.2.0", 1, written, "not ours");
 }
+
+/// What the menu says about an update that is over or was not begun, and whether it leads to Login Items.
+fn said(w: &World) -> Option<millryte::update::words::Said> {
+    ask(&w.home(), &Ask::Status).ok()?.update
+}
+
+/// The app again, with `floor` broken in the version that is in place.
+fn floor_is_broken(w: &World) {
+    let file = w.place().join("Contents/Resources/millryte.json");
+    let mut table: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    table["tools"][0]["env"]["STAND_IN"] = "store=1,exit=78".into();
+    std::fs::write(&file, table.to_string()).unwrap();
+    sign(&w.place());
+    w.jobs.restart(APP).unwrap();
+    w.soon("only floor is broken", S(30), || {
+        ask(&w.home(), &Ask::Status).is_ok_and(|s| {
+            s.tools[0].state != Tool::Running
+                && s.tools[0].state != Tool::Starting
+                && s.tools[1].state == Tool::Running
+        })
+    });
+}
+
+#[test]
+fn a_tool_that_was_broken_before_is_repaired_or_named_after_the_update() {
+    std::thread::scope(|s| {
+        for (words, works) in [(GOOD, true), ("store=2,exit=78", false)] {
+            s.spawn(move || {
+                let w = World::new(words, "");
+                floor_is_broken(&w);
+                // The user has agreed to it.
+                std::fs::write(w.root().join("go.part"), "floor\n").unwrap();
+                std::fs::rename(w.root().join("go.part"), w.root().join("go")).unwrap();
+                w.soon("a result", S(180), || w.report().is_some());
+                w.soon("it is over", S(60), || {
+                    journal::read(&w.home()).is_ok_and(|j| j.state == State::None)
+                        && w.jobs.find(&helper_job(APP)) == Found::Gone
+                });
+                let r = w.report().unwrap();
+                assert_eq!(r.outcome, Outcome::Worked, "{words}\n{}", w.log());
+                let status = ask(&w.home(), &Ask::Status).unwrap();
+                assert_eq!(status.version, "1.3.0");
+                assert_eq!(status.tools[1].state, Tool::Running);
+                // Also of one that works now: nobody has waited for it.
+                assert_eq!(r.unchecked, ["floor"]);
+                let text = "Millryte 1.3.0 is installed. Not checked: floor.";
+                w.soon("the menu says it", S(10), || {
+                    said(&w).is_some_and(|s| s.text == text)
+                });
+                if works {
+                    w.is_whole("1.3.0", 2, 0, words);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn after_a_bad_version_the_menu_says_so_and_where_the_newer_data_is() {
+    let w = World::new(BAD, "");
+    let written = w.while_an_agent_writes(|| {
+        w.go();
+        w.soon("a result", S(60), || w.report().is_some());
+        w.soon("it is over", S(60), || over(&w));
+    });
+    w.is_whole("1.2.0", 1, written, BAD);
+    let s = said(&w).expect("the menu says how it ended");
+    let start = "Millryte 1.3.0 did not work, so you have the version from before.";
+    assert!(s.text.starts_with(start), "{}", s.text);
+    assert!(s
+        .text
+        .contains("It is not offered again. floor has its data from before the update again."));
+    let [at] = &s.kept[..] else {
+        panic!("{:?}", s.kept)
+    };
+    let c = rusqlite::Connection::open(at).unwrap();
+    let v: i64 = c
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 2, "what the new version left");
+    let place = at.display().to_string();
+    assert!(w.log().contains(&place), "the log names it\n{}", w.log());
+    let status = ask(&w.home(), &Ask::Status).unwrap();
+    assert!(status.text().contains(&place), "{}", status.text());
+    assert!(millryte::update::is_bad(&w.home(), "1.3.0"));
+    assert!(!millryte::update::is_bad(&w.home(), "1.3.1"));
+}
+
+/// macOS may not list everything that is switched off. Then nobody claims that it is.
+#[test]
+fn with_the_helper_switched_off_no_update_begins_and_the_menu_says_why() {
+    for listed in [true, false] {
+        let w = World::new(GOOD, "");
+        if !listed {
+            use std::os::unix::fs::PermissionsExt;
+            let (ctl, real) = (w.root().join("launchctl"), w.root().join("launchctl.real"));
+            std::fs::rename(&ctl, &real).unwrap();
+            let real = real.display();
+            let script =
+                format!("#!/bin/sh\n[ \"$1\" = print-disabled ] && exit 0\nexec {real} \"$@\"\n");
+            let new = w.root().join("launchctl.new");
+            std::fs::write(&new, script).unwrap();
+            std::fs::set_permissions(&new, PermissionsExt::from_mode(0o755)).unwrap();
+            std::fs::rename(&new, &ctl).unwrap();
+        }
+        w.jobs.switch(&helper_job(APP), false);
+        w.go();
+        w.soon("it was called off", S(60), || {
+            w.root().join("go.why").exists() && said(&w).is_some()
+        });
+        let s = said(&w).unwrap();
+        let start = if listed {
+            "Millryte the new version was not installed. Millryte is switched off under Login Items"
+        } else {
+            "Millryte the new version was not installed. macOS did not take Millryte's helper: "
+        };
+        assert!(s.text.starts_with(start), "{}", s.text);
+        assert!(s.login_items && s.text.contains("Login Items"));
+        assert!(w.report().is_none(), "no update was begun");
+        w.is_whole("1.2.0", 1, 0, "switched off");
+        // On again, it goes.
+        w.jobs.switch(&helper_job(APP), true);
+        w.go();
+        w.soon("a result", S(60), || w.report().is_some());
+        w.is_whole("1.3.0", 2, 0, "switched on again");
+    }
+}
