@@ -4,7 +4,8 @@
 use millryte::status::{State, Status, ToolStatus};
 use millryte::supervisor::Act;
 use millryte::update::helper::{and, Answer, Told};
-use millryte::update::words::Said;
+use millryte::update::offers::Offer;
+use millryte::update::words::{self, Said};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -25,6 +26,8 @@ pub enum Action {
     Decide(Box<Told>, Answer, Question),
     /// Quit, so that the user can replace this app in the Finder. Show the previous version there, if there is one.
     PutBackByHand(Box<Told>),
+    /// Install the version that waits. The names are the tools that the question named, if there was one.
+    Install(String, Vec<String>, Option<Question>),
     /// Show these files in the Finder.
     Show(Vec<PathBuf>),
     /// The page of System Settings where macOS lets an app change other apps.
@@ -293,6 +296,27 @@ fn update(u: &Said) -> Vec<Entry> {
     all
 }
 
+/// The version that waits.
+fn offer(s: &Status, o: &Offer) -> Entry {
+    let (label, below) = words::offer(o);
+    let install = Action::Install(o.version.clone(), o.ask.clone(), although(s));
+    // While an update is open, nothing can begin another.
+    let action = (!o.trying && s.notice.is_none()).then_some(install);
+    Entry {
+        below: below.into(),
+        ..entry(&label, action)
+    }
+}
+
+/// What the user has to agree to before it is installed.
+pub fn although(s: &Status) -> Option<Question> {
+    let o = s.offer.as_ref().filter(|o| !o.ask.is_empty())?;
+    let tools: Vec<String> = o.ask.iter().map(|t| title(s, t)).collect();
+    let (title, text) = words::although(&o.version, &tools, o.may);
+    let yes = "Install";
+    Some(Question { title, text, yes })
+}
+
 const LOGIN_ITEMS: &str = "Open Login Items in System Settings";
 
 pub fn menu(s: &Status) -> Vec<Entry> {
@@ -329,9 +353,10 @@ pub fn menu(s: &Status) -> Vec<Entry> {
         all.push(line());
         all.extend(s.names.iter().map(|n| entry(&short(n), None)));
     }
-    if let Some(u) = &s.update {
+    if s.update.is_some() || s.offer.is_some() {
         all.push(line());
-        all.extend(update(u));
+        all.extend(s.update.iter().flat_map(update));
+        all.extend(s.offer.as_ref().map(|o| offer(s, o)));
     }
     let quit = if s.notice.as_ref().is_some_and(|n| n.busy) {
         Entry {
@@ -442,6 +467,7 @@ mod tests {
             commands: vec![],
             names: vec![],
             update: None,
+            offer: None,
             tools: vec![tool],
         }
     }
@@ -695,6 +721,51 @@ mod tests {
             s.text().contains("kept: /b/floor.db"),
             "the command names the place"
         );
+    }
+
+    #[test]
+    fn a_version_that_waits_is_offered_and_asked_about_only_if_it_has_to_be() {
+        let mut s = status(State::Running, None);
+        let last = |s: &Status| {
+            let m = menu(s);
+            let n = m.len();
+            assert_eq!(m[n - 2], line());
+            assert_eq!(m[n - 4], line(), "a group of its own");
+            m[n - 3].clone()
+        };
+        s.offer = Some(Offer {
+            version: "0.9.0".into(),
+            ..Offer::default()
+        });
+        assert!(!s.needs_attention(), "no dot on the icon");
+        let e = last(&s);
+        assert_eq!(e.label, "Install Millryte 0.9.0");
+        assert_eq!(
+            e.below,
+            "The tools restart and accept no changes for about a minute"
+        );
+        assert_eq!(
+            e.action,
+            Some(Action::Install("0.9.0".into(), vec![], None))
+        );
+        assert!(s.text().contains("Install Millryte 0.9.0"));
+        s.offer.as_mut().unwrap().ask = vec!["floor".into()];
+        let e = last(&s);
+        assert_eq!(e.label, "Install Millryte 0.9.0…");
+        let Some(Action::Install(_, tools, Some(q))) = e.action else {
+            panic!()
+        };
+        assert_eq!(tools, ["floor"]);
+        assert_eq!(
+            q.title,
+            "Install Millryte 0.9.0 although Floor does not work?"
+        );
+        assert_eq!(q.yes, "Install");
+        s.offer.as_mut().unwrap().trying = true;
+        let e = last(&s);
+        assert_eq!(e.label, "Trying Millryte 0.9.0 on a copy of your data");
+        assert_eq!(e.below, "Your tools keep running");
+        assert_eq!(e.action, None, "no second click");
     }
 
     #[test]

@@ -1,9 +1,11 @@
 //! The `millryte` command: what the menu shows and does, for agents and for a terminal.
 
 use millryte::config::Config;
-use millryte::control::{ask, Ask};
+use millryte::control::{ask, hand_over, Ask};
 use millryte::status::{State, Status};
 use millryte::supervisor::Act;
+use millryte::update::release::{Files, Not};
+use millryte::update::{offers, words};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -14,11 +16,12 @@ Usage: millryte <command>
   start <tool>       Start a tool, also one the app has stopped trying to start
   stop <tool>        Stop a tool until it is started again, or the app is
   restart <tool>
+  update <file>      Give Millryte a new version of itself from a file. It waits in the menu
   version
 
 <tool> is drafting-desk, review-desk, floor or rulebook.
 
-Exit codes: 0 done, 1 the tool did not get there, 64 wrong use, 69 Millryte is not running.
+Exit codes: 0 done, 1 the tool did not get there or the file was not accepted, 64 wrong use, 69 Millryte is not running.
 ";
 
 fn fail(code: i32, why: &str) -> ! {
@@ -75,6 +78,39 @@ fn act(act: Act, tool: &str) {
     }
 }
 
+/// The app may not read every folder that this terminal may, so it gets a copy.
+fn update(file: &str) -> ! {
+    let home = home();
+    // Before anything is copied.
+    say(&Ask::Status);
+    let from = Files::of(file.into());
+    let not = |why: &str| -> ! {
+        println!("{}", words::not_accepted(why));
+        std::process::exit(1)
+    };
+    let unread = |e: std::io::Error| format!("it could not be read: {e}");
+    let at = offers::make_handed(&home).unwrap_or_else(|e| not(&unread(e)));
+    let to = Files::of(at.join(offers::HANDED));
+    let copied =
+        std::fs::copy(&from.zip, &to.zip)
+            .map_err(unread)
+            .and_then(|_| match std::fs::copy(&from.sum, &to.sum) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Not::NoSum.to_string()),
+                r => r.map(|_| ()).map_err(unread),
+            });
+    let name = at.file_name().unwrap_or_default().to_string_lossy();
+    let said = copied.map(|()| hand_over(&home, &name));
+    let _ = std::fs::remove_dir_all(&at);
+    match said {
+        Err(why) => not(&why),
+        Ok(Ok((accepted, text))) => {
+            println!("{text}");
+            std::process::exit(i32::from(!accepted))
+        }
+        Ok(Err(_)) => fail(69, words::NO_ANSWER),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -86,6 +122,7 @@ fn main() {
         },
         ["start", tool] => act(Act::Start, tool),
         ["stop", tool] => act(Act::Stop, tool),
+        ["update", file] => update(file),
         ["restart", tool] => act(Act::Restart, tool),
         // For the app, which must not ask macOS this itself. Not in the help.
         ["port-holder", port] => match port.parse().ok().and_then(millryte::ports::holder) {

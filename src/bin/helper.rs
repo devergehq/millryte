@@ -72,6 +72,7 @@ fn update(home: &Path, app: &str, place: &Path) {
             }
             seen(home, table.as_ref(), plan, pid)
         },
+        put: &|r| r.put(home),
         end_tools: &|| {
             if !started::end(home, Duration::from_secs(7)) {
                 log(home, "a tool of the new version could not be ended");
@@ -239,6 +240,7 @@ fn limits() -> Limits {
             by_hand: ms(15_000),
             copying: ms(3000),
             settled: ms(500),
+            late: ms(1000),
         };
     }
     Limits::default()

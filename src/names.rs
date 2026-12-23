@@ -628,6 +628,7 @@ mod tests {
                 commands: vec![],
                 names: vec![],
                 update: None,
+                offer: None,
                 tools,
             };
             quiet(&s, NOW, Duration::from_secs(600))

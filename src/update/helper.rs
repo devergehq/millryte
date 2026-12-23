@@ -15,6 +15,7 @@ use super::store::{self, Problem};
 use super::swap::{self, App, Exchange, InPlace};
 use super::CalledOff;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::io::{Error, ErrorKind, Result, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -187,9 +188,13 @@ impl Report {
 
     /// Best effort.
     pub fn write(&self, home: &Path) {
-        if let Err(e) = whole(&report_file(home), self) {
+        if let Err(e) = self.put(home) {
             eprintln!("millryte: how the update ended could not be written: {e}: {self:?}");
         }
+    }
+
+    pub fn put(&self, home: &Path) -> Result<()> {
+        whole(&report_file(home), self)
     }
 }
 
@@ -266,6 +271,8 @@ pub struct Limits {
     pub copying: Duration,
     /// The app must have run for so long before the helper leaves.
     pub settled: Duration,
+    /// So long it tries to write how the update ended, once the app and the tools run.
+    pub late: Duration,
 }
 
 impl Default for Limits {
@@ -282,6 +289,7 @@ impl Default for Limits {
             by_hand: s(600),
             copying: s(600),
             settled: s(3),
+            late: s(10),
         }
     }
 }
@@ -308,6 +316,8 @@ pub struct Helper<'a> {
     pub stores: &'a dyn Fn() -> Vec<(String, PathBuf)>,
     /// Hears what is waited for, and `None` when it goes on.
     pub waits: &'a dyn Fn(Option<&Told>),
+    /// Writes how the update ended.
+    pub put: &'a dyn Fn(&Report) -> Result<()>,
     /// For what only has to be in the log.
     pub log: &'a dyn Fn(&str),
     pub step: super::Step<'a>,
@@ -478,6 +488,7 @@ impl Helper<'_> {
             pen: Pen::take(self.home, Owner::Helper)?,
             plan: Plan::read(self.home, j.update.as_deref()),
             j,
+            unwritten: RefCell::default(),
         };
         match from {
             From::App(lock) if run.j.state == State::Holding && run.plan.is_some() => {
@@ -558,6 +569,8 @@ struct Run<'a> {
     pen: Pen,
     plan: Option<Plan>,
     j: Journal,
+    /// What was to be written last of how the update ends, if that failed.
+    unwritten: RefCell<Option<Report>>,
 }
 
 impl Run<'_> {
@@ -1192,8 +1205,9 @@ impl Run<'_> {
         self.app_runs();
         (self.h.waits)(None);
         self.step("app runs");
+        self.write_late();
         // Best effort. What is left is deleted before the next update.
-        if let (Some(p), false) = (&self.plan, left.keep) {
+        if let (Some(p), false) = (&self.plan, left.keep || self.waits_again()) {
             let _ = std::fs::remove_dir_all(&p.other);
         }
         forget(self.h.home);
@@ -1201,6 +1215,15 @@ impl Run<'_> {
         self.pen.insist(|p| p.clear())?;
         self.step("cleared");
         self.h.remove_me()
+    }
+
+    /// Whether the other app is the new version, and nothing was found to be wrong with it. Then the app offers it again: one
+    /// that came as a file would be gone otherwise. The app checks it before that. Read from the disk, because the helper can
+    /// have been started again since.
+    fn waits_again(&self) -> bool {
+        let fine = |r: Report| matches!(r.outcome, Outcome::Refused | Outcome::TryLater);
+        let new = |p: &Plan| App::at(&p.other).is_ok_and(|a| a.version == p.new.version);
+        self.written().is_some_and(fine) && self.plan.as_ref().is_some_and(new)
     }
 
     /// Why no app can run, unless the user has switched Millryte off.
@@ -1262,11 +1285,11 @@ impl Run<'_> {
         }
     }
 
-    /// Best effort: it never holds anything up.
+    /// Once, so it never holds anything up. If that fails, it is known here all the same, and `write_late` tries again.
     fn report(&self, (outcome, why): &(Outcome, Option<String>), kept: Vec<(String, PathBuf)>) {
         let stays = matches!(outcome, Outcome::Worked | Outcome::Kept);
         let plan = self.plan.as_ref().filter(|_| stays);
-        Report {
+        let r = Report {
             update: self.j.update.clone(),
             outcome: *outcome,
             from: self.j.from.clone(),
@@ -1274,8 +1297,29 @@ impl Run<'_> {
             why: why.clone(),
             unchecked: plan.map_or(vec![], |p| p.unchecked.clone()),
             kept,
+        };
+        let done = (self.h.put)(&r);
+        if let Err(e) = &done {
+            (self.h.log)(&format!("how the update ends could not be written: {e}"));
         }
-        .write(self.h.home);
+        self.unwritten.replace(done.is_err().then_some(r));
+    }
+
+    /// The app and the tools run, and nothing waits for this. The app offers no update and reads this once more after the end,
+    /// which comes in any case.
+    fn write_late(&self) {
+        let until = Instant::now() + self.h.limits.late;
+        while let Some(r) = self.unwritten.take() {
+            if (self.h.put)(&r).is_ok() {
+                return;
+            }
+            // Still known for what is deleted next.
+            self.unwritten.replace(Some(r));
+            if Instant::now() > until {
+                return;
+            }
+            std::thread::sleep(self.h.limits.between);
+        }
     }
 
     /// Looked up on the disk, because the helper can have been started again since. Not of a tool whose backup was given up: it
@@ -1290,8 +1334,11 @@ impl Run<'_> {
             .collect()
     }
 
-    /// What was written for this update so far.
+    /// What was written for this update so far, or was to be written.
     fn written(&self) -> Option<Report> {
+        if let Some(r) = &*self.unwritten.borrow() {
+            return Some(r.clone());
+        }
         let r = Report::read(self.h.home)?;
         (r.update == self.j.update).then_some(r)
     }

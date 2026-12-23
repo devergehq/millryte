@@ -79,6 +79,10 @@ struct World {
     copying: Cell<Duration>,
     /// At the next wait the user puts this version into Applications.
     put: Cell<Option<&'static str>>,
+    /// How long it tries to write how it ended, how many times that still fails, and each try: what, when, and whether the app ran.
+    late: Cell<Duration>,
+    fails: Cell<usize>,
+    puts: RefCell<Vec<(Outcome, State, bool)>>,
 }
 
 struct Stuck<'a>(&'a Pretend);
@@ -298,6 +302,9 @@ impl World {
             by_hand: Cell::new(MS(60_000)),
             copying: Cell::new(MS(60_000)),
             put: Cell::new(None),
+            late: Cell::new(MS(20_000)),
+            fails: Cell::new(0),
+            puts: RefCell::default(),
         }
     }
 
@@ -373,6 +380,17 @@ impl World {
                 by_hand: self.by_hand.get(),
                 copying: self.copying.get(),
                 settled: MS(60),
+                late: self.late.get(),
+            },
+            put: &|r| {
+                let runs = matches!(self.jobs.find(APP), Found::There(Some(_)));
+                let state = journal::read(&home).unwrap().state;
+                self.puts.borrow_mut().push((r.outcome, state, runs));
+                if self.fails.get() > 0 {
+                    self.fails.set(self.fails.get() - 1);
+                    return Err(Error::from_raw_os_error(libc::ENOSPC));
+                }
+                r.put(&home)
             },
             foreign: &|p| {
                 between.step();
@@ -486,7 +504,11 @@ impl World {
         assert_eq!((j.state, j.owner), (State::None, Owner::App), "{what}");
         assert!(matches!(journal::commands(&home), Commands::Run(_)));
         drop(alone(&home));
-        assert!(!self.plan.other.exists(), "{what}: the other app is left");
+        // One that nothing is wrong with is offered again.
+        let how = self.report().outcome;
+        let again = v == "1.2.0" && matches!(how, Outcome::Refused | Outcome::TryLater);
+        let left = App::at(&self.plan.other).ok().map(|a| a.version);
+        assert_eq!(left.as_deref(), again.then_some("1.3.0"), "{what}: {how:?}");
         self.fits(what);
         v
     }
@@ -1249,6 +1271,51 @@ fn a_copy_that_breaks_off_is_replaced_in_the_end() {
     w.run(From::CutOff, 0, &swap::exchange).unwrap();
     assert!(w.told("not whole"));
     assert_eq!(w.is_whole("broken off"), "1.2.0");
+}
+
+/// As with a full disk, but only for the file that says how it ended. Nothing waits for that file: neither the way back nor the
+/// app. It is written later, and if it never can be, the update ends all the same.
+#[test]
+fn how_it_ended_is_written_late_and_holds_nothing_up() {
+    let yes: &(dyn Fn(&Path, &Path) -> Result<()> + Sync) = &swap::exchange;
+    for (changes, works, exchange, outcome) in [
+        (true, true, yes, Outcome::Worked),
+        (false, true, yes, Outcome::Worked),
+        (true, true, &no, Outcome::Refused),
+        (true, false, yes, Outcome::Bad),
+        (false, false, yes, Outcome::Bad),
+    ] {
+        for fails in [1, 3, usize::MAX] {
+            let what = format!("{outcome:?}, {changes}, {fails} times");
+            let w = World::new(changes, works);
+            w.fails.set(fails);
+            if fails == usize::MAX {
+                w.late.set(MS(200));
+            }
+            w.run(w.first(), 0, exchange).unwrap();
+            let puts = w.puts.take();
+            assert!(puts.iter().all(|p| p.0 == outcome), "{what}: {puts:?}");
+            // Before the end there is one try for each time that it is known, and all others come when the app runs.
+            let early = puts.iter().filter(|p| p.1 != State::Done).count();
+            let most = if outcome == Outcome::Bad { 3 } else { 1 };
+            assert!(early <= most, "{what}: {puts:?}");
+            assert!(puts.iter().all(|p| p.1 != State::Done || p.2), "{what}");
+            if fails < usize::MAX {
+                w.is_whole(&what);
+                let r = w.report();
+                assert_eq!(r.outcome, outcome, "{what}");
+                let kept = usize::from(changes && outcome == Outcome::Bad);
+                assert_eq!(r.kept.len(), kept, "{what}");
+            } else {
+                assert!(puts.len() > most && w.ended_or_open(&what), "{what}");
+                assert!(!helper::report_file(&w.home()).exists());
+                w.fits(&what);
+                // One that was only refused is still there, and a bad one is not.
+                let there = w.plan.other.exists();
+                assert_eq!(there, outcome == Outcome::Refused, "{what}");
+            }
+        }
+    }
 }
 
 /// As with a full disk: nothing can be made in the app's folder for a while. It waits, and nothing is decided anew.

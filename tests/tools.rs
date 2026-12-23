@@ -466,7 +466,8 @@ fn a_helper_that_never_answers_holds_nothing_up() {
     // While the helper is silent, the tool's thread still does what it is asked.
     let r = Run::helped(helper.clone(), false, "", quick(), take);
     let end = Instant::now() + Duration::from_secs(20);
-    while !asked.exists() {
+    // The file is there before its text is.
+    while std::fs::read_to_string(&asked).map_or(true, |t| t.is_empty()) {
         assert!(Instant::now() < end, "the helper is started");
         std::thread::sleep(MS(5));
     }
