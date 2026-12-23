@@ -5,7 +5,7 @@
 #                            and a Mac does only a few hundred of those in a second.
 #   scripts/test.sh --disk   on the real disk, as GitHub does
 #   scripts/test.sh --changed   only what the changes since origin/main can affect, for while you work. It says what it left out.
-#                               Before a pull request, run everything.
+#                               Before a pull request, run everything. `--changed HEAD` counts only what is not committed yet.
 #
 # No more than 40 processes run at once: see tests/budget.
 set -euo pipefail
@@ -38,7 +38,7 @@ affects() {
   esac
 }
 if [ -n "$only" ]; then
-  base=$(git merge-base HEAD origin/main)
+  base=$(git merge-base HEAD "${2:-origin/main}")
   changed=$({ git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u)
   for f in $changed; do only+="$(affects "$f" | tr '\n' ' ') "; done
 fi
