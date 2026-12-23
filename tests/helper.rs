@@ -1078,7 +1078,7 @@ fn a_session_with_a_store_open_before_the_backup_is_named_in_the_report() {
 
 #[test]
 fn the_names_are_not_forgotten_when_the_helper_is_stopped_after_done() {
-    for stop in ["done", "app runs", "cleared"] {
+    each(MANY, &["done", "app runs", "cleared"], |&stop| {
         let w = World::new(true, true);
         a_session(&w);
         w.quiet.set(MS(100));
@@ -1090,7 +1090,7 @@ fn the_names_are_not_forgotten_when_the_helper_is_stopped_after_done() {
         w.run(From::CutOff, 0, &swap::exchange).unwrap();
         let r = w.report();
         assert!(names_it(&r.open), "{stop}: {r:?}");
-    }
+    });
 }
 
 /// Word for word as version 0.11.0 writes them. A new app can find both.

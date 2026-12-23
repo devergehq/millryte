@@ -1,5 +1,8 @@
 //! Which agent session a program belongs to. The sessions are made up: this test plays one, with a record of itself.
 
+mod budget;
+
+use budget::Budget;
 use millryte::update::sessions::{whose, Session, Whose};
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -24,13 +27,19 @@ impl Drop for Runs {
 
 struct World {
     dir: tempfile::TempDir,
+    _budget: Budget,
 }
 
 impl World {
-    fn new() -> World {
+    /// The most programs that the test has at once: those that it starts, and the one that is asked about them.
+    fn new(programs: usize) -> World {
+        let budget = Budget::take(programs);
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("records")).unwrap();
-        World { dir }
+        World {
+            dir,
+            _budget: budget,
+        }
     }
 
     fn records(&self) -> PathBuf {
@@ -99,7 +108,7 @@ fn website(name: &str) -> Option<Session> {
 
 #[test]
 fn a_program_is_found_to_be_a_sessions_also_through_a_shell() {
-    let w = World::new();
+    let w = World::new(4);
     w.session("Fix the login", &began());
     let direct = sleeps();
     assert_eq!(w.of(&direct), website("Fix the login"));
@@ -119,7 +128,7 @@ fn a_program_is_found_to_be_a_sessions_also_through_a_shell() {
 
 #[test]
 fn the_helper_answers_like_the_command() {
-    let w = World::new();
+    let w = World::new(2);
     w.session("Fix the login", &began());
     let c = sleeps();
     let all = whose(
@@ -135,7 +144,7 @@ fn the_helper_answers_like_the_command() {
 
 #[test]
 fn a_record_that_does_not_fit_is_no_session() {
-    let w = World::new();
+    let w = World::new(2);
     let c = sleeps();
     assert_eq!(w.of(&c), None, "no record");
     // The number was used before by another program.
@@ -171,7 +180,7 @@ fn a_record_that_does_not_fit_is_no_session() {
 
 #[test]
 fn a_name_from_outside_stays_text() {
-    let w = World::new();
+    let w = World::new(2);
     let c = sleeps();
     w.session("Fix\n{\"pid\":1}\u{202e} \"it\" $(id)", &began());
     assert_eq!(w.of(&c), website("Fix {\"pid\":1} \"it\" $(id)"));
@@ -179,7 +188,7 @@ fn a_name_from_outside_stays_text() {
 
 #[test]
 fn a_restart_helps_only_if_the_same_path_is_the_launcher_now() {
-    let w = World::new();
+    let w = World::new(3);
     let (tool, launcher) = (w.dir.path().join("floor"), w.dir.path().join("launcher"));
     symlink("/bin/sleep", &tool).unwrap();
     let c = Runs(Command::new(&tool).arg("120").spawn().unwrap());
@@ -198,7 +207,7 @@ fn a_restart_helps_only_if_the_same_path_is_the_launcher_now() {
 
 #[test]
 fn without_an_answer_in_time_nobody_is_named_and_the_program_goes_on() {
-    let w = World::new();
+    let w = World::new(2);
     w.session("Fix the login", &began());
     let mut c = sleeps();
     let slow = w.dir.path().join("slow");
