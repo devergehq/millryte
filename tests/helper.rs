@@ -1086,17 +1086,19 @@ fn a_session_with_a_store_open_on_the_way_back_is_named_and_waited_for() {
         o.get_or_insert_with(|| std::fs::File::open(&store).unwrap());
         swap::exchange(a, b)
     };
+    // Closed at the first word about it, also if that names nobody, or this would never end.
     *w.acts.borrow_mut() = vec![Box::new(move |_: &World, t: &Told| {
-        let named = t.open.is_some() && names_it(&t.open);
-        if named {
-            assert!(t.text.contains("(pid ") && !t.text.contains("login"));
-            // Only now.
+        let waits = t.text.contains("data open");
+        if waits {
             drop(closes.lock().unwrap().take());
         }
-        named
+        waits
     })];
     w.run(w.first(), 0, &exchange).unwrap();
-    assert_eq!(w.acts.borrow().len(), 0, "it was never named");
+    let said = w.said.borrow().clone();
+    let t = said.iter().find(|t| t.text.contains("data open")).unwrap();
+    assert!(names_it(&t.open), "{t:?}");
+    assert!(t.text.contains("(pid ") && !t.text.contains("login"));
     assert_eq!(w.is_whole("after it was closed"), "1.2.0");
 }
 
