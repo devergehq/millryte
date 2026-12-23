@@ -168,7 +168,7 @@ impl Offers {
                 now.asked = count;
             }
             _ => {
-                eprintln!("millryte: the update to {} was not begun: {e}", o.version);
+                crate::tell!("millryte: the update to {} was not begun: {e}", o.version);
                 tools.update(Some(words::called_off(&o.version, e, |t| tools.title(t))));
             }
         }
@@ -239,7 +239,7 @@ impl Offers {
             .and_then(|()| std::fs::rename(&at, &away));
         match moved {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                eprintln!("millryte: {} could not be removed: {e}", at.display());
+                crate::tell!("millryte: {} could not be removed: {e}", at.display());
             }
             _ => {
                 let _ = std::fs::remove_dir_all(&away);
@@ -282,7 +282,7 @@ impl Offers {
             // The disk is full, for example.
             Err(Refused::Not(Not::Read(e))) => Err(Why::Other(e)),
             Err(Refused::Not(e)) => {
-                eprintln!("millryte: the download of {version} was not accepted: {e}");
+                crate::tell!("millryte: the download of {version} was not accepted: {e}");
                 self.now.lock().unwrap().unsound = Some(version.into());
                 let tools = &self.with.tools;
                 // How an update ended matters more.
@@ -379,7 +379,7 @@ impl Looks {
             let wait = match look() {
                 Ok(()) => self.every,
                 Err(e) => {
-                    eprintln!("millryte: no look for a new version: {e}");
+                    crate::tell!("millryte: no look for a new version: {e}");
                     let wait = match e {
                         Why::Offline(_) => NO_CONNECTION,
                         _ => FAILED,

@@ -53,7 +53,7 @@ fn click_by_file(
 }
 
 fn fail(why: &str) -> ! {
-    eprintln!("millryte: {why}");
+    millryte::tell!("millryte: {why}");
     // Not 0: macOS then tries again, at most every 10 seconds.
     std::process::exit(1)
 }
@@ -96,7 +96,7 @@ fn write_down(config: &Config, m: &Message) {
     let text = format!("{}\n{}\n", m.title, m.text);
     let f = std::fs::File::options().append(true).create(true).open(at);
     if let Err(e) = f.and_then(|mut f| f.write_all(text.as_bytes())) {
-        eprintln!("millryte: the message could not be written: {e}");
+        millryte::tell!("millryte: the message could not be written: {e}");
     }
 }
 
@@ -128,12 +128,12 @@ fn refuse<'a>(config: &'a Config, jobs: &'a Launchd) -> Refuse<'a> {
 /// It is not as it was signed. Nothing of the bundle is used from here on.
 fn damaged(config: &Config, bundle: &Path, rule: &str, bad: &seal::Bad) -> ! {
     // For a person at a terminal, and then for the log.
-    eprintln!("millryte: {bad}");
+    millryte::tell!("millryte: {bad}");
     log_to_file(config);
     if !started_by_macos() {
         fail(&bad.to_string());
     }
-    eprintln!("millryte: {bad}");
+    millryte::tell!("millryte: {bad}");
     let why = ask::Why::Damaged {
         foreign: bad.foreign,
     };
@@ -149,12 +149,12 @@ fn failed(config: &Config, why: &str) -> ! {
         fail(why);
     }
     if !service::is_job(&config.identifier) {
-        eprintln!("millryte: {why}");
+        millryte::tell!("millryte: {why}");
         tell(config, &ask::Why::Failed(why.into()));
         std::process::exit(1);
     }
     log_to_file(config);
-    eprintln!("millryte: {why}");
+    millryte::tell!("millryte: {why}");
     let jobs = asks_macos();
     let code = refuse(config, &jobs).failed(&told(config), || {
         let m = ask::cannot_start(why);
@@ -164,7 +164,7 @@ fn failed(config: &Config, why: &str) -> ! {
         }
         let shown = message::notice(&m);
         if let Err(e) = &shown {
-            eprintln!("millryte: {e}");
+            millryte::tell!("millryte: {e}");
         }
         shown.is_ok()
     });
@@ -181,9 +181,11 @@ fn main() {
             Err(e) => fail(&e),
         },
         // For the check of a bundle.
-        Some("--updates-itself") => return println!("{UPDATES}"),
+        Some("--updates-itself") => return millryte::answer!("{UPDATES}"),
         // For the script that packs a release: the name of the file, and whether an older Millryte would take the finished one.
-        Some("--zip-name") => return println!("{}", release::zip_name(env!("CARGO_PKG_VERSION"))),
+        Some("--zip-name") => {
+            return millryte::answer!("{}", release::zip_name(env!("CARGO_PKG_VERSION")))
+        }
         Some("--accepts") => return accepts(std::env::args_os().skip(2).map(Into::into).collect()),
         // For comparing the icon with its design.
         Some("--draw-icon") => return icon::write_png(std::env::args().nth(2)),

@@ -31,7 +31,7 @@ fn no_folder(home: &Path, e: &Error) -> Error {
     if e.raw_os_error().is_none() {
         return Error::new(e.kind(), e.to_string());
     }
-    eprintln!("millryte: {}: {e}", home.display());
+    crate::tell!("millryte: {}: {e}", home.display());
     if e.kind() == ErrorKind::StorageFull {
         return Error::new(e.kind(), "the disk is full");
     }
@@ -164,7 +164,7 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
     match control::serve(&config.home, tools.clone()) {
         // The tools and the menu do not need it. Only the `millryte` command has to wait for room.
         Err(e) if e.kind() == ErrorKind::StorageFull => {
-            eprintln!("millryte: the command cannot reach the app yet, trying again: {e}");
+            crate::tell!("millryte: the command cannot reach the app yet, trying again: {e}");
             let (home, tools) = (config.home.clone(), tools.clone());
             std::thread::spawn(move || {
                 while control::serve(&home, tools.clone()).is_err() {
@@ -292,7 +292,7 @@ impl Watch {
     fn look(&self) -> Went {
         let went = self.with(|a| a.look());
         if went != Went::Fine {
-            eprintln!("millryte: an update had no helper: {went:?}");
+            crate::tell!("millryte: an update had no helper: {went:?}");
         }
         went
     }
@@ -345,6 +345,16 @@ pub fn end_on_panic() {
     let usual = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
         usual(p);
+        // macOS shows a window for a program that aborts, and a test must not put one on anybody's screen.
+        #[cfg(debug_assertions)]
+        {
+            unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+            // The signal is for the process, and this thread could go on for a moment.
+            loop {
+                std::thread::park();
+            }
+        }
+        #[cfg(not(debug_assertions))]
         std::process::abort();
     }));
 }

@@ -64,7 +64,7 @@ pub fn add(home: &Path, pid: i32) {
     let Some(p) = Process::of(pid) else { return };
     all.push(p);
     if let Err(e) = write(home, &all) {
-        eprintln!("millryte: a tool that was started could not be noted: {e}");
+        crate::tell!("millryte: a tool that was started could not be noted: {e}");
     }
 }
 

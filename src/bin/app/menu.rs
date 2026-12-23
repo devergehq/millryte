@@ -125,7 +125,7 @@ fn ask(q: &Question, mtm: MainThreadMarker) -> bool {
 fn answer(tools: &Supervisor, told: &Told, a: Answer) -> bool {
     let done = tools.answer(told, a);
     if let Err(e) = &done {
-        eprintln!("millryte: the answer to an update was not written: {e}");
+        millryte::tell!("millryte: the answer to an update was not written: {e}");
     }
     done.is_ok()
 }

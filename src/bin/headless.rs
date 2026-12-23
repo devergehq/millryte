@@ -42,14 +42,14 @@ fn main() {
         [file, "--try", new] => (file, None, Some(new), ""),
         [file, "--try", new, "--stop-at", at] => (file, None, Some(new), at),
         _ => {
-            eprintln!(
+            millryte::tell!(
                 "usage: headless <table.json> [--open <file> | --try <new table.json> [--stop-at <step>]]"
             );
             std::process::exit(64);
         }
     };
     let fail = |e: std::io::Error| -> ! {
-        eprintln!("headless: {e}");
+        millryte::tell!("headless: {e}");
         std::process::exit(1)
     };
     let load = |f: &str| Config::load(Path::new(f)).unwrap_or_else(|e| fail(e));
@@ -83,8 +83,8 @@ fn main() {
     }
     if let Some(new) = new {
         match update(&config, &load(new), &app.tools, at) {
-            Ok(what) => println!("{what}"),
-            Err(why) => println!("called off: {why}"),
+            Ok(what) => millryte::answer!("{what}"),
+            Err(why) => millryte::answer!("called off: {why}"),
         }
     }
     // For tests: the address of a server that plays GitHub. This app then looks for new versions each second, and the file is
@@ -185,7 +185,7 @@ fn really(config: &Config, tools: &Supervisor, agreed: &[String]) -> Result<(), 
 fn update(now: &Config, new: &Config, tools: &Supervisor, at: &str) -> Result<String, CalledOff> {
     let healthy = healthy(tools);
     let step = |s: &str| {
-        println!("step: {s}");
+        millryte::answer!("step: {s}");
         if s == at {
             loop {
                 std::thread::park();

@@ -143,7 +143,7 @@ pub fn user_path(then: impl FnOnce(String) + Send + 'static) {
     std::thread::spawn(move || {
         let answer = ask(&shell(), Duration::from_secs(10));
         if answer.is_none() {
-            eprintln!(
+            crate::tell!(
                 "millryte: the login shell did not give a PATH, so tools may not find gh or floor"
             );
         }

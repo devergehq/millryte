@@ -124,7 +124,7 @@ impl Links {
         let ticket = match new_ticket() {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("millryte: {tool}: no ticket for a sign-in link: {e}");
+                crate::tell!("millryte: {tool}: no ticket for a sign-in link: {e}");
                 self.0.tools.note(tool, Some(UNSIGNED));
                 return (self.0.open)(&now_at);
             }
@@ -136,7 +136,7 @@ impl Links {
         }
         if self.0.tickets.lock().unwrap().give_up(tool, &ticket) {
             let why = if asked { "sent" } else { "was asked for" };
-            eprintln!(
+            crate::tell!(
                 "millryte: {tool}: no sign-in link {why}, so its page was opened without one"
             );
             self.0.tools.note(tool, Some(UNSIGNED));
@@ -156,7 +156,7 @@ impl Links {
             .is_some_and(|t| is_own(link, &t.address) || is_own(link, &t.page()));
         if !own {
             // `order` opens the plain page once it has waited long enough.
-            eprintln!("millryte: {tool}: it sent a link that is not to its own page, which was not opened");
+            crate::tell!("millryte: {tool}: it sent a link that is not to its own page, which was not opened");
         } else if self.0.tickets.lock().unwrap().spend(tool, ticket, now()) {
             self.0.tools.note(tool, None);
             (self.0.open)(link);
@@ -166,7 +166,7 @@ impl Links {
 
 fn listen(service: &str, links: Links) {
     let Ok(name) = CString::new(service) else {
-        return eprintln!("millryte: {service:?} cannot be a service");
+        return crate::tell!("millryte: {service:?} cannot be a service");
     };
     unsafe {
         let l = xpc_connection_create_mach_service(name.as_ptr(), null_mut(), LISTENER);
@@ -174,7 +174,7 @@ fn listen(service: &str, links: Links) {
             if is(peer, &_xpc_type_connection) {
                 talk(peer, links.clone());
             } else {
-                eprintln!(
+                crate::tell!(
                     "millryte: macOS does not give this program the service for sign-in links"
                 );
             }
