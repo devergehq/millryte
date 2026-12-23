@@ -36,6 +36,11 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        #[cfg(debug_assertions)]
+        ["show-a-test-message"] => match message::show_a_test() {
+            Ok(()) => println!("macOS took the message"),
+            Err(e) => println!("{e}"),
+        },
         // 0, or macOS would start it again and again.
         _ => eprintln!("millryte-helper: this program is only for Millryte itself"),
     }
@@ -179,13 +184,11 @@ fn message_if_needed(home: &Path, app: &str, told: Arc<Mutex<Option<Told>>>) {
         let mut need = Need::new(after);
         loop {
             std::thread::sleep(after / 30);
-            let told = told.lock().unwrap().clone();
-            let pid = match told.as_ref().map(|_| jobs().find(&app)) {
-                Some(Found::There(Some(pid))) => ask(&home, &Ask::Status).is_ok().then_some(pid),
+            let pid = || match jobs().find(&app) {
+                Found::There(Some(pid)) => ask(&home, &Ask::Status).is_ok().then_some(pid),
                 _ => None,
             };
-            let now = Time::now().awake;
-            if let Some(m) = need.look(&home, now, told.as_ref(), pid) {
+            if let Some(m) = need.check(&home, Time::now().awake, &told, pid) {
                 log(&home, "it shows a message, because no Millryte can");
                 if let Err(e) = message::show(&m, &home.join("logs/message.log")) {
                     log(&home, &e);

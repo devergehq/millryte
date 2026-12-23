@@ -52,6 +52,8 @@ fn bundle(at: &Path, version: &str, table: &str) {
          <key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>"
     );
     std::fs::write(c.join("Info.plist"), list).unwrap();
+    // A real one can be named, such as "Developer ID Application".
+    let id = std::env::var("MILLRYTE_TEST_SIGN").unwrap_or("-".into());
     for (from, to) in [
         (env!("CARGO_BIN_EXE_headless"), "MacOS/Millryte"),
         (env!("CARGO_BIN_EXE_millryte"), "Helpers/millryte"),
@@ -67,13 +69,13 @@ fn bundle(at: &Path, version: &str, table: &str) {
         if to.parent().unwrap().ends_with("Helpers") {
             sh(
                 "/usr/bin/codesign",
-                &["--force", "--sign", "-", to.to_str().unwrap()],
+                &["--force", "--sign", &id, to.to_str().unwrap()],
             );
         }
     }
     sh(
         "/usr/bin/codesign",
-        &["--force", "--sign", "-", at.to_str().unwrap()],
+        &["--force", "--sign", &id, at.to_str().unwrap()],
     );
 }
 
@@ -236,20 +238,19 @@ impl World {
         let files = self.root().join("user/Library/LaunchAgents");
         let jobs = std::fs::read_dir(files).map_or(0, Iterator::count);
         assert_eq!(jobs, 0, "{what}: the job's file is left");
-        // The tools take changes again.
-        let ask = format!(
-            "POST /note HTTP/1.1\r\nHost: floor.localhost:{}\r\nContent-Length: 0\r\n\r\n",
-            self.port
-        );
-        let at = (Ipv4Addr::LOCALHOST, self.port).into();
-        let code = || {
-            millryte::http::ask(at, &ask, S(5))
-                .ok()
-                .and_then(|m| m.code())
-        };
+        // Asked of the tool itself: a request to change something is refused for other reasons, too.
         self.soon(&format!("{what}: changes are accepted"), S(5), || {
-            code().is_some_and(|c| c != 503)
+            self.takes_changes(store) == Some(true)
         });
+    }
+
+    /// Whether floor takes changes, as it says itself, if it runs and its store has this version.
+    fn takes_changes(&self, store: i64) -> Option<bool> {
+        let at = (Ipv4Addr::LOCALHOST, self.port).into();
+        let host = format!("floor.localhost:{}", self.port);
+        let m = millryte::http::get(at, &host, "/health", S(2)).ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&m.body).ok()?;
+        (v["store"]["version"] == store).then(|| v["changes"].as_bool())?
     }
 
     /// Writes as a command does: shares the lock, asks the journal, and counts only what was stored.
@@ -316,6 +317,14 @@ fn a_good_version_stays_and_a_bad_one_is_taken_back_while_an_agent_writes() {
                 let w = World::new(words, "");
                 let written = w.while_an_agent_writes(|| {
                     w.go();
+                    if words == GOOD {
+                        w.soon("the new version is checked", S(60), || {
+                            w.takes_changes(2).is_some()
+                        });
+                        let state = journal::read(&w.home()).unwrap().state;
+                        assert_eq!(state, State::Swapped);
+                        assert_eq!(w.takes_changes(2), Some(false), "not decided yet");
+                    }
                     w.soon("a result", S(60), || w.report().is_some());
                     w.soon("it is over", S(60), || over(&w));
                 });

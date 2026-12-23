@@ -412,6 +412,41 @@ mod tests {
     }
 
     #[test]
+    fn a_version_that_is_being_checked_says_what_the_helper_waits_for() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().to_owned();
+        let app = Pen::take(&home, Owner::App).unwrap();
+        app.begin("1.2.0", "1.3.0").unwrap();
+        app.sign_over().unwrap();
+        let helper = Pen::take(&home, Owner::Helper).unwrap();
+        helper.write(State::Swapped).unwrap();
+        store::folder(&helper::folder(&home)).unwrap();
+        helper::tell(
+            &home,
+            Some(&helper::Told {
+                update: None,
+                version: None,
+                text: "Another program has the port".into(),
+                answers: vec![],
+                tool: None,
+                safe: true,
+                by_hand: false,
+            }),
+        );
+        let (tx, said) = std::sync::mpsc::channel();
+        let at = home.clone();
+        let checked = std::thread::spawn(move || verdict(&at, |t| drop(tx.send(t.text))));
+        let limit = std::time::Duration::from_secs(5);
+        assert_eq!(
+            said.recv_timeout(limit).unwrap(),
+            "Another program has the port"
+        );
+        assert!(!checked.is_finished(), "nothing is decided yet");
+        helper.write(State::Done).unwrap();
+        checked.join().unwrap();
+    }
+
+    #[test]
     fn copies_are_deleted_also_when_the_journal_is_clear() {
         let d = tempfile::tempdir().unwrap();
         let copy = d.path().join("trial/floor/copy.db");

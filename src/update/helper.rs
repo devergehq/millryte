@@ -924,6 +924,19 @@ impl Run<'_> {
             self.step("no app");
             self.wait(&why);
         }
+        match how.0 {
+            Outcome::Worked => store::protect_no_longer(self.h.home),
+            Outcome::Kept if !self.stores().is_empty() => {
+                if let Err(e) =
+                    store::protect(self.h.home, self.j.update.as_deref().unwrap_or("none"))
+                {
+                    eprintln!(
+                        "millryte: the backup from before the update could not be marked: {e:?}"
+                    );
+                }
+            }
+            _ => {}
+        }
         self.report(&how);
         self.step("reported");
         self.pen.insist(|p| p.write(State::Done))?;
@@ -1072,5 +1085,18 @@ fn sentence(w: &Waits) -> String {
         Waits::Store { tool, why } => {
             format!("The data of {tool} could not be put back yet: {why}")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newer;
+
+    #[test]
+    fn versions_are_compared_by_their_numbers() {
+        assert!(newer("1.10.0", "1.9.9") && newer("2.0.0", "1.99.0"));
+        // The same one gets the data from before the update, also as another copy.
+        assert!(!newer("1.2.0", "1.2.0") && !newer("1.2.0-beta", "1.2.0"));
+        assert!(!newer("1.1.9", "1.2.0"));
     }
 }

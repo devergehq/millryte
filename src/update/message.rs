@@ -5,6 +5,7 @@
 
 use super::helper::{folder, Told};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// So long nobody could show a menu, while the Mac was awake.
@@ -39,8 +40,23 @@ impl Need {
         }
     }
 
+    /// `app` asks macOS, which takes a moment. The update can end meanwhile, and then there is nothing to say any more. So
+    /// what the helper waits for is held while the message is decided on.
+    pub fn check(
+        &mut self,
+        home: &Path,
+        now: Duration,
+        told: &Mutex<Option<Told>>,
+        app: impl FnOnce() -> Option<i32>,
+    ) -> Option<Message> {
+        let waits = told.lock().unwrap().is_some();
+        let app = if waits { app() } else { None };
+        let told = told.lock().unwrap();
+        self.look(home, now, told.as_ref(), app)
+    }
+
     /// `told` is what the helper waits for, if it does. `app` is the app's process, if it has one that answers.
-    pub fn look(
+    fn look(
         &mut self,
         home: &Path,
         now: Duration,
@@ -90,18 +106,40 @@ fn message(told: &Told) -> Message {
 /// Shows it, and waits for nothing. A test build only writes it to `at`.
 pub fn show(m: &Message, at: &Path) -> Result<(), String> {
     #[cfg(debug_assertions)]
-    if std::env::var_os("MILLRYTE_TEST_SHOW").is_none() {
+    {
         let text = format!("{}\n{}\n", m.title, m.text);
-        return std::fs::write(at, text).map_err(|e| e.to_string());
+        std::fs::write(at, text).map_err(|e| e.to_string())
     }
-    let _ = at;
-    match on_the_screen(m) {
-        0 => Ok(()),
-        e => Err(format!("macOS did not show the message (error {e})")),
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = at;
+        // It stays until the user has seen it.
+        on_the_screen(m, 0.0)
     }
 }
 
-fn on_the_screen(m: &Message) -> i32 {
+/// For `scripts/show-message.sh`: the message as a user would see it, marked as a test. It goes away by itself after two minutes.
+#[cfg(debug_assertions)]
+pub fn show_a_test() -> Result<(), String> {
+    let mut m = message(&Told {
+        update: None,
+        version: Some("1.2.0".into()),
+        text: String::new(),
+        answers: vec![],
+        tool: None,
+        safe: true,
+        by_hand: false,
+    });
+    m.title = format!("TEST: {}", m.title);
+    m.text = format!(
+        "This is only a test. Nothing is wrong, and there is nothing to do.\n\n{}",
+        m.text
+    );
+    on_the_screen(&m, 120.0)
+}
+
+/// macOS takes it away after so many seconds, or never with 0.
+fn on_the_screen(m: &Message, seconds: f64) -> Result<(), String> {
     use std::ffi::c_void;
     type Ref = *const c_void;
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -126,13 +164,17 @@ fn on_the_screen(m: &Message) -> i32 {
         let [title, text] = [&m.title, &m.text]
             .map(|s| CFStringCreateWithBytes(none, s.as_ptr(), s.len() as isize, UTF8, 0));
         if title.is_null() || text.is_null() {
-            return -1;
+            return Err("macOS could not take the text".into());
         }
-        // It stays until the user has seen it. macOS names the button.
-        let e = CFUserNotificationDisplayNotice(0.0, CAUTION, none, none, none, title, text, none);
+        // macOS names the button.
+        let e =
+            CFUserNotificationDisplayNotice(seconds, CAUTION, none, none, none, title, text, none);
         CFRelease(title);
         CFRelease(text);
-        e
+        match e {
+            0 => Ok(()),
+            e => Err(format!("macOS did not show the message (error {e})")),
+        }
     }
 }
 
@@ -150,6 +192,24 @@ mod tests {
             safe: true,
             by_hand: false,
         }
+    }
+
+    #[test]
+    fn none_when_the_update_ends_while_macos_is_asked() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path();
+        super::super::store::folder(&folder(home)).unwrap();
+        let s = Duration::from_secs;
+        let waits = Mutex::new(Some(told("a")));
+        let mut n = Need::new(AFTER);
+        assert_eq!(n.check(home, s(0), &waits, || None), None);
+        let ends = || {
+            *waits.lock().unwrap() = None;
+            super::super::helper::forget(home);
+            None
+        };
+        assert_eq!(n.check(home, s(61), &waits, ends), None);
+        assert!(!file(home).exists());
     }
 
     #[test]

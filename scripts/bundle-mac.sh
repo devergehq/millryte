@@ -13,6 +13,7 @@
 #   Contents/MacOS/Millryte                             the app
 #   Contents/Helpers/millryte                           the command. Not in MacOS/, where it would be the same file
 #   Contents/Helpers/launcher                           what the commands on PATH start. The app copies it out
+#   Contents/Helpers/millryte-helper                    what finishes an update or takes it back. The app copies it out
 #   Contents/Helpers/<tool>                             each tool of the table, from the tools folder
 #   Contents/Library/LaunchAgents/<identifier>.plist    how macOS runs the app
 #   Contents/Resources/millryte.json                    the table of tools, with the version each one says it is
@@ -42,7 +43,8 @@ done
 
 PROFILE="${PROFILE:-debug}"; FLAG=()
 [[ "$PROFILE" == release ]] && FLAG=(--release)
-cargo build --manifest-path "$ROOT/Cargo.toml" ${FLAG[@]+"${FLAG[@]}"} --bin millryte-app --bin millryte --bin launcher
+cargo build --manifest-path "$ROOT/Cargo.toml" ${FLAG[@]+"${FLAG[@]}"} --bin millryte-app --bin millryte --bin launcher \
+  --bin millryte-helper
 BIN="${CARGO_TARGET_DIR:-$ROOT/target}/$PROFILE"
 
 APP="$OUT/Millryte.app"; C="$APP/Contents"
@@ -61,6 +63,13 @@ cp "$TABLE" "$C/Resources/millryte.json"
 cp "$BIN/millryte-app" "$C/MacOS/Millryte"
 cp "$BIN/millryte" "$C/Helpers/millryte"
 cp "$BIN/launcher" "$C/Helpers/launcher"
+cp "$BIN/millryte-helper" "$C/Helpers/millryte-helper"
+# The hooks for tests can replace launchctl and kill the app. They are for debug builds only.
+if [[ "$PROFILE" == release ]]; then
+  for P in MacOS/Millryte Helpers/millryte Helpers/launcher Helpers/millryte-helper; do
+    [[ "$(LC_ALL=C grep -ac MILLRYTE_TEST "$C/$P" || true)" == 0 ]] || fail "$P has hooks for tests in it"
+  done
+fi
 
 # Inside out, never --deep. The hardened runtime with no exceptions: otherwise another program could run inside
 # the app and be given a sign-in link. Every program has an identifier of its own, and only the app has the app's.
@@ -68,6 +77,7 @@ SIGN=(codesign --force --options runtime --sign "${SIGN_ID:-Developer ID Applica
 if [[ "$PROFILE" == release && "${SIGN_ID:-}" != "-" ]]; then SIGN+=(--timestamp); else SIGN+=(--timestamp=none); fi
 "${SIGN[@]}" --identifier "$ID.command" "$C/Helpers/millryte"
 "${SIGN[@]}" --identifier "$ID.launcher" "$C/Helpers/launcher"
+"${SIGN[@]}" --identifier "$ID.helper" "$C/Helpers/millryte-helper"
 EMPTY="$(mktemp -d)"
 trap 'rm -rf "$EMPTY"' EXIT
 for ((i = 0; i < N; i++)); do

@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 /// How many backups are kept (D-32).
 const KEEP: usize = 5;
+/// A file in a backup's folder.
+const PROTECTED: &str = "protected";
 /// How long to wait for a program that is writing.
 pub(super) const PATIENCE: Duration = Duration::from_secs(10);
 /// Left free on the disk, whatever is copied.
@@ -177,7 +179,7 @@ fn check(c: &Connection) -> Result<()> {
 }
 
 /// Back up these stores, each a tool's name with its path, into a new folder under `~/.millryte/backups`. The folder has
-/// its name only when everything in it is whole and on the disk. The last five are kept.
+/// its name only when everything in it is whole and on the disk. The last five are kept, and those that `protect` was called for.
 ///
 /// `id` is the update's: a backup is found by it, and never by being the newest, because the clock can be set back.
 pub fn back_up(
@@ -210,13 +212,27 @@ pub fn back_up(
 
     // The one just made is not counted by its name: the clock may have been set back.
     let mut old = list(&all, false)?;
-    old.retain(|p| *p != whole);
+    old.retain(|p| *p != whole && !p.join(PROTECTED).exists());
     old.sort();
     let spare = (old.len() + 1).saturating_sub(KEEP);
     for p in &old[..spare] {
         std::fs::remove_dir_all(p)?;
     }
     Ok(whole)
+}
+
+/// A version stays that did not pass its check. Nobody knows yet whether its data are good, so the backup from before it is
+/// not deleted until a later update has passed.
+pub fn protect(home: &Path, id: &str) -> Result<()> {
+    let marker = File::create(backup_of(home, id)?.join(PROTECTED))?;
+    Ok(marker.sync_all()?)
+}
+
+/// An update has passed. Best effort: what cannot be unmarked is only kept longer.
+pub fn protect_no_longer(home: &Path) {
+    for b in list(&home.join("backups"), false).unwrap_or_default() {
+        let _ = std::fs::remove_file(b.join(PROTECTED));
+    }
 }
 
 /// The folder of an update's backup, if it was finished.

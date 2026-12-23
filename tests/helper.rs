@@ -755,6 +755,8 @@ fn the_new_version_is_kept_only_if_the_user_says_so_and_it_is_whole() {
         );
         assert_eq!(w.report().outcome, Outcome::Kept);
         assert!(w.report().why.unwrap().contains("Floor does not answer"));
+        let backup = millryte::update::store::backup_of(&w.home(), &w.plan.id).unwrap();
+        assert!(backup.join("protected").exists());
         assert!(w.swaps() > before);
     }
 }

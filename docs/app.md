@@ -9,6 +9,7 @@ How the menu-bar app is put together. What it agrees with the tools is in [tool-
 | `millryte-app` | The menu-bar app: `Contents/MacOS/Millryte` | Yes |
 | `millryte` | The command: the state of every tool, and start, stop, restart | Yes |
 | `launcher` | What the commands on PATH start. The app copies it to `~/.millryte/launcher` | Yes |
+| `millryte-helper` | Finishes an update, or takes it back. The app copies it out, and macOS runs the copy as a job of its own | Yes |
 | `headless` | The app without its menu, for tests and for trying a tool | No |
 | `stand-in` | A small tool that follows the agreement, and misbehaves when told to | No |
 

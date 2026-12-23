@@ -29,6 +29,13 @@ SAYS="$(codesign -dv "$L" 2>&1)"
 that "the launcher has an identifier of its own" grep -q "^Identifier=au.com.deverge.millryte.launcher$" <<<"$SAYS"
 SAYS="$(otool -L "$L"; strings "$L")"
 that "and brings neither SQLite nor AppKit" eval '[[ "$SAYS" == *libSystem* ]] && ! grep -qi "sqlite\|AppKit" <<<"$SAYS"'
+H="$DIR/out/Millryte.app/Contents/Helpers/millryte-helper"
+SAYS="$(codesign -dv "$H" 2>&1)"
+that "the helper has an identifier of its own" grep -q "^Identifier=au.com.deverge.millryte.helper$" <<<"$SAYS"
+cp "$H" "$DIR/helper"
+that "and is still signed when it is copied out of the app" codesign --verify --strict "$DIR/helper"
+SAYS="$(otool -L "$H")"
+that "and does without AppKit" eval '[[ "$SAYS" == *libSystem* && "$SAYS" != *AppKit* ]]'
 that "nothing changed after the app was signed" codesign --verify --deep --strict "$DIR/out/Millryte.app"
 
 rm "$DIR/tools/rulebook"

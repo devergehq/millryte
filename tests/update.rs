@@ -301,6 +301,23 @@ fn the_last_five_backups_are_kept_for_the_user_only() {
     assert_eq!((mode(&all), mode(last)), (0o700, 0o700));
     assert_eq!(mode(&last.join("floor.db")), 0o600);
 
+    // The backup of a version that was kept after a failed check outlives them, until an update has passed.
+    let more = || {
+        for i in 0..6 {
+            store::back_up(home, &format!("later-{i}"), &stores, &quiet).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::fs::read_dir(&all).unwrap().count()
+    };
+    store::back_up(home, "failed", &stores, &quiet).unwrap();
+    store::protect(home, "failed").unwrap();
+    assert_eq!(more(), 6);
+    assert!(store::backup_of(home, "failed").is_ok());
+    store::protect_no_longer(home);
+    assert_eq!(more(), 5);
+    assert!(store::backup_of(home, "failed").is_err());
+    let last = &store::back_up(home, "last", &stores, &quiet).unwrap();
+
     // Nobody looked who has this one open.
     let not = [("rulebook".to_string(), other.clone())];
     assert!(store::back_up(home, "x", &not, &quiet).is_err());
