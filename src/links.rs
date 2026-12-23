@@ -300,9 +300,9 @@ mod tests {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()
         };
-        // Never healthy, which does not matter here.
+        // Never healthy, which does not matter here. It ignores the first signal, so that its stopping can be seen.
         let program = d.path().join("tool");
-        std::fs::write(&program, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::write(&program, "#!/bin/sh\ntrap '' TERM\nexec sleep 60\n").unwrap();
         std::fs::set_permissions(
             &program,
             std::os::unix::fs::PermissionsExt::from_mode(0o755),
@@ -313,7 +313,11 @@ mod tests {
         let file = d.path().join("table.json");
         std::fs::write(&file, table.to_string()).unwrap();
         let config = crate::config::Config::load(&file).unwrap();
-        let tools = Arc::new(Supervisor::start(&config, Default::default()).unwrap());
+        let timing = crate::config::Timing {
+            stop_term: S,
+            ..Default::default()
+        };
+        let tools = Arc::new(Supervisor::start(&config, timing).unwrap());
         let (tx, opened) = std::sync::mpsc::channel();
         let links = Links(Arc::new(Inside {
             tools: tools.clone(),
@@ -344,6 +348,17 @@ mod tests {
         has(Some("app.floor.local"));
         assert!(is_opened(&at_name) && is_opened(&own));
         assert!(!is_opened(&"https://app.rulebook.local/#sign-in=A".into()));
+        tools.name("floor", None);
+        let until = std::time::Instant::now() + 20 * S;
+        let stopping = loop {
+            let t = tools.tool("floor").unwrap();
+            if t.state == crate::status::State::Stopping {
+                break t;
+            }
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(S / 100);
+        };
+        assert_eq!(stopping.hostname, None, "gone before the tool is");
         has(None);
         assert!(!is_opened(&at_name));
         tools.quit();
