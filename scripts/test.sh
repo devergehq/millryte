@@ -22,23 +22,19 @@ esac
 
 # The slow test files that a change can affect. The quick ones always run. A file that is not here can affect everything.
 affects() {
-  local most="app launcher names tools update helper program"
   case "$1" in
     *.md | docs/* | LICENSE | .github/* | scripts/*) ;;
     # No test starts the menu-bar app. Its own tests are quick ones.
     src/bin/app/*) ;;
     src/bin/helper.rs) echo program ;;
     src/bin/launcher.rs | src/bin/launcher/*) echo app launcher mcp program ;;
-    # The launcher takes these in, too.
-    src/update/journal.rs | src/update/lock.rs) echo "$most mcp" ;;
-    # The supervisor uses most of the library, and most tests use the supervisor or start the whole app. tests/mcp.rs starts only
-    # the launcher.
-    src/*.rs) echo "$most" ;;
     tests/service/*) echo helper program ;;
     tests/github/*) echo program ;;
-    tests/budget/*) echo "$most mcp" ;;
+    # Another folder that tests share. The line after this one would match it, too.
+    tests/*/*) echo app launcher mcp names tools update helper program ;;
     tests/*.rs) basename "$1" .rs ;;
-    *) echo "$most mcp" ;;
+    # The library, too: most tests use the supervisor, which uses most of it, or start the whole app.
+    *) echo app launcher mcp names tools update helper program ;;
   esac
 }
 if [ -n "$only" ]; then
