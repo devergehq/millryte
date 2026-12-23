@@ -993,3 +993,34 @@ fn an_app_that_is_not_ours_is_not_installed() {
     assert!(why.contains("not as it was signed"), "{why}");
     w.is_whole("1.2.0", 1, written, "not ours");
 }
+
+/// In the middle of an update somebody puts an app in place that is whole but not ours. Its table names other data.
+#[test]
+fn an_app_that_is_not_ours_is_named_so_and_its_table_is_not_believed() {
+    let w = World::new(BAD, "helper:going back");
+    let (other, decoy) = (w.root().join("Other.app"), w.root().join("decoy.db"));
+    let table =
+        std::fs::read_to_string(begin::new_app(&w.home()).join("Contents/Resources/millryte.json"));
+    let real = w.root().join("floor.db").display().to_string();
+    let table = table.unwrap().replace(&real, decoy.to_str().unwrap());
+    bundle(&other, "1.2.0", &table);
+    sign_as(&other, "test.millryte.other");
+    std::fs::write(&decoy, "somebody else's").unwrap();
+    let written = w.while_an_agent_writes(|| {
+        w.go();
+        w.soon("the helper is killed", S(60), || {
+            w.root().join("killed").exists()
+        });
+        std::fs::rename(w.place(), w.root().join("Aside.app")).unwrap();
+        std::fs::rename(&other, w.place()).unwrap();
+        std::fs::remove_file(helper::folder(&w.home()).join("plan.json")).unwrap();
+        w.soon("it says so", S(30), || {
+            w.log()
+                .contains("This copy of Millryte is not from Deverge.")
+        });
+        w.soon("it is over", S(60), || over(&w));
+    });
+    assert!(!w.log().contains("not whole"), "{}", w.log());
+    assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "somebody else's");
+    w.is_whole("1.2.0", 1, written, "not ours");
+}

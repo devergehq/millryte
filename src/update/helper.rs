@@ -254,6 +254,8 @@ pub struct Helper<'a> {
     pub jobs: &'a dyn Jobs,
     pub exchange: Exchange<'a>,
     pub sealed: swap::Sealed<'a>,
+    /// Whether an app is whole, but not ours.
+    pub foreign: &'a dyn Fn(&Path) -> bool,
     /// How the new app and its tools are, when the app has this process.
     pub seen: &'a dyn Fn(&Plan, i32) -> Seen,
     /// End the tools that the new app started, and no other program.
@@ -325,6 +327,9 @@ pub enum From {
     /// macOS started the helper again.
     CutOff,
 }
+
+/// The user has agreed to these words.
+const FOREIGN: &str = "This copy of Millryte is not from Deverge.";
 
 impl Helper<'_> {
     /// Returns when nothing is left to do. An error is only possible while the journal is not the helper's.
@@ -780,19 +785,18 @@ impl Run<'_> {
         let at = self.h.place;
         let mut nothing_before = false;
         let mut copy: Option<((u64, u64), Instant)> = None;
-        // The app that the user quit to replace it.
-        let mut quit: Option<(u64, u64)> = None;
+        // The app that the user quit to replace it, and when. A later click is about the one that is there then.
+        let mut quit: Option<(SystemTime, (u64, u64))> = None;
         loop {
             let now = self.in_place()?;
-            let by_hand = if self.by_hand() {
+            let by_hand = self.clicked().is_some_and(|click| {
                 // Once another one is there, that one is looked at like any other.
                 let is = which(at);
-                now != InPlace::New || is == *quit.get_or_insert(is)
-            } else {
-                // The next click is about the one that is there then.
-                quit = None;
-                false
-            };
+                if quit.is_none_or(|(when, _)| when != click) {
+                    quit = Some((click, is));
+                }
+                now != InPlace::New || quit == Some((click, is))
+            });
             // Never put in what is not the old one, or not whole.
             let (other, old) = self.other();
             let refused = std::cell::Cell::new(false);
@@ -822,6 +826,7 @@ impl Run<'_> {
                     return Ok(Stays::Old(Left { ended: true, keep }));
                 }
                 InPlace::Another => return Ok(Stays::Newer),
+                InPlace::Damaged if !still(copy) && (self.h.foreign)(at) => Err(FOREIGN.to_owned()),
                 InPlace::Damaged if !still(copy) => Err(
                     "The app in Applications is not whole. It may still be being copied."
                         .to_owned(),
@@ -899,8 +904,13 @@ impl Run<'_> {
     }
 
     fn by_hand(&self) -> bool {
+        self.clicked().is_some()
+    }
+
+    /// When the user quit the app to replace it, as long as that counts.
+    fn clicked(&self) -> Option<SystemTime> {
         let asked = self.answer(Answer::ByHand);
-        asked.is_some_and(|(_, t)| {
+        asked.map(|(_, t)| t).filter(|&t| {
             // The user has opened it again, or logged in. It is in the way of the Finder then, and has to offer the same again. One
             // that is just quitting began before.
             if let Found::There(Some(pid)) = self.h.jobs.find(self.h.app) {
@@ -1108,7 +1118,9 @@ impl Run<'_> {
         if (self.h.sealed)(place).is_some() || self.h.jobs.find(self.h.app) == Found::Gone {
             return None;
         }
-        let what = if place.exists() {
+        let what = if (self.h.foreign)(place) {
+            FOREIGN.trim_end_matches('.')
+        } else if place.exists() {
             "The Millryte in Applications is not whole"
         } else {
             "There is no Millryte in Applications"

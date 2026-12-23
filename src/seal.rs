@@ -62,6 +62,11 @@ pub fn ours(what: &Path, app: &str) -> Result<String, String> {
     sealed(what, &requirement(&name))
 }
 
+/// Whole, but signed by somebody else or as another app.
+pub fn foreign(what: &Path, app: &str) -> bool {
+    ours(what, app).is_err() && sealed(what, "always").is_ok()
+}
+
 /// The hash of its signed code, if it is still as it was signed and fits `rule`. Two apps with the same one, both checked here,
 /// are copies of each other. **The hash alone says nothing** about the files beside the program, nor about the programs inside.
 pub fn sealed(bundle: &Path, rule: &str) -> Result<String, String> {
@@ -175,6 +180,12 @@ mod tests {
         // Signed afresh with that, it is another app.
         sign(&copy);
         assert_ne!(sealed(&copy, "identifier \"test.a\"").unwrap(), hash);
+        assert!(
+            super::foreign(&copy, "test.a"),
+            "whole, with no certificate"
+        );
+        std::fs::write(copy.join("Contents/Resources/r"), "3").unwrap();
+        assert!(!super::foreign(&copy, "test.a"), "damaged");
     }
 
     fn bundle(app: &Path) {

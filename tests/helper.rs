@@ -52,6 +52,8 @@ impl std::convert::From<&str> for Stop {
     }
 }
 
+type Act = Box<dyn Fn(&World, &Told) -> bool>;
+
 struct World {
     dir: tempfile::TempDir,
     jobs: Pretend,
@@ -66,6 +68,8 @@ struct World {
     stuck: Cell<bool>,
     /// The app in place does not say where the stores are.
     no_table: Cell<bool>,
+    /// What the user does, one after the other: each is asked at every wait until it says that it is done.
+    acts: RefCell<Vec<Act>>,
     /// At the next wait the user opens the app.
     opens: Cell<bool>,
     /// So long the app stays down for the user.
@@ -196,6 +200,7 @@ impl World {
             waits: Cell::new(usize::MAX),
             stuck: Cell::new(false),
             no_table: Cell::new(false),
+            acts: RefCell::new(vec![]),
             opens: Cell::new(false),
             by_hand: Cell::new(MS(600)),
             put: Cell::new(None),
@@ -267,6 +272,7 @@ impl World {
                 copying: MS(1500),
                 settled: MS(60),
             },
+            foreign: &|p| p.join("foreign").exists(),
             place: &self.plan.at,
             stores: &|| {
                 let known = !self.no_table.get();
@@ -278,6 +284,10 @@ impl World {
             waits: &|w: Option<&Told>| {
                 let Some(t) = w else { return };
                 self.said.borrow_mut().push(t.clone());
+                let next = self.acts.borrow().first().is_some_and(|a| a(self, t));
+                if next {
+                    drop(self.acts.borrow_mut().remove(0));
+                }
                 if self.opens.take() {
                     self.jobs.restart(APP).unwrap();
                 }
@@ -1272,4 +1282,42 @@ fn giving_up_one_backup_is_no_answer_for_another() {
             assert_eq!(w.said.borrow().last().unwrap().tools, both);
         }
     }
+}
+
+/// All in one run of the helper, which must not take the first copy for the one that the second click is about.
+#[test]
+fn a_second_quit_is_about_the_copy_that_is_there_then() {
+    let w = World::new(true, false);
+    assert!(w.run(w.first(), "going back", &swap::exchange).is_err());
+    std::fs::remove_dir_all(&w.plan.other).unwrap();
+    w.by_hand.set(MS(60_000));
+    let quits = |w: &World, t: &Told| {
+        let offered = !t.by_hand && t.answers.contains(&Answer::ByHand);
+        if offered {
+            w.quit(t);
+        }
+        offered
+    };
+    let same_version_again = |w: &World, t: &Told| {
+        if t.by_hand {
+            std::fs::remove_dir_all(&w.plan.at).unwrap();
+            bundle(&w.plan.at, "1.3.0");
+        }
+        t.by_hand
+    };
+    let down = |w: &World, t: &Told| t.by_hand && w.jobs.find(APP) == Found::There(None);
+    *w.acts.borrow_mut() = vec![
+        Box::new(quits),
+        Box::new(same_version_again),
+        Box::new(quits),
+        Box::new(down),
+        Box::new(down),
+        Box::new(down),
+    ];
+    w.said.borrow_mut().clear();
+    w.waits.set(40);
+    assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
+    assert_eq!(w.acts.borrow().len(), 0, "not all of it happened");
+    assert!(w.said.borrow().last().unwrap().by_hand, "and it stays so");
+    assert_eq!(w.jobs.find(APP), Found::There(None));
 }

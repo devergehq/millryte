@@ -124,6 +124,13 @@ pub fn can_be_taken_back(new: &Path) -> Result<bool> {
     Ok(v.get("NSUpdateSecurityPolicy").is_none())
 }
 
+/// The table of tools of this app, if the app is ours. **Never of another one:** the table says where the user's data is. It is
+/// the same as the one built into the app: see scripts/check-bundle.sh.
+pub fn table(app: &Path, sealed: Sealed) -> Option<crate::config::Config> {
+    sealed(app)?;
+    crate::config::Config::load(&app.join("Contents/Resources/millryte.json")).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,5 +232,16 @@ mod tests {
         let policy = "<key>NSUpdateSecurityPolicy</key><dict/>";
         assert!(!can_be_taken_back(&app(d.path(), "1", policy)).unwrap());
         assert!(can_be_taken_back(&d.path().join("none")).is_err());
+    }
+
+    #[test]
+    fn the_table_is_only_read_from_an_app_that_is_ours() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("A.app");
+        std::fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+        let text = r#"{"identifier":"x","home":"/m","tools":[]}"#;
+        std::fs::write(app.join("Contents/Resources/millryte.json"), text).unwrap();
+        assert!(super::table(&app, &|_| Some("aa".into())).is_some());
+        assert!(super::table(&app, &|_| None).is_none());
     }
 }

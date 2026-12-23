@@ -51,8 +51,9 @@ fn update(home: &Path, app: &str, place: &Path) {
     let jobs = jobs();
     let program = std::env::current_exe().unwrap_or_else(|_| "/nowhere".into());
     let looker = Looker::new(&program);
-    // The same as the one built into the app in place, and signed with it: see scripts/check-bundle.sh.
-    let table = place.join("Contents/Resources/millryte.json");
+    let sealed = |p: &Path| millryte::seal::ours(p, app).ok();
+    // Of the version that is checked. It is read once.
+    let table = Mutex::new(None);
     let last = Arc::new(Mutex::new(None::<Told>));
     message_if_needed(home, app, last.clone());
     let before = Mutex::new(String::new());
@@ -62,8 +63,15 @@ fn update(home: &Path, app: &str, place: &Path) {
         me: &me,
         jobs: &jobs,
         exchange: &swap::exchange,
-        sealed: &|p| millryte::seal::ours(p, app).ok(),
-        seen: &|plan, pid| seen(home, &table, plan, pid),
+        sealed: &sealed,
+        foreign: &|p| millryte::seal::foreign(p, app),
+        seen: &|plan, pid| {
+            let mut table = table.lock().unwrap();
+            if table.is_none() {
+                *table = swap::table(place, &sealed);
+            }
+            seen(home, table.as_ref(), plan, pid)
+        },
         end_tools: &|| {
             if !started::end(home, Duration::from_secs(7)) {
                 log(home, "a tool of the new version could not be ended");
@@ -72,11 +80,7 @@ fn update(home: &Path, app: &str, place: &Path) {
         looker: &looker,
         limits: limits(),
         place,
-        // It may be one that somebody put there.
-        stores: &|| match millryte::seal::ours(place, app) {
-            Ok(_) => stores(&table),
-            Err(_) => vec![],
-        },
+        stores: &|| stores(swap::table(place, &sealed)),
         waits: &|told: Option<&Told>| {
             helper::tell(home, told);
             let mut last = last.lock().unwrap();
@@ -138,7 +142,7 @@ fn taken(home: &Path) -> From {
 }
 
 /// How the new version is. Asked about once a second.
-fn seen(home: &Path, table: &Path, plan: &Plan, pid: i32) -> Seen {
+fn seen(home: &Path, table: Option<&Config>, plan: &Plan, pid: i32) -> Seen {
     let status = match ask(home, &Ask::Status) {
         Ok(s) => s,
         Err(e) => return Seen::Bad(format!("The new version does not answer: {e}")),
@@ -146,9 +150,12 @@ fn seen(home: &Path, table: &Path, plan: &Plan, pid: i32) -> Seen {
     if status.version != plan.new.version {
         return Seen::Bad(format!("Version {} runs instead", status.version));
     }
-    let (config, journal) = match (Config::load(table), journal::read(home)) {
-        (Ok(c), Ok(j)) => (c, j),
-        (Err(e), _) | (_, Err(e)) => return Seen::Later(format!("A file cannot be read: {e}")),
+    let Some(config) = table else {
+        return Seen::Later("The new version's table of tools cannot be read".into());
+    };
+    let journal = match journal::read(home) {
+        Ok(j) => j,
+        Err(e) => return Seen::Later(format!("A file cannot be read: {e}")),
     };
     for name in &plan.tools {
         let shown = status.tools.iter().find(|t| &t.name == name);
@@ -210,8 +217,8 @@ fn jobs() -> Launchd {
     }
 }
 
-fn stores(table: &Path) -> Vec<(String, PathBuf)> {
-    let tools = Config::load(table).map(|c| c.tools).unwrap_or_default();
+fn stores(table: Option<Config>) -> Vec<(String, PathBuf)> {
+    let tools = table.map(|c| c.tools).unwrap_or_default();
     let place = |t: &millryte::config::ToolConfig| Some((t.name.clone(), t.store_path().ok()?));
     tools.iter().filter_map(place).collect()
 }
