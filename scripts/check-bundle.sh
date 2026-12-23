@@ -23,6 +23,7 @@ for i in 0 1 2 3; do
 done
 that "the table is still JSON" plutil -convert json -o /dev/null "$T"
 that "and is not a property list" grep -q '^ *{' "$T"
+that "macOS lets the helper take this version back (no update policy of its own)" eval '! plutil -extract NSUpdateSecurityPolicy raw "$DIR/out/Millryte.app/Contents/Info.plist" >/dev/null 2>&1'
 that "nothing changed after the app was signed" codesign --verify --deep --strict "$DIR/out/Millryte.app"
 
 rm "$DIR/tools/rulebook"
