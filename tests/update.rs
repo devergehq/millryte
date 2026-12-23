@@ -1205,10 +1205,10 @@ fn the_session_that_holds_an_update_up_is_named_and_goes_on() {
     let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
     let pid = child.id();
     let look = format!("echo ask {pid}; echo name {pid} floor; echo open {pid} 0; echo end");
-    // By then commands run again: the lock is free, and the journal is clear.
+    // By then commands run again: the lock is free, and the journal is clear. Every time that somebody asks is noted.
     let (home, then) = (w.now.home.display(), w.dir.path().join("then"));
     let notes = format!(
-        "{{ cat '{home}/journal.json'; /usr/bin/lockf -k -s -t 0 '{home}/lock' echo free; }} > '{}'",
+        "{{ cat '{home}/journal.json'; /usr/bin/lockf -k -s -t 0 '{home}/lock' echo free; }} >> '{}'",
         then.display()
     );
     let real = format!("[ \"$1\" = whose ] && {{ {notes}; exec '{HELPER}' \"$@\"; }}");
