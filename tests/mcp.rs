@@ -545,6 +545,19 @@ fn a_server_that_hangs_and_does_not_read_is_ended_after_the_call_is_cancelled() 
 }
 
 #[test]
+fn a_server_that_closes_its_input_during_a_call_is_not_waited_for() {
+    let m = Mac::new();
+    let mut s = m.session();
+    // It lives on, so only the failed write tells.
+    m.write("on-ready", "exec 0</dev/null; wait_for never");
+    let big = json!({ "name": "read", "arguments": { "text": "x".repeat(400_000) } });
+    let id = s.ask("tools/call", big);
+    let m = s.from.recv_timeout(Duration::from_secs(20));
+    let m = m.expect("an answer").to_string();
+    assert!(m.contains(&format!("\"id\":{id},")) && m.contains("It may have been done"));
+}
+
+#[test]
 fn a_server_that_goes_on_talking_does_not_make_others_wait_longer() {
     let m = Mac::new();
     let mut s = m.session();
