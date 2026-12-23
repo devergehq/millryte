@@ -8,6 +8,8 @@
 	<string>Millryte</string>
 	<key>CFBundleExecutable</key>
 	<string>Millryte</string>
+	<key>CFBundleIconFile</key>
+	<string>Millryte</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
