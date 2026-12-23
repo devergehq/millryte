@@ -694,7 +694,12 @@ impl Run<'_> {
         if !stores.is_empty() {
             if let End::NoBackup { tools, why } = r.run()? {
                 self.step("no backup");
-                while self.answer(Answer::GiveUp).is_none() {
+                // Another backup can have gone bad since the user agreed.
+                let agreed = || {
+                    self.answer(Answer::GiveUp)
+                        .is_some_and(|(agreed, _)| tools.iter().all(|t| agreed.contains(t)))
+                };
+                while !agreed() {
                     let text = match &tools[..] {
                         [tool] => format!(
                             "The backup of {tool} cannot be used: {why}. If you give up on it, {tool} does not start until \
@@ -779,10 +784,14 @@ impl Run<'_> {
         let mut quit: Option<(u64, u64)> = None;
         loop {
             let now = self.in_place()?;
-            let by_hand = self.by_hand() && {
+            let by_hand = if self.by_hand() {
                 // Once another one is there, that one is looked at like any other.
                 let is = which(at);
                 now != InPlace::New || is == *quit.get_or_insert(is)
+            } else {
+                // The next click is about the one that is there then.
+                quit = None;
+                false
             };
             // Never put in what is not the old one, or not whole.
             let (other, old) = self.other();
@@ -892,6 +901,13 @@ impl Run<'_> {
     fn by_hand(&self) -> bool {
         let asked = self.answer(Answer::ByHand);
         asked.is_some_and(|(_, t)| {
+            // The user has opened it again, or logged in. It is in the way of the Finder then, and has to offer the same again. One
+            // that is just quitting began before.
+            if let Found::There(Some(pid)) = self.h.jobs.find(self.h.app) {
+                if super::started::began(pid).is_some_and(|b| b > t) {
+                    return false;
+                }
+            }
             // After a restart of the Mac, macOS has started the app already.
             let since_start = SystemTime::now() - Time::now().all;
             t > since_start && t.elapsed().is_ok_and(|e| e < self.h.limits.by_hand)

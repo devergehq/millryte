@@ -376,9 +376,12 @@ The user's answer is a file beside it, with the update's name in its first line.
 | File | The user |
 |---|---|
 | `keep` | Keeps the new version |
-| `by-hand` | Puts an app into Applications in the Finder, which does not replace one that is open. The app quits for it, and the helper does not start it again until there is another one, or for 10 minutes |
+| `by-hand` | Puts an app into Applications in the Finder, which does not replace one that is open. The app quits for it, and the helper does not start it again until there is another one, or for 10 minutes. If the user opens it before that, it offers the same again |
 | `give-up` | Goes on without a backup that cannot be used. That tool refuses its store until there is a new version, and the others run |
 | `begin-empty` | Lets the tools named in the next lines begin with no data, because nothing is left of it |
+
+The user agreed to these texts on 23 December 2026: "Quit Millryte to Replace It", below it "Download first. It stays closed
+until you have replaced it, or for 10 minutes.", and "Go on without the backups of Floor and Rulebook?".
 
 **If macOS does not let the helper replace the app,** the helper waits, says how to allow it, and tries again by itself.
 

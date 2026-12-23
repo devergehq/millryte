@@ -31,6 +31,12 @@ impl Process {
     }
 }
 
+/// When it began, if it still runs.
+pub(super) fn began(pid: i32) -> Option<std::time::SystemTime> {
+    let p = Process::of(pid)?;
+    Some(std::time::UNIX_EPOCH + Duration::from_micros(p.began))
+}
+
 static TURN: Mutex<()> = Mutex::new(());
 
 fn file(home: &Path) -> PathBuf {

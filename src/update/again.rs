@@ -31,6 +31,8 @@ pub struct Seen {
     idle: Option<Instant>,
     /// How many times it was given to macOS again and still got none.
     in_vain: u32,
+    /// When macOS last refused it, and how many times so far.
+    refused: Option<(Instant, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,8 +64,7 @@ impl Again<'_> {
             }
             Found::There(None) => {
                 let since = *self.seen.idle.get_or_insert_with(Instant::now);
-                // Longer each time that it was in vain: macOS may tell the user about each new job.
-                if since.elapsed() < self.no_process * (1 << self.seen.in_vain.min(5)) {
+                if since.elapsed() < self.pause(self.seen.in_vain) {
                     return self.unless_in_vain(Went::Fine);
                 }
                 self.seen.in_vain += 1;
@@ -73,8 +74,17 @@ impl Again<'_> {
                     Err(e) => Went::Failed(e.to_string()),
                 }
             }
-            Found::Gone => self.register(),
+            Found::Gone => match self.seen.refused {
+                Some((last, times)) if last.elapsed() < self.pause(times) => Went::Off,
+                _ => self.register(),
+            },
         }
+    }
+
+    /// Longer each time that it was in vain, because macOS may tell the user about each new job. But not so long that they
+    /// think that the switch did nothing.
+    fn pause(&self, in_vain: u32) -> Duration {
+        self.no_process * (1 << in_vain.min(3))
     }
 
     /// Takes away a job that an update which is over left behind: its helper can be gone for good just before it would have
@@ -125,10 +135,15 @@ impl Again<'_> {
         let place = plan.as_ref().map_or(self.place, |p| &p.at);
         // Always the same name, and macOS has only one job of a name. So there are never two, whoever else adds it now.
         match self.jobs.add(&job(self.home, self.identifier, place)) {
-            Ok(()) => self.unless_in_vain(Went::Registered),
+            Ok(()) => {
+                self.seen.refused = None;
+                self.unless_in_vain(Went::Registered)
+            }
             Err(_) if self.jobs.find(&helper_job(self.identifier)) != Found::Gone => Went::Fine,
             Err(e) if jobs::refused(&e) => {
                 eprintln!("millryte: macOS does not take the helper's job: {e}");
+                let times = self.seen.refused.map_or(0, |(_, n)| n);
+                self.seen.refused = Some((Instant::now(), times + 1));
                 Went::Off
             }
             Err(e) => Went::Failed(e.to_string()),

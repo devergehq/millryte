@@ -17,6 +17,7 @@ const OPEN: &str = r#"{"format":1,"state":"swapped","owner":"helper","swaps":1,"
 struct Macos {
     jobs: Mutex<Vec<(Job, Option<i32>)>>,
     added: Mutex<usize>,
+    asked: Mutex<usize>,
     /// What it says to every job.
     no: Option<fn() -> Error>,
     unknown: bool,
@@ -32,6 +33,7 @@ impl Jobs for Macos {
         one.map_or(Found::Gone, |(_, pid)| Found::There(*pid))
     }
     fn add(&self, job: &Job) -> Result<()> {
+        *self.asked.lock().unwrap() += 1;
         let mut all = self.jobs.lock().unwrap();
         if let Some(no) = &self.no {
             return Err(no());
@@ -207,8 +209,16 @@ fn a_refusal_and_a_helper_that_is_not_whole_are_said() {
         no: Some(|| Error::other(Refused("no".into()))),
         ..Macos::default()
     };
-    let off = again(dir.path(), &place, &macos).look();
+    let mut a = again(dir.path(), &place, &macos);
+    let off = a.look();
     assert_eq!(off, Went::Off);
+    // Each try can be a note of macOS on the screen. The pause is 200 ms now, and then 400.
+    let begin = std::time::Instant::now();
+    while begin.elapsed() < Duration::from_millis(500) {
+        assert_eq!(a.look(), Went::Off);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(*macos.asked.lock().unwrap(), 2);
     assert!(no_helper(&off).unwrap().login_items);
 
     let dir = home(OPEN);

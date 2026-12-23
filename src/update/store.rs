@@ -241,7 +241,7 @@ pub fn backup_of(home: &Path, id: &str) -> Result<PathBuf> {
     let end = format!("-{id}");
     all.retain(|p| p.to_str().is_some_and(|p| p.ends_with(&end)));
     all.pop()
-        .ok_or_else(|| Problem::NoBackup("it is not there any more".into()))
+        .ok_or_else(|| Problem::NoBackup("nothing is there any more".into()))
 }
 
 fn list(all: &Path, unfinished: bool) -> std::io::Result<Vec<PathBuf>> {

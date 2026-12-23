@@ -66,6 +66,8 @@ struct World {
     stuck: Cell<bool>,
     /// The app in place does not say where the stores are.
     no_table: Cell<bool>,
+    /// At the next wait the user opens the app.
+    opens: Cell<bool>,
     /// So long the app stays down for the user.
     by_hand: Cell<Duration>,
     /// At the next wait the user puts this version into Applications.
@@ -194,6 +196,7 @@ impl World {
             waits: Cell::new(usize::MAX),
             stuck: Cell::new(false),
             no_table: Cell::new(false),
+            opens: Cell::new(false),
             by_hand: Cell::new(MS(600)),
             put: Cell::new(None),
         }
@@ -275,6 +278,9 @@ impl World {
             waits: &|w: Option<&Told>| {
                 let Some(t) = w else { return };
                 self.said.borrow_mut().push(t.clone());
+                if self.opens.take() {
+                    self.jobs.restart(APP).unwrap();
+                }
                 if let Some(version) = self.put.take() {
                     std::fs::remove_dir_all(&self.plan.at).unwrap();
                     bundle(&self.plan.at, version);
@@ -1196,6 +1202,12 @@ fn an_app_that_does_not_say_where_the_data_are_can_be_quit_to_replace_it() {
     assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
     assert_eq!(w.jobs.find(APP), Found::There(None), "also after a stop");
     w.said.borrow_mut().clear();
+    // The user opens it again, and has to be able to quit it again.
+    w.opens.set(true);
+    assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
+    let t = w.said.borrow().last().unwrap().clone();
+    assert!(!t.by_hand && t.answers == [Answer::ByHand]);
+    w.said.borrow_mut().clear();
     // The same version, but one that says it.
     w.put.set(Some("1.2.0"));
     w.waits.set(usize::MAX);
@@ -1204,4 +1216,60 @@ fn an_app_that_does_not_say_where_the_data_are_can_be_quit_to_replace_it() {
     assert!(w.ended_or_open("replaced"));
     assert_eq!(App::at(&w.plan.at).unwrap().version, "1.2.0");
     w.fits("replaced");
+}
+
+/// It is open, so the Finder cannot replace it, and it is the only one that can say so.
+#[test]
+fn an_app_that_is_opened_again_before_it_is_replaced_offers_the_same_again() {
+    let w = World::new(true, false);
+    assert!(w.run(w.first(), "going back", &swap::exchange).is_err());
+    std::fs::remove_dir_all(&w.plan.other).unwrap();
+    w.by_hand.set(MS(60_000));
+    let told = || {
+        w.said.borrow_mut().clear();
+        w.waits.set(4);
+        assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
+        w.said.borrow().last().unwrap().clone()
+    };
+    let t = told();
+    let offers = |t: &Told| !t.by_hand && t.answers == [Answer::Keep, Answer::ByHand];
+    assert!(offers(&t), "{t:?}");
+    w.quit(&t);
+    assert!(told().by_hand);
+    w.opens.set(true);
+    let t = told();
+    assert!(offers(&t), "{t:?}");
+    // A new click counts, also for a copy that was put in after the first one.
+    std::fs::remove_dir_all(&w.plan.at).unwrap();
+    bundle(&w.plan.at, "1.3.0");
+    w.quit(&t);
+    assert!(told().by_hand);
+    assert_eq!(w.jobs.find(APP), Found::There(None));
+}
+
+#[test]
+fn giving_up_one_backup_is_no_answer_for_another() {
+    let mut w = World::new(true, false);
+    let two = w.dir.path().join("rulebook.db");
+    std::fs::copy(w.store(), &two).unwrap();
+    w.plan.stores.push(("rulebook".into(), two));
+    w.plan.write(&w.home()).unwrap();
+    let j = w.home().join("journal.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&j).unwrap()).unwrap();
+    let rulebook = serde_json::json!({"tool": "rulebook", "from": 4, "to": 5});
+    v["stores"].as_array_mut().unwrap().push(rulebook);
+    std::fs::write(&j, v.to_string()).unwrap();
+    assert!(w.run(w.first(), "going back", &swap::exchange).is_err());
+    std::fs::remove_dir_all(w.home().join("backups")).unwrap();
+    let both = ["floor".to_string(), "rulebook".to_string()];
+    for agreed in [&["floor"][..], &["floor", "rulebook"]] {
+        Answer::GiveUp.write(&w.home(), &w.plan.id, agreed).unwrap();
+        w.said.borrow_mut().clear();
+        w.waits.set(if agreed.len() == 1 { 3 } else { usize::MAX });
+        let over = w.run(From::CutOff, 0, &swap::exchange).is_ok();
+        assert_eq!(over, agreed.len() == 2);
+        if !over {
+            assert_eq!(w.said.borrow().last().unwrap().tools, both);
+        }
+    }
 }

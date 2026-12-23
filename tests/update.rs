@@ -112,12 +112,10 @@ fn a_program_with_a_store_open_is_found_and_apples_own_programs_stop_nothing() {
     make_store(&b, 1, 1);
     let stores = [a.clone(), b.clone()];
     let l = Looker::new(Path::new(HELPER));
-    // Every program of this Mac is asked about, and none may count as "no answer".
-    assert_eq!(l.who(&stores, S(60)), Ok(vec![]));
-
     let me = std::process::id() as i32;
-    let found = || {
-        let all = l.who(&stores, S(60)).unwrap();
+    // Every program of this Mac is asked about, and none may count as "no answer".
+    let look = |stores: &[PathBuf]| {
+        let all = l.who(stores, S(60)).unwrap();
         all.into_iter()
             .map(|(p, s)| {
                 assert!(!p.name.is_empty());
@@ -125,12 +123,26 @@ fn a_program_with_a_store_open_is_found_and_apples_own_programs_stop_nothing() {
             })
             .collect::<Vec<_>>()
     };
+    // A program that another test is starting has a copy of every open file until its own code runs. So one more can be found
+    // for a moment, and rightly. The app looks again, too.
+    let finds = |stores: &[PathBuf], want: &[(i32, PathBuf)], what: &str| {
+        let end = Instant::now() + S(20);
+        loop {
+            let found = look(stores);
+            if found == want {
+                return;
+            }
+            assert!(Instant::now() < end, "{what}: {found:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    finds(&stores, &[], "nobody");
     let open = File::open(&b).unwrap();
-    assert_eq!(found(), [(me, b.clone())]);
+    finds(&stores, &[(me, b.clone())], "the store");
     drop(open);
     for end in ["-wal", "-shm"] {
         let open = File::create(beside(&a, end)).unwrap();
-        assert_eq!(found(), [(me, a.clone())], "{end}");
+        finds(&stores, &[(me, a.clone())], end);
         drop(open);
         std::fs::remove_file(beside(&a, end)).unwrap();
     }
@@ -138,8 +150,7 @@ fn a_program_with_a_store_open_is_found_and_apples_own_programs_stop_nothing() {
     let link = d.path().join("link.db");
     std::os::unix::fs::symlink(&a, &link).unwrap();
     let open = File::create(beside(&a, "-wal")).unwrap();
-    let who = l.who(std::slice::from_ref(&link), S(60)).unwrap();
-    assert_eq!((who.len(), who[0].0.pid), (1, me));
+    finds(std::slice::from_ref(&link), &[(me, link.clone())], "a link");
     drop(open);
 }
 
@@ -568,10 +579,7 @@ fn a_damaged_backup_leaves_the_store_alone() {
     let had = std::fs::read(&s).unwrap();
     let kept = store::keep(&backup, &s, &quiet).unwrap();
     let e = store::put_back(&backup, &s, &quiet, &kept).unwrap_err();
-    assert!(
-        e.to_string().starts_with("the backup cannot be used"),
-        "{e}"
-    );
+    assert!(matches!(e, Problem::NoBackup(_)), "{e:?}");
     assert_eq!(std::fs::read(&s).unwrap(), had);
 }
 
@@ -961,9 +969,11 @@ fn a_program_with_a_store_open_is_named_and_the_tools_start_again() {
     let CalledOff::Open(who) = &e else {
         panic!("{e:?}")
     };
-    assert_eq!(who[0].0.pid, std::process::id() as i32);
-    let me = format!("(pid {}) still has a tool's data open", std::process::id());
-    assert!(e.to_string().ends_with(&me), "{e}");
+    // Beside it there can be a program that another test is just starting. The text names the first one.
+    let me = std::process::id() as i32;
+    assert!(who.iter().any(|(p, _)| p.pid == me), "{who:?}");
+    let first = format!("(pid {}) still has a tool's data open", who[0].0.pid);
+    assert!(e.to_string().ends_with(&first), "{e}");
     w.all_run(&s);
     w.is_clean();
 
