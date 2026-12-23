@@ -20,7 +20,7 @@ pub type Opener = Box<dyn Fn(&str) + Send + Sync>;
 /// How long after a click the link may come. Then the page is opened without it.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// The menu shows this then, because the page cannot say why nothing can be changed on it.
-const UNSIGNED: &str = "Opened without signing in. Try Open again";
+const UNSIGNED: &str = "Opened without signing in. Click again to retry";
 
 /// Also counts the time asleep, which `Instant` does not.
 fn now() -> Duration {
