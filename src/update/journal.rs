@@ -276,7 +276,9 @@ impl Pen {
                     ) =>
                 {
                     if !std::mem::replace(&mut said, true) {
-                        eprintln!("millryte: the journal could not be written, trying again: {e}");
+                        crate::tell!(
+                            "millryte: the journal could not be written, trying again: {e}"
+                        );
                     }
                     std::thread::sleep(AGAIN);
                 }

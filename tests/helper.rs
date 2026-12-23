@@ -1,6 +1,8 @@
 //! The helper, stopped after every step and started again. The app is a small script, macOS's service manager is played, and
 //! the stores are throwaway ones.
 
+#![allow(clippy::print_stdout)]
+
 mod budget;
 mod service;
 

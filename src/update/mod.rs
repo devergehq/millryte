@@ -155,7 +155,7 @@ fn clear(pen: &Pen) {
             e.kind(),
             ErrorKind::PermissionDenied | ErrorKind::InvalidData
         ) {
-            eprintln!("millryte: the journal was not cleared: {e}");
+            crate::tell!("millryte: the journal was not cleared: {e}");
             return;
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -247,7 +247,7 @@ pub fn at_start(
         let cleared = first.or_else(|_| clear());
         for (what, r) in [("journal", &cleared), ("copies of a trial", &removed)] {
             if let Err(e) = r {
-                eprintln!("millryte: the {what} could not be cleared, trying again: {e}");
+                crate::tell!("millryte: the {what} could not be cleared, trying again: {e}");
             }
         }
         if let Err(e) = &cleared {
@@ -278,7 +278,7 @@ pub fn end_leftovers(config: &Config) {
     trial::end_leftovers(&config.home, &look::Looker::new(&config.helper), &names);
     // One that hung before it opened anything is known only by the note that was made when it was started.
     if !started::end(&config.home, Duration::from_secs(1)) {
-        eprintln!("millryte: a tool of an app that is gone does not end");
+        crate::tell!("millryte: a tool of an app that is gone does not end");
     }
 }
 
@@ -323,7 +323,7 @@ fn keep_clearing(home: &Path, old: Option<Journal>) {
 /// tools are stopped.
 pub fn quitting(home: &Path) {
     if let Err(e) = journal::end(home) {
-        eprintln!("millryte: the journal could not be cleared: {e}");
+        crate::tell!("millryte: the journal could not be cleared: {e}");
     }
     trial::ask_to_stop(home);
 }
@@ -336,7 +336,7 @@ pub fn ended(home: &Path) {
     }
     // macOS gives the app 15 seconds in all, and stopping the tools can take 7.
     if let Err(e) = store::remove(&trial::folder(home), Duration::from_secs(3)) {
-        eprintln!("millryte: the copies of a trial could not be deleted: {e}");
+        crate::tell!("millryte: the copies of a trial could not be deleted: {e}");
     }
 }
 

@@ -141,7 +141,7 @@ impl Again<'_> {
             }
             Err(_) if self.jobs.find(&helper_job(self.identifier)) != Found::Gone => Went::Fine,
             Err(e) if jobs::refused(&e) => {
-                eprintln!("millryte: macOS does not take the helper's job: {e}");
+                crate::tell!("millryte: macOS does not take the helper's job: {e}");
                 let times = self.seen.refused.map_or(0, |(_, n)| n);
                 self.seen.refused = Some((Instant::now(), times + 1));
                 Went::Off

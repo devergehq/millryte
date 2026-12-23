@@ -25,7 +25,7 @@ Exit codes: 0 done, 1 the tool did not get there or the file was not accepted, 6
 ";
 
 fn fail(code: i32, why: &str) -> ! {
-    eprintln!("millryte: {why}");
+    millryte::tell!("millryte: {why}");
     std::process::exit(code)
 }
 
@@ -65,7 +65,7 @@ fn act(act: Act, tool: &str) {
                 .as_ref()
                 .map(|r| format!(": {r}"))
                 .unwrap_or_default();
-            println!("{}: {}{why}", t.name, t.summary);
+            millryte::answer!("{}: {}{why}", t.name, t.summary);
             let want = if act == Act::Stop {
                 State::Stopped
             } else {
@@ -85,7 +85,7 @@ fn update(file: &str) -> ! {
     say(&Ask::Status);
     let from = Files::of(file.into());
     let not = |why: &str| -> ! {
-        println!("{}", words::not_accepted(why));
+        millryte::answer!("{}", words::not_accepted(why));
         std::process::exit(1)
     };
     let unread = |e: std::io::Error| format!("it could not be read: {e}");
@@ -104,7 +104,7 @@ fn update(file: &str) -> ! {
     match said {
         Err(why) => not(&why),
         Ok(Ok((accepted, text))) => {
-            println!("{text}");
+            millryte::answer!("{text}");
             std::process::exit(i32::from(!accepted))
         }
         Ok(Err(_)) => fail(69, words::NO_ANSWER),
@@ -115,9 +115,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        ["status"] => print!("{}", say(&Ask::Status).text()),
+        ["status"] => millryte::answer!("{}", say(&Ask::Status).text().trim_end()),
         ["status", "--json"] => match serde_json::to_string_pretty(&say(&Ask::Status)) {
-            Ok(s) => println!("{s}"),
+            Ok(s) => millryte::answer!("{s}"),
             Err(e) => fail(1, &e.to_string()),
         },
         ["start", tool] => act(Act::Start, tool),
@@ -126,7 +126,7 @@ fn main() {
         ["restart", tool] => act(Act::Restart, tool),
         // For the app, which must not ask macOS this itself. Not in the help.
         ["port-holder", port] => match port.parse().ok().and_then(millryte::ports::holder) {
-            Some(who) => println!("{who}"),
+            Some(who) => millryte::answer!("{who}"),
             None => std::process::exit(1),
         },
         // The same, about the stores (part 4). Without its last line, there was no answer.
@@ -142,10 +142,12 @@ fn main() {
                 fail(1, &e.to_string());
             }
         }
-        ["version" | "--version" | "-V"] => println!("millryte {}", env!("CARGO_PKG_VERSION")),
-        ["help" | "--help" | "-h"] => print!("{HELP}"),
+        ["version" | "--version" | "-V"] => {
+            millryte::answer!("millryte {}", env!("CARGO_PKG_VERSION"))
+        }
+        ["help" | "--help" | "-h"] => millryte::answer!("{}", HELP.trim_end()),
         _ => {
-            eprint!("{HELP}");
+            millryte::tell!("{}", HELP.trim_end());
             std::process::exit(64)
         }
     }

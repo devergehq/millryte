@@ -43,11 +43,11 @@ fn main() {
         }
         #[cfg(debug_assertions)]
         ["show-a-test-message"] => match message::show_a_test() {
-            Ok(()) => println!("macOS took the message"),
-            Err(e) => println!("{e}"),
+            Ok(()) => millryte::answer!("macOS took the message"),
+            Err(e) => millryte::answer!("{e}"),
         },
         // 0, or macOS would start it again and again.
-        _ => eprintln!("millryte-helper: this program is only for Millryte itself"),
+        _ => millryte::tell!("millryte-helper: this program is only for Millryte itself"),
     }
 }
 

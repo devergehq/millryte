@@ -39,7 +39,7 @@ fn let_go(pen: &Pen, lock: Option<Alone>, tools: &Supervisor) {
     tools.release();
     if let Err(e) = cleared {
         // A full disk, most likely. The tools are of use meanwhile; the commands wait.
-        eprintln!("millryte: the journal could not be cleared, trying again: {e}");
+        crate::tell!("millryte: the journal could not be cleared, trying again: {e}");
         super::clear(pen);
     }
 }

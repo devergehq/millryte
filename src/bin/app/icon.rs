@@ -75,7 +75,7 @@ pub fn write_png(folder: Option<String>) {
         for scale in [1, 2, 16] {
             let file = format!("{folder}/{name}-{scale}x.png");
             let done = png(alert, scale).is_some_and(|b| std::fs::write(&file, b).is_ok());
-            println!("{file}: {}", if done { "written" } else { "failed" });
+            millryte::answer!("{file}: {}", if done { "written" } else { "failed" });
         }
     }
 }

@@ -39,5 +39,10 @@ objc2-service-management = { version = "0.3", features = ["SMAppService"] }
 [dev-dependencies]
 tempfile = "3"
 
+# Both panic when they cannot write, and a panic ends the whole app. Use `tell!` and `answer!` of src/lib.rs.
+[lints.clippy]
+print_stderr = "deny"
+print_stdout = "deny"
+
 [profile.release]
 panic = "abort"

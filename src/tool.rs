@@ -476,7 +476,7 @@ impl Machine {
         if let (Some(l), None) = (&self.ports, &self.placeholder) {
             match Placeholder::start(l, &self.r.tool.title) {
                 Ok(p) => self.placeholder = Some(p),
-                Err(e) => eprintln!(
+                Err(e) => crate::tell!(
                     "millryte: {}: cannot answer on its port: {e}",
                     self.r.tool.name
                 ),

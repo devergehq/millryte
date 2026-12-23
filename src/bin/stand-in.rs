@@ -66,7 +66,7 @@ struct Tool {
 
 fn end(code: i32, why: &str) -> ! {
     if !why.is_empty() {
-        eprintln!("{why}");
+        millryte::tell!("{why}");
     }
     std::process::exit(code)
 }
@@ -147,7 +147,7 @@ fn main() {
     millryte::signals::block();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--version"] {
-        println!("stand-in {VERSION}");
+        millryte::answer!("stand-in {VERSION}");
         return;
     }
     if args != ["serve", "--from-app"] {
@@ -313,7 +313,7 @@ fn send_link(t: &Tool, ticket: &str) {
     let safe = std::env::var("MILLRYTE_SAFE_MODE").is_ok_and(|v| !v.is_empty() && v != "0");
     let app = match std::env::var("STAND_IN_APP") {
         Ok(a) if !safe => a,
-        _ => return eprintln!("stand-in: no link was sent"),
+        _ => return millryte::tell!("stand-in: no link was sent"),
     };
     let own = match &t.hostname {
         Some(h) => format!("https://{h}"),
@@ -327,7 +327,7 @@ fn send_link(t: &Tool, ticket: &str) {
     for n in 0..if t.is("two-links") { 2 } else { 1 } {
         let link = format!("{base}/#sign-in=MADE-UP-{n}");
         millryte::offer::offer(&app, ticket, &t.name, &link, |why| {
-            eprintln!("stand-in: no link was sent: {why}")
+            millryte::tell!("stand-in: no link was sent: {why}")
         });
     }
 }
@@ -485,7 +485,7 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
         }
         _ => {
             // For a check by hand: which browser the app opened.
-            println!("showed {path} to {}", m.header("user-agent").unwrap_or("-"));
+            millryte::answer!("showed {path} to {}", m.header("user-agent").unwrap_or("-"));
             let says = format!(
                 "This is a test page of Millryte, in place of {}. You can close it.",
                 t.name

@@ -312,3 +312,49 @@ fn a_shell_that_hangs_is_asked_once_and_keeps_nobody_waiting() {
     let asked = std::fs::read_to_string(&asked).unwrap();
     assert_eq!(asked.lines().count(), 1, "one question for all tools");
 }
+
+/// As on a full disk: nothing can be noted about a tool that starts, and the message about that cannot be written either. A
+/// message that ends the app would take the tools with it, and macOS would start it again and again.
+#[test]
+fn an_app_that_cannot_write_its_messages_goes_on() {
+    let mut a = App::new(&[]);
+    let before = a.running();
+    // From here on nobody reads.
+    drop(a.child.stderr.take());
+    std::fs::create_dir(a.dir.path().join("home/started.new")).unwrap();
+    let o = a.command(&["restart", "floor"]);
+    assert_eq!(a.child.try_wait().unwrap(), None);
+    assert!(o.status.success(), "{o:?}");
+    let now = a.running();
+    assert!(now[0] != before[0] && now[1] == before[1]);
+}
+
+/// A program that is ended by a signal would show the user a crash window, or leave a report at least.
+#[test]
+fn a_program_that_nobody_reads_ends_quietly() {
+    let _budget = Budget::take(1);
+    let nobody = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        writer
+    };
+    for (program, args, code) in [
+        // As the tests start each new copy once. The test can be stopped meanwhile.
+        (env!("CARGO_BIN_EXE_headless"), &[][..], 64),
+        (env!("CARGO_BIN_EXE_millryte-helper"), &[], 0),
+        (env!("CARGO_BIN_EXE_launcher"), &[], 64),
+        (env!("CARGO_BIN_EXE_millryte"), &[], 64),
+        // They were asked for something and could not give it.
+        (env!("CARGO_BIN_EXE_millryte"), &["version"], 1),
+        (env!("CARGO_BIN_EXE_millryte"), &["help"], 1),
+    ] {
+        let s = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(nobody())
+            .stderr(nobody())
+            .status()
+            .unwrap();
+        assert_eq!(s.code(), Some(code), "{program} {args:?}: {s}");
+    }
+}

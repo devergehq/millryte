@@ -12,6 +12,8 @@ mod journal;
 mod lock;
 #[path = "launcher/mcp.rs"]
 mod mcp;
+#[path = "../say.rs"]
+mod say;
 
 use journal::Commands;
 use lock::Lock;
@@ -30,7 +32,7 @@ const NO_APP: i32 = 69;
 const TRY_AGAIN: i32 = 75;
 
 fn fail(name: &str, code: i32, why: &str) -> ! {
-    eprintln!("{name}: {why}");
+    crate::tell!("{name}: {why}");
     std::process::exit(code)
 }
 
@@ -185,7 +187,7 @@ fn wait(name: &str, home: &Path, mut handed: Option<File>) -> (Lock, u64) {
         }
         if !told && start.elapsed() >= Duration::from_secs(1) {
             // For a person only. An agent often reads both outputs as one, and expects JSON.
-            eprintln!("{name}: waiting for an update of Millryte, for up to a minute");
+            crate::tell!("{name}: waiting for an update of Millryte, for up to a minute");
             told = true;
         }
         std::thread::sleep(lock::TRY);

@@ -211,7 +211,7 @@ impl Looker {
         let (pid, read) = match started {
             Ok(x) => x,
             Err(e) => {
-                eprintln!("millryte: cannot look who has a store open: {e}");
+                crate::tell!("millryte: cannot look who has a store open: {e}");
                 free();
                 return None;
             }

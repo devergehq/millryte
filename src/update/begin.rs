@@ -109,7 +109,7 @@ impl Begin<'_> {
             helper::forget(&self.now.home);
             // Its own look at the journal ends it, too.
             if let Err(e) = gone() {
-                eprintln!(
+                crate::tell!(
                     "millryte: the helper of an update that was called off is still there: {e}"
                 );
             }

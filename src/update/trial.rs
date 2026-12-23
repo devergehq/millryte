@@ -94,7 +94,7 @@ pub(super) fn end_leftovers(home: &Path, looker: &Looker, names: &[String]) {
     }
     let look = || -> Vec<look::Program> {
         let who = looker.who(&copies, look::LIMIT).unwrap_or_else(|_| {
-            eprintln!("millryte: macOS did not say whether a trial's tool is left");
+            crate::tell!("millryte: macOS did not say whether a trial's tool is left");
             vec![]
         });
         let mut who: Vec<_> = who.into_iter().map(|(p, _)| p).collect();
@@ -108,7 +108,7 @@ pub(super) fn end_leftovers(home: &Path, looker: &Looker, names: &[String]) {
     // Its input is closed since its app died, so one that behaves is about to end.
     std::thread::sleep(Duration::from_secs(1));
     for p in look().iter().filter(|p| first.contains(p)) {
-        eprintln!("millryte: {p} was left by a trial, and is ended");
+        crate::tell!("millryte: {p} was left by a trial, and is ended");
         spawn::signal(p.pid, libc::SIGKILL);
     }
 }
@@ -160,7 +160,7 @@ pub fn run(a: &Attempt) -> Result<Tried, CalledOff> {
     let tried = all(a);
     // Before the journal is cleared, or a crash in between would leave them.
     if let Err(e) = store::remove(&folder(home), store::PATIENCE) {
-        eprintln!("millryte: the copies of a trial could not be deleted: {e}");
+        crate::tell!("millryte: the copies of a trial could not be deleted: {e}");
     }
     (a.step)("copies deleted");
     match tried {
@@ -415,7 +415,7 @@ fn broken(
     if healthy && (!works || from != to) {
         return Err(later(&own));
     }
-    eprintln!("millryte: {}: {own}", new.title);
+    crate::tell!("millryte: {}: {own}", new.title);
     let may = !works && from == to;
     Ok(One {
         from,

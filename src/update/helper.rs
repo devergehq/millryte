@@ -193,7 +193,7 @@ impl Report {
     /// Best effort.
     pub fn write(&self, home: &Path) {
         if let Err(e) = self.put(home) {
-            eprintln!("millryte: how the update ended could not be written: {e}: {self:?}");
+            crate::tell!("millryte: how the update ended could not be written: {e}: {self:?}");
         }
     }
 
@@ -416,7 +416,7 @@ impl Helper<'_> {
             if journal::read(self.home).is_ok_and(|j| j.owner == Owner::App) {
                 tries += 1;
                 if tries == 3 {
-                    eprintln!(
+                    crate::tell!(
                         "millryte: the update is over, but its job could not be removed: {e}"
                     );
                     return Ok(());
@@ -1193,7 +1193,7 @@ impl Run<'_> {
                 if let Err(e) =
                     store::protect(self.h.home, self.j.update.as_deref().unwrap_or("none"))
                 {
-                    eprintln!(
+                    crate::tell!(
                         "millryte: the backup from before the update could not be marked: {e:?}"
                     );
                 }

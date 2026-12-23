@@ -157,11 +157,11 @@ pub fn ask(bundle: &Path, check: impl Fn(&Path) -> Result<(), Bad>) {
         return;
     };
     if let Err(e) = check(bundle) {
-        eprintln!("millryte: {e}");
+        millryte::tell!("millryte: {e}");
         show(&refused(e.foreign), mtm);
         return;
     }
-    eprintln!("millryte: {}", place::MOVE_IT);
+    millryte::tell!("millryte: {}", place::MOVE_IT);
     let ours = |b: &Path| check(b).is_ok();
     let folders = place::applications();
     loop {
@@ -252,7 +252,7 @@ pub fn draw(folder: Option<String>) {
         return;
     };
     // For scripts/check-bundle.sh: only a bundle has one.
-    println!("icon: {}", if icon().is_some() { "yes" } else { "no" });
+    millryte::answer!("icon: {}", if icon().is_some() { "yes" } else { "no" });
     let p = || "/Applications/Millryte.app".into();
     for (name, w) in [
         ("move", window(&There::Nothing)),
@@ -270,7 +270,7 @@ pub fn draw(folder: Option<String>) {
     ] {
         let file = format!("{folder}/window-{name}.png");
         let done = png(&w, mtm).is_some_and(|b| std::fs::write(&file, b).is_ok());
-        println!("{file}: {}", if done { "written" } else { "failed" });
+        millryte::answer!("{file}: {}", if done { "written" } else { "failed" });
     }
 }
 
