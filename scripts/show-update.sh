@@ -21,6 +21,10 @@ JOB="gui/$(id -u)/$ID"
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 fail() { echo "show-update: $*" >&2; exit 1; }
 
+# Programs of this test: those that were started from its folder, and its server.
+mine() { ps -axo pid=,command= | awk -v d="$DIR/" 'index($0, d) && ($2 ~ "^" d || index($0, d "server.py"))' | grep -v awk || true; }
+jobs_left() { launchctl list | awk '{ print $3 }' | grep "^$ID" || true; }
+
 table() { # <words for floor> <words for rulebook>
   tool() {
     printf '{ "name": "%s", "title": "%s", "port": %s, "program": "Helpers/%s",\n' "$1" "$2" "$3" "$1"
@@ -95,18 +99,28 @@ P
     "$APP/Contents/MacOS/Millryte" ;;
   next) echo 1.2.0 > "$DIR/latest" ;;
   end)
-    [[ -d "$DIR" ]] || exit 0
-    if launchctl print "$JOB" >/dev/null 2>&1; then "$APP/Contents/MacOS/Millryte" --unregister || launchctl bootout "$JOB" || true; fi
-    # Only this test's helper, and only if an update was cut off.
+    # Each step on its own, because `show` can have stopped anywhere.
     launchctl bootout "$JOB.helper" 2>/dev/null || true
     rm -f "$HOME/Library/LaunchAgents/$ID.helper.plist"
-    if [[ -f "$DIR/server.pid" ]]; then
-      P="$(cat "$DIR/server.pid")"
-      if ps -o command= -p "$P" | grep -q "$DIR/server.py"; then kill "$P"; fi
-    fi
-    for v in 1.0.0 1.1.0 1.2.0; do for a in "$DIR/$v/Millryte.app" "$DIR/$v/unpacked/Millryte.app"; do "$LSREGISTER" -u "$a" 2>/dev/null || true; done; done
-    "$LSREGISTER" -u "$APP" 2>/dev/null || true
+    # Also when no job runs: macOS can still have the app in its list.
+    if [[ -x "$APP/Contents/MacOS/Millryte" ]]; then "$APP/Contents/MacOS/Millryte" --unregister || true; fi
+    for ((n = 0; n < 100; n++)); do [[ -n "$(jobs_left)$(mine | grep -v server.py)" ]] || break; sleep 0.2; done
+    if launchctl print "$JOB" >/dev/null 2>&1; then launchctl bootout "$JOB" || true; fi
+    # Whatever still runs from the test's own folder, by its id. The server is one of them.
+    mine | while read -r pid _; do kill "$pid" 2>/dev/null || true; done
+    for ((n = 0; n < 50; n++)); do [[ -n "$(mine)" ]] || break; sleep 0.2; done
+    mine | while read -r pid _; do kill -9 "$pid" 2>/dev/null || true; done
+    for a in "$APP" "$DIR"/{1.0.0,1.1.0,1.2.0}/{,unpacked/}Millryte.app "$DIR/home/update/Millryte.app"; do
+      "$LSREGISTER" -u "$a" 2>/dev/null || true
+    done
     rm -rf /tmp/millryte-sitting
-    echo "all of it is gone" ;;
+    BAD=0
+    gone() { if [[ -z "$2" ]]; then echo "ok    no $1 is left"; else echo "LEFT  $1: $2"; BAD=1; fi; }
+    gone "job" "$(jobs_left)"
+    gone "process" "$(mine)"
+    gone "port" "$(lsof -nP -iTCP:$PORT-$((PORT + 4)) -sTCP:LISTEN 2>/dev/null || true)"
+    gone "folder" "$(ls -d "$DIR" 2>/dev/null || true)"
+    gone "file of a job" "$(ls "$HOME/Library/LaunchAgents" 2>/dev/null | grep "^\.*$ID" || true)"
+    exit $BAD ;;
   *) sed -n '2,8p' "$0"; exit 64 ;;
 esac
