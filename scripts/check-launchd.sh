@@ -164,6 +164,15 @@ launchctl kickstart "$JOB"
 refused() { grep -q "$APP is not as it was signed" "$DIR/home/logs/app.log"; }
 that "changed while it was down, it says why in its log" soon 10 refused
 that "and does not run" eval '! M status >/dev/null 2>&1'
+# A test copy writes the message down and shows nothing.
+messages() { grep -c "^Millryte cannot start.$" "$DIR/home/logs/not-started.log" 2>/dev/null; }
+once() { test "$(messages)" = 1; }
+that "it has a message for the user" soon 15 once
+that "and ends" soon 5 no_pid
+sleep 12 # Longer than the 10 seconds macOS waits between two starts.
+that "macOS leaves it down" no_pid
+that "and there was only one message" once
 restore "$APP"
-that "put right, macOS starts it again by itself" soon 25 running
+"$APP/Contents/MacOS/Millryte"
+that "put right and opened again, all four tools run" soon 25 running
 if [[ -n "${KEEP_OPEN:-}" ]]; then echo "open for $KEEP_OPEN s: $APP"; sleep "$KEEP_OPEN"; fi
