@@ -11,8 +11,9 @@ use super::journal::{self, Journal, Owner, Pen, State};
 use super::lock::{self, Alone, Lock};
 use super::look::Looker;
 use super::restore::{End, Return, Waits};
+use super::store::{self, Problem};
 use super::swap::{self, App, Exchange, InPlace};
-use super::{store, CalledOff};
+use super::CalledOff;
 use serde::{Deserialize, Serialize};
 use std::io::{Error, ErrorKind, Result, Write};
 use std::path::{Path, PathBuf};
@@ -46,9 +47,12 @@ fn plan_file(home: &Path) -> PathBuf {
 
 /// The user's answers, each a file that the menu writes. The first line is the update's id, so that an old answer is never
 /// taken for one to a new question.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Answer {
-    /// The update is given up. The helper does the work.
+    /// Keep the new version, although it did not pass its check. No data is put back.
+    Keep,
+    /// Go on without a backup that cannot be used. The tool of that store then refuses it.
     GiveUp,
     /// These tools may begin with an empty store, because nothing is left of their data. A name in each line.
     BeginEmpty,
@@ -58,10 +62,16 @@ pub enum Answer {
 }
 
 impl Answer {
-    const ALL: [Answer; 3] = [Answer::GiveUp, Answer::BeginEmpty, Answer::ByHand];
+    const ALL: [Answer; 4] = [
+        Answer::Keep,
+        Answer::GiveUp,
+        Answer::BeginEmpty,
+        Answer::ByHand,
+    ];
 
     fn file(self, home: &Path) -> PathBuf {
         folder(home).join(match self {
+            Answer::Keep => "keep",
             Answer::GiveUp => "give-up",
             Answer::BeginEmpty => "begin-empty",
             Answer::ByHand => "by-hand",
@@ -125,6 +135,8 @@ pub enum Outcome {
     /// This version is not offered again.
     Bad,
     TryLater,
+    /// The new version did not pass its check, and the user kept it.
+    Kept,
     /// macOS did not allow the exchange. Tried again only when the user asks: each try stops the tools.
     Refused,
 }
@@ -142,20 +154,37 @@ pub struct Report {
 }
 
 fn waiting(home: &Path) -> PathBuf {
-    folder(home).join("waiting")
+    folder(home).join("waiting.json")
 }
 
-/// For the app in place, which shows it. `None` when the helper goes on.
+/// For the app in place, which shows it with the answers. `None` when the helper goes on.
 pub fn tell(home: &Path, told: Option<&Told>) {
     let _ = match told {
-        Some(t) => rename_in(&waiting(home), t.text.as_bytes()),
+        Some(t) => whole(&waiting(home), t),
         None => std::fs::remove_file(waiting(home)),
     };
 }
 
-/// What the helper waits for.
-pub fn told(home: &Path) -> Option<String> {
-    std::fs::read_to_string(waiting(home)).ok()
+/// What the helper waits for. Everything that a menu needs is in it, because the journal can have a later format than this app
+/// can read.
+pub fn told(home: &Path) -> Option<Told> {
+    serde_json::from_slice(&std::fs::read(waiting(home)).ok()?).ok()
+}
+
+/// What an update that is over, or was called off, leaves in its folder. Best effort: with another id it counts for nothing.
+pub fn forget(home: &Path) {
+    for a in Answer::ALL {
+        let _ = std::fs::remove_file(a.file(home));
+    }
+    let files = [
+        plan_file(home),
+        waiting(home),
+        super::message::file(home),
+        super::handover::socket(home),
+    ];
+    for f in files {
+        let _ = std::fs::remove_file(f);
+    }
 }
 
 pub fn report_file(home: &Path) -> PathBuf {
@@ -225,13 +254,25 @@ pub struct Helper<'a> {
     pub step: super::Step<'a>,
 }
 
-/// What is in the way, in sentences.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What is in the way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Told {
+    /// The update's id, for the answer.
+    pub update: Option<String>,
+    /// The version that helps if the user downloads it.
+    pub version: Option<String>,
+    /// Sentences.
     pub text: String,
-    /// Whether an app runs that can show it. If not, only the log has it, and the launcher tells whoever starts a command
-    /// that the update is not finished. **Here a message of the helper's own would come in**, if the user wants one.
-    pub shown: bool,
+    /// What the user can decide now.
+    pub answers: Vec<Answer>,
+    /// The tool whose store has nothing left, for `BeginEmpty`.
+    #[serde(default)]
+    pub tool: Option<String>,
+    /// Every store is whole, or there is a whole backup of it.
+    pub safe: bool,
+    /// The user is just putting an app into Applications.
+    #[serde(default)]
+    pub by_hand: bool,
 }
 
 /// How the helper comes to the journal.
@@ -261,10 +302,19 @@ impl Helper<'_> {
     }
 
     fn wait(&self, text: &str) {
-        let told = Told {
+        let j = journal::read(self.home).ok();
+        self.waits_for(Told {
+            update: j.as_ref().and_then(|j| j.update.clone()),
+            version: j.and_then(|j| j.from),
             text: text.to_owned(),
-            shown: matches!(self.jobs.find(self.app), Found::There(Some(_))),
-        };
+            answers: vec![],
+            tool: None,
+            safe: true,
+            by_hand: false,
+        });
+    }
+
+    fn waits_for(&self, told: Told) {
         (self.waits)(Some(&told));
         std::thread::sleep(self.limits.again);
     }
@@ -308,6 +358,34 @@ struct Left {
     keep: bool,
 }
 
+impl Left {
+    fn ended() -> Left {
+        Left {
+            ended: true,
+            keep: false,
+        }
+    }
+}
+
+/// Which app is in place in the end.
+enum Stays {
+    /// The one from before the update, or an older one: it gets the data from before the update.
+    Old(Left),
+    /// The new one, because the user said so.
+    Kept,
+    /// Another one that is newer. It upgrades the data itself, so they stay as they are.
+    Newer,
+}
+
+/// Whether version `a` is later than `b`. By its numbers; anything after them counts for nothing.
+fn newer(a: &str, b: &str) -> bool {
+    let n = |v: &str| -> Vec<u64> {
+        let plain = v.split(['-', '+']).next().unwrap_or_default();
+        plain.split('.').map(|p| p.parse().unwrap_or(0)).collect()
+    };
+    n(a) > n(b)
+}
+
 /// How many files there are in it, and how many bytes. Changes while it is being copied.
 fn size(at: &Path) -> (u64, u64) {
     let (mut files, mut bytes) = (0, 0);
@@ -342,12 +420,57 @@ impl Run<'_> {
         (self.h.step)(s)
     }
 
+    /// Which app is in place. Without a plan, its version says it. A copy of the new version that the user put there is the
+    /// new one, too.
     fn in_place(&self) -> Result<InPlace> {
-        let p = self.plan()?;
-        swap::in_place(&p.at, &p.old, &p.code, &p.new, self.h.sealed)
+        let is = |v: &Option<String>, a: &App| v.as_deref() == Some(a.version.as_str());
+        let place = self.h.place;
+        if let Some(p) = &self.plan {
+            let now = swap::in_place(&p.at, &p.old, &p.code, &p.new, self.h.sealed)?;
+            let new = now == InPlace::Another && is(&self.j.to, &App::at(place)?);
+            return Ok(if new { InPlace::New } else { now });
+        }
+        if !place.try_exists()? {
+            return Ok(InPlace::Nothing);
+        }
+        if (self.h.sealed)(place).is_none() {
+            return Ok(InPlace::Damaged);
+        }
+        let app = App::at(place)?;
+        Ok(if is(&self.j.from, &app) {
+            InPlace::Old
+        } else if is(&self.j.to, &app) {
+            InPlace::New
+        } else {
+            InPlace::Another
+        })
     }
 
-    /// Steps 3 to 6.
+    /// Where the other app is, and whether it is the old one, whole.
+    fn other(&self) -> (PathBuf, bool) {
+        match &self.plan {
+            Some(p) => {
+                let whole = (self.h.sealed)(&p.other).is_some_and(|c| c == p.code);
+                (p.other.clone(), whole)
+            }
+            None => {
+                let at = super::begin::new_app(self.h.home);
+                let whole = (self.h.sealed)(&at).is_some()
+                    && App::at(&at).is_ok_and(|a| Some(a.version) == self.j.from);
+                (at, whole)
+            }
+        }
+    }
+
+    /// The stores that change version.
+    fn stores(&self) -> Vec<(String, PathBuf)> {
+        match &self.plan {
+            Some(p) => p.stores.clone(),
+            None if self.j.stores.is_empty() => vec![],
+            None => (self.h.stores)(),
+        }
+    }
+
     fn forward(&self, lock: Option<Alone>) -> Result<()> {
         let later = |why: String| (Outcome::TryLater, Some(why));
         let plan = self.plan()?;
@@ -428,6 +551,7 @@ impl Run<'_> {
                     down = 0;
                     (self.h.seen)(plan, pid)
                 }
+                Found::Gone => Seen::Later("Millryte was switched off during the check".into()),
                 _ => {
                     // An app that the user quit is not started again by macOS.
                     down += 1;
@@ -454,40 +578,47 @@ impl Run<'_> {
 
     /// Each part can be done again.
     fn back(&self, lock: Option<Alone>) -> Result<()> {
-        let plan = self.plan()?;
         self.app_ended(false);
         (self.h.end_tools)();
         self.step("new app ended");
-        let old = self.old_in_place()?;
-        if !old {
-            // Not before the stores that were emptied have their contents again.
-            if !plan.stores.is_empty() {
-                drop(lock.map(Alone::unlock));
-                self.give_up(&self.put_back(&plan.stores))?;
-            }
-            return self.another(None);
+        let stays = self.goes_back()?;
+        // The next part takes it for itself, as the app does in the helper's place. The journal keeps everybody out.
+        if let Some(l) = lock {
+            l.unlock();
         }
+        let stores = self.stores();
+        let r = self.put_back(&stores);
+        let left = match stays {
+            Stays::Old(left) => left,
+            Stays::Kept | Stays::Newer => {
+                // Not before the stores that were emptied have their contents again.
+                if !stores.is_empty() {
+                    self.give_up(&r)?;
+                }
+                return self.end_another(stays);
+            }
+        };
         self.step("old app in place");
         // Also when an earlier try has done so already: it only has to differ.
         self.pen.insist(|p| p.swapped(State::GoingBack))?;
         self.start_old();
         self.step("old app started");
-        if plan.stores.is_empty() {
-            return self.finish(lock, self.last_report());
-        }
-        // The next part takes it for itself, as the app does in the helper's place. The journal keeps everybody out.
-        if let Some(l) = lock {
-            l.unlock();
-        }
-        let r = self.put_back(&plan.stores);
-        if let End::NoBackup { tool, why } = r.run()? {
-            self.step("no backup");
-            while !self.given_up() {
-                self.wait(&format!("The backup of {tool} cannot be used: {why}"));
+        if !stores.is_empty() {
+            if let End::NoBackup { tool, why } = r.run()? {
+                self.step("no backup");
+                while self.answer(Answer::GiveUp).is_none() {
+                    let text = format!(
+                        "The backup of {tool} cannot be used: {why}. If you give up on it, {tool} does not start until there \
+                         is a new version of Millryte. The other tools do, and nothing is deleted."
+                    );
+                    let mut told = self.told(text, vec![Answer::GiveUp]);
+                    told.safe = false;
+                    self.h.waits_for(told);
+                }
+                self.give_up(&r)?;
             }
-            self.give_up(&r)?;
         }
-        self.finish(None, self.last_report())
+        self.end(None, self.last_report(), left)
     }
 
     fn put_back<'b>(&'b self, stores: &'b [(String, PathBuf)]) -> Return<'b> {
@@ -503,8 +634,7 @@ impl Run<'_> {
 
     fn give_up(&self, r: &Return) -> Result<End> {
         let agreed = |tool: &str| {
-            Answer::BeginEmpty
-                .read(self.h.home, self.id())
+            self.answer(Answer::BeginEmpty)
                 .is_some_and(|(tools, _)| tools.iter().any(|t| t == tool))
         };
         r.give_up(&agreed)
@@ -520,27 +650,39 @@ impl Run<'_> {
         }
     }
 
-    fn id(&self) -> Option<&str> {
-        self.j.update.as_deref()
+    fn answer(&self, a: Answer) -> Option<(Vec<String>, SystemTime)> {
+        a.read(self.h.home, self.j.update.as_deref())
     }
 
-    fn given_up(&self) -> bool {
-        Answer::GiveUp.read(self.h.home, self.id()).is_some()
+    fn told(&self, text: String, answers: Vec<Answer>) -> Told {
+        Told {
+            update: self.j.update.clone(),
+            version: self.wanted(),
+            text,
+            answers,
+            tool: None,
+            safe: true,
+            by_hand: self.by_hand(),
+        }
     }
 
-    /// False if another app is there, whole, which is not touched. Otherwise it goes on until the old one is in place, for
-    /// there is nothing else that it could do. Meanwhile the app in place tells the user.
-    fn old_in_place(&self) -> Result<bool> {
-        let plan = self.plan()?;
-        let (at, other) = (&plan.at, &plan.other);
+    /// Whether this app reads the stores as they were before the update, or is older still. It gets the backup.
+    fn reads_old_stores(&self) -> Result<bool> {
+        let now = App::at(self.h.place)?.version;
+        Ok(self.j.from.as_deref().is_some_and(|f| !newer(&now, f)))
+    }
+
+    /// Goes on until an app is in place that can stay. Meanwhile the app in place tells the user what is in the way.
+    fn goes_back(&self) -> Result<Stays> {
+        let at = self.h.place;
         let mut nothing_before = false;
         let mut copy: Option<((u64, u64), Instant)> = None;
         loop {
             let now = self.in_place()?;
             let by_hand = self.by_hand();
             // Never put in what is not the old one, or not whole.
-            let old = (self.h.sealed)(other).is_some_and(|c| c == plan.code);
-            let exchange = || (self.h.exchange)(at, other).map_err(|e| self.not_back(&e));
+            let (other, old) = self.other();
+            let exchange = || (self.h.exchange)(at, &other).map_err(|e| self.not_back(&e));
             let still = |what: Option<((u64, u64), Instant)>| {
                 what.is_some_and(|(_, since)| since.elapsed() >= self.h.limits.copying)
             };
@@ -552,13 +694,21 @@ impl Run<'_> {
             } else {
                 copy = None;
             }
+            // Offered only if it can run.
+            let whole = now == InPlace::New && (self.h.sealed)(at).is_some();
             let tried = match now {
-                InPlace::Old => return Ok(true),
-                InPlace::Another => return Ok(false),
+                InPlace::Old => return Ok(Stays::Old(Left::ended())),
+                InPlace::Another if self.reads_old_stores()? => {
+                    // The other app stays, too: it may be the one that the user wants next.
+                    let keep = true;
+                    return Ok(Stays::Old(Left { ended: true, keep }));
+                }
+                InPlace::Another => return Ok(Stays::Newer),
                 InPlace::Damaged if !still(copy) => Err(
                     "The app in Applications is not whole. It may still be being copied."
                         .to_owned(),
                 ),
+                _ if whole && self.answer(Answer::Keep).is_some() => return Ok(Stays::Kept),
                 _ if by_hand => {
                     Err("Waiting for the previous version to be put into Applications.".to_owned())
                 }
@@ -566,30 +716,58 @@ impl Run<'_> {
                 InPlace::Nothing if !nothing_before => {
                     Err("There is no Millryte in Applications.".to_owned())
                 }
-                // "Keep the new version" would come in here, if the user wants it (DEV-1672).
                 _ if !old => Err(self.old_is_gone()),
-                InPlace::Nothing => std::fs::rename(other, at).map_err(|e| self.not_back(&e)),
+                InPlace::Nothing => std::fs::rename(&other, at).map_err(|e| self.not_back(&e)),
                 InPlace::New | InPlace::Damaged => exchange(),
             };
             nothing_before = now == InPlace::Nothing;
             let Err(why) = tried else { continue };
             if self.in_place()? == InPlace::Old {
-                return Ok(true);
+                return Ok(Stays::Old(Left::ended()));
             }
             self.step("could not go back");
+            let mut answers = vec![];
             if now == InPlace::New && !by_hand {
                 self.somebody_tells();
+                if whole {
+                    answers.push(Answer::Keep);
+                }
+                if old {
+                    answers.push(Answer::ByHand);
+                }
             }
-            self.wait(&why);
+            // First what was wrong with the new version, because that is what the user decides about.
+            let bad = self.written().and_then(|r| r.why).filter(|_| whole);
+            let bad = bad.map(|b| {
+                let to = self.j.to.as_deref().unwrap_or_default();
+                format!(
+                    "Version {to} did not pass its check: {}. ",
+                    b.trim_end_matches('.')
+                )
+            });
+            let text = bad.unwrap_or_default() + &why;
+            self.h.waits_for(self.told(text, answers));
         }
     }
 
     fn old_is_gone(&self) -> String {
-        let old = self.j.from.as_deref().unwrap_or("before");
         format!(
-            "The new version cannot be taken back, because the previous one is gone or damaged. Download Millryte {old} and \
-             put it into Applications. The update is then finished by itself."
+            "The previous version is gone or damaged, so it cannot be put back. {}",
+            self.download()
         )
+    }
+
+    /// The version whose data the stores hold in the end.
+    fn wanted(&self) -> Option<String> {
+        let r = self.written();
+        let stays = r.is_some_and(|r| matches!(r.outcome, Outcome::Worked | Outcome::Kept));
+        let v = if stays { &self.j.to } else { &self.j.from };
+        v.clone()
+    }
+
+    fn download(&self) -> String {
+        let v = self.wanted().unwrap_or_default();
+        format!("Download Millryte {v} and put it into Applications. The update is then finished by itself.")
     }
 
     /// Have the app in place run, so that its menu can say what is in the way. It starts no tool.
@@ -600,27 +778,8 @@ impl Run<'_> {
     }
 
     fn by_hand(&self) -> bool {
-        let asked = Answer::ByHand.read(self.h.home, self.id());
+        let asked = self.answer(Answer::ByHand);
         asked.is_some_and(|(_, t)| t.elapsed().is_ok_and(|e| e < self.h.limits.by_hand))
-    }
-
-    /// The plan is gone, and the journal says that the exchange may have been made. Which app is the old one is not known any
-    /// more, so only the user can end this.
-    fn without_a_plan(&self) -> Result<()> {
-        while !self.given_up() {
-            self.somebody_tells();
-            self.step("no plan");
-            self.wait(
-                "An update was cut off, and the files to finish it are gone. You can give up on it: the version that is in \
-                 Applications then stays.",
-            );
-        }
-        if self.j.state == State::GoingBack && !self.j.stores.is_empty() {
-            // A store may have been emptied. This writes `done`.
-            self.give_up(&self.put_back(&(self.h.stores)()))?;
-        }
-        let how = "The update was given up. Its files were gone";
-        self.end_another(None, how)
     }
 
     fn not_back(&self, e: &Error) -> String {
@@ -633,21 +792,25 @@ impl Run<'_> {
         }
     }
 
-    fn another(&self, lock: Option<Alone>) -> Result<()> {
-        let why = "Another copy of Millryte was put in its place during the update. It was left as it is, and so was the \
-                   tools' data. A backup from before the update is in the folder backups";
-        self.end_another(lock, why)
-    }
-
-    /// The app in place is not the one that commands and servers of agents were started from.
-    fn end_another(&self, lock: Option<Alone>, why: &str) -> Result<()> {
+    /// An app stays that is not the one from before the update, and so do the tools' data.
+    fn end_another(&self, stays: Stays) -> Result<()> {
+        let how = match stays {
+            Stays::Kept => {
+                let bad = self.last_report().1.unwrap_or_default();
+                (Outcome::Kept, format!("You kept this version, although it did not pass its check. {bad}"))
+            }
+            _ => (
+                Outcome::TryLater,
+                "Another copy of Millryte was put in its place during the update. It was left as it is, and so was the \
+                 tools' data. A backup from before the update is in the folder backups"
+                    .to_owned(),
+            ),
+        };
+        // It is not the one that commands and servers of agents were started from.
         let now = self.pen.read()?.state;
         self.pen.insist(|p| p.swapped(now))?;
-        let left = Left {
-            keep: true,
-            ..Left::default()
-        };
-        self.end(lock, (Outcome::TryLater, Some(why.into())), left)
+        let (ended, keep) = (false, true);
+        self.end(None, (how.0, Some(how.1)), Left { ended, keep })
     }
 
     fn after_a_stop(&self) -> Result<()> {
@@ -666,27 +829,27 @@ impl Run<'_> {
                 self.end(None, cut_off, left)
             }
             State::Done => self.after_done(Left::default()),
-            _ if self.plan.is_none() => self.without_a_plan(),
             State::Ready => {
-                let exchanged = self.in_place()? != InPlace::Old;
-                if exchanged && !self.old_in_place()? {
-                    return self.another(None);
-                }
-                if exchanged {
+                let mut left = Left::ended();
+                if self.in_place()? != InPlace::Old {
+                    left = match self.goes_back()? {
+                        Stays::Old(left) => left,
+                        other => return self.end_another(other),
+                    };
                     self.pen.insist(|p| p.swapped(State::Ready))?;
                 }
                 // One that runs can be the new one, or be quitting.
                 self.app_ended(true);
                 self.start_old();
                 self.step("old app in place");
-                self.finish(None, cut_off)
+                self.end(None, cut_off, left)
             }
             State::Swapped => match self.in_place()? {
-                InPlace::New => self.check(self.lock()?),
-                InPlace::Another => self.another(None),
-                InPlace::Old | InPlace::Nothing | InPlace::Damaged => {
+                InPlace::New if self.plan.is_some() => self.check(self.lock()?),
+                // Which tools must be healthy is not known without a plan, so it is not checked, and goes back.
+                _ => {
                     self.pen.insist(|p| p.write(State::GoingBack))?;
-                    self.back(None)
+                    self.back(self.lock()?)
                 }
             },
             State::GoingBack => self.back(self.lock()?),
@@ -746,16 +909,12 @@ impl Run<'_> {
     }
 
     fn wait(&self, why: &str) {
-        self.h.wait(why)
+        self.h.waits_for(self.told(why.to_owned(), vec![]));
     }
 
     /// The app was seen to end before, so one that runs now stays.
     fn finish(&self, lock: Option<Alone>, how: (Outcome, Option<String>)) -> Result<()> {
-        let left = Left {
-            ended: true,
-            keep: false,
-        };
-        self.end(lock, how, left)
+        self.end(lock, how, Left::ended())
     }
 
     /// From `done` on there is no way back. The app in place is the one that stays.
@@ -788,10 +947,7 @@ impl Run<'_> {
         if let (Some(p), false) = (&self.plan, left.keep) {
             let _ = std::fs::remove_dir_all(&p.other);
         }
-        for a in Answer::ALL {
-            let _ = std::fs::remove_file(a.file(self.h.home));
-        }
-        let _ = std::fs::remove_file(plan_file(self.h.home));
+        forget(self.h.home);
         self.step("deleted");
         self.pen.insist(|p| p.clear())?;
         self.step("cleared");
@@ -809,16 +965,16 @@ impl Run<'_> {
         } else {
             "There is no Millryte in Applications"
         };
-        Some(format!(
-            "{what}. Download it and put it there. The update is then finished by itself."
-        ))
+        Some(format!("{what}. {}", self.download()))
     }
 
     /// Returns once a whole app has run for a while with one process. It may crash and be started again by macOS; that is no
     /// longer the update's business. But it must not be down.
     fn app_runs(&self) {
+        let l = &self.h.limits;
         let mut now: Option<(i32, Instant)> = None;
-        let began = Instant::now();
+        let (mut next, mut pause) = (Instant::now(), l.settled.min(Duration::from_secs(1)));
+        let mut say = Instant::now() + l.healthy;
         loop {
             match self.h.jobs.find(self.h.app) {
                 // The user has switched Millryte off, or removed it.
@@ -827,22 +983,29 @@ impl Run<'_> {
                     let since = now
                         .filter(|(p, _)| *p == pid)
                         .map_or_else(Instant::now, |n| n.1);
-                    if since.elapsed() >= self.h.limits.settled && self.no_app().is_none() {
+                    if since.elapsed() >= l.settled && self.no_app().is_none() {
                         return;
                     }
                     now = Some((pid, since));
                 }
                 Found::There(None) => {
                     now = None;
-                    if let Err(e) = self.h.jobs.restart(self.h.app) {
-                        self.wait(&format!("Millryte could not be started: {e}"));
+                    // Not again and again at once: each crash can cost macOS a report.
+                    if Instant::now() >= next {
+                        if let Err(e) = self.h.jobs.restart(self.h.app) {
+                            self.wait(&format!("Millryte could not be started: {e}"));
+                        }
+                        next = Instant::now() + pause;
+                        pause = (pause * 2).min(l.again.max(l.settled * 2));
                     }
                 }
                 Found::Unknown => {}
             }
-            if began.elapsed() > self.h.limits.healthy {
+            if Instant::now() > say {
                 let why = self.no_app();
                 self.wait(&why.unwrap_or("Millryte does not stay running.".into()));
+                // Long enough for one more try.
+                say = Instant::now() + l.settled * 2 + pause;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -862,17 +1025,17 @@ impl Run<'_> {
         }
     }
 
+    /// What was written for this update so far.
+    fn written(&self) -> Option<Report> {
+        let text = std::fs::read(report_file(self.h.home)).ok()?;
+        let r: Report = serde_json::from_slice(&text).ok()?;
+        (r.update == self.j.update).then_some(r)
+    }
+
     /// Why it goes back, as it was written when that was decided.
     fn last_report(&self) -> (Outcome, Option<String>) {
-        let read = || -> Result<Report> {
-            Ok(serde_json::from_slice(&std::fs::read(report_file(
-                self.h.home,
-            ))?)?)
-        };
-        match read() {
-            Ok(r) if r.outcome != Outcome::Worked && r.update == self.j.update => {
-                (r.outcome, r.why)
-            }
+        match self.written() {
+            Some(r) if r.outcome != Outcome::Worked => (r.outcome, r.why),
             _ => (
                 Outcome::TryLater,
                 Some("The new version was taken back".into()),
@@ -883,10 +1046,16 @@ impl Run<'_> {
 
 impl super::restore::Hears for Run<'_> {
     fn waits(&self, w: &Waits) {
-        let told = Told {
-            text: sentence(w),
-            shown: matches!(self.h.jobs.find(self.h.app), Found::There(Some(_))),
-        };
+        let mut told = self.told(sentence(w), vec![]);
+        if let Waits::Store {
+            tool,
+            why: Problem::NothingLeft,
+        } = w
+        {
+            told.answers.push(Answer::BeginEmpty);
+            told.tool = Some(tool.clone());
+            told.safe = false;
+        }
         (self.h.waits)(Some(&told));
     }
 

@@ -20,7 +20,7 @@ const READY: u8 = b'R';
 /// An id, and a little more.
 const LINE: u64 = 64;
 
-fn socket(home: &Path) -> PathBuf {
+pub(super) fn socket(home: &Path) -> PathBuf {
     helper::folder(home).join("hand")
 }
 

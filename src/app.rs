@@ -58,7 +58,10 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
         Start::Check => {
             let tools = tools.clone();
             std::thread::spawn(move || {
-                update::verdict(&home);
+                update::verdict(&home, |t| {
+                    let (text, wrong) = (t.text, true);
+                    tools.say(Some(Notice { text, wrong }));
+                });
                 tools.accept_changes();
             });
         }
@@ -71,7 +74,10 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
                     std::process::exit(1);
                 }
                 // What the helper waits for says more than that it is there.
-                let told = update::helper::told(&home).map(|text| Notice { text, wrong: true });
+                let told = update::helper::told(&home).map(|t| Notice {
+                    text: t.text,
+                    wrong: true,
+                });
                 tools.say(Some(told.unwrap_or_else(|| why.clone())));
             });
         }

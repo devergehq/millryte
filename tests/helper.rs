@@ -286,7 +286,8 @@ impl World {
             .last()
             .unwrap_or_else(|| panic!("{what}: open, and nothing was said"));
         assert!(last.text.len() > 20, "{what}: {last:?}");
-        assert_eq!(last.shown, runs(), "{what}: {last:?}");
+        // Either an app runs, whose menu shows it, or the helper's own message comes, which names the version to download.
+        assert!(runs() || last.version.is_some(), "{what}: {last:?}");
         false
     }
 
@@ -313,6 +314,13 @@ impl World {
         assert!(matches!(journal::commands(&home), Commands::Run(_)));
         drop(alone(&home));
         assert!(!self.plan.other.exists(), "{what}: the other app is left");
+        self.fits(what);
+        v
+    }
+
+    /// The data are those of the version in place.
+    fn fits(&self, what: &str) {
+        let v = App::at(&self.plan.at).unwrap().version;
         let upgraded = v == "1.3.0" && !self.plan.stores.is_empty();
         let want = if upgraded {
             (5, "upgraded")
@@ -320,7 +328,6 @@ impl World {
             (4, "mine")
         };
         assert_eq!(store_is(&self.store()), (want.0, want.1.into()), "{what}");
-        v
     }
 
     fn report(&self) -> Report {
@@ -518,7 +525,7 @@ fn the_user_can_put_the_old_app_back_by_hand() {
                 bundle(&at, "1.2.0");
                 std::fs::remove_file(at.join("Contents/MacOS/Millryte")).unwrap();
             }
-            40 if !moved => bundle(&at, "1.2.0"),
+            80 if !moved => bundle(&at, "1.2.0"),
             _ => {}
         });
         assert_eq!(w.is_whole("by hand"), "1.2.0", "moved {moved}");
@@ -678,36 +685,161 @@ fn an_app_that_is_just_quitting_does_not_count_as_one_that_runs() {
     assert!(w.ended_or_open("quitting"));
 }
 
+fn lose_the_plan(w: &World) {
+    std::fs::remove_file(helper::folder(&w.home()).join("plan.json")).unwrap();
+}
+
 #[test]
-fn a_lost_plan_ends_when_the_user_gives_up() {
-    for (works, after) in [(true, "swapped"), (false, "going back"), (false, "kept")] {
+fn without_its_plan_an_update_goes_back_by_itself() {
+    for (works, after) in [
+        (true, "ready"),
+        (true, "exchanged"),
+        (true, "swapped"),
+        (true, "new app started"),
+        (false, "going back"),
+        (false, "old app started"),
+        (false, "kept"),
+        (false, "put back"),
+    ] {
         let w = World::new(true, works);
         assert!(w.run(w.first(), after, &swap::exchange).is_err());
-        let before = w.swaps();
-        std::fs::remove_file(helper::folder(&w.home()).join("plan.json")).unwrap();
+        lose_the_plan(&w);
         if after == "kept" {
             std::fs::write(w.store(), "").unwrap();
         }
-        // An answer to another update counts for nothing.
-        Answer::GiveUp.write(&w.home(), "another", &[]).unwrap();
-        w.waits.set(5);
-        assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
-        assert!(!w.ended_or_open(after) && w.told("give up"));
-        assert!(
-            w.said.borrow().last().unwrap().shown,
-            "the app in place says it"
-        );
-        w.waits.set(usize::MAX);
-        Answer::GiveUp.write(&w.home(), &w.plan.id, &[]).unwrap();
         w.run(From::CutOff, 0, &swap::exchange).unwrap();
         assert!(w.ended_or_open(after));
-        assert!(w.swaps() > before);
-        let left = store_is(&w.store());
-        assert!(
-            left == (4, "mine".into()) || left == (5, "upgraded".into()),
-            "{left:?}"
-        );
+        assert_eq!(App::at(&w.plan.at).unwrap().version, "1.2.0", "{after}");
+        w.fits(after);
     }
+}
+
+#[test]
+fn the_new_version_is_kept_only_if_the_user_says_so_and_it_is_whole() {
+    for plan in [true, false] {
+        let w = World::new(true, false);
+        assert!(w.run(w.first(), "going back", &swap::exchange).is_err());
+        if !plan {
+            lose_the_plan(&w);
+        }
+        std::fs::remove_dir_all(&w.plan.other).unwrap();
+        let waits = |n: usize| {
+            w.said.borrow_mut().clear();
+            w.waits.set(n);
+            assert!(w.run(From::CutOff, 0, &swap::exchange).is_err());
+            w.said.borrow().last().unwrap().clone()
+        };
+        // An answer to another update counts for nothing.
+        Answer::Keep.write(&w.home(), "another", &[]).unwrap();
+        let t = waits(5);
+        assert_eq!(t.answers, [Answer::Keep]);
+        // Which tool it was, and the other way out.
+        assert!(
+            t.text.contains("Floor does not answer") && t.text.contains("Download Millryte 1.2.0")
+        );
+        // It is not whole: not offered, and an answer from before does not count.
+        cut(&w.plan.at);
+        Answer::Keep.write(&w.home(), &w.plan.id, &[]).unwrap();
+        assert!(waits(5).answers.is_empty());
+        std::fs::remove_dir_all(&w.plan.at).unwrap();
+        bundle(&w.plan.at, "1.3.0");
+        let before = w.swaps();
+        w.waits.set(usize::MAX);
+        w.run(From::CutOff, 0, &swap::exchange).unwrap();
+        assert!(w.ended_or_open("kept"));
+        assert_eq!(App::at(&w.plan.at).unwrap().version, "1.3.0");
+        assert_eq!(
+            store_is(&w.store()),
+            (5, "upgraded".into()),
+            "no data is put back"
+        );
+        assert_eq!(w.report().outcome, Outcome::Kept);
+        assert!(w.report().why.unwrap().contains("Floor does not answer"));
+        assert!(w.swaps() > before);
+    }
+}
+
+/// The way out when nothing else can tell the user: download Millryte and put it into Applications. Whichever version that
+/// is, it ends with that app, or offers the answers, and the data fit the app.
+#[test]
+fn any_millryte_that_the_user_puts_there_is_a_way_out() {
+    let mut all = vec![];
+    for (works, after) in [
+        (true, "ready"),
+        (true, "swapped"),
+        (false, "going back"),
+        (false, "kept"),
+    ] {
+        for version in ["1.1.0", "1.2.0", "1.3.0", "1.4.0"] {
+            for plan in [true, false] {
+                for other in [true, false] {
+                    all.push((works, after, version, plan, other));
+                }
+            }
+        }
+    }
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                while let Some(&(works, after, version, plan, other)) =
+                    all.get(next.fetch_add(1, SeqCst))
+                {
+                    let what = format!("{after}, {version}, plan {plan}, other {other}");
+                    let w = World::new(true, works);
+                    assert!(w.run(w.first(), after, &swap::exchange).is_err());
+                    if after == "swapped" {
+                        // As if the new version had run already.
+                        let c = Connection::open(w.store()).unwrap();
+                        c.execute_batch("PRAGMA user_version=5; UPDATE notes SET text='upgraded'")
+                            .unwrap();
+                    }
+                    if !plan {
+                        lose_the_plan(&w);
+                    }
+                    if !other {
+                        std::fs::remove_dir_all(&w.plan.other).unwrap();
+                    }
+                    let _ = std::fs::remove_dir_all(&w.plan.at);
+                    bundle(&w.plan.at, version);
+                    w.waits.set(6);
+                    let r = w.run(From::CutOff, 0, &swap::exchange);
+                    let done = w.ended_or_open(&what);
+                    assert_eq!(done, r.is_ok(), "{what}");
+                    let now = App::at(&w.plan.at).unwrap().version;
+                    if !done {
+                        // Only the new version again, and there is no old one any more: it was where this one is now, or it
+                        // was thrown away. It asks.
+                        let gone = !other || after == "ready" || after == "kept";
+                        assert!(
+                            version == "1.3.0" && gone,
+                            "{what}: {:?}",
+                            w.said.borrow().last()
+                        );
+                        assert_eq!(
+                            w.said.borrow().last().unwrap().answers,
+                            [Answer::Keep],
+                            "{what}"
+                        );
+                        assert_eq!(now, version, "{what}");
+                    }
+                    if version != "1.3.0" {
+                        assert_eq!(now, version, "{what}");
+                    }
+                    // Before the new version ran, its data are still the old ones, whichever app that is.
+                    let (n, text) = store_is(&w.store());
+                    let old = (n, text.as_str()) == (4, "mine");
+                    let new = (n, text.as_str()) == (5, "upgraded");
+                    // In `ready` no new version has run.
+                    if after == "ready" || now.as_str() <= "1.2.0" {
+                        assert!(old, "{what}: {n} {text}");
+                    } else {
+                        assert!(new, "{what}: {n} {text}");
+                    }
+                }
+            });
+        }
+    });
 }
 
 #[test]
@@ -750,7 +882,7 @@ fn a_damaged_old_app_is_not_put_in_place() {
         "the new one stays"
     );
     assert!(!w.ended_or_open("damaged") && w.told("Download Millryte 1.2.0"));
-    assert!(w.said.borrow().last().unwrap().shown);
+    assert_eq!(w.said.borrow().last().unwrap().answers, [Answer::Keep]);
 }
 
 #[test]

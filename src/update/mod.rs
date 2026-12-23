@@ -20,6 +20,7 @@ pub mod jobs;
 pub mod journal;
 pub mod lock;
 pub mod look;
+pub mod message;
 pub mod restore;
 pub mod started;
 pub mod store;
@@ -177,9 +178,13 @@ fn checked(home: &Path) -> bool {
     })
 }
 
-/// Returns once the helper has decided for this version. If it decides against it, it ends this app.
-pub fn verdict(home: &Path) {
+/// Returns once the helper has decided for this version. If it decides against it, it ends this app. `say` gets what the helper
+/// waits for meanwhile.
+pub fn verdict(home: &Path, say: impl Fn(helper::Told)) {
     loop {
+        if let Some(t) = helper::told(home) {
+            say(t);
+        }
         match journal::read(home) {
             Ok(j) if matches!(j.state, State::Done | State::None) => return,
             _ => std::thread::sleep(Duration::from_millis(500)),
@@ -201,6 +206,7 @@ pub fn at_start(
     }
     let j = journal::read(home)?;
     if j.owner == Owner::App {
+        helper::forget(home);
         // Nothing real has changed. The journal goes first, because commands wait for it. The copies are looked for at
         // every start, whatever the journal says: the app can have ended between the two.
         let old = (j.state != State::None).then_some(j);

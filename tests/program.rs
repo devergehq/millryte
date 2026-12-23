@@ -82,6 +82,8 @@ struct World {
     dir: tempfile::TempDir,
     jobs: Pretend,
     port: u16,
+    /// Of version 1.2.0.
+    table: String,
 }
 
 impl World {
@@ -91,7 +93,8 @@ impl World {
             .prefix("m")
             .tempdir_in("/tmp")
             .unwrap();
-        let w = World {
+        let mut w = World {
+            table: String::new(),
             jobs: Pretend::new(),
             port: free(),
             dir,
@@ -113,8 +116,10 @@ impl World {
             serde_json::json!({ "identifier": APP, "home": w.home(), "tools": tools }).to_string()
         };
         std::fs::create_dir_all(w.root().join("user")).unwrap();
-        bundle(&w.place(), "1.2.0", &table("store=1"));
-        bundle(&begin::new_app(&w.home()), "1.3.0", &table(words));
+        let (old, new) = (table("store=1"), table(words));
+        bundle(&w.place(), "1.2.0", &old);
+        bundle(&begin::new_app(&w.home()), "1.3.0", &new);
+        w.table = old;
         let (user, killed) = (w.root().join("user"), w.root().join("killed"));
         let env = [
             ("HOME", user.to_str().unwrap()),
@@ -222,7 +227,7 @@ impl World {
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ok, "ok", "{what}");
-        for f in ["plan.json", "hand", "waiting"] {
+        for f in ["plan.json", "hand", "waiting.json", "message", "keep"] {
             assert!(
                 !helper::folder(&home).join(f).exists(),
                 "{what}: {f} is left"
@@ -321,6 +326,49 @@ fn a_good_version_stays_and_a_bad_one_is_taken_back_while_an_agent_writes() {
             });
         }
     });
+}
+
+#[test]
+fn the_user_is_told_in_the_app_or_by_one_message_and_a_download_ends_it() {
+    let w = World::new(GOOD, "helper:new app started");
+    let message = w.home().join("logs/message.log");
+    let status = || ask(&w.home(), &Ask::Status).ok();
+    let written = w.while_an_agent_writes(|| {
+        w.go();
+        w.soon("killed", S(60), || w.root().join("killed").exists());
+        // Before macOS starts the helper again: the files that it needs are gone, and the old app, too.
+        std::fs::remove_file(helper::folder(&w.home()).join("plan.json")).unwrap();
+        std::fs::remove_dir_all(begin::new_app(&w.home())).unwrap();
+        // The new version is in place. Its tools take no changes, and it says why.
+        w.soon("the new version tells", S(30), || {
+            status().is_some_and(|s| {
+                let said = s
+                    .notice
+                    .is_some_and(|n| n.wrong && n.text.contains("Download Millryte 1.2.0"));
+                said && s.version == "1.3.0"
+            })
+        });
+        let answers = helper::told(&w.home()).unwrap().answers;
+        assert_eq!(answers, [helper::Answer::Keep]);
+        std::thread::sleep(S(3));
+        assert!(!message.exists(), "an app can tell it");
+        // Now nobody can.
+        std::fs::remove_dir_all(w.place()).unwrap();
+        w.jobs.restart(APP).unwrap();
+        w.soon("the message", S(30), || message.exists());
+        let text = std::fs::read_to_string(&message).unwrap();
+        assert!(
+            text.contains("Millryte 1.2.0") && text.contains("Your data is safe"),
+            "{text}"
+        );
+        std::fs::remove_file(&message).unwrap();
+        std::thread::sleep(S(5));
+        assert!(!message.exists(), "only once");
+        bundle(&w.place(), "1.2.0", &w.table);
+        w.soon("it is over", S(60), || over(&w));
+    });
+    w.is_whole("1.2.0", 1, written, "downloaded");
+    println!("{written} notes\n{}", w.log());
 }
 
 /// The steps that the helper of one run writes to its log.

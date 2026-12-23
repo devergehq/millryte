@@ -7,15 +7,17 @@ use millryte::health;
 use millryte::status::State as Tool;
 use millryte::update::begin::HANDED;
 use millryte::update::handover::receive;
-use millryte::update::healthy::Seen;
+use millryte::update::healthy::{Seen, Time};
 use millryte::update::helper::{self, From, Helper, Limits, Plan, Told};
 use millryte::update::jobs::{Found, Jobs, Launchd};
 use millryte::update::journal::{self, Owner, State};
 use millryte::update::lock::Alone;
 use millryte::update::look::{self, Looker};
+use millryte::update::message::{self, Need, AFTER};
 use millryte::update::{helper_job, started, swap};
 use std::io::{Error, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn main() {
@@ -41,13 +43,13 @@ fn main() {
 
 fn update(home: &Path, app: &str, place: &Path) {
     let me = helper_job(app);
-    let jobs = Launchd {
-        files: millryte::env::home().join("Library/LaunchAgents"),
-    };
+    let jobs = jobs();
     let program = std::env::current_exe().unwrap_or_else(|_| "/nowhere".into());
     let looker = Looker::new(&program);
     let table = place.join("Contents/Resources/millryte.json");
-    let last = std::cell::RefCell::new(None);
+    let last = Arc::new(Mutex::new(None::<Told>));
+    message_if_needed(home, app, last.clone());
+    let before = Mutex::new(String::new());
     let helper = Helper {
         home,
         app,
@@ -67,13 +69,17 @@ fn update(home: &Path, app: &str, place: &Path) {
         stores: &|| stores(&table),
         waits: &|told: Option<&Told>| {
             helper::tell(home, told);
-            if *last.borrow() != told.cloned() {
+            let mut last = last.lock().unwrap();
+            if last.as_ref() != told {
                 log(home, told.map_or("it goes on", |t| &t.text));
-                last.replace(told.cloned());
+                *last = told.cloned();
             }
         },
         step: &|s| {
-            log(home, s);
+            // Not again at every try.
+            if std::mem::replace(&mut *before.lock().unwrap(), s.to_owned()) != s {
+                log(home, s);
+            }
             millryte::kill_here("helper", s, || {});
             millryte::kill_here("both", s, || {
                 if let Found::There(Some(pid)) = jobs.find(app) {
@@ -162,6 +168,37 @@ fn seen(home: &Path, table: &Path, plan: &Plan, pid: i32) -> Seen {
         }
     }
     Seen::Good(pid)
+}
+
+/// Looks every two seconds, beside the work, while the helper waits for something.
+fn message_if_needed(home: &Path, app: &str, told: Arc<Mutex<Option<Told>>>) {
+    let (home, app) = (home.to_owned(), app.to_owned());
+    std::thread::spawn(move || {
+        let fast = cfg!(debug_assertions) && std::env::var_os("MILLRYTE_TEST_FAST").is_some();
+        let after = if fast { Duration::from_secs(2) } else { AFTER };
+        let mut need = Need::new(after);
+        loop {
+            std::thread::sleep(after / 30);
+            let told = told.lock().unwrap().clone();
+            let pid = match told.as_ref().map(|_| jobs().find(&app)) {
+                Some(Found::There(Some(pid))) => ask(&home, &Ask::Status).is_ok().then_some(pid),
+                _ => None,
+            };
+            let now = Time::now().awake;
+            if let Some(m) = need.look(&home, now, told.as_ref(), pid) {
+                log(&home, "it shows a message, because no Millryte can");
+                if let Err(e) = message::show(&m, &home.join("logs/message.log")) {
+                    log(&home, &e);
+                }
+            }
+        }
+    });
+}
+
+fn jobs() -> Launchd {
+    Launchd {
+        files: millryte::env::home().join("Library/LaunchAgents"),
+    }
 }
 
 fn stores(table: &Path) -> Vec<(String, PathBuf)> {

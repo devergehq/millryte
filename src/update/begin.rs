@@ -79,6 +79,7 @@ impl Begin<'_> {
         gone().map_err(later("An earlier update is not quite finished"))?;
         let done = self.with(&me);
         if done.is_err() {
+            helper::forget(&self.now.home);
             // Its own look at the journal ends it, too.
             if let Err(e) = gone() {
                 eprintln!(
