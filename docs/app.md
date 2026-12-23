@@ -8,6 +8,7 @@ How the menu-bar app is put together. What it agrees with the tools is in [tool-
 |---|---|---|
 | `millryte-app` | The menu-bar app: `Contents/MacOS/Millryte` | Yes |
 | `millryte` | The command: the state of every tool, and start, stop, restart | Yes |
+| `launcher` | What the commands on PATH start. The app copies it to `~/.millryte/launcher` | Yes |
 | `headless` | The app without its menu, for tests and for trying a tool | No |
 | `stand-in` | A small tool that follows the agreement, and misbehaves when told to | No |
 
@@ -71,6 +72,16 @@ a store open asks for a `Quiet`, and only a look with the lock held alone gives 
 
 To try the tools of another table on copies: `cargo run --bin headless -- table.json --try new.json`. Each tool in both
 tables then needs `"store": { "variable": "FLOOR_DB", "path": "/tmp/my-test/floor.db" }`.
+
+## The commands on PATH
+
+`src/bin/launcher.rs` is the program behind `drafting-desk`, `review-desk`, `floor` and `rulebook`. What it does is in
+[part 4 of the agreement](tool-agreement.md#the-launcher). `src/commands.rs` is the app's half: it writes the launcher and
+the link to the app, and notices a command that was replaced. Nothing puts the commands on PATH yet.
+
+- The launcher takes in `lock.rs` and `journal.rs` as files and not the whole library, so it has neither SQLite nor AppKit.
+- One start costs about 2 ms more. A new launcher file costs more than 100 ms once, because macOS checks it at its first
+  start. So the app writes it only when it has changed.
 
 ## The menu
 
@@ -136,6 +147,17 @@ test app with an identifier of its own, has macOS run it, kills it, quits it, op
 Both need a "Developer ID Application" certificate, so they do not run in CI. `scripts/bundle-mac.sh` makes the
 bundle; the real identifier has to be asked for with `--real`, because opening that bundle adds it to your login items.
 
+## At each release, from the second one on
+
+The launcher of one release has to work with the app of the next, and the other way round. Run the test of each with the
+launcher of the other. It takes a few minutes, because a released launcher waits a full minute:
+
+```
+LAUNCHER=<previous Millryte.app>/Contents/Helpers/launcher cargo test --test launcher
+git worktree add ../previous <previous tag>
+LAUNCHER=<new Millryte.app>/Contents/Helpers/launcher cargo test --manifest-path ../previous/Cargo.toml --test launcher
+```
+
 ## Not built yet
 
-Swapping the app, going back, downloading, the launcher, the MCP process and local names.
+Swapping the app, going back, downloading, putting the commands on PATH, the MCP process and local names.

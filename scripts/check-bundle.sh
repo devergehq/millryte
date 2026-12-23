@@ -23,6 +23,11 @@ for i in 0 1 2 3; do
 done
 that "the table is still JSON" plutil -convert json -o /dev/null "$T"
 that "and is not a property list" grep -q '^ *{' "$T"
+L="$DIR/out/Millryte.app/Contents/Helpers/launcher"
+SAYS="$(codesign -dv "$L" 2>&1)"
+that "the launcher has an identifier of its own" grep -q "^Identifier=au.com.deverge.millryte.launcher$" <<<"$SAYS"
+SAYS="$(otool -L "$L"; strings "$L")"
+that "and brings neither SQLite nor AppKit" eval '[[ "$SAYS" == *libSystem* ]] && ! grep -qi "sqlite\|AppKit" <<<"$SAYS"'
 that "nothing changed after the app was signed" codesign --verify --deep --strict "$DIR/out/Millryte.app"
 
 rm "$DIR/tools/rulebook"

@@ -1,5 +1,6 @@
 //! What an app does at its start, with or without a menu.
 
+use crate::commands;
 use crate::config::{Config, Timing};
 use crate::control;
 use crate::supervisor::Supervisor;
@@ -38,6 +39,8 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    // Only the one app of this folder may, and before the journal is written. The tools do not need it.
+    let written = commands::write(config);
     // Before any port, tool or menu (part 4).
     let id = config.identifier.clone();
     let helper = move || update::helper(&id);
@@ -56,6 +59,7 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
             Supervisor::idle(config, why)
         }
     });
+    commands::watch(config, written, &tools);
     match control::serve(&config.home, tools.clone()) {
         // The tools and the menu do not need it. Only the `millryte` command has to wait for room.
         Err(e) if e.kind() == ErrorKind::StorageFull => {

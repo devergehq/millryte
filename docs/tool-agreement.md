@@ -365,15 +365,44 @@ cannot finish ending. macOS answers `ESRCH` for that one too. It runs no more of
 
 ### The launcher
 
+The four commands on PATH are links to one small program, `~/.millryte/launcher`. It stands outside the app and becomes the
+tool that is in the app now: `~/.millryte/app/Contents/Helpers/<name of the link>`, where `app` is a link to the app. It
+takes the name from macOS and not from its first argument. Any other name than the four ends with 64. The app itself and the
+update helper start tools from the bundle, never through the launcher.
+
 1. **Before opening any file**, look at the number in `MILLRYTE_LOCK_FD`. If it is an open file with the lock file's device
    and inode (`fstat` against `stat` of the path), this command was **handed the lock** by one that holds it. The variable
    without the open file proves nothing. Opened first, the launcher's own file could land on a stale number and match.
 2. Open the lock file and take it, shared. Do this also when it was handed on, so each command has its own to let go of.
-3. Read the journal, **after** taking the lock. If commands wait and the lock was not handed on, let go and go back to 2.
-4. After 60 seconds, exit with 75 and say why. The tool has not started.
+   Then **close the one it was handed**, and never unlock it: that would take the lock from the caller. Left open, it would
+   stay open in every program that the tool leaves behind, and hold up updates. If step 2 fails although the lock was
+   handed on, the caller does not hold it either: go on as if nothing had been handed on.
+3. Read the journal, **after** taking the lock. If commands wait and the lock was not handed on, let go, read the journal
+   alone every 100 ms, and go back to 2 once it lets commands run. When the lock was handed on, the command runs. If it
+   cannot read `swaps`, it passes on the caller's `MILLRYTE_SWAPS`. With neither, it waits like any other.
+4. After 60 seconds, not counting time the Mac sleeps, exit with 75 and say why. The tool has not started. While it waits
+   it says so only to a terminal, and Ctrl-C and SIGTERM end it at once.
 5. Otherwise become the tool, with the lock file open and its number in `MILLRYTE_LOCK_FD`, and the `swaps` read in step 3
    in `MILLRYTE_SWAPS`. Arguments, folder and input are unchanged. The tool must not read its first `swaps` itself: a swap
    just before that would go unnoticed.
+
+It exits with 69 and says what to do when there is no app, when the tool cannot be started, or when the lock file cannot be
+opened. **It never runs an older copy instead.** A tool that is not there is looked for again for one second, because the
+app may just be changing places.
+
+**The app writes the launcher and the `app` link** at its start. It does this once it holds `~/.millryte/app.lock`, which
+only one app of a folder can, and before it writes the journal. It does it only when they differ, but then also over a newer
+launcher: after going back, the commands belong to the older app. An app that macOS runs from a temporary path writes neither.
+
+**A launcher and an app one version apart must work together**, in both directions, so these are fixed: the names
+`launcher`, `app`, `lock`, `journal.json` and `Contents/Helpers/<tool>`, the format of the journal, and the variables
+`MILLRYTE_LOCK_FD` and `MILLRYTE_SWAPS`. A new format of the journal may only be written by an app whose launcher is in
+place, and a launcher reads the format before its own too.
+
+**`~/.millryte/commands.json`** says which commands were taken over: `{"links":{"floor":"/full/path/of/the/link"}}`. For each
+one, the app looks every minute whether the first program of that name on the user's PATH is still the launcher. A later
+`cargo install` replaces the link without a word. The menu and `millryte status` then name the command and the file.
+Without this file, the app says nothing about commands.
 
 ### The MCP process
 
@@ -637,7 +666,7 @@ standard input closed, and it stays up.
   store open at that moment.
 - **`serve` run by hand through the launcher** holds the lock for as long as it runs, and so delays an update that changes
   a store. The menu names it.
-- **Until sign-ins are kept on disk** they end when a tool restarts, as today. After an update the user clicks Open again.
+- **Until sign-ins are kept on disk** they end when a tool restarts, as today. After an update the user clicks the tool in the menu again.
 - **Files outside the stores** are not backed up or copied. They stay where they are.
 
 ## Changing this agreement

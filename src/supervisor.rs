@@ -33,6 +33,8 @@ pub struct Supervisor {
     home: PathBuf,
     real: bool,
     notice: Option<Notice>,
+    /// What is wrong with the commands on PATH.
+    commands: Mutex<Vec<String>>,
 }
 
 impl Supervisor {
@@ -51,6 +53,7 @@ impl Supervisor {
             home: config.home.clone(),
             real: config.real,
             notice: Some(why),
+            commands: Mutex::default(),
         }
     }
 
@@ -104,6 +107,7 @@ impl Supervisor {
             home: config.home.clone(),
             real: config.real,
             notice: None,
+            commands: Mutex::default(),
         })
     }
 
@@ -117,6 +121,7 @@ impl Supervisor {
             version: env!("CARGO_PKG_VERSION").into(),
             test_copy: !self.real || tools.iter().any(|t| t.stand_in),
             notice: self.notice.clone(),
+            commands: self.commands.lock().unwrap().clone(),
             tools,
         }
     }
@@ -131,6 +136,10 @@ impl Supervisor {
             let _ = heard.recv_timeout(Duration::from_secs(1));
         }
         true
+    }
+
+    pub(crate) fn commands(&self, wrong: Vec<String>) {
+        *self.commands.lock().unwrap() = wrong;
     }
 
     pub fn address(&self, tool: &str) -> Option<String> {
