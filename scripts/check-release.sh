@@ -61,7 +61,7 @@ list() {
     if [[ "${1:-}" == "$t" ]]; then
       case "$2" in version) version="$3" ;; commit) commit="$3" ;; web) web="$3" ;; esac
     fi
-    echo "$comma{ \"name\": \"$t\", \"version\": \"$version\", \"commit\": \"$commit\", \"repository\": \"$R/$t\"$web }"; comma=,
+    echo "$comma{ \"name\": \"$t\", \"version\": \"$version\", \"commit\": \"$commit\", \"repository\": \"file://$R/$t\"$web }"; comma=,
   done
   echo '] }'
 }
@@ -230,6 +230,54 @@ that "also in the name of a file" eval '! (no_traces "$DIR/traces") 2>"$DIR/said
 rm -r "$DIR/traces"; mkdir "$DIR/traces"; echo "nothing" > "$DIR/traces/a"; chmod 0 "$DIR/traces/a"
 that "a file that cannot be read stops it" eval '! (no_traces "$DIR/traces") 2>"$DIR/said" && grep -q "cannot be searched" "$DIR/said"'
 
+# ---- Whether everybody can read a tool. A server with one repository, which answers in many ways.
+mkdir "$DIR/web"; git clone -q --bare "$R/floor" "$DIR/web/floor.git"
+git -C "$R/floor" push -q "$DIR/web/floor.git" "$(git -C "$R/floor" commit-tree "HEAD^{tree}" -p HEAD -m proposal):refs/heads/proposal"
+git -C "$DIR/web/floor.git" update-server-info
+cat > "$DIR/web.py" <<'P'
+import base64, functools, http.server, sys
+class S(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        how, self.path = self.path[1:].split("/", 1); self.path = "/" + self.path
+        if how == "closed" and self.headers.get("Authorization") == "Basic " + base64.b64encode(b"me:secret").decode(): how = "open"
+        if how == "open": return super().do_GET()
+        self.send_response({"closed": 401, "moved": 302, "empty": 200, "cut": 200}.get(how) or int(how))
+        if how == "closed": self.send_header("WWW-Authenticate", 'Basic realm="x"')
+        if how == "moved": self.send_header("Location", "/open" + self.path)
+        self.send_header("Content-Length", "500" if how == "cut" else "0"); self.end_headers()
+        if how == "cut": self.wfile.write(b"0123"); self.close_connection = True
+    def log_message(self, *a): pass
+s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(S, directory=sys.argv[1]))
+open(sys.argv[2], "w").write(str(s.server_port)); s.serve_forever()
+P
+python3 "$DIR/web.py" "$DIR/web" "$DIR/web-port" & WEB=$!
+for ((n = 0; n < 100; n++)); do [[ ! -s "$DIR/web-port" ]] || break; sleep 0.1; done
+SITE="http://127.0.0.1:$(cat "$DIR/web-port")" C="$(head_of floor)"
+reads() { FOR_EVERYBODY="${ONLY:-$SITE/}" everybody_reads "$@"; }
+that "a commit on main that everybody can read is known as one" reads "$SITE/open/floor.git" "$C"
+that "one that is only on another branch is not" eval '! reads "$SITE/open/floor.git" "$(git -C "$DIR/web/floor.git" rev-parse proposal)"'
+that "nor one that is not there, or not a whole one" eval '! reads "$SITE/open/floor.git" 0123456789012345678901234567890123456789 && ! reads "$SITE/open/floor.git" "${C:0:12}" && ! reads "$SITE/open/floor.git" FETCH_HEAD && ! reads "$SITE/open/floor.git" ""'
+for HOW in closed moved empty cut 403 404 429 500 503; do that "nor is it one if the answer is: $HOW" eval '! reads "$SITE/$HOW/floor.git" "$C"'; done
+that "nor if nobody answers" eval '! ONLY=http://127.0.0.1:9/ reads http://127.0.0.1:9/floor.git "$C"'
+that "nor in another place than the one that counts" eval '! ONLY="$SITE/closed/" reads "$SITE/open/floor.git" "$C"'
+that "nor anywhere but at GitHub" eval 'for A in "$SITE/open/floor.git" "$R/floor" "file://$R/floor" git@github.com:devergehq/floor.git ssh://git@github.com/devergehq/floor.git https://github.com.example.com/floor.git; do ! everybody_reads "$A" "$C" || exit 1; done'
+# Each way with which git itself can read the closed one, to see that the question is asked without it.
+signed_in() { env "$@" GIT_TERMINAL_PROMPT=0 git ls-remote "$SITE/closed/floor.git" HEAD 2>/dev/null | grep -q "$C" && ! (export "$@"; reads "$SITE/closed/floor.git" "$C"); }
+mkdir "$DIR/me"; echo "machine 127.0.0.1 login me password secret" > "$DIR/me/.netrc"; chmod 600 "$DIR/me/.netrc"
+printf '#!/bin/sh\ncase "$1" in User*) echo me ;; *) echo secret ;; esac\n' > "$DIR/me/ask"; chmod +x "$DIR/me/ask"
+printf '[credential]\n helper = "!f() { echo username=me; echo password=secret; }; f"\n' > "$DIR/me/helper"
+printf '[url "%s"]\n insteadOf = %s\n' "$DIR/web/floor.git" "$SITE/closed/floor.git" > "$DIR/me/copy"
+that "a sign-in in .netrc does not count" signed_in HOME="$DIR/me"
+that "nor one that a program gives" signed_in GIT_ASKPASS="$DIR/me/ask"
+that "nor a stored one" signed_in GIT_CONFIG_GLOBAL="$DIR/me/helper"
+that "nor one in a variable" signed_in GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $(printf me:secret | /usr/bin/base64)"
+that "nor a copy that stands in for it, as in the release job" signed_in GIT_CONFIG_GLOBAL="$DIR/me/copy"
+list > "$DIR/list.json"
+that "a list of such tools is for everybody" eval '[[ -z "$(FOR_EVERYBODY="file://$R/" not_public "$DIR/list.json")" ]]'
+that "and one closed tool is named" eval 'sed "s|file://$R/floor|file://$R/closed|" "$DIR/list.json" > "$DIR/list2.json" && FOR_EVERYBODY="file://$R/" not_public "$DIR/list2.json" > "$DIR/said" && [[ "$(wc -l < "$DIR/said")" -eq 1 ]] && grep -q "^  floor: not everybody" "$DIR/said"'
+that "a list without tools, or with half of one, is no answer" eval 'echo "{ \"tools\": [] }" > "$DIR/list2.json"; ! (not_public "$DIR/list2.json") 2>/dev/null && echo "{ \"tools\": [ { \"name\": \"floor\" } ] }" > "$DIR/list2.json" && ! (not_public "$DIR/list2.json") 2>/dev/null'
+kill "$WEB"; wait "$WEB" 2>/dev/null
+
 # ---- Apple's check, with stand-ins for Apple's programs: nothing is uploaded.
 mkdir "$DIR/apple" "$DIR/some" "$DIR/some/Millryte.app"
 cat > "$DIR/apple/xcrun" <<'P'
@@ -269,6 +317,8 @@ that "but not with half of one" eval '! with_key ASC_KEY_ID=K1 ASC_ISSUER_ID= &&
 M="$DIR/millryte"; mkdir "$M" "$DIR/app"; git init -q "$M"
 (cd "$ROOT" && git ls-files -z --cached --others --exclude-standard | xargs -0 tar cf - ) | tar xf - -C "$M"
 sed -i '' -e '1,/^version/s/^version = .*/version = "0.0.8"/' "$M/Cargo.toml"
+# There, the made-up tools are what everybody can read.
+sed -i '' -e "s|^FOR_EVERYBODY=.*|FOR_EVERYBODY=file://$R/|" "$M/scripts/release-lib.sh"
 commit "$M" before
 list > "$M/resources/tools.json"
 sed -i '' -e '1,/^version/s/^version = .*/version = "0.0.9"/' "$M/Cargo.toml"
@@ -333,7 +383,7 @@ P
 python3 "$DIR/server.py" "$DIR/served" "$DIR/port" & SERVER=$!
 for ((n = 0; n < 100; n++)); do [[ ! -s "$DIR/port" ]] || break; sleep 0.1; done
 AT="http://127.0.0.1:$(cat "$DIR/port")/floor.git"
-sed -i '' -e "s|\"$R/floor\"|\"$AT\"|" "$H/resources/tools.json"
+sed -i '' -e "s|\"file://$R/floor\"|\"$AT\"|" "$H/resources/tools.json"
 mkdir "$DIR/sources"
 that "a private tool without a token stops it" eval '! TOKEN= step sources "$DIR/sources" && grep -q "floor cannot be read, and there is no token" "$DIR/said"'
 that "and so does a wrong one" eval '! TOKEN=wrong step sources "$DIR/sources" && grep -q "cannot be read with this token" "$DIR/said" && ! grep -q wrong "$DIR/said"'
@@ -373,6 +423,7 @@ case "$2" in
   view) [[ -e "$GH/is" ]] || exit 1
         case "$*" in *isDraft*) if [[ "$(cat "$GH/is")" == draft ]]; then echo true; else echo false; fi ;; *assets*) ls "$GH/files" ;; esac ;;
   create) [[ " $* " == *" --draft "* && " $* " == *" --verify-tag "* ]] && echo draft > "$GH/is" || echo public > "$GH/is"; mkdir -p "$GH/files" ;;
+  edit) [[ "$*" == "release edit v0.0.9 --draft --title PRIVATE, do not publish: Millryte v0.0.9" ]] || exit 9; echo "$6" > "$GH/title" ;;
   upload) shift 3; for F in "$@"; do [[ "$F" == --* ]] || cp "$F" "$GH/files/"; done ;;
   download) [[ -e "$GH/files/$5" ]] && cp "$GH/files/$5" "$7/" ;;
   delete-asset) rm "$GH/files/$4" ;;
@@ -382,7 +433,9 @@ P
 chmod +x "$DIR/there/gh"
 that "with no release there is nothing to clear" step clear v0.0.9
 that "the first file makes a draft" eval 'step save v0.0.9 "$U" && [[ "$(cat "$GH/is")" == draft && "$(ls "$GH/files")" == "${U##*/}" ]]'
+that "and a draft says that nobody may publish it" grep -q -- "--title PRIVATE, do not publish" "$GH/asked"
 mkdir "$DIR/back"
+that "also one that was there with another title" eval 'echo "Millryte v0.0.9" > "$GH/title"; step save v0.0.9 "$U" && grep -q "^PRIVATE, do not publish" "$GH/title" && [[ "$(cat "$GH/is")" == draft ]]'
 that "the app comes back whole" eval 'step fetch v0.0.9 not-signed "$SUM" "$DIR/back" && codesign --verify --deep --strict "$DIR/back/Millryte.app"'
 that "but not if somebody changed it" eval 'echo x >> "$GH/files/${U##*/}"; rm -r "$DIR/back"; mkdir "$DIR/back"; ! step fetch v0.0.9 not-signed "$SUM" "$DIR/back" && [[ ! -e "$DIR/back/Millryte.app" ]]'
 that "nor without a sum" eval '! step fetch v0.0.9 not-signed "" "$DIR/back"'
@@ -391,7 +444,7 @@ that "at the end both are taken off, and the rest stays" eval 'echo x > "$DIR/x.
 that "and once more is no fault" step clear v0.0.9
 echo public > "$GH/is"
 that "a release that people can see is not changed" eval '! step save v0.0.9 "$U" && grep -q "not a draft any more" "$DIR/said" && [[ "$(ls "$GH/files")" == x.zip ]]'
-that "no step ever publishes one" eval '! grep -q -e "release edit" -e "draft=false" "$GH/asked" && ! grep -q "release edit" "$ROOT/scripts/on-github.sh" "$ROOT/.github/workflows/release.yml"'
+that "no step ever publishes one" eval '! grep "release edit" "$GH/asked" | grep -qv -- " --draft --title PRIVATE, " && ! grep -q "draft=false" "$GH/asked" "$ROOT/scripts/on-github.sh" "$ROOT/.github/workflows/release.yml" && ! grep "release edit" "$ROOT/scripts/on-github.sh" "$ROOT/.github/workflows/release.yml" | grep -qv -- " --draft --title "'
 
 that "the certificate is never put into a keychain outside GitHub" eval '! GITHUB_ACTIONS= P12=eA== P12_PASSWORD=x step certificate && grep -q "only for GitHub" "$DIR/said"'
 cat > "$DIR/there/security" <<'P'
@@ -417,6 +470,14 @@ that "an app for everybody is packed as one" eval 'PRIVATE=1 step pack "$APP" "$
 rm -rf "$DIR/back"; mkdir "$DIR/back"; ditto "$APP" "$DIR/back/Millryte.app"; B="$DIR/back/Millryte.app"
 plutil -insert not_for_others.0 -string "PRIVATE WORDS" "$B/Contents/Resources/built-from.json"
 that "one with a licence missing is packed for our own Macs, without saying which" eval 'step pack "$B" "$DIR" && grep -qx "private: 1" "$DIR/said" && ! grep -q "PRIVATE WORDS" "$DIR/said"'
+sed -i '' -e "s|file://$R/floor|file://$R/closed|" "$H/resources/tools.json"
+that "and so is one with every licence and a tool that not everybody can read" eval 'step pack "$APP" "$DIR" && grep -qx "private: 1" "$DIR/said" && ! grep -q floor "$DIR/said"'
+git -C "$H" checkout -q resources/tools.json
+sed -i '' -e "s|file://$R/floor|file://$R/closed|" "$M/resources/tools.json"; mkdir "$DIR/none"
+packs() { NOT_NOTARIZED=1 "$M/scripts/pack-release.sh" "$APP" "$DIR/none" > "$DIR/said" 2>&1; }
+that "the packing itself refuses it for everybody" no "floor: not everybody can read" packs
+that "but for our own Macs it goes on to the next check" eval 'PRIVATE=1 packs; ! grep -q "not everybody" "$DIR/said"'
+rm -r "$DIR/none"; git -C "$M" checkout -q resources/tools.json
 that "an app that was built without the certificate can be signed later" eval '! codesign --verify --deep --strict "$B" 2>/dev/null && SIGN_ID=- "$ROOT/scripts/sign-mac.sh" "$B" --timestamp 2>"$DIR/said" && codesign --verify --deep --strict "$B"'
 that "and each program keeps its own identifier" eval '[[ "$(for P in MacOS/Millryte Helpers/millryte Helpers/launcher Helpers/millryte-helper Helpers/floor; do codesign -dv "$B/Contents/$P" 2>&1 | sed -n "s/^Identifier=au.com.deverge.//p"; done | tr "\n" " ")" == "millryte millryte.command millryte.launcher millryte.helper millryte.tool.floor " ]]'
 
@@ -438,6 +499,77 @@ that "and no secret is used in any other way, or outside a job" eval '
 that "the job that signs does not pack, and starts nothing out of the app" eval '
   [[ "$(job sign | grep -oE "scripts/[a-z-]+\.sh( [a-z]+)?" | sort -u | xargs)" == "scripts/notarize.sh scripts/on-github.sh certificate scripts/on-github.sh fetch scripts/on-github.sh save scripts/on-github.sh wrap scripts/sign-mac.sh" ]] &&
   ! job sign | grep -q "Contents/" && ! grep -qE "^ *\"?\\\$(C|APP|1)/|\\\$\(\"\\\$(C|APP|1)/" "$ROOT/scripts/sign-mac.sh" "$ROOT/scripts/notarize.sh"'
+
+# ---- Publishing, with stand-ins for GitHub and for Apple's programs.
+P="$DIR/publish"; git clone -q "$M" "$P"; git clone -q --bare "$M" "$DIR/site.git"
+cp "$DIR/gitconfig" "$DIR/gitconfig-site"; printf '[url "%s"]\n insteadOf = https://github.com/devergehq/millryte\n' "$DIR/site.git" >> "$DIR/gitconfig-site"
+site() { git -C "$P" push -qf "$DIR/site.git" HEAD:main "${1:-HEAD}:refs/tags/v0.0.9"; }
+export WEB="$DIR/draft"; mkdir "$DIR/tools-there" "$DIR/ready"
+cat > "$DIR/tools-there/gh" <<'G'
+#!/bin/bash
+if [[ "$*" == "api -X POST repos/devergehq/millryte/releases/generate-notes -f tag_name=v0.0.9 --jq .body" ]]; then cat "$WEB/new-text"; exit; fi
+[[ " $* " == *" -R devergehq/millryte "* ]] || exit 9
+if [[ "$1 $2" == "release list" ]]; then [[ " $* " == *" --exclude-drafts "* ]] && cat "$WEB/out"; exit; fi
+[[ "$1 $3" == "release v0.0.9" ]] || exit 9
+case "$2" in
+  view) [[ -e "$WEB/is" ]] || exit 1; cat "$WEB/is"; echo x >> "$WEB/looked"
+        [[ ! -e "$WEB/changes" || "$(wc -l < "$WEB/looked")" -lt 2 ]] || echo x >> "$WEB/files/$(ls "$WEB/files" | head -1)"
+        for F in "$WEB"/files/*; do echo "${F##*/} id $(shasum "$F" | cut -d" " -f1)"; done ;;
+  download) cp "$WEB"/files/* "$7/" ;;
+  edit) echo "$*" > "$WEB/edit" ;;
+  *) exit 9 ;;
+esac
+G
+printf '#!/bin/sh\n[ -z "$NO_TICKET" ]\n' > "$DIR/tools-there/xcrun"
+printf '#!/bin/sh\ncase "$*" in *-R=notarized*) [ -z "$NOT_CHECKED" ] ;; *"$(cat "$WEB/rule")"*) [ -z "$NOT_OURS" ] ;; *) exit 1 ;; esac\n' > "$DIR/tools-there/codesign"
+chmod +x "$DIR"/tools-there/*
+Z0=Millryte-v0.0.9-macos J="$DIR/ready/Millryte.app/Contents/Resources/built-from.json"
+# The files as scripts/pack-release.sh makes them, with <command> run on the app before. $J is its built-from.json.
+ready() { rm -rf "$DIR/ready"; mkdir "$DIR/ready"; ditto "$APP" "$DIR/ready/Millryte.app"
+  plutil -replace commit -string "$(git -C "$P" rev-parse HEAD)" "$J"; "$@"
+  rm -rf "$WEB"; mkdir -p "$WEB/files"; echo true > "$WEB/is"; echo v0.0.8 > "$WEB/out"; echo "a new text" > "$WEB/new-text"; printf '%s' "$OURS" > "$WEB/rule"; cp "$J" "$WEB/files/$Z0.built-from.json"
+  ditto -c -k --sequesterRsrc --keepParent "$DIR/ready/Millryte.app" "$WEB/files/$Z0.zip"; (cd "$WEB/files" && shasum -a 256 "$Z0.zip" > "$Z0.zip.sha256"); }
+publish() { GIT_CONFIG_GLOBAL="$DIR/gitconfig-site" PATH="$DIR/tools-there:$PATH" "$P/scripts/publish-release.sh" "${1:-v0.0.9}" > "$DIR/said" 2>&1; }
+stays() { no "$1" publish && [[ ! -e "$WEB/edit" ]]; }
+site; ready true
+that "nothing is published while the release job can still read private tools" stays "can still read private tools"
+sed -i '' -e '/TOOLS_READ_TOKEN/d' -e '/environment: release-build/d' -e '/on-github.sh sources/d' "$P/.github/workflows/release.yml"
+for LINE in '# TOKEN: ${{ secrets.TOOLS_READ_TOKEN }}' ''; do echo "$LINE" >> "$P/.github/workflows/release.yml"; done
+git -C "$P" commit -qa --amend --no-edit
+that "nor a commit that GitHub does not have on main" stays "is not on the main branch"
+git -C "$P" push -qf "$DIR/site.git" HEAD:main; ready true
+that "nor one that is not the tag at GitHub" stays "at GitHub v0.0.9 is"
+site; that "nor under another tag" eval '! publish v0.0.8 && [[ ! -e "$WEB/edit" ]]'
+that "a version for everybody is published" eval 'publish && grep -q -- "--draft=false" "$WEB/edit"'
+that "with its name, as the latest, and not as a pre-release" eval 'grep -q -- "--title Millryte v0.0.9 " "$WEB/edit" && grep -q -- "--latest" "$WEB/edit" && grep -q -- "--prerelease=false" "$WEB/edit"'
+that "with a text that GitHub wrote anew" grep -q -- "--notes a new text --" "$WEB/edit"
+ready true; printf 'v0.0.8\nv0.0.10\n' > "$WEB/out"; that "but not if a newer one is out" stays "a newer version than v0.0.9 is out"
+ready true; rm "$WEB/out"; that "nor if GitHub does not say what is out" stays "does not say which versions"
+ready true; : > "$WEB/new-text"; that "nor without a new text" stays "does not write a text"
+ready true; : > "$WEB/out"; that "the very first version has none before it" publish
+rm "$WEB/edit"; echo false > "$WEB/is"; that "one that is out already is left alone" stays "is not a draft"
+ready true; mv "$R/floor" "$R/floor-closed"; that "nor one with a tool that not everybody can read any more" stays "floor: not everybody can read"
+that "PRIVATE=1 does not change that" eval 'export PRIVATE=1; stays "floor: not everybody can read"; X=$?; unset PRIVATE; [[ $X == 0 ]]'; mv "$R/floor-closed" "$R/floor"
+for F in built-from.json zip zip.sha256; do mv "$WEB/files/$Z0.$F" "$WEB/files/$Z0-private.$F"; done; that "nor private files" stays "exactly the three files"
+ready true; echo x > "$WEB/files/not-signed-not-a-release.zip"; that "nor with a fourth file" stays "exactly the three files"
+ready true; rm "$WEB/files/$Z0.zip.sha256"; that "nor with one missing" stays "exactly the three files"
+ready true; echo x >> "$WEB/files/$Z0.zip"; that "nor with a wrong sum" stays "the sum of the zip is wrong"
+ready plutil -insert not_for_others.0 -string "x has no licence yet" "$J"; that "nor with a licence missing" stays "x has no licence yet"
+ready true; echo " " >> "$WEB/files/$Z0.built-from.json"; that "nor if the file beside the app says something else" stays "something else than the file beside it"
+ready plutil -replace tools.2.commit -string "$(head_of rulebook)" "$J"; that "nor with a tool that is not the one on the list" stays "other tools than the list"
+ready plutil -replace version -string 0.0.8 "$J"; that "nor if it says that it is another version" stays "it says that it is 0.0.8"
+ready true; echo x > "$DIR/more"; (cd "$DIR" && zip -q "$WEB/files/$Z0.zip" more); (cd "$WEB/files" && shasum -a 256 "$Z0.zip" > "$Z0.zip.sha256")
+that "nor with something beside the app in the zip" stays "something else than Millryte.app"
+ready true; echo "made up" | zip -qz "$WEB/files/$Z0.zip" 2>/dev/null >&2; (cd "$WEB/files" && shasum -a 256 "$Z0.zip" > "$Z0.zip.sha256")
+that "nor with a comment in the zip" stays "the zip has a comment"
+ready plutil -replace commit -string "$C" "$J"; that "nor if it was built from another commit" stays "it was built from"
+ready true; NOT_OURS=1 that "nor if somebody else signed it" stays "not signed by Deverge"
+NOT_CHECKED=1 that "nor if Apple has not checked it" stays "Apple has not checked it"
+NO_TICKET=1 that "nor without Apple's answer in it" stays "Apple has not checked it"
+rm -f "$WEB/looked"; touch "$WEB/changes"; that "nor if a file changes meanwhile" stays "changed while it was checked"
+ready true; rm "$WEB/is"; that "nor without a draft" stays "there is no draft"
+that "and it leaves nothing behind" eval '[[ -z "$(left)" ]]'
+unset WEB
 
 if [[ "$SIGN_ID" == - ]]; then
   mkdir "$DIR/files"

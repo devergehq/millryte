@@ -375,6 +375,7 @@ one in `rust-toolchain.toml`, for all of them. **The four on the list have to be
 | 2. `SIGN_ID=<fingerprint> scripts/bundle-mac.sh --release <folder>` | Builds the tools and Millryte from fresh copies of their commits, and puts the signed app into the folder |
 | 3. `scripts/notarize.sh <Millryte.app> <name of the stored sign-in>` | Uploads the app to Apple, and puts Apple's answer into it. A person does this |
 | 4. `scripts/pack-release.sh <Millryte.app> <folder>` | Makes the zip, its `.sha256`, and a `.built-from.json` that says what is in it. Uploads nothing |
+| 5. `scripts/publish-release.sh <tag>` | Checks the files on the draft once more and shows them to everybody. Only after the maintainer's yes |
 
 `security find-identity -v -p codesigning` shows the fingerprint. A name is not enough, because two certificates can have the same.
 
@@ -389,15 +390,41 @@ Each step stops instead of guessing:
 - **Versions are never installed** by these scripts. If Rust, Node or pnpm is missing in the version that is listed, they say which.
 - **The packed file goes through the updater's own check**, the one that a user's Millryte makes.
 
+### What may be given to everybody
+
+**A version for everybody has only commits that everybody can read**, on the main branch of the tool's repository at GitHub. Nobody keeps
+a list: making a repository public is the decision. A missing licence keeps a version private, too.
+
+`not_public` in `scripts/release-lib.sh` asks GitHub as somebody without an account, and without any setting or sign-in of the Mac it runs
+on. No answer counts as no. It is asked each time:
+
+| Where | If one tool cannot be read by everybody |
+|---|---|
+| The job "pack" on GitHub | The files get "private" names |
+| `scripts/pack-release.sh` | It stops. With `PRIVATE=1` it packs, under "private" names |
+| `scripts/publish-release.sh` | It stops, and there is no way around it |
+
+**Never use the button "Publish release" on GitHub.** It checks nothing, and GitHub cannot take it away from an admin. So every draft is called
+"PRIVATE, do not publish" until `scripts/publish-release.sh` gives it its name. That script also has GitHub write the text anew, and stops if
+a newer version is out, because every app would be offered the older one. Delete the draft of a private version once it is installed
+and its files are kept somewhere else.
+
+**What this cannot see:** something in a public repository that should not be there.
+
+**Before the first version for everybody**, when everybody can read all four tools, one pull request takes private tools out of the release
+job: the step "tools that are private" and the line `environment: release-build` in `release.yml`. The first step of the job then has to
+stop if `not_public` names a tool. `scripts/publish-release.sh` publishes nothing before that. Then delete the token and the environment.
+
 ### On GitHub
 
-A tag does steps 2 to 4 on GitHub, and saves the files as a **draft** release. Nothing there publishes it: a person does that.
+A tag does steps 2 to 4 on GitHub, and saves the files as a **draft** release. Nothing there publishes it: a person does that, with step 5.
 
 1. The commit that raises `version` is merged to main.
 2. `git tag v<version> <commit>` and `git push origin v<version>`. The tag and its number are public at once, the draft is not.
-3. The draft is under "Releases", only for those who can write to this repository. If a licence is missing, its files say "private".
-4. **Publish it only if every job of the run is green**, the last one too. Otherwise files can be missing, or one that is no release is
-   still there. Look first: it has three files, all with the version in their names.
+3. The draft is under "Releases", only for those who can write to this repository. Files that are only for our own Macs say
+   "private".
+4. **Publish it only if every job of the run is green**, with `scripts/publish-release.sh v<version>`. It also looks whether files are
+   missing, or one that is no release is still there.
 
 | Job | What it does | What it can use |
 |---|---|---|
@@ -451,8 +478,7 @@ Deverge has not signed.
    ```
 
    The token is a fine-grained one of the organisation, for the private tools alone, with "Contents: read-only". Let it end after a few
-   days, and make a new one for the next release. Once all tools can be read by everybody, delete the token and this environment, and
-   take the step "tools that are private" and the line `environment: release-build` out of `release.yml`.
+   days, and make a new one for the next release. Once all tools can be read by everybody, it goes: see "What may be given to everybody".
 
 ### The licences of what is inside
 
