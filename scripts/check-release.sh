@@ -42,7 +42,7 @@ P
     echo 'import fs from "fs"; fs.mkdirSync(".output/public", { recursive: true });
 fs.writeFileSync(".output/public/index.html", "<p>the page, nosy: " + fs.existsSync("nosy-ran") + "</p>");
 // As scripts/pages-of.mjs does in a dashboard of Nuxt.
-fs.writeFileSync(process.env.MILLRYTE_PACKAGES, JSON.stringify({ packages: [fs.realpathSync("node_modules/nosy")], unknown: [] }))' > "$at/web/make.mjs"
+fs.writeFileSync(process.env.MILLRYTE_PACKAGES, JSON.stringify({ packages: [fs.realpathSync("node_modules/nosy")], unknown: [], packed: [] }))' > "$at/web/make.mjs"
     printf 'node_modules\n.output\n' > "$at/web/.gitignore"
     (cd "$at/web" && COREPACK_HOME="${COREPACK_HOME:-$HOME/.cache/node/corepack}" corepack "pnpm@$PNPM" install --lockfile-only) \
       > "$DIR/said" 2>&1 || { cat "$DIR/said"; exit 1; }
@@ -152,19 +152,69 @@ nosy() { change review-desk web/nosy/package.json "sed -i '' -e 's/\"MIT\"/\"$1\
 nosy EPL-2.0; that "a licence that nobody has decided on is said" with says "nosy 1.0.0 has a licence that nobody has decided on yet: EPL-2.0"; undo
 nosy "MIT AND GPL-3.0-only"; that "also as a part of one" with says "decided on yet: MIT AND GPL-3.0-only"; undo
 nosy "(GPL-3.0-only OR MIT)"; that "but not if we can choose another" with fine; undo
-nosy ISC; that "a missing text is said" with says "nosy 1.0.0 comes without the text of its licence"; undo
+nosy ISC; that "a missing text is said" with says "nosy 1.0.0 comes without the text of its licence: ISC"; undo
 change review-desk web/make.mjs "sed -i '' -e '/MILLRYTE_PACKAGES/d'"
 that "and a dashboard that does not say what is in it" with says "nobody knows which libraries are in the dashboard of review-desk"; undo
 # elkjs, which was decided on. Its licence asks us to say where the source is.
 elk() { # <the rest of its package.json>
-  mkdir -p "$DIR/elk"; echo "Eclipse Public License" > "$DIR/elk/LICENSE.md"
+  mkdir -p "$DIR/elk"; echo "Eclipse Public License - v 2.0. 3. REQUIREMENTS" > "$DIR/elk/LICENSE.md"
   echo "{ \"name\": \"elkjs\", \"version\": \"9.9.9\", \"license\": \"EPL-2.0\"$1 }" > "$DIR/elk/package.json"
-  echo "{ \"packages\": [\"$DIR/elk\"], \"unknown\": [] }" > "$DIR/out/inside/review-desk.packages"
+  echo "{ \"packages\": [\"$DIR/elk\"], \"unknown\": [], \"packed\": [] }" > "$DIR/out/inside/review-desk.packages"
 }
 elk ', "repository": { "url": "git+https://github.com/kieler/elkjs.git" }'
 that "elkjs may stay, and the page says where its source is" eval 'fine && grep -q "source code is available .* <a href=\"https://github.com/kieler/elkjs\">" "$NOTES/Licences.html"'
 elk ""; that "but not if nobody knows where" says "elkjs 9.9.9 does not say where its source is"
-rm "$DIR/out/inside/floor.tree"; that "a list that is not there is no empty one" eval '! notices'
+# A package with one file: a name alone makes no licence text.
+MIT="$(sed 's/<who>/Real Name/' "$ROOT/resources/MIT.txt")"
+one() { # <licence> <file> <text> [<packed into it, as JSON>]
+  rm -rf "$DIR/one"; mkdir "$DIR/one"; echo "{ \"name\": \"one\", \"version\": \"1.0.0\", \"license\": \"$1\" }" > "$DIR/one/package.json"
+  [[ -z "$2" ]] || echo "$3" > "$DIR/one/$2"
+  echo "{ \"packages\": [\"$DIR/one\"], \"unknown\": [], \"packed\": [${4:-}] }" > "$DIR/out/inside/review-desk.packages"
+}
+row() { grep -q "<td>one<td>1.0.0<td>$1<td>Review Desk" "$NOTES/Licences.html"; }
+one "MIT OR Apache-2.0" LICENSE-APACHE "$(cat "$ROOT/LICENSE")"; that "of two licences, the one whose text is there" eval 'fine && row Apache-2.0'
+one MIT LICENSE "$(cat "$ROOT/LICENSE")"; that "the text of another licence is none" says "without the text of its licence: MIT"
+one Apache-2.0 LICENSE "See https://www.apache.org/licenses/LICENSE-2.0"; that "nor is a link to it" says "without the text of its licence: Apache-2.0"
+one "MIT AND ISC" LICENSE "$MIT"; that "of two that both count, each has to be there" says "without the text of its licence: ISC"
+one MIT MIT-LICENSE.txt "$MIT"; that "a text is found under another name" eval 'fine && grep -q "^Copyright (c) Real Name$" "$NOTES/Licences.html"'
+one MIT NOTICE "Something to know"; that "a notice is shown, and is not the licence" eval '
+  fine && grep -q "Something to know" "$NOTES/Licences.html" && grep -q "^Copyright (c) the authors of one$" "$NOTES/Licences.html"'
+one MIT THIRD_PARTY_NOTICES "From somebody else"; that "also one about others" eval 'fine && grep -q "From somebody else" "$NOTES/Licences.html"'
+for L in "MIT AND (ISC" "MIT AND" "()" "MIT OR" "MIT MIT" "MIT WITH x" "(MIT"; do one "$L" LICENSE "$MIT"; that "\"$L\" is not taken for a licence" says "decided on yet: $L"; done
+one "MIT AND (ISC OR GPL-3.0-only)" LICENSE "$MIT for any purpose with or without fee is hereby granted"; that "but one with brackets is read" eval 'fine && row "MIT and ISC"'
+# What is packed into a package.
+one MIT LICENSE "$MIT" '{ "name": "langium", "version": "4.4.0" }'; that "a library packed into another is on the page, with its text" eval '
+  fine && grep -q "<td>langium<td>4.4.0<td>MIT<td>Review Desk<td><a" "$NOTES/Licences.html" && grep -q "TypeFox" "$NOTES/Licences.html"'
+one MIT LICENSE "$MIT" '{ "name": "langium", "version": "99.0.0" }'; that "another version of it is not known" says "langium@99.0.0 is packed into a library"
+one MIT LICENSE "$MIT" '{ "name": "one", "version": "1.0.0" }'; that "one that is there anyway is not named twice" fine
+mkdir -p "$DIR/web/node_modules/pack/dist"; echo '{ "name": "pack" }' > "$DIR/web/node_modules/pack/package.json"
+echo '{ "sources": ["../src/a.ts", null, "../../../node_modules/.pnpm/@in+side@1.2.3_x@9/node_modules/@in/side/i.js", "../node_modules/plain/i.js"] }' > "$DIR/web/node_modules/pack/dist/a.js.map"
+echo '{ "sources": ["../node_modules/not-in-the-page/i.js"] }' > "$DIR/web/node_modules/pack/dist/b.js.map"
+cat > "$DIR/pages.mjs" <<'P'
+const [, , module, rootDir] = process.argv
+const c = { plugins: [] }
+;(await import(module)).default({}, { options: { rootDir }, hook: (_name, f) => f(c, { isClient: true }) })
+const at = f => `${rootDir}/node_modules/pack/dist/${f}`
+c.plugins[0].generateBundle.call({ getModuleIds: () => [] }, {}, { x: { type: 'chunk', modules: { [at('a.js')]: { renderedLength: 1 }, [at('b.js')]: { renderedLength: 0 } } } })
+P
+that "the source map of a file in the page says what is packed into it" eval '
+  MILLRYTE_PACKAGES="$DIR/said" node "$DIR/pages.mjs" "$ROOT/scripts/pages-of.mjs" "$DIR/web" &&
+  [[ "$(cat "$DIR/said")" == "{\"packages\":[\"$DIR/web/node_modules/pack\"],\"unknown\":[],\"packed\":[{\"name\":\"@in/side\",\"version\":\"1.2.3\"},{\"name\":\"plain\",\"version\":\"\"}]}" ]]'
+# A library that somebody copied into the repository of a tool.
+copied() { # <licence> [<text>]
+  change floor Cargo.toml "sed -i '' -e '\$a\\
+[dependencies]\\
+copied = { path = \"vendor/copied\" }' "
+  mkdir -p "$R/floor/vendor/copied/src"; touch "$R/floor/vendor/copied/src/lib.rs"; [[ -z "${2:-}" ]] || echo "$2" > "$R/floor/vendor/copied/LICENSE"
+  printf '[package]\nname = "copied"\nversion = "7.0.0"\nlicense = "%s"\n' "$1" > "$R/floor/vendor/copied/Cargo.toml"
+  printf 'version = 4\n\n[[package]]\nname = "copied"\nversion = "7.0.0"\n\n[[package]]\nname = "floor"\nversion = "3.0.0"\ndependencies = [\n "copied",\n]\n' > "$R/floor/Cargo.lock"
+  commit "$R/floor" copied
+}
+copied GPL-3.0-only; that "a copied library counts" with says "copied 7.0.0 has a licence that nobody has decided on yet: GPL-3.0-only"; undo
+copied MIT "$MIT"; that "one that fits is on the page" eval 'with fine && grep -q "<td>copied<td>7.0.0<td>MIT<td>The Floor" "$NOTES/Licences.html"'; undo
+copied Apache-2.0 "Copyright Real Name. $(cat "$ROOT/LICENSE")"; that "also under the licence of the tool, if it has a text of its own" eval 'with fine && grep -q "<td>copied<td>7.0.0" "$NOTES/Licences.html"'; undo
+copied Apache-2.0; that "a part of the tool itself is no library" eval 'with fine && ! grep -q "<td>copied<td>" "$NOTES/Licences.html"'; undo
+with fine; rm "$DIR/out/inside/floor.tree"; that "a list that is not there is no empty one" eval '! notices'
 
 mkdir "$DIR/traces"; echo "nothing" > "$DIR/traces/a"
 that "a file with nothing of this Mac in it is fine" eval '(no_traces "$DIR/traces") 2>"$DIR/said"'

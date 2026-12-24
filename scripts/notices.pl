@@ -22,6 +22,7 @@ my @BEST = qw(MIT Apache-2.0 ISC BSD-3-Clause BSD-2-Clause Zlib);
 my %TITLE = ("millryte" => "Millryte", "drafting-desk" => "Drafting Desk", "review-desk" => "Review Desk", "floor" => "The Floor",
   "rulebook" => "The rulebook");
 
+my $PACKED = ($0 =~ s{[^/]*$}{}r) . "../resources/packed";
 my ($from, $rust, $to) = @ARGV;
 @ARGV == 3 or die "see the top of this file\n";
 my (@why, %all, @own);
@@ -29,81 +30,120 @@ sub slurp { my ($f) = @_; open my $h, "<:raw", $f or die "$f: $!\n"; local $/; m
 sub text { my $t = slurp(shift); utf8::decode($t) or utf8::upgrade($t); $t =~ s/\r\n?/\n/g; $t =~ s/\A\x{feff}?\s*\n//; $t =~ s/\s+\z/\n/; $t }
 sub json { decode_json(slurp(shift)) }
 
-# The licences that we use of an expression such as "(MIT OR Apache-2.0) AND Unicode-3.0", or nothing if it does not fit.
-sub choose {
-  my $also = $_[1] // "";
-  my @words = ($_[0] =~ s{/}{ OR }gr) =~ /[()]|[^\s()]+/g;
+# What can be chosen of an expression such as "(MIT OR Apache-2.0) AND Unicode-3.0", the best first: a list of lists. Nothing of it if
+# no choice fits, or if it cannot be read.
+sub choices {
+  my ($text, $also) = ($_[0] =~ s{/}{ OR }gr, $_[1] // "");
+  my @words = $text =~ /[()]|[^\s()]+/g;
   my ($any, $all, $one);
   $one = sub {
-    my $w = shift @words // return;
-    if ($w eq "(") { my $r = $any->(); return unless @words && shift @words eq ")"; return $r }
-    return $FITS{$w} || $w eq $also ? [$w] : undef;
+    my $w = shift @words // die "it ends too early\n";
+    if ($w eq "(") { my $r = $any->(); (shift @words // "") eq ")" or die "no end\n"; return $r }
+    $w =~ /^[\w.+-]+$/ && $w !~ /^(AND|OR|WITH)$/ or die "no licence: $w\n";
+    return $FITS{$w} || $w eq $also ? [[$w]] : [];
   };
   $all = sub {
-    my @r = ($one->());
-    while (@words && $words[0] eq "AND") { shift @words; push @r, $one->() }
-    return (grep { !$_ } @r) ? undef : [map { @$_ } @r];
+    my $r = $one->();
+    while (@words && $words[0] eq "AND") {
+      shift @words; my $more = $one->();
+      $r = [map { my $a = $_; map { [@$a, @$_] } @$more } @$r];
+    }
+    return $r;
   };
   $any = sub {
-    my @r = ($all->());
-    while (@words && $words[0] eq "OR") { shift @words; push @r, $all->() }
-    @r = grep { $_ } @r;
-    for my $best (@BEST) { for (@r) { return $_ if @$_ == 1 && $_->[0] eq $best } }
-    return $r[0];
+    my $r = $all->();
+    while (@words && $words[0] eq "OR") { shift @words; $r = [@$r, @{$all->()}] }
+    return $r;
   };
-  my $r = $any->();
-  return @words ? undef : $r;
+  my $r = eval { $any->() };
+  return () if !$r || @words;
+  my %rank; @rank{@BEST} = 0 .. $#BEST;
+  my $rank = sub { my $c = shift; @$c == 1 ? $rank{$c->[0]} // 50 : 99 };
+  return sort { $rank->($a) <=> $rank->($b) } @$r;
 }
 
-# The files with licences and notices, without those for a licence that we do not use.
+# Words that only the text of this licence has. A file can be called LICENSE and hold something else.
+my $FREE = "permission is hereby granted free of charge to any person obtaining a copy";
+my $AGAIN = "redistributions in binary form must reproduce the above copyright";
+my %WORDS = (
+  "MIT" => [$FREE, "the above copyright notice and this permission notice"],
+  "MIT-0" => [$FREE],
+  "Apache-2.0" => ["apache license version 2 0 january 2004", "terms and conditions for use reproduction and distribution"],
+  "ISC" => ["for any purpose with or without fee is hereby granted"],
+  "BSD-2-Clause" => [$AGAIN],
+  "BSD-3-Clause" => [$AGAIN, "endorse or promote products derived from"],
+  "Zlib" => ["this software is provided as is without any express or implied warranty", "altered source versions must be plainly marked"],
+  "Unicode-3.0" => ["unicode license v3"],
+  "Unlicense" => ["this is free and unencumbered software released into the public domain"],
+  "OFL-1.1" => ["sil open font license version 1 1", "permission conditions"],
+  "EPL-2.0" => ["eclipse public license v 2 0", "requirements"],
+);
+sub has { # <licence> <texts...>
+  my $l = shift; my $w = $WORDS{$l} or die "the words of $l are missing here\n";
+  for (@_) {
+    my $t = lc =~ s/'//gr =~ s/[^a-z0-9]+/ /gr;
+    return 1 unless grep { index($t, $_) < 0 } @$w;
+  }
+  return 0;
+}
+
+# The files with licences and notices.
 sub files {
-  my ($at, $deep, @used) = @_;
-  my @found;
-  my @look = ("");
+  my ($at, $deep) = @_;
+  my (@found, @look); @look = ("");
   while (defined(my $d = shift @look)) {
     opendir my $h, "$at/$d" or die "$at/$d: $!\n";
     for (sort readdir $h) {
       next if /^\./;
       if (-d "$at/$d$_") { push @look, "$d$_/" if $deep && !/^(tests?|examples|node_modules|sqlcipher)$/ }
-      elsif (/^(licen[cs]e|copying|copyright|notice|unlicense)/i && !/\.(rs|js|mjs|ts|yml|json|html)$/) { push @found, "$d$_" }
+      elsif (/(^|[-_.])((un)?licen[cs]es?|copying|copyright|notices?|third[-_.]?party\w*)([-_.]|$)/i && !/\.(rs|js|mjs|cjs|ts|map|yml|yaml|json|html)$/i) { push @found, "$d$_" }
     }
   }
+  return @found;
+}
+# Is it only about a licence that we do not use?
+sub other {
+  my ($file, @used) = @_;
   my %named = ("apache" => "Apache-2.0", "mit" => "MIT", "zlib" => "Zlib", "unlicense" => "Unlicense", "mpl" => "MPL-2.0",
     "boost" => "BSL-1.0", "bsd" => "BSD");
-  my @use = grep {
-    my $f = lc; my $not = 0;
-    for my $n (keys %named) { $not = 1 if $f =~ /(^|[-_.])$n/ && !grep { index($_, $named{$n}) == 0 } @used }
-    !$not;
-  } @found;
-  return @use ? @use : @found;
+  for my $n (keys %named) { return 1 if $file =~ m{(^|[-_./])$n([-_.]|$)}i && !grep { index($_, $named{$n}) == 0 } @used }
+  return 0;
 }
 
 sub library {
   my ($kind, $name, $version, $licence, $at, $by, $in, $deep, $source) = @_;
+  my %file = map { $_ => text("$at/$_") } files($at, $deep);
+  my @file = sort keys %file;
   # The same name and version can still be something else in another tool, such as a changed copy.
-  my $l = $all{join "\0", $kind, $name, $version, $licence // "", $source // "", map { text("$at/$_") } files($at, $deep)} //= { kind => $kind, name => $name, version => $version, at => $at, in => {} };
+  my $l = $all{join "\0", $kind, $name, $version, $licence // "", $source // "", map { $file{$_} } @file} //=
+    { kind => $kind, name => $name, version => $version, in => {}, source => $source };
   $l->{in}{$in} = 1;
   return if $l->{texts};
-  my @found = files($at, $deep);
+  my $who = $version eq "" ? $name : "$name $version";
   # khroma, for one, says so only in its text.
-  $licence = "MIT" if !$licence && grep { text("$at/$_") =~ /\A(The )?MIT License.*Permission is hereby granted, free of charge/s } @found;
-  $l->{licence} = $licence // "none";
-  my $used = $licence && choose($licence, $DECIDED{$name});
-  $l->{source} = $source;
-  $l->{used} = $used ? join(" and ", @$used) : $l->{licence};
-  push @why, "$name $version has a licence that nobody has decided on yet: $l->{licence}" unless $used;
-  if (my @must = grep { $SOURCE{$_} } @{$used || []}) {
+  $licence = "MIT" if !$licence && has("MIT", values %file);
+  $licence //= "none";
+  my @choices = choices($licence, $DECIDED{$name});
+  if (!@choices) {
+    push @why, "$who has a licence that nobody has decided on yet: $licence";
+    @$l{qw(used texts)} = ($licence, [map { $file{$_} } @file]);
+    return;
+  }
+  # Rather one whose text is there.
+  my ($used) = ((grep { my $c = $_; !grep { !has($_, values %file) } @$c } @choices), $choices[0]);
+  $l->{used} = join " and ", @$used;
+  if (my @must = grep { $SOURCE{$_} } @$used) {
     if (($source // "") =~ m{^https://[\w./-]+$}) { $l->{more} = join " ", map { $SOURCE{$_}->($l) } @must }
-    else { push @why, "$name $version does not say where its source is, and its licence asks for that" }
+    else { push @why, "$who does not say where its source is, and its licence asks for that" }
   }
-  my @texts = map { text("$at/$_") } files($at, $deep, $used ? @$used : ());
-  if (!@texts && $used && "@$used" eq "MIT") {
-    # Some packages leave the text out. The licence is the same for all but the names.
-    my $who = @$by ? join(", ", map { s/\s*<[^>]*>//r } @$by) : "the authors of $name";
-    @texts = (mit($who));
-  } elsif (!@texts) {
-    push @why, "$name $version comes without the text of its licence";
+  my @texts = map { $file{$_} } grep { !other($_, @$used) } @file;
+  my @missing = grep { !has($_, @texts) } @$used;
+  if ("@missing" eq "MIT" && !grep { !/(^|[-_.])(notices?|third[-_.]?party\w*)([-_.]|$)/i } @file) {
+    # Some packages have no such file at all. The licence is the same for all but the names.
+    my $names = @$by ? join(", ", map { s/\s*<[^>]*>//r } @$by) : "the authors of $name";
+    push @texts, mit($names); @missing = ();
   }
+  push @why, "$who comes without the text of its licence: $_" for @missing;
   $l->{texts} = \@texts;
 }
 
@@ -118,18 +158,23 @@ for my $f (sort glob "$from/*.metadata") {
   $own or die "$program is not in $f\n";
   my $root = $m->{workspace_root};
   my @texts = map { text("$root/$_") } files($root, 0);
-  my $used = $own->{license} && choose($own->{license});
-  push @why, "$program has no licence yet" unless $used && @texts;
-  push @own, { name => $program, version => $own->{version}, used => $used ? "@$used" : "none yet", texts => \@texts };
+  my ($used) = grep { my $c = $_; !grep { !has($_, @texts) } @$c } choices($own->{license} // "");
+  push @why, "$program has no licence yet" unless $used;
+  push @own, { name => $program, version => $own->{version}, used => $used ? join(" and ", @$used) : "none yet", texts => \@texts };
   my $n = 0;
   for my $p (@{$m->{packages}}) {
-    next unless $p->{source} && $tree{"$p->{name} v$p->{version}"};
+    next unless $tree{"$p->{name} v$p->{version}"};
     $n++;
-    library("Rust", $p->{name}, $p->{version}, $p->{license}, $p->{manifest_path} =~ s{/[^/]*$}{}r, $p->{authors}, $program, 1);
+    my $at = $p->{manifest_path} =~ s{/[^/]*$}{}r;
+    # In the repository itself: a part of the program, or a library that somebody copied into it. A part has the program's licence and
+    # no text with other words.
+    next if !$p->{source} && ($p->{license} // "") eq ($own->{license} // "")
+      && ($at eq $root || !grep { my $t = text("$at/$_"); !grep { $_ eq $t } @texts } files($at, 1));
+    library("Rust", $p->{name}, $p->{version}, $p->{license}, $at, $p->{authors}, $program, 1);
   }
   # So that a changed form of cargo's answer cannot make the list shorter.
-  my $listed = grep { !m{ \(/} } do { open my $h, "<", "$from/$program.tree" or die; <$h> };
-  $n == $listed or die "$program: cargo names $listed libraries, and $n were found\n";
+  my $listed = () = do { open my $h, "<", "$from/$program.tree" or die; <$h> };
+  $n == $listed or die "$program: cargo names $listed packages, and $n were found\n";
 }
 @own or die "there is no program in $from\n";
 
@@ -138,7 +183,16 @@ for my $f (sort glob "$from/*.packages") {
   my $w = eval { json($f) };
   if (!$w) { push @why, "nobody knows which libraries are in the dashboard of $program"; next }
   push @why, "nobody knows whose this is, in the dashboard of $program: " . s/\0//r for @{$w->{unknown}};
-  for my $at (@{$w->{packages}}) {
+  ref $w->{packed} eq "ARRAY" or die "$program.packages has no list of what is packed into others\n";
+  my %there = map { my $p = json("$_/package.json"); ("$p->{name}\0$p->{version}" => 1, "$p->{name}\0" => 1) } @{$w->{packages}};
+  my @packed;
+  for my $p (grep { !$there{"$_->{name}\0$_->{version}"} } @{$w->{packed}}) {
+    my $folder = $p->{name} =~ s{/}{+}r . ($p->{version} eq "" ? "" : "@" . $p->{version});
+    $folder =~ /^[\w.@+-]+$/ && $folder !~ /^\./ or die "$program.packages: a strange name\n";
+    if (-f "$PACKED/$folder/package.json") { push @packed, "$PACKED/$folder" }
+    else { push @why, "$folder is packed into a library in the dashboard of $program, and its licence is not in resources/packed" }
+  }
+  for my $at (@{$w->{packages}}, @packed) {
     my $p = json("$at/package.json");
     my $l = $p->{license} // ($p->{licenses} && join " OR ", map { $_->{type} } @{$p->{licenses}});
     $l = $l->{type} if ref $l;

@@ -361,11 +361,16 @@ library in the finished programs and dashboards, and their texts.
 |---|---|
 | Libraries in Rust | `cargo tree` for each program, without those that only help to build it |
 | npm packages in a dashboard | `scripts/pages-of.mjs` notes them while the pages are made. The lock file lists several hundred more that never get in |
+| Packages that others have packed into their own files | The source maps of those files name them. Their texts are in `resources/packed/`, one folder for each version |
 | Rust itself, and SQLite | Rust's own page, which comes with each version, and a sentence |
 
-`scripts/notices.pl` knows the licences that fit an app under Apache 2.0. **It has to say no to everything else until the maintainer has
-decided on it**: a licence that is not on its list, a text that is missing, a tool without a licence, or a dashboard whose packages
-nobody knows. Such an app is still built, for our own Macs. It says that it may not be given to others, and why: at the end of the
+**What this cannot see:** a package that has others packed into it and comes without a source map, or code that somebody copied by hand
+and does not mention.
+
+A file counts as the text of a licence only if it has the words of that licence. `scripts/notices.pl` knows the licences that fit an app under Apache 2.0. **It has to say no to everything else until the maintainer has
+decided on it**: a licence that is not on its list, a text that is missing, a tool without a licence, a dashboard whose packages
+nobody knows, or a packed one that is not in `resources/packed/`. A new version of mermaid can bring such a one: take the text from
+that package at npm. Such an app is still built, for our own Macs. It says that it may not be given to others, and why: at the end of the
 build, on the page and in `built-from.json`. `scripts/pack-release.sh` then refuses it. With `PRIVATE=1` it packs it under names
 with "private" in them, which no Millryte takes for an update.
 
