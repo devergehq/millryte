@@ -5,6 +5,9 @@
 //! **A call is passed on once and never sent again**, whatever happens to its server. Until then it can be cancelled, and
 //! every answer that says no also says that nothing was done.
 //!
+//! **Each tool has a thread and a queue of its own**, so a call to one never waits for another, and a cancel or an update of
+//! one says nothing about another.
+//!
 //! **The thread that has a server never waits for a pipe to take something.** A session that was stopped does not read,
 //! and neither does a server that hangs. Each has a thread that writes to it, so the limits hold in any case.
 
@@ -13,7 +16,7 @@ use super::lock::{self, Lock};
 use super::{app, cannot_be_started, lock_cannot_be_opened, never_opened, patience, waited};
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -51,12 +54,35 @@ fn limit() -> Duration {
     patience(45)
 }
 
+/// What the session asked of one tool.
 #[derive(Default)]
-struct Session {
+struct Queue {
     waiting: VecDeque<Request>,
     /// The request being worked on.
     now: Option<Value>,
     cancelled: Option<Instant>,
+}
+
+impl Queue {
+    fn cancel(&mut self, id: &Value) {
+        self.waiting.retain(|r| r.id != *id);
+        if self.now.as_ref() == Some(id) {
+            self.cancelled.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// The next request, which is then the one being worked on.
+    fn take(&mut self) -> Option<Request> {
+        let r = self.waiting.pop_front()?;
+        (self.now, self.cancelled) = (Some(r.id.clone()), None);
+        Some(r)
+    }
+}
+
+#[derive(Default)]
+struct Session {
+    /// One for each tool, by its name.
+    queues: BTreeMap<&'static str, Queue>,
     /// The session's own `initialize`, which every server gets first.
     hello: Option<Vec<u8>>,
     /// It has sent `notifications/initialized`, and may be told things.
@@ -101,7 +127,7 @@ fn write_out(lines: Receiver<Out>) {
         if sent.is_err() {
             // Nobody is there to read an answer, so nothing more is done for them.
             with(|s| {
-                s.waiting.clear();
+                s.queues.values_mut().for_each(|q| q.waiting.clear());
                 s.closed.get_or_insert_with(Instant::now);
             });
             NEWS.notify_all();
@@ -128,7 +154,7 @@ fn refuse(id: &Value, code: i32, why: &str) {
 }
 
 /// Reads what the session sends, also while a request runs.
-fn listen() {
+fn listen(tool: &'static str) {
     let mut input = std::io::stdin().lock();
     loop {
         let mut line = vec![];
@@ -137,7 +163,7 @@ fn listen() {
         }
         let line = line.trim_ascii().to_vec();
         if !line.is_empty() {
-            heard(line);
+            heard(tool, line);
         }
     }
     with(|s| {
@@ -146,7 +172,7 @@ fn listen() {
     NEWS.notify_all();
 }
 
-fn heard(line: Vec<u8>) {
+fn heard(tool: &'static str, line: Vec<u8>) {
     let m = match serde_json::from_slice::<Value>(&line) {
         Ok(m) if m.is_object() => m,
         Ok(_) => return refuse(&Value::Null, -32600, "one message a line. Nothing was done"),
@@ -161,10 +187,7 @@ fn heard(line: Vec<u8>) {
             "notifications/initialized" => with(|s| s.ready = true),
             "notifications/cancelled" => with(|s| {
                 let id = &m["params"]["requestId"];
-                s.waiting.retain(|r| r.id != *id);
-                if s.now.as_ref() == Some(id) {
-                    s.cancelled.get_or_insert_with(Instant::now);
-                }
+                s.queues.values_mut().for_each(|q| q.cancel(id));
             }),
             _ => {}
         }
@@ -185,7 +208,7 @@ fn heard(line: Vec<u8>) {
                 if method == "initialize" {
                     s.hello = Some(r.line.clone());
                 }
-                s.waiting.push_back(r);
+                s.queues.entry(tool).or_default().waiting.push_back(r);
             });
             NEWS.notify_all();
         }
@@ -228,46 +251,53 @@ pub fn serve(name: &'static str, home: PathBuf) -> ! {
     let (out, lines) = channel();
     let _ = OUT.set(out);
     std::thread::spawn(|| write_out(lines));
-    std::thread::spawn(listen);
-    let mut me = Mcp {
+    std::thread::spawn(move || listen(name));
+    let me = Mcp {
         name,
         home,
         list: RefCell::default(),
         look_again: Instant::now(),
     };
-    loop {
-        match next() {
-            Some(r) => me.answer(r),
-            None if with(|s| s.closed.is_some()) => leave(),
-            None => me.look_for_new_tools(),
-        }
-    }
-}
-
-/// None after a second without one, or when the session has ended.
-fn next() -> Option<Request> {
-    let mut s = SESSION.lock().unwrap();
-    s.get_or_insert_default();
-    let idle = |s: &mut Option<Session>| {
-        s.as_ref()
-            .is_some_and(|s| s.waiting.is_empty() && s.closed.is_none())
-    };
-    let (mut s, _) = NEWS
-        .wait_timeout_while(s, Duration::from_secs(1), idle)
-        .unwrap();
-    let s = s.as_mut()?;
-    let r = s.waiting.pop_front()?;
-    (s.now, s.cancelled) = (Some(r.id.clone()), None);
-    Some(r)
+    std::thread::spawn(|| me.work()).join().unwrap();
+    leave()
 }
 
 impl Mcp {
+    /// Until the session has ended and everything it asked of this tool is answered.
+    fn work(mut self) {
+        loop {
+            match self.next() {
+                Some(r) => self.answer(r),
+                None if with(|s| s.closed.is_some()) => return,
+                None => self.look_for_new_tools(),
+            }
+        }
+    }
+
+    /// This tool's own part of the session.
+    fn queue<T>(&self, f: impl FnOnce(&mut Queue) -> T) -> T {
+        with(|s| f(s.queues.entry(self.name).or_default()))
+    }
+
+    /// None after a second without one, or when the session has ended.
+    fn next(&self) -> Option<Request> {
+        let idle = |s: &mut Option<Session>| {
+            let s = s.get_or_insert_default();
+            s.closed.is_none() && s.queues.entry(self.name).or_default().waiting.is_empty()
+        };
+        let s = SESSION.lock().unwrap();
+        let (mut s, _) = NEWS
+            .wait_timeout_while(s, Duration::from_secs(1), idle)
+            .unwrap();
+        s.as_mut()?.queues.get_mut(self.name)?.take()
+    }
+
     fn answer(&self, r: Request) {
         let mut server = None;
         let got = self.ask(&r, &mut server);
-        let wanted = with(|s| {
-            s.now = None;
-            s.cancelled.is_none()
+        let wanted = self.queue(|q| {
+            q.now = None;
+            q.cancelled.is_none()
         });
         match got {
             Ok(a) => {
@@ -323,7 +353,7 @@ impl Mcp {
             }
         }
         // From here on it counts as done.
-        if with(|s| s.cancelled.is_some()) {
+        if self.queue(|q| q.cancelled.is_some()) {
             return Err(No::Unwanted);
         }
         if Instant::now() >= r.until() {
@@ -370,7 +400,7 @@ impl Mcp {
         loop {
             // Each time, and not only when it is silent: a server can go on talking.
             self.expire();
-            let (cancelled, closed) = with(|s| (s.cancelled, s.closed));
+            let (cancelled, closed) = (self.queue(|q| q.cancelled), with(|s| s.closed));
             if cancelled.is_some() && !passed_on {
                 return Heard::Unwanted;
             }
@@ -415,8 +445,7 @@ impl Mcp {
             } else if r.opens() && self.kept().is_some() {
                 return because(self.waited());
             }
-            let (cancelled, closed) = with(|s| (s.cancelled.is_some(), s.closed.is_some()));
-            if cancelled || closed {
+            if self.queue(|q| q.cancelled.is_some()) || with(|s| s.closed.is_some()) {
                 return Err(No::Unwanted);
             }
             if Instant::now() >= r.until() {
@@ -516,10 +545,10 @@ impl Mcp {
     /// Answers those that have waited too long behind another request.
     fn expire(&self) {
         let now = Instant::now();
-        let late: VecDeque<Request> = with(|s| {
-            let all = s.waiting.drain(..);
+        let late: VecDeque<Request> = self.queue(|q| {
+            let all = q.waiting.drain(..);
             let (late, rest) = all.partition(|r| now >= r.until());
-            s.waiting = rest;
+            q.waiting = rest;
             late
         });
         for r in late {
@@ -629,7 +658,7 @@ impl Mcp {
             line: br#"{"jsonrpc":"2.0","id":"millryte","method":"tools/list"}"#.to_vec(),
             came: Instant::now(),
         };
-        with(|s| s.cancelled = None);
+        self.queue(|q| q.cancelled = None);
         let mut server = None;
         match self.ask(&r, &mut server) {
             Ok(a) if a.result.is_some() => {
@@ -681,4 +710,33 @@ fn write_whole(at: &Path, text: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&part);
     }
     written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cancel_reaches_only_the_tool_that_has_the_call() {
+        let ask = |id: u64| Request {
+            id: id.into(),
+            method: "tools/call".into(),
+            line: vec![],
+            came: Instant::now(),
+        };
+        let (mut one, mut other) = (Queue::default(), Queue::default());
+        one.waiting.extend([ask(1), ask(3)]);
+        other.waiting.extend([ask(2), ask(4)]);
+        assert_eq!(one.take().unwrap().id, 1);
+        assert_eq!(other.take().unwrap().id, 2);
+        for id in [2, 3] {
+            one.cancel(&id.into());
+            other.cancel(&id.into());
+        }
+        assert!(one.cancelled.is_none(), "its call goes on");
+        assert!(other.cancelled.is_some());
+        assert!(one.waiting.is_empty(), "3 never runs");
+        assert_eq!(other.take().unwrap().id, 4);
+        assert!(other.cancelled.is_none(), "it was for the call before");
+    }
 }
