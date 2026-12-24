@@ -43,6 +43,9 @@ scripts/check-bundle.sh
 # 5. The agreement with the tools
 docs/tool-agreement.md
 
+# And which tools agents get
+resources/agent-tools.txt
+
 # 6. This list, which is in .github/, and what reads it
 scripts/waits.pl
 scripts/check-waits.sh

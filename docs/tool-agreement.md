@@ -432,10 +432,14 @@ cannot finish ending. macOS answers `ESRCH` for that one too. It runs no more of
 
 ### The launcher
 
-The four commands on PATH are links to one small program, `~/.millryte/launcher`. It stands outside the app and becomes the
+The commands on PATH are links to one small program, `~/.millryte/launcher`. It stands outside the app and becomes the
 tool that is in the app now: `~/.millryte/app/Contents/Helpers/<name of the link>`, where `app` is a link to the app. It
-takes the name from macOS and not from its first argument. Any other name than the four ends with 64. The app itself and the
+takes the name from macOS and not from its first argument. Any other name than the four and `millryte` ends with 64. The app itself and the
 update helper start tools from the bundle, never through the launcher.
+
+**`millryte`** is the fifth link. `millryte mcp` is [an agent's connection to all four](#one-connection-for-all-four). With any other
+word it becomes the app's own command, at once: it takes no lock and does not read the journal, because `millryte status` is what
+one asks during an update. It closes a lock that it was handed. The other links do this:
 
 1. **Before opening any file**, look at the number in `MILLRYTE_LOCK_FD`. If it is an open file with the lock file's device
    and inode (`fstat` against `stat` of the path), this command was **handed the lock** by one that holds it. The variable
@@ -539,7 +543,47 @@ loaded. So each MCP tool still takes the calls of the release before, or refuses
 needed now and says that nothing was done. A tool that is gone says what to use instead. An argument that a tool does
 not know is always refused, never ignored. Each tool has a test that makes the calls of the release before.
 
-*Test.* `tests/mcp.rs` covers each row and rule. In a tool: `initialize` and one call must be answered in the same way
+#### One connection for all four
+
+`millryte mcp` is one such process for all four tools. All of the above holds for each tool by itself: it has its own queue, its own
+running call and cancel, its own kept list and its own `swaps`. **So the order holds only between calls to the same tool.** Calls to
+different tools run side by side, and one that is slow or broken holds up no other.
+
+- **A tool's name says whose it is:** `floor_`, `rulebook_`, `drafting_` or `review_`. A tool with any other beginning is not passed on.
+- **`initialize`:** each server is asked for both `initialize` and `tools/list`, all at the same time and for 5 seconds at most. Then
+  the session gets one answer. The introductions come one after the other, always in the order above, because a client may show only
+  the beginning. If the servers answer with different protocol versions, it is the oldest.
+- **`tools/list`** is then answered from what is known, at once.
+- **A tool that gives no answer, or one that makes no sense,** is there with what its last version said, or not at all. The
+  process looks again every 30 seconds, and says when the list has changed.
+- **Only tools and `ping`.** Any other method is refused.
+
+**The list of allowed tools** is `Contents/Resources/agent-tools.txt` in the app: a tool on each line, with its arguments. A tool that
+is not on it is not shown, also not from a kept list. A call to it is refused **under the lock, by the list of the app that would do
+it**, because the process can be older than the app, and an update can come between the question and the call. A tool with
+nothing on the list is not started. With an app that has no such file, the Floor and the rulebook are there as on the
+launcher's own list, and the desks are not: that app's desks have no MCP server.
+
+The arguments are not looked at in each call. A tool refuses those that it does not know, and before each release a test compares every
+argument that the real tools take with the list. It does not compare the *values* that an argument may have. So a tool must
+not have a value that signs off, and its own tests have to show that.
+
+`floor mcp` and `rulebook mcp` stay as they are, for sessions that have them in their settings.
+
+**What a tool's own server (`<tool> mcp`) must do:**
+
+- Offer only tools whose name begins with its own word, all in one answer to `tools/list`.
+- Refuse arguments that it does not know, also inside others: `"additionalProperties": false` in each object, and checked in the code.
+- Have no tool, argument or value that confirms, approves, answers for the user or activates anything. A test in its repository
+  calls every tool and compares all sign-offs before and after.
+- Keep the arguments of one tool under 5,000 bytes, which is where Codex begins to shorten them. All introductions together stay under
+  4,096 characters, where Claude Code cuts.
+
+*Test.* `together::` in `tests/mcp.rs`, and `real_tools_offer_what_is_on_the_list_and_nothing_else` with the real four.
+
+#### What is tested
+
+`tests/mcp.rs` covers each row and rule. In a tool: `initialize` and one call must be answered in the same way
 whether the server is new or has answered others before, so **nothing may live only in its memory**.
 
 ### What a tool must do

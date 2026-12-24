@@ -3,6 +3,8 @@
 //!
 //! It lives outside the app, so it may be one version older or newer than the app. It starts with every command, so it
 //! takes in only the two files it needs, and neither SQLite nor AppKit.
+//!
+//! Behind `millryte` it is an agent's connection to all of them, or becomes the app's own command.
 
 #[allow(dead_code)]
 #[path = "../update/journal.rs"]
@@ -26,6 +28,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const TOOLS: [&str; 4] = ["drafting-desk", "review-desk", "floor", "rulebook"];
+
+/// The app's own command, and the connection to every tool. No tool itself.
+const OURS: &str = "millryte";
 
 const WRONG_USE: i32 = 64;
 const NO_APP: i32 = 69;
@@ -53,8 +58,13 @@ fn main() {
     if app(&home).is_err() {
         fail(name, NO_APP, &never_opened(&home))
     }
-    let (lock, swaps) = wait(name, &home, handed);
-    become_it(name, &home, lock, swaps)
+    if name == OURS {
+        // It opens no store, and `millryte status` is what one asks during an update.
+        drop(handed);
+        become_it(name, &home, None)
+    }
+    let held = wait(name, &home, handed);
+    become_it(name, &home, Some(held))
 }
 
 /// Where the app is. It writes this link at its start.
@@ -76,7 +86,7 @@ fn is_mcp(name: &str) -> bool {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     // Every other option goes to the server. Help would not be an answer that a session can read.
-    ["floor", "rulebook"].contains(&name)
+    ["floor", "rulebook", OURS].contains(&name)
         && first.is_some_and(|a| a == "mcp")
         && !args.any(|a| a == "--help" || a == "-h")
 }
@@ -129,11 +139,15 @@ fn home() -> PathBuf {
 fn name() -> &'static str {
     let me = std::env::current_exe().unwrap_or_default();
     let me = me.file_name().unwrap_or(OsStr::new("launcher"));
-    match TOOLS.into_iter().find(|t| me.eq_ignore_ascii_case(t)) {
+    match TOOLS
+        .into_iter()
+        .chain([OURS])
+        .find(|t| me.eq_ignore_ascii_case(t))
+    {
         Some(t) => t,
         None => {
             let why = format!(
-                "this starts the tool that its link is named after, and only {} are tools",
+                "this starts what its link is named after, and that can only be {} or {OURS}",
                 TOOLS.join(", ")
             );
             fail(&me.to_string_lossy(), WRONG_USE, &why)
@@ -200,10 +214,15 @@ fn known(home: &Path) -> Option<u64> {
     read.or_else(|| std::env::var("MILLRYTE_SWAPS").ok()?.parse().ok())
 }
 
-fn become_it(name: &str, home: &Path, lock: Lock, swaps: u64) -> ! {
-    let fd = lock.as_fd().as_raw_fd();
-    std::env::set_var(lock::FD, fd.to_string());
-    std::env::set_var("MILLRYTE_SWAPS", swaps.to_string());
+fn become_it(name: &str, home: &Path, held: Option<(Lock, u64)>) -> ! {
+    let fd = held.as_ref().map(|(lock, _)| lock.as_fd().as_raw_fd());
+    if let (Some(fd), Some((_, swaps))) = (fd, &held) {
+        std::env::set_var(lock::FD, fd.to_string());
+        std::env::set_var("MILLRYTE_SWAPS", swaps.to_string());
+    } else {
+        std::env::remove_var(lock::FD);
+        std::env::remove_var("MILLRYTE_SWAPS");
+    }
     let text = |s: OsString| CString::new(s.into_vec()).expect("no NUL in what macOS gave");
     let args: Vec<CString> = std::env::args_os().map(text).collect();
     let mut args: Vec<_> = args.iter().map(|a| a.as_ptr()).collect();
@@ -219,7 +238,9 @@ fn become_it(name: &str, home: &Path, lock: Lock, swaps: u64) -> ! {
         // One call with a full path, so it is wholly the one version or the other while the app is exchanged. Not
         // std's exec, which also changes which signals are blocked.
         let e = unsafe {
-            libc::fcntl(fd, libc::F_SETFD, 0);
+            if let Some(fd) = fd {
+                libc::fcntl(fd, libc::F_SETFD, 0);
+            }
             libc::execv(path.as_ptr(), args.as_ptr());
             Error::last_os_error()
         };

@@ -28,6 +28,7 @@ that "macOS lets the helper take this version back (no update policy of its own)
 built_in() { perl -0777 -e 'local (@ARGV) = @ARGV; my ($t, $p) = map { open my $f, "<", $_ or die; <$f> } @ARGV; exit(index($p, $t) < 0)' "$T" "$1"; }
 that "that table is built into the app" built_in "$DIR/out/Millryte.app/Contents/MacOS/Millryte"
 that "and into the command" built_in "$DIR/out/Millryte.app/Contents/Helpers/millryte"
+that "the list of tools for agents is in it" cmp -s "$ROOT/resources/agent-tools.txt" "$DIR/out/Millryte.app/Contents/Resources/agent-tools.txt"
 L="$DIR/out/Millryte.app/Contents/Helpers/launcher"
 SAYS="$(codesign -dv "$L" 2>&1)"
 that "the launcher has an identifier of its own" grep -q "^Identifier=au.com.deverge.millryte.launcher$" <<<"$SAYS"

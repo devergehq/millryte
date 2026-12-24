@@ -1,4 +1,4 @@
-//! `floor mcp` and `rulebook mcp`: one process for as long as an agent's session lives, and a fresh server from the app
+//! `millryte mcp`, `floor mcp` and `rulebook mcp`: one process for as long as an agent's session lives, and a fresh server from the app
 //! for each request. So the next call after an update gets the new version, and between calls nothing holds the lock or
 //! has a store open. See "The MCP process" in docs/tool-agreement.md.
 //!
@@ -8,14 +8,17 @@
 //! **Each tool has a thread and a queue of its own**, so a call to one never waits for another, and a cancel or an update of
 //! one says nothing about another.
 //!
+//! **`millryte mcp` serves all four tools as one.** It asks them side by side for their part of an answer to `initialize`, and
+//! one that cannot give any is left out or stands on what its last version said. It passes on only what is on the list of
+//! allowed tools of the app in place, whatever a tool offers.
+//!
 //! **The thread that has a server never waits for a pipe to take something.** A session that was stopped does not read,
 //! and neither does a server that hangs. Each has a thread that writes to it, so the limits hold in any case.
 
 use super::journal::{self, Commands};
 use super::lock::{self, Lock};
-use super::{app, cannot_be_started, lock_cannot_be_opened, never_opened, patience, waited};
+use super::{app, cannot_be_started, lock_cannot_be_opened, never_opened, patience, waited, OURS};
 use serde_json::{json, Value};
-use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::fd::{AsFd, AsRawFd};
@@ -28,6 +31,36 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 const LIST_CHANGED: &str = "notifications/tools/list_changed";
+
+/// In the order of their introductions: a client may show an agent only the beginning.
+const ALL: [&str; 4] = ["floor", "rulebook", "drafting-desk", "review-desk"];
+
+/// How the names of a tool's own MCP tools begin.
+fn prefix(tool: &str) -> &'static str {
+    match tool {
+        "floor" => "floor_",
+        "rulebook" => "rulebook_",
+        "drafting-desk" => "drafting_",
+        _ => "review_",
+    }
+}
+
+/// The names that this app lets agents use. Read from the app and not only built in, because this process can be much older.
+fn allowed(app: &Path, tool: &str) -> Vec<String> {
+    let of = |text: &str| -> Vec<String> {
+        let lines = text.lines().filter_map(|l| l.split_whitespace().next());
+        let ours = lines.filter(|n| n.starts_with(prefix(tool)));
+        ours.map(str::to_owned).collect()
+    };
+    match std::fs::read_to_string(app.join("Contents/Resources/agent-tools.txt")) {
+        Ok(text) => of(&text),
+        // An app from before the list. Its desks have no MCP server.
+        Err(e) if e.kind() == ErrorKind::NotFound && !tool.ends_with("-desk") => {
+            of(include_str!("../../../resources/agent-tools.txt"))
+        }
+        Err(_) => vec![],
+    }
+}
 
 struct Request {
     id: Value,
@@ -61,6 +94,8 @@ struct Queue {
     /// The request being worked on.
     now: Option<Value>,
     cancelled: Option<Instant>,
+    /// The list that the session has, and the number of swaps it belongs to. Without a number, no server gave it.
+    list: Option<(Value, Option<u64>)>,
 }
 
 impl Queue {
@@ -79,8 +114,16 @@ impl Queue {
     }
 }
 
+/// A request that every tool has a part in.
+struct Shared {
+    request: Request,
+    /// Each tool's own answer to `initialize`, or null.
+    parts: BTreeMap<&'static str, Value>,
+}
+
 #[derive(Default)]
 struct Session {
+    shared: Vec<Shared>,
     /// One for each tool, by its name.
     queues: BTreeMap<&'static str, Queue>,
     /// The session's own `initialize`, which every server gets first.
@@ -154,7 +197,7 @@ fn refuse(id: &Value, code: i32, why: &str) {
 }
 
 /// Reads what the session sends, also while a request runs.
-fn listen(tool: &'static str) {
+fn listen(tools: &'static [&'static str]) {
     let mut input = std::io::stdin().lock();
     loop {
         let mut line = vec![];
@@ -163,7 +206,7 @@ fn listen(tool: &'static str) {
         }
         let line = line.trim_ascii().to_vec();
         if !line.is_empty() {
-            heard(tool, line);
+            heard(tools, line);
         }
     }
     with(|s| {
@@ -172,7 +215,7 @@ fn listen(tool: &'static str) {
     NEWS.notify_all();
 }
 
-fn heard(tool: &'static str, line: Vec<u8>) {
+fn heard(tools: &'static [&'static str], line: Vec<u8>) {
     let m = match serde_json::from_slice::<Value>(&line) {
         Ok(m) if m.is_object() => m,
         Ok(_) => return refuse(&Value::Null, -32600, "one message a line. Nothing was done"),
@@ -188,6 +231,7 @@ fn heard(tool: &'static str, line: Vec<u8>) {
             "notifications/cancelled" => with(|s| {
                 let id = &m["params"]["requestId"];
                 s.queues.values_mut().for_each(|q| q.cancel(id));
+                s.shared.retain(|a| a.request.id != *id);
             }),
             _ => {}
         }
@@ -208,11 +252,108 @@ fn heard(tool: &'static str, line: Vec<u8>) {
                 if method == "initialize" {
                     s.hello = Some(r.line.clone());
                 }
-                s.queues.entry(tool).or_default().waiting.push_back(r);
             });
-            NEWS.notify_all();
+            match tools {
+                [tool] => queue_up(tool, r),
+                _ if r.opens() => share(tools, r),
+                _ if method == "tools/call" => {
+                    let name = m["params"]["name"].as_str().unwrap_or_default();
+                    match tools.iter().find(|t| name.starts_with(prefix(t))) {
+                        Some(tool) => queue_up(tool, r),
+                        None => no_result(&r.id, &not_allowed(name)),
+                    }
+                }
+                _ => refuse(&r.id, -32601, &format!("no method {method}")),
+            }
         }
     }
+}
+
+fn queue_up(tool: &'static str, r: Request) {
+    with(|s| s.queues.entry(tool).or_default().waiting.push_back(r));
+    NEWS.notify_all();
+}
+
+/// What a call says that was not done.
+fn no_result(id: &Value, why: &str) {
+    let result = json!({ "content": [{ "type": "text", "text": why }], "isError": true });
+    tell(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+}
+
+fn not_allowed(name: &str) -> String {
+    format!("Millryte has no tool {name} for agents. Nothing was done.")
+}
+
+/// Asks every tool for its part, unless all lists are known already. They are kept up to date between requests.
+fn share(tools: &'static [&'static str], r: Request) {
+    let known = with(|s| {
+        let has = |t: &&str| s.queues.get(*t).is_some_and(|q| q.list.is_some());
+        if r.method == "tools/list" && tools.iter().all(has) {
+            return Some(r);
+        }
+        for t in tools {
+            let part = Request {
+                id: r.id.clone(),
+                method: r.method.clone(),
+                line: vec![],
+                came: r.came,
+            };
+            s.queues.entry(t).or_default().waiting.push_back(part);
+        }
+        // In the same step, or a tool could give its part before there is anything to give it to.
+        s.shared.push(Shared {
+            request: r,
+            parts: BTreeMap::new(),
+        });
+        None
+    });
+    match known {
+        Some(r) => tell_all(&r, &BTreeMap::new()),
+        None => NEWS.notify_all(),
+    }
+}
+
+/// One tool's part of an answer. The last one sends it.
+fn give(id: &Value, tool: &'static str, hello: Value) {
+    let whole = with(|s| {
+        let at = s.shared.iter().position(|a| a.request.id == *id)?;
+        s.shared[at].parts.insert(tool, hello);
+        (s.shared[at].parts.len() == ALL.len()).then(|| s.shared.remove(at))
+    });
+    if let Some(a) = whole {
+        tell_all(&a.request, &a.parts);
+    }
+}
+
+fn tell_all(r: &Request, parts: &BTreeMap<&'static str, Value>) {
+    let result = if r.method == "initialize" {
+        let texts = ALL.iter().filter_map(|t| parts.get(t));
+        let texts = texts.filter_map(|h| h["instructions"].as_str());
+        // All servers were asked for the same version. If they disagree, the oldest is one that all of them know.
+        let versions = parts.values().filter_map(|h| h["protocolVersion"].as_str());
+        let asked: Value = serde_json::from_slice(&r.line).unwrap_or_default();
+        let version = versions.min().map(Value::from);
+        json!({
+            "protocolVersion": version.unwrap_or(asked["params"]["protocolVersion"].clone()),
+            "capabilities": { "tools": { "listChanged": true } },
+            "serverInfo": { "name": OURS, "version": env!("CARGO_PKG_VERSION") },
+            "instructions": texts.collect::<Vec<_>>().join("\n\n"),
+        })
+    } else {
+        let tools = with(|s| {
+            let lists = ALL.iter().filter_map(|t| s.queues.get(t)?.list.as_ref());
+            let tools = lists.filter_map(|(l, _)| l["tools"].as_array());
+            tools.flatten().cloned().collect::<Vec<_>>()
+        });
+        json!({ "tools": tools })
+    };
+    tell(json!({ "jsonrpc": "2.0", "id": r.id, "result": result }));
+}
+
+/// Can be shown to a client.
+fn sound(list: &Value) -> bool {
+    let tool = |t: &Value| t["name"].is_string() && t["inputSchema"].is_object();
+    list["tools"].as_array().is_some_and(|a| a.iter().all(tool))
 }
 
 /// Why a request has no answer from a server.
@@ -242,8 +383,8 @@ struct Server {
 struct Mcp {
     name: &'static str,
     home: PathBuf,
-    /// The list that the session has, and the number of swaps it belongs to. Without a number, no server gave it.
-    list: RefCell<Option<(Value, Option<u64>)>>,
+    /// One of several behind `millryte mcp`.
+    among: bool,
     look_again: Instant,
 }
 
@@ -251,14 +392,23 @@ pub fn serve(name: &'static str, home: PathBuf) -> ! {
     let (out, lines) = channel();
     let _ = OUT.set(out);
     std::thread::spawn(|| write_out(lines));
-    std::thread::spawn(move || listen(name));
-    let me = Mcp {
-        name,
-        home,
-        list: RefCell::default(),
-        look_again: Instant::now(),
+    let tools = match ALL.iter().position(|t| *t == name) {
+        Some(at) => &ALL[at..=at],
+        None => &ALL,
     };
-    std::thread::spawn(|| me.work()).join().unwrap();
+    std::thread::spawn(move || listen(tools));
+    let work = tools.iter().map(|name| {
+        let me = Mcp {
+            name,
+            home: home.clone(),
+            among: tools.len() > 1,
+            look_again: Instant::now(),
+        };
+        std::thread::spawn(|| me.work())
+    });
+    for w in work.collect::<Vec<_>>() {
+        w.join().unwrap();
+    }
     leave()
 }
 
@@ -293,6 +443,9 @@ impl Mcp {
     }
 
     fn answer(&self, r: Request) {
+        if self.among && r.opens() {
+            return self.take_part(r);
+        }
         let mut server = None;
         let got = self.ask(&r, &mut server);
         let wanted = self.queue(|q| {
@@ -314,6 +467,75 @@ impl Mcp {
         }
     }
 
+    /// Its part of `initialize` or `tools/list`. Both need the same from a server, so one server gives both.
+    fn take_part(&self, r: Request) {
+        let mut server = None;
+        let got = self.list_now(r.came, &mut server);
+        self.queue(|q| q.now = None);
+        match got {
+            Ok((hello, list, swaps)) => {
+                self.queue(|q| q.list = Some((list, Some(swaps))));
+                give(&r.id, self.name, hello);
+            }
+            Err(No::Unwanted) => {}
+            Err(No::Because(_)) => self.stand_in(&r),
+        }
+        if let Some(s) = server {
+            self.stop(s);
+        }
+    }
+
+    /// Its part, from what its last version said.
+    fn stand_in(&self, r: &Request) {
+        let (hello, list) = self.kept().unwrap_or((Value::Null, json!({ "tools": [] })));
+        let list = self.only_allowed(list);
+        let empty = self.queue(|q| {
+            // One that the session has already is no worse.
+            let (list, _) = q.list.get_or_insert((list, None));
+            list["tools"] == json!([])
+        });
+        give(&r.id, self.name, if empty { Value::Null } else { hello });
+    }
+
+    /// What a server says to `initialize` and `tools/list`, as far as the session may see it, and the number of swaps.
+    fn list_now(
+        &self,
+        came: Instant,
+        server: &mut Option<Server>,
+    ) -> Result<(Value, Value, u64), No> {
+        // A tool with nothing on the list may have no MCP server at all, and nobody waits for one.
+        if self.among && app(&self.home).is_ok_and(|a| allowed(&a, self.name).is_empty()) {
+            return match journal::commands(&self.home) {
+                Commands::Run(swaps) => Ok((Value::Null, json!({ "tools": [] }), swaps)),
+                _ => Err(No::Because(self.waited())),
+            };
+        }
+        let r = Request {
+            id: "millryte".into(),
+            method: "tools/list".into(),
+            line: br#"{"jsonrpc":"2.0","id":"millryte","method":"tools/list"}"#.to_vec(),
+            came,
+        };
+        let a = self.ask(&r, server)?;
+        let Some(list) = a.result.as_ref().filter(|l| sound(l)) else {
+            return Err(No::Because(format!("{} gave no list", self.title())));
+        };
+        self.keep(&r, &a);
+        let list = self.only_allowed(list.clone());
+        Ok((a.hello.unwrap_or_default(), list, a.swaps))
+    }
+
+    /// The list as an agent may see it. A tool's own connection shows all of it, as before.
+    fn only_allowed(&self, mut list: Value) -> Value {
+        if self.among {
+            let names = app(&self.home).map_or(vec![], |app| allowed(&app, self.name));
+            if let Some(tools) = list["tools"].as_array_mut() {
+                tools.retain(|t| names.iter().any(|n| t["name"] == **n));
+            }
+        }
+        list
+    }
+
     /// Starts a server and asks it. The server stays with the caller, who answers the session before it waits for its end.
     fn ask(&self, r: &Request, server: &mut Option<Server>) -> Result<Answer, No> {
         let s = server.insert(self.start(r)?);
@@ -323,7 +545,9 @@ impl Mcp {
         let ended_early = || {
             let look = match self.name {
                 "floor" => "floor brief",
-                _ => "rulebook list",
+                "rulebook" => "rulebook list",
+                "drafting-desk" => "drafting-desk session list",
+                _ => "review-desk work",
             };
             No::Because(format!(
                 "{who} ended before this request reached it. Nothing was done. Try again. If it happens again, run \
@@ -364,7 +588,9 @@ impl Mcp {
                 "{who} ended during this call. It may have been done. {} before you repeat it.",
                 match self.name {
                     "floor" => "Look for it with floor_search",
-                    _ => "Look for it with rulebook_list and rulebook_show",
+                    "rulebook" => "Look for it with rulebook_list and rulebook_show",
+                    "drafting-desk" => "Look for it with drafting_read",
+                    _ => "Look for it with review_read",
                 }
             ))
         };
@@ -439,7 +665,7 @@ impl Mcp {
                 if lock.try_shared() {
                     // Read under the lock. Before it, the answer could be out of date by now.
                     if let Commands::Run(swaps) = journal::commands(&self.home) {
-                        return self.spawn(lock, swaps).map_err(No::Because);
+                        return self.spawn(r, lock, swaps).map_err(No::Because);
                     }
                 }
             } else if r.opens() && self.kept().is_some() {
@@ -468,11 +694,19 @@ impl Mcp {
 
     /// **The server alone has the lock from here on.** This process closes its own copy and never unlocks it, so the lock
     /// is free when the server has ended, and not before.
-    fn spawn(&self, lock: Lock, swaps: u64) -> Result<Server, String> {
+    fn spawn(&self, r: &Request, lock: Lock, swaps: u64) -> Result<Server, String> {
         let fd = lock.as_fd().as_raw_fd();
         let start = Instant::now();
         loop {
             let app = app(&self.home).map_err(|_| never_opened(&self.home))?;
+            // Under the lock, and from the app that would do it: a list from before an update proves nothing.
+            if self.among && r.method == "tools/call" {
+                let m: Value = serde_json::from_slice(&r.line).unwrap_or_default();
+                let name = m["params"]["name"].as_str().unwrap_or_default();
+                if !allowed(&app, self.name).iter().any(|n| n == name) {
+                    return Err(not_allowed(name));
+                }
+            }
             let program = app.join("Contents/Helpers").join(self.name);
             let mut c = Command::new(&program);
             c.args(std::env::args_os().skip(1))
@@ -563,13 +797,18 @@ impl Mcp {
     fn title(&self) -> &'static str {
         match self.name {
             "floor" => "The Floor",
-            _ => "The rulebook",
+            "rulebook" => "The rulebook",
+            "drafting-desk" => "Drafting Desk",
+            _ => "Review Desk",
         }
     }
 
     /// A session that gets an error to `initialize` has lost the tool for good. So the process answers a session's first
     /// two requests itself, as the last version did, and says that the list changed when it knows better.
     fn give_up(&self, r: &Request, why: &str) {
+        if self.among && r.opens() {
+            return self.stand_in(r);
+        }
         let result = match r.method.as_str() {
             "initialize" => {
                 let mut hello = self.kept_or_none().0;
@@ -579,12 +818,10 @@ impl Mcp {
             }
             "tools/list" => {
                 let list = self.kept_or_none().1;
-                *self.list.borrow_mut() = Some((list.clone(), None));
+                self.queue(|q| q.list = Some((list.clone(), None)));
                 list
             }
-            "tools/call" => {
-                json!({ "content": [{ "type": "text", "text": why }], "isError": true })
-            }
+            "tools/call" => return no_result(&r.id, why),
             _ => return refuse(&r.id, -32603, why),
         };
         tell(json!({ "jsonrpc": "2.0", "id": r.id, "result": result }));
@@ -598,11 +835,10 @@ impl Mcp {
     fn kept(&self) -> Option<(Value, Value)> {
         let mut v: Value = serde_json::from_slice(&std::fs::read(self.file()).ok()?).ok()?;
         let (hello, list) = (v["initialize"].take(), v["tools/list"].take());
-        let tool = |t: &Value| t["name"].is_string() && t["inputSchema"].is_object();
         let good = v["format"] == 1
             && hello["serverInfo"]["name"].is_string()
             && hello["capabilities"]["tools"].is_object()
-            && list["tools"].as_array().is_some_and(|a| a.iter().all(tool));
+            && sound(&list);
         good.then_some((hello, list))
     }
 
@@ -624,7 +860,9 @@ impl Mcp {
         if !asked["params"]["cursor"].is_null() {
             return;
         }
-        *self.list.borrow_mut() = Some((list.clone(), Some(a.swaps)));
+        if !self.among {
+            self.queue(|q| q.list = Some((list.clone(), Some(a.swaps))));
+        }
         let Some(mut hello) = a.hello.clone().filter(Value::is_object) else {
             return;
         };
@@ -643,7 +881,7 @@ impl Mcp {
     /// Between requests: once another version is in place, or the session has only a kept list, compare its list with the
     /// real one.
     fn look_for_new_tools(&mut self) {
-        let Some((had, swaps)) = self.list.borrow().clone() else {
+        let Some((had, swaps)) = self.queue(|q| q.list.clone()) else {
             return;
         };
         let Commands::Run(now) = journal::commands(&self.home) else {
@@ -652,18 +890,13 @@ impl Mcp {
         if swaps == Some(now) || !with(|s| s.ready) || Instant::now() < self.look_again {
             return;
         }
-        let r = Request {
-            id: "millryte".into(),
-            method: "tools/list".into(),
-            line: br#"{"jsonrpc":"2.0","id":"millryte","method":"tools/list"}"#.to_vec(),
-            came: Instant::now(),
-        };
         self.queue(|q| q.cancelled = None);
         let mut server = None;
-        match self.ask(&r, &mut server) {
-            Ok(a) if a.result.is_some() => {
-                self.keep(&r, &a);
-                if a.result != Some(had) {
+        match self.list_now(Instant::now(), &mut server) {
+            Ok((_, list, swaps)) => {
+                let news = list != had;
+                self.queue(|q| q.list = Some((list, Some(swaps))));
+                if news {
                     tell(json!({ "jsonrpc": "2.0", "method": LIST_CHANGED }));
                 }
             }

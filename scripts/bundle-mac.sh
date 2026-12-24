@@ -24,6 +24,7 @@
 #   Contents/Library/LaunchAgents/<identifier>.plist    how macOS runs the app
 #   Contents/Resources/millryte.json                    a copy of the table of tools that is built into the app, with the
 #                                                       version each tool says it is
+#   Contents/Resources/agent-tools.txt                  the tools that `millryte mcp` passes on to agents
 #   Contents/Resources/built-from.json                  only with --release: every commit and version that it was built from
 #   Contents/Resources/LICENSE, NOTICE                  Millryte's own
 #   Contents/Resources/Licences.html                    the page that the menu opens. With --release it has the licences of
@@ -103,6 +104,7 @@ plutil -lint -s "$C/Info.plist" "$C/Library/LaunchAgents/$ID.plist"
 ! plutil -extract NSUpdateSecurityPolicy raw "$C/Info.plist" >/dev/null 2>&1 \
   || fail "Info.plist has an NSUpdateSecurityPolicy, so this version could not be taken back"
 cp "$TABLE" "$C/Resources/millryte.json"
+cp "$ROOT/resources/agent-tools.txt" "$C/Resources/agent-tools.txt"
 cp "$ROOT/resources/$ICON.icns" "$C/Resources/Millryte.icns"
 cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$C/Resources"
 if [[ "$MODE" != --release ]]; then

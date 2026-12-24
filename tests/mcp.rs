@@ -25,7 +25,7 @@ fn patience() -> Duration {
 }
 
 const FLOOR: &str = r#"#!/bin/sh
-run() { if [ -f "$HOME/$1" ]; then . "$HOME/$1"; fi; }
+run() { if [ -f "$HOME/HOOK$1" ]; then . "$HOME/HOOK$1"; fi; }
 # Not after the test has ended and its folder is gone.
 wait_for() { while [ -d "$HOME" ] && [ ! -f "$HOME/$1" ]; do sleep 0.02; done; }
 say() { printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$1}"; }
@@ -34,7 +34,7 @@ run on-start
 while IFS= read -r line; do
   id=${line#*\"id\":}; id=${id%%,*}
   case $line in
-    *'"initialize"'*) say '{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"floor","version":"VERSION"},"instructions":"Version VERSION"}' ;;
+    *'"initialize"'*) say '{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"floor","version":"VERSION"},"instructions":"INTRO VERSION"}' ;;
     *notifications/initialized*) echo ready >> "$HOME/log"; run on-ready ;;
     *'"tools/list"'*) say '{"tools":[TOOLS]}' ;;
     *'"tools/call"'*)
@@ -62,7 +62,7 @@ impl Mac {
         // macOS checks a new program at its first start, which can take longer than a test waits.
         let first = Command::new(m.at(".millryte/launcher")).output().unwrap();
         assert_eq!(first.status.code(), Some(64));
-        for t in ["floor", "review-desk"] {
+        for t in ["floor", "review-desk", "millryte"] {
             symlink(m.at(".millryte/launcher"), m.at("bin").join(t)).unwrap();
         }
         m.app("one", &["read"]);
@@ -82,6 +82,13 @@ impl Mac {
 
     /// Takes seconds on a busy Mac, so not while a call waits.
     fn make(&self, version: &str, tools: &[&str]) {
+        for t in ["floor", "review-desk"] {
+            self.program(version, t, "", "Version", tools);
+        }
+    }
+
+    /// `hook` stands before the names of the files that this one runs.
+    fn program(&self, version: &str, t: &str, hook: &str, intro: &str, tools: &[&str]) {
         let helpers = self.at(&format!("{version}.app/Contents/Helpers"));
         std::fs::create_dir_all(&helpers).unwrap();
         let tools: Vec<String> = tools
@@ -90,15 +97,38 @@ impl Mac {
             .collect();
         let text = FLOOR
             .replace("VERSION", version)
+            .replace("HOOK", hook)
+            .replace("INTRO", intro)
             .replace("TOOLS", &tools.join(","));
-        for t in ["floor", "review-desk"] {
-            std::fs::write(helpers.join(t), &text).unwrap();
-            std::fs::set_permissions(helpers.join(t), PermissionsExt::from_mode(0o755)).unwrap();
-            // As for the launcher. This one finds no home, no input and nothing to do.
-            let mut first = Command::new(helpers.join(t));
-            first.env("HOME", "/nowhere").stdin(Stdio::null());
-            first.stderr(Stdio::null()).status().unwrap();
+        std::fs::write(helpers.join(t), &text).unwrap();
+        std::fs::set_permissions(helpers.join(t), PermissionsExt::from_mode(0o755)).unwrap();
+        // As for the launcher. This one finds no home, no input and nothing to do.
+        let mut first = Command::new(helpers.join(t));
+        first.env("HOME", "/nowhere").stdin(Stdio::null());
+        first.stderr(Stdio::null()).status().unwrap();
+    }
+
+    /// An app with a Floor and a rulebook that offer these, and with this list of allowed tools.
+    fn both(&self, version: &str, floor: &[&str], rulebook: &[&str], allowed: &str) {
+        self.program(version, "floor", "", "Floor", floor);
+        self.program(version, "rulebook", "rules-", "Rules", rulebook);
+        let to = self.at(&format!("{version}.app/Contents/Resources"));
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(to.join("agent-tools.txt"), allowed).unwrap();
+    }
+
+    /// `millryte mcp`, that has not said anything yet.
+    fn connect_all(&self) -> Session {
+        let floor = self.command();
+        let mut c = Command::new(self.at("bin/millryte"));
+        c.arg("mcp").current_dir(self.at("work"));
+        for (k, v) in floor.get_envs() {
+            match v {
+                Some(v) => c.env(k, v),
+                None => c.env_remove(k),
+            };
         }
+        Session::new(c)
     }
 
     fn place(&self, version: &str) {
@@ -224,6 +254,10 @@ impl Session {
         let m = json!({ "jsonrpc": "2.0", "id": self.id, "method": method, "params": params });
         self.send(&m.to_string());
         self.id
+    }
+
+    fn call_to(&mut self, tool: &str) -> u64 {
+        self.ask("tools/call", json!({ "name": tool, "arguments": {} }))
     }
 
     fn call(&mut self) -> u64 {
@@ -871,4 +905,318 @@ fn only_the_mcp_command_of_a_tool_that_has_one_stays() {
         drop(p.stdin.take());
         assert!(p.wait().unwrap().success());
     }
+}
+
+/// `millryte mcp`. A launcher up to 0.13.0 does not know it, see docs/app.md.
+mod together {
+    use super::*;
+
+    const BOTH: &str = "# made up\nfloor_say body\nrulebook_for project stage\n";
+
+    fn with_both() -> Mac {
+        let m = Mac::new();
+        m.both("both", &["floor_say"], &["rulebook_for"], BOTH);
+        m.place("both");
+        m
+    }
+
+    #[test]
+    fn one_connection_has_the_tools_of_all_and_each_call_finds_its_own() {
+        let m = with_both();
+        let mut s = m.connect_all();
+        let hello = s.hello();
+        assert_eq!(hello["serverInfo"]["name"], "millryte");
+        assert_eq!(hello["instructions"], "Floor both\n\nRules both");
+        assert_eq!(hello["protocolVersion"], "2025-11-25");
+        assert_eq!(s.tools(), ["floor_say", "rulebook_for"]);
+        m.write("rules-on-call", r#"text="from the rulebook""#);
+        let id = s.call_to("rulebook_for");
+        assert_eq!(s.text(id), "from the rulebook");
+        let id = s.call_to("floor_say");
+        assert!(s.text(id).starts_with("both 1 ann "));
+        let id = s.ask("prompts/list", json!({}));
+        assert_eq!(
+            (s.next()["error"]["code"].clone(), id),
+            (json!(-32601), s.id)
+        );
+        soon("the lock is free between calls", || m.free());
+    }
+
+    #[test]
+    fn a_tool_that_is_broken_in_any_way_costs_the_others_nothing() {
+        let broken = [
+            ("rules-on-start", "exit 1"),
+            ("rules-on-start", "wait_for never"),
+            ("rules-on-start", "while :; do echo what; sleep 0.01; done"),
+            ("rules-on-ready", "exit 1"),
+            ("rules-on-ready", "wait_for never"),
+            (
+                "rules-on-ready",
+                r#"read -r line; id='"millryte"'; say '{"tools":[{"name":7}]}'; wait_for never"#,
+            ),
+            ("rules-on-ready", "read -r line; echo '[]'; echo '{\"id\":'"),
+        ];
+        for kept in [false, true] {
+            let m = with_both();
+            if kept {
+                let mut s = m.connect_all();
+                s.open();
+                soon("both lists are kept", || {
+                    m.at(".millryte/mcp/rulebook.json").exists()
+                });
+            }
+            for (when, what) in broken {
+                m.write(when, what);
+                let mut s = m.connect_all();
+                let start = Instant::now();
+                let hello = s.hello();
+                let took = start.elapsed();
+                assert!(took < patience() / 2, "{what}: {took:?}");
+                let (said, tools): (_, &[&str]) = match kept {
+                    true => ("Floor both\n\nRules both", &["floor_say", "rulebook_for"]),
+                    false => ("Floor both", &["floor_say"]),
+                };
+                assert_eq!(hello["instructions"], said, "{what}");
+                assert_eq!(s.tools(), tools, "{what}");
+                let id = s.call_to("floor_say");
+                assert!(s.text(id).starts_with("both 1 "), "{what}");
+                std::fs::remove_file(m.at(when)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_slow_call_to_one_tool_holds_up_no_other_and_neither_does_its_cancel() {
+        let m = with_both();
+        let mut s = m.connect_all();
+        s.open();
+        m.write("rules-on-call", "wait_for go");
+        let slow = s.call_to("rulebook_for");
+        soon("the slow call runs", || m.calls().len() == 1);
+        let id = s.call_to("floor_say");
+        assert!(s.text(id).starts_with("both "));
+        // A list does not wait for it either.
+        assert_eq!(s.tools(), ["floor_say", "rulebook_for"]);
+        m.write("on-call", "wait_for go");
+        let other = s.call_to("floor_say");
+        soon("both run", || m.calls().len() == 3);
+        s.tell("notifications/cancelled", json!({ "requestId": slow }));
+        std::thread::sleep(MS(100));
+        m.write("go", "");
+        assert!(s.text(other).starts_with("both "));
+        s.quiet(MS(300));
+    }
+
+    #[test]
+    fn only_what_is_on_the_apps_list_is_shown_and_passed_on() {
+        let m = Mac::new();
+        let offers = ["floor_say", "floor_freeze", "rulebook_for"];
+        m.both("both", &offers, &["rulebook_for", "floor_say"], BOTH);
+        m.both("two", &offers, &["rulebook_for"], "floor_freeze\n");
+        m.place("both");
+        let mut s = m.connect_all();
+        s.hello();
+        assert_eq!(s.tools(), ["floor_say", "rulebook_for"]);
+        for name in ["floor_freeze", "shop_buy", ""] {
+            let id = s.call_to(name);
+            let said = s.text(id);
+            assert!(
+                said.starts_with("NO: ") && said.ends_with("Nothing was done."),
+                "{said}"
+            );
+        }
+        assert!(m.calls().is_empty());
+
+        // The file has all that the Floor offers, because `floor mcp` uses it, too.
+        let file = m.at(".millryte/mcp/floor.json");
+        soon("the list is kept", || file.exists() && m.free());
+        assert!(std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("floor_freeze"));
+        m.says("ready", 1, true);
+        let mut late = m.connect_all();
+        late.hello();
+        assert_eq!(late.tools(), ["floor_say", "rulebook_for"]);
+
+        // Allowed when it was asked, and not by the app that would do it.
+        let id = s.call_to("floor_say");
+        s.quiet(MS(200));
+        m.place("two");
+        m.says("done", 2, true);
+        assert!(s.text(id).starts_with("NO: Millryte has no tool floor_say"));
+        assert!(m.calls().is_empty());
+    }
+
+    #[test]
+    fn a_session_that_is_open_gets_a_desk_that_an_update_brings() {
+        let m = with_both();
+        let desk = format!("{BOTH}review_find\n");
+        m.both("two", &["floor_say"], &["rulebook_for"], &desk);
+        m.program("two", "review-desk", "desk-", "Desk", &["review_find"]);
+        let mut s = m.connect_all();
+        s.open();
+        m.place("two");
+        m.says("done", 2, false);
+        s.is_told_of_new_tools();
+        assert_eq!(s.tools(), ["floor_say", "rulebook_for", "review_find"]);
+        let id = s.call_to("review_find");
+        assert!(s.text(id).starts_with("two 2 "));
+    }
+
+    /// Its desks have no MCP server. Going back to it must not cost an open session the other two.
+    #[test]
+    fn with_an_app_from_before_the_list_only_the_floor_and_the_rulebook_are_there() {
+        let m = with_both();
+        let all = ["floor_say", "floor_freeze"];
+        m.both("old", &all, &["rulebook_for"], "");
+        m.program("old", "review-desk", "desk-", "Desk", &["review_find"]);
+        std::fs::remove_dir_all(m.at("old.app/Contents/Resources")).unwrap();
+        m.place("old");
+        m.write("desk-on-start", r#"touch "$HOME/desk-started""#);
+        let mut s = m.connect_all();
+        s.hello();
+        assert_eq!(s.tools(), ["floor_say", "rulebook_for"]);
+        let id = s.call_to("review_find");
+        assert!(s.text(id).starts_with("NO: "));
+        assert!(!m.at("desk-started").exists());
+    }
+
+    #[test]
+    fn opening_during_an_update_takes_no_time_when_the_lists_are_kept() {
+        let m = with_both();
+        m.connect_all().open();
+        soon("both lists are kept", || {
+            ["floor", "rulebook"]
+                .iter()
+                .all(|t| m.at(&format!(".millryte/mcp/{t}.json")).exists())
+        });
+        m.says("ready", 1, true);
+        let mut s = m.connect_all();
+        let start = Instant::now();
+        assert_eq!(s.hello()["instructions"], "Floor both\n\nRules both");
+        assert_eq!(s.tools(), ["floor_say", "rulebook_for"]);
+        assert!(start.elapsed() < patience() / 9);
+    }
+
+    #[test]
+    fn any_other_word_after_millryte_runs_the_apps_own_command_and_waits_for_nothing() {
+        let m = Mac::new();
+        let own = m.at("one.app/Contents/Helpers/millryte");
+        std::fs::write(&own, "#!/bin/sh\necho \"$* [$MILLRYTE_LOCK_FD]\"\n").unwrap();
+        std::fs::set_permissions(&own, PermissionsExt::from_mode(0o755)).unwrap();
+        m.says("ready", 1, true);
+        let lock = Lock::open(&m.at(".millryte")).unwrap();
+        let _alone = lock.try_alone().unwrap();
+        for args in [vec!["status", "--json"], vec!["mcp", "--help"], vec![]] {
+            let mut c = Command::new(m.at("bin/millryte"));
+            let c = c.args(&args).env("HOME", m.0.path());
+            let start = Instant::now();
+            let out = c.env("MILLRYTE_LOCK_FD", "3").output().unwrap();
+            assert!(start.elapsed() < patience() / 2);
+            let said = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(said, format!("{} []\n", args.join(" ")));
+        }
+    }
+}
+
+/// One line of the list: a tool with every argument that its schema takes, also inside others. `.*` after one that takes anything.
+fn line(tool: &Value) -> String {
+    fn inside(schema: &Value, before: &str, all: &mut Vec<String>) {
+        let known = [
+            "type",
+            "description",
+            "properties",
+            "required",
+            "items",
+            "enum",
+        ];
+        let known = [&known[..], &["additionalProperties", "minimum", "maximum"]].concat();
+        for word in schema.as_object().expect("a schema").keys() {
+            // It could let more in than this sees.
+            assert!(known.contains(&word.as_str()), "{before}: {word}");
+        }
+        if schema["items"].is_object() {
+            inside(&schema["items"], &format!("{before}[]"), all);
+        }
+        if schema["type"] == "object" || schema["properties"].is_object() {
+            let dot = if before.is_empty() { "" } else { "." };
+            if schema["additionalProperties"] != false {
+                all.push(format!("{before}{dot}*"));
+            }
+            for (name, s) in schema["properties"].as_object().into_iter().flatten() {
+                let name = format!("{before}{dot}{name}");
+                all.push(name.clone());
+                inside(s, &name, all);
+            }
+        }
+    }
+    let mut all = vec![];
+    inside(&tool["inputSchema"], "", &mut all);
+    all.sort();
+    all.insert(0, tool["name"].as_str().unwrap().into());
+    all.join(" ")
+}
+
+#[test]
+fn a_line_of_the_list_shows_every_argument() {
+    let tool = json!({ "name": "shop_add", "inputSchema": { "type": "object", "additionalProperties": false, "properties": {
+        "note": { "type": "string" },
+        "answer": { "type": "object" },
+        "items": { "type": "array", "items": { "type": "object", "additionalProperties": false, "properties": {
+            "price": { "type": "integer" } } } },
+    } } });
+    assert_eq!(
+        line(&tool),
+        "shop_add answer answer.* items items[].price note"
+    );
+}
+
+/// The folder is from scripts/real-tools.sh. Made-up homes, and no store of the user's.
+#[test]
+#[ignore = "needs the real tools, see docs/app.md"]
+fn real_tools_offer_what_is_on_the_list_and_nothing_else() {
+    let real = PathBuf::from(std::env::var_os("MILLRYTE_TEST_REAL").expect("the folder"));
+    let list = include_str!("../resources/agent-tools.txt");
+    let mut left: Vec<&str> = list
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    let mut introductions = vec![];
+    for (tool, begins) in [
+        ("floor", "floor_"),
+        ("rulebook", "rulebook_"),
+        ("drafting-desk", "drafting_"),
+        ("review-desk", "review_"),
+    ] {
+        let (ours, others): (Vec<_>, _) = left.into_iter().partition(|l| l.starts_with(begins));
+        left = others;
+        if ours.is_empty() {
+            continue;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let mut c = Command::new(real.join("old").join(tool));
+        c.arg("mcp").env_clear().env("HOME", home.path());
+        c.env("MILLRYTE_SAFE_MODE", "1").current_dir(home.path());
+        for t in ["FLOOR", "RULEBOOK", "DRAFTING_DESK", "REVIEW_DESK"] {
+            c.env(format!("{t}_DB"), home.path().join(format!("{t}.db")));
+        }
+        let mut s = Session::new(c);
+        let hello = s.hello();
+        introductions.push(hello["instructions"].as_str().unwrap().to_owned());
+        let id = s.ask("tools/list", json!({}));
+        let answer = s.answer(id);
+        assert!(answer["nextCursor"].is_null(), "{tool}: all in one answer");
+        let tools = answer["tools"].as_array().unwrap();
+        let offered: Vec<String> = tools.iter().map(line).collect();
+        assert_eq!(offered, ours, "{tool}");
+        for t in tools {
+            // Codex shortens what is longer.
+            let long = t["inputSchema"].to_string().len();
+            assert!(long < 5000, "{}: {long} bytes", t["name"]);
+        }
+    }
+    assert!(left.is_empty(), "no tool's: {left:?}");
+    // Claude Code cuts what is longer.
+    let long = introductions.join("\n\n").chars().count();
+    assert!(long < 4096, "{long} characters");
 }

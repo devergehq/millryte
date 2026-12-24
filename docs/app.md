@@ -167,7 +167,7 @@ tables then needs `"store": { "variable": "FLOOR_DB", "path": "/tmp/my-test/floo
 
 ## The commands on PATH
 
-`src/bin/launcher.rs` is the program behind `drafting-desk`, `review-desk`, `floor` and `rulebook`. What it does is in
+`src/bin/launcher.rs` is the program behind `drafting-desk`, `review-desk`, `floor`, `rulebook` and `millryte`. What it does is in
 [part 4 of the agreement](tool-agreement.md#the-launcher). `src/commands.rs` is the app's half: it writes the launcher and
 the link to the app, and notices a command that was replaced. Nothing puts the commands on PATH yet.
 
@@ -474,8 +474,11 @@ four programs of the release. It needs no certificate, and never opens a store o
 ```
 SIGN_ID=- scripts/bundle-mac.sh --release <folder>
 scripts/real-tools.sh <folder>/Millryte.app <new folder>
-MILLRYTE_TEST_REAL=<new folder> cargo test --test program -- --ignored --nocapture real_tools
+MILLRYTE_TEST_REAL=<new folder> cargo test --test program --test mcp -- --ignored --nocapture real_tools
 ```
+
+The part in `--test mcp` compares what the MCP servers of the four offer with `resources/agent-tools.txt`: each tool, and each
+argument, also inside others. If it finds a new one, the maintainer decides whether agents get it, and only then it goes on the list.
 
 All four go to a newer version whose stores have a higher number, once to stay there, and once to be taken back because another
 tool crashes. Meanwhile an agent writes to all four through the launcher. The stores are made up, and hold confirmed designs, an
@@ -522,6 +525,9 @@ LAUNCHER=<previous Millryte.app>/Contents/Helpers/launcher cargo test --test lau
 git worktree add ../previous <previous tag>
 LAUNCHER=<new Millryte.app>/Contents/Helpers/launcher cargo test --manifest-path ../previous/Cargo.toml --test launcher --test mcp
 ```
+
+The tests in `together::` are about `millryte mcp`, which a launcher up to 0.13.0 does not know. With such a launcher, add
+`-- --skip together::`.
 
 ## Not built yet
 

@@ -1,0 +1,35 @@
+# The tools that Millryte passes on to agents, each with its arguments. No other tool is shown, and a call to one is refused.
+# Each new line and each new argument waits for the maintainer's yes.
+#
+# A tool belongs to the program that its name begins with. An argument inside another is written with a dot, and "[]" stands for
+# each item of a list: "findings[].claim". The test with the real tools compares all of it.
+
+floor_brief
+floor_inbox
+floor_join area follow project
+floor_who project
+floor_topics all project
+floor_topic_start about name
+floor_follow stop topic
+floor_threads topic
+floor_read id
+floor_search text
+floor_say body evidence lesson topic
+floor_reply body id lesson
+floor_lesson id
+floor_useful id why
+floor_ask body to
+floor_depend item
+floor_change affects body evidence item supersedes
+floor_ack did id no_effect
+floor_guide
+
+rulebook_for project proposed stage
+rulebook_list project state
+rulebook_show rule
+rulebook_propose evidence from_post prevents scope stages statement why
+rulebook_reword prevents rule scope stages statement
+rulebook_evidence rule text
+rulebook_argue rule text
+rulebook_used helped note on rule
+rulebook_guide
