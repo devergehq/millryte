@@ -431,6 +431,9 @@ build: environment: release-build secrets.TOOLS_READ_TOKEN
 sign: environment: release secrets.ASC_ISSUER_ID secrets.ASC_KEY_ID secrets.ASC_KEY_P8 secrets.MACOS_CERT_P12 secrets.MACOS_CERT_PASSWORD
 pack: 
 clear: " ]]'
+# GitHub does not mind small or capital letters here.
+that "and no secret is used in any other way, or outside a job" eval '
+  [[ "$(grep -v "^ *#" "$Y" | grep -oi secrets | wc -l)" -eq 6 && "$(grep -v "^ *#" "$Y" | grep -oE "\\\$\{\{ secrets\.[A-Z0-9_]+ \}\}" | sort -u | wc -l)" -eq 6 ]]'
 # All of our scripts that it runs.
 that "the job that signs does not pack, and starts nothing out of the app" eval '
   [[ "$(job sign | grep -oE "scripts/[a-z-]+\.sh( [a-z]+)?" | sort -u | xargs)" == "scripts/notarize.sh scripts/on-github.sh certificate scripts/on-github.sh fetch scripts/on-github.sh save scripts/on-github.sh wrap scripts/sign-mac.sh" ]] &&
