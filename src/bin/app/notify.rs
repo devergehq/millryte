@@ -37,7 +37,7 @@ define_class!(
             done: &DynBlock<dyn Fn()>,
         ) {
             // Later, because an open menu keeps its thread until it is closed, and macOS waits for `done`.
-            DispatchQueue::main().exec_async(crate::menu::open);
+            DispatchQueue::main().exec_async(crate::menu::open_in_front);
             done.call(());
         }
 
@@ -88,34 +88,55 @@ fn may(
     }
 }
 
+fn allowed(s: &UNNotificationSettings) -> May {
+    may(
+        s.authorizationStatus(),
+        s.alertSetting(),
+        s.notificationCenterSetting(),
+    )
+}
+
 /// Returns at once. The menu says it unless macOS has taken it.
 pub fn show(n: News, tools: Arc<Supervisor>) {
     let center = UNUserNotificationCenter::currentNotificationCenter();
     let then = RcBlock::new(move |s: NonNull<UNNotificationSettings>| {
         // SAFETY: macOS gives it for the time of this call.
-        let s = unsafe { s.as_ref() };
-        let may = may(
-            s.authorizationStatus(),
-            s.alertSetting(),
-            s.notificationCenterSetting(),
-        );
-        match may {
+        match allowed(unsafe { s.as_ref() }) {
             May::Show => send(&n, &tools),
             May::Not => tools.in_menu(&n),
             May::Ask => {
                 // The question can stay open for hours.
                 tools.in_menu(&n);
-                ask(n.clone(), tools.clone());
+                ask(tools.clone());
             }
         }
     });
     center.getNotificationSettingsWithCompletionHandler(&then);
 }
 
-fn ask(n: News, tools: Arc<Supervisor>) {
+/// What was not shown, if the user has allowed it since, for example in System Settings. Never asks.
+pub fn again(tools: Arc<Supervisor>) {
+    let center = UNUserNotificationCenter::currentNotificationCenter();
+    let then = RcBlock::new(move |s: NonNull<UNNotificationSettings>| {
+        // SAFETY: as in `show`.
+        if allowed(unsafe { s.as_ref() }) == May::Show {
+            send_what_waits(&tools);
+        }
+    });
+    center.getNotificationSettingsWithCompletionHandler(&then);
+}
+
+/// Once, although the answer to the question and `again` can both come here.
+fn send_what_waits(tools: &Arc<Supervisor>) {
+    if let Some(n) = tools.not_shown() {
+        send(&n, tools);
+    }
+}
+
+fn ask(tools: Arc<Supervisor>) {
     let answered = RcBlock::new(move |yes: Bool, e: *mut NSError| {
         if yes.as_bool() {
-            send(&n, &tools);
+            send_what_waits(&tools);
         } else if let Some(e) = why(e) {
             millryte::tell!("millryte: macOS allows no notifications: {e}");
         }

@@ -179,6 +179,9 @@ pub fn found_in_terminal(f: &Found) -> String {
 
 pub const CHECK: &str = "Check for updates…";
 
+/// Below what macOS did not show as a notification.
+pub const NOTIFICATIONS_OFF: &str = "Notifications are off. Turn them on…";
+
 /// Below it. Both are seconds since 1970, and the text has this Mac's own time.
 pub fn last_checked(at: u64, now: u64) -> String {
     let local = |s: u64| {

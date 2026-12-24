@@ -18,7 +18,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ID=test.millryte.sitting
-DIR=/tmp/millryte-sitting
+# Not in /tmp: macOS lets no app there send a notification, and does not ask the user either.
+DIR="$HOME/millryte-sitting"
 APP="$DIR/Applications/Millryte.app"
 PORT=28300
 JOB="gui/$(id -u)/$ID"
@@ -126,7 +127,7 @@ P
     for a in "$APP" "$DIR"/{1.0.0,1.1.0,1.2.0}/{,unpacked/}Millryte.app "$DIR/home/update/Millryte.app"; do
       "$LSREGISTER" -u "$a" 2>/dev/null || true
     done
-    rm -rf /tmp/millryte-sitting
+    rm -rf "$HOME/millryte-sitting"
     BAD=0
     gone() { if [[ -z "$2" ]]; then echo "ok    no $1 is left"; else echo "LEFT  $1: $2"; BAD=1; fi; }
     gone "job" "$(jobs_left)"

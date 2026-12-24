@@ -36,6 +36,8 @@ pub enum Action {
     AllowInSettings,
     /// The page where the user switches Millryte on.
     LoginItems,
+    /// The page where the user allows Millryte's notifications.
+    Notifications,
     /// The page in the bundle with the licences of everything inside.
     Licences,
     Quit,
@@ -394,6 +396,9 @@ pub fn menu(s: &Status) -> Vec<Entry> {
     if s.update.is_some() || s.offer.is_some() {
         all.push(line());
         all.extend(s.update.iter().flat_map(update));
+        if s.update.is_some() && s.notifications_off {
+            all.push(entry(words::NOTIFICATIONS_OFF, Some(Action::Notifications)));
+        }
         all.extend(s.offer.as_ref().map(|o| offer(s, o)));
     }
     let quit = if s.notice.as_ref().is_some_and(|n| n.busy) {
@@ -510,6 +515,7 @@ mod tests {
             commands: vec![],
             names: vec![],
             update: None,
+            notifications_off: false,
             look: None,
             offer: None,
             tools: vec![tool],
@@ -518,6 +524,31 @@ mod tests {
 
     fn click(state: State) -> Option<Action> {
         menu(&status(state, None))[2].action.clone()
+    }
+
+    #[test]
+    fn what_macos_did_not_show_stands_above_the_way_to_allow_it() {
+        let mut s = status(State::Running, None);
+        let there = |s: &Status| {
+            let m = menu(s);
+            let n = m.iter().position(|e| e.label == words::NOTIFICATIONS_OFF)?;
+            assert_eq!(m[n].action, Some(Action::Notifications));
+            Some(m[n - 1].label.clone() + &m[n - 1].below)
+        };
+        s.notifications_off = true;
+        s.offer = Some(Offer::default());
+        assert_eq!(
+            there(&s),
+            None,
+            "a version waits, and nothing was left unsaid"
+        );
+        s.update = Some(Said {
+            text: "Millryte 1.2.4 is installed.".into(),
+            ..Said::default()
+        });
+        assert!(there(&s).unwrap().contains("1.2.4 is installed"));
+        s.notifications_off = false;
+        assert_eq!(there(&s), None);
     }
 
     #[test]

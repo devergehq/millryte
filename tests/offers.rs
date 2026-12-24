@@ -246,6 +246,22 @@ fn a_check_asks_at_once_and_says_what_it_came_to() {
 }
 
 #[test]
+fn a_check_without_a_connection_never_says_that_this_is_the_newest() {
+    let mut nobody = server();
+    // The port was free a moment ago, and nobody listens on it.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    nobody.at = format!("http://{}", port.local_addr().unwrap());
+    drop(port);
+    let w = World::at(tempfile::tempdir().unwrap(), nobody, Budget::take(1));
+    assert_eq!(w.offers.check(None), Found::NoConnection);
+    assert_eq!(w.tools.status().look.unwrap().last, None);
+    assert_eq!(
+        w.tools.check().unwrap_err(),
+        "Millryte could not check for updates. This Mac has no connection to GitHub. Your version stays as it is."
+    );
+}
+
+#[test]
 fn after_a_check_the_next_look_by_itself_has_time() {
     let w = World::new();
     w.release("0.8.0", APP);
@@ -449,16 +465,28 @@ fn a_second_click_does_nothing_while_the_first_is_at_work() {
     assert_eq!(n.title, "Millryte 0.9.0 was not installed");
     assert_eq!(n.text, "The battery is low. Nothing was changed.");
     let said = w.said();
+    assert!(!w.tools.status().notifications_off, "nobody was asked yet");
     w.tools.in_menu(&n);
     assert_eq!(w.said(), said, "the menu has said it");
+    assert!(w.tools.status().notifications_off);
     assert_eq!(w.tools.news(), None, "once");
     assert_eq!((w.waits(), w.there()), (some("0.9.0"), some("0.9.0")));
     w.click(&[]);
     assert_eq!(w.said(), "", "that was the last one");
+    assert!(!w.tools.status().notifications_off);
     // The user is asked for permission, and says yes later.
     w.tools.in_menu(&n);
     assert_eq!(w.said(), said);
+    let off = || w.tools.status().notifications_off;
+    assert!(off(), "the menu says why there was no notification");
+    assert_eq!(w.tools.not_shown().as_ref(), Some(&n));
+    assert!(!off() && w.tools.not_shown().is_none(), "sent once");
     w.tools.told(&n);
+    let mut old = n.clone();
+    old.until = std::time::UNIX_EPOCH;
+    w.tools.in_menu(&old);
+    assert!(!off(), "that was more than a day ago");
+    w.tools.update(None);
     assert_eq!(w.said(), "", "the notification says it now");
     w.ends.send(Ok(())).unwrap();
     soon("the app ends", || w.left.load(SeqCst) == 1);

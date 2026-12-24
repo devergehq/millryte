@@ -56,6 +56,8 @@ pub struct Supervisor {
     look: Mutex<Option<Look>>,
     /// For a notification.
     news: Mutex<Option<News>>,
+    /// What macOS did not show, or not yet.
+    not_shown: Mutex<Option<News>>,
 }
 
 impl Supervisor {
@@ -82,6 +84,7 @@ impl Supervisor {
             check: OnceLock::new(),
             look: Mutex::default(),
             news: Mutex::default(),
+            not_shown: Mutex::default(),
         }
     }
 
@@ -171,6 +174,7 @@ impl Supervisor {
             check: OnceLock::new(),
             look: Mutex::default(),
             news: Mutex::default(),
+            not_shown: Mutex::default(),
         })
     }
 
@@ -195,6 +199,8 @@ impl Supervisor {
             |t| of(t).map_or_else(|| t.into(), |t| t.title.clone()),
         );
         let update = update.clone();
+        let off = self.not_shown.lock().unwrap();
+        let off = off.as_ref().is_some_and(|n| SystemTime::now() < n.until);
         Status {
             version: crate::version(),
             test_copy: !self.real || tools.iter().any(|t| t.stand_in),
@@ -202,6 +208,7 @@ impl Supervisor {
             commands: self.commands.lock().unwrap().clone(),
             names: self.names.lock().unwrap().clone(),
             update,
+            notifications_off: off,
             offer: self.offer.lock().unwrap().clone(),
             look: self.look.lock().unwrap().clone(),
             tools,
@@ -222,6 +229,7 @@ impl Supervisor {
 
     /// About an update that is over, or was not begun. In the menu and in the status.
     pub fn update(&self, said: Option<Said>) {
+        *self.not_shown.lock().unwrap() = None;
         *self.update.lock().unwrap() = said;
     }
 
@@ -245,7 +253,13 @@ impl Supervisor {
 
     /// macOS does not show it, or not yet. If the menu says something about an update already, that is the same or more.
     pub fn in_menu(&self, n: &News) {
+        *self.not_shown.lock().unwrap() = Some(n.clone());
         self.update.lock().unwrap().get_or_insert_with(|| n.said());
+    }
+
+    /// To try once more, now that the user allows it.
+    pub fn not_shown(&self) -> Option<News> {
+        self.not_shown.lock().unwrap().take()
     }
 
     pub(crate) fn offer(&self, o: Option<Offer>) {
