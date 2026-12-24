@@ -39,6 +39,8 @@ sed -i.x -e '/links.rs/d' "$M/.github/waits.txt"; rm "$M/.github/waits.txt.x"; e
 that "a file that is taken off the list still waits" waits "  src/links.rs"
 rm "$M/.github/waits.txt"; echo 2 > "$M/src/links.rs"; that "also if the whole list is gone" waits "  src/links.rs"
 echo 1 > "$M/src/tool rs"; echo 1 > "$M/src/update/ä b.rs"; that "names with other letters and spaces are found" waits "src/update/ä b.rs"
+echo stable > "$M/rust-toolchain"; that "a second file that names a Rust, which would win over rust-toolchain.toml, waits" waits "  rust-toolchain"
+mkdir -p "$M/a"; echo stable > "$M/a/rust-toolchain"; that "in any folder" waits "  a/rust-toolchain"
 
 rules() { git -C "$M" reset -q --hard "$WAS"; printf '%s\n' "$@" > "$M/.github/waits.txt"; commit "$M"; BEFORE="$WAS" WAS="$(head_of "$M")"; }
 rules '*/build.rs' '*/.cargo/' 'web/' '!web/app/' 'web/app/sign.ts'

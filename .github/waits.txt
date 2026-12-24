@@ -33,6 +33,7 @@ scripts/sign-mac.sh
 */build.rs
 */.cargo/
 rust-toolchain.toml
+*/rust-toolchain
 scripts/notices.pl
 scripts/pages-of.mjs
 scripts/check-release.sh
