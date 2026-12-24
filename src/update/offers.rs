@@ -470,6 +470,12 @@ impl Offers {
         if !self.clear() {
             return Err(Refused::Open);
         }
+        if bad {
+            // Without this it is thrown away at the next start. First, so that what waits stays as it is if this fails.
+            super::try_again(&with.home, &new.version).map_err(read)?;
+            let tools = &with.tools;
+            tools.update(super::last(&with.home, |t| tools.title(t)));
+        }
         self.throw_away();
         let to = new_app(&with.home);
         store::folder(&super::helper::folder(&with.home)).map_err(read)?;
@@ -479,12 +485,6 @@ impl Offers {
             now.offer = None;
             self.show(&now);
             return Err(read(e));
-        }
-        if bad {
-            // Without this it is thrown away at the next start.
-            super::try_again(&with.home, &new.version).map_err(read)?;
-            let tools = &with.tools;
-            tools.update(super::last(&with.home, |t| tools.title(t)));
         }
         self.sound(&new.version);
         self.offer(&new.version);

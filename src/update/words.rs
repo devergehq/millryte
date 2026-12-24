@@ -76,7 +76,7 @@ pub const NO_ANSWER: &str =
     "Millryte did not answer. Look in its menu: if the version is not there, run this command again.";
 
 pub const NO_ANSWER_TO_CHECK: &str =
-    "Millryte did not answer. Look in its menu: a new version waits there.";
+    "Millryte did not answer. If there is a new version, it waits in the menu.";
 
 pub fn accepted(version: &str) -> String {
     format!("Millryte {version} passed the checks and waits in the menu.")
