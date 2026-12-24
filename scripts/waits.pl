@@ -5,12 +5,18 @@
 #
 # It ends with 0 if none does, with 10 if one does, and with something else if it cannot tell. Then it waits, too.
 #
+# The list on origin/main counts as well, if there is one: it can have more lines than there were when the branch began.
+#
 # A change could change this file as well. So before a merge, the one that is on main counts:
+#   git fetch origin
 #   git show origin/main:scripts/waits.pl | perl - "$(git merge-base origin/main <commit>)" <commit>
+use v5.16;
 use strict;
 use warnings;
+use Encode qw(decode);
 use File::Temp qw(tempdir);
 use JSON::PP;
+use Unicode::Normalize qw(NFD);
 
 my $LIST = ".github/waits.txt";
 my $TOOLS = "resources/tools.json";
@@ -40,27 +46,47 @@ sub without_version {
   return $t;
 }
 
-# Whether a file is on a list. The last line that fits decides.
+# A Mac takes Build.rs for build.rs, and other letters for the same, too.
+sub folded { my $t = shift; NFD(fc NFD(eval { decode("UTF-8", my $copy = $t, Encode::FB_CROAK) } // $t)) }
+
+# Whether a file is on a list. The last line that fits decides. A line that takes something out has to fit to the letter.
 sub on {
   my ($f, $lines) = @_;
   my $on = $f eq $LIST;
   for (@$lines) {
     my ($not, $anywhere, $path) = m{^(!?)(\*/)?(.+)$};
-    my $end = $path =~ m{/$} ? "" : "\\z";
-    $on = !$not if $f =~ ($anywhere ? qr{(?:^|/)\Q$path\E$end} : qr{^\Q$path\E$end});
+    my ($name, $line) = $not ? ($f, $path) : (folded($f), folded($path));
+    # In place of a folder there can be a link to another one.
+    my $end = $line =~ s{/$}{} ? ($not ? "/" : "(?:/|\\z)") : "\\z";
+    $on = !$not if $name =~ ($anywhere ? qr{(?:^|/)\Q$line\E$end} : qr{^\Q$line\E$end});
   }
   return $on || $f eq $LIST;
 }
 
-# The listed files that differ. Both lists count, so taking a file off does not let it through.
+# Lines that fit nothing, though somebody meant them to.
+sub slips {
+  my ($at, $commit, $all) = @_;
+  my @slips;
+  for (@{list($at, $commit) || []}) {
+    if (/^\s|\s$/) { push @slips, "$LIST: white space at an end of the line \"" . s/^\s+|\s+$//gr . "\""; next }
+    next if m{^!?\*/};
+    my $path = s/^!//r;
+    my $there = must($at, "ls-tree", $commit, "--", $path =~ s{/$}{}r);
+    push @slips, "$LIST: $path is a folder, and has no slash at its end" if $there =~ /^\d+ tree/ && $path !~ m{/$};
+    push @slips, "$LIST: there is no $path" if $all && $there eq "";
+  }
+  return @slips;
+}
+
+# The listed files that differ. Every list counts, so taking a file off does not let it through.
 sub waits {
-  my ($at, $from, $to) = @_;
-  my ($old, $new) = map { list($at, $_) } $from, $to;
-  return unless $old || $new;
+  my ($at, $from, $to, $main) = @_;
+  my @lists = grep { $_ } map { list($at, $_) } $from, $to, $main // ();
+  return unless @lists;
   my @changed = split /\0/, must($at, "diff", "--no-renames", "--name-only", "-z", $from, $to);
   my @found;
   for my $f (@changed) {
-    next unless on($f, $old || []) || on($f, $new || []);
+    next unless grep { on($f, $_) } @lists;
     next if $f =~ /(^|\/)Cargo\.(toml|lock)$/ && without_version($f, file($at, $from, $f)) eq without_version($f, file($at, $to, $f));
     push @found, $f;
   }
@@ -93,7 +119,7 @@ sub tools {
       push @why, "$TOOLS: $t->{name}, whose new commit does not follow from the old one"; next;
     }
     my $found = waits($copy, $o->{commit}, $t->{commit});
-    push @why, $found ? map({ "$t->{name}: $_" } @$found) : "$TOOLS: $t->{name}, which has no list of its own yet";
+    push @why, $found ? map({ "$t->{name}: $_" } @$found, slips($copy, $t->{commit}, 1)) : "$TOOLS: $t->{name}, which has no list of its own yet";
   }
   return @why, map { "$TOOLS: $_ is gone" } sort keys %old;
 }
@@ -104,8 +130,10 @@ my ($from, $to) = @ARGV ? @ARGV : (must($at, "merge-base", "origin/main", "HEAD"
 chomp($from, $to);
 $_ = must($at, "rev-parse", "--verify", "--end-of-options", "$_^{commit}") for $from, $to;
 chomp($from, $to);
-my $found = waits($at, $from, $to) or die "waits.pl: there is no $LIST\n";
-my @all = (@$found, tools($at, $from, $to));
+my $main = git($at, "for-each-ref", "--format=%(objectname)", "refs/remotes/origin/main"); chomp($main //= "");
+print STDERR "waits.pl: there is no origin/main here, so its list is not read\n" if $main eq "";
+my $found = waits($at, $from, $to, $main || undef) or die "waits.pl: there is no $LIST\n";
+my @all = (@$found, slips($at, $to), tools($at, $from, $to));
 if (!@all) { print "None of the files that wait for the maintainer changed. Anything new waits for the maintainer all the same.\n"; exit 0 }
 print "This waits for the maintainer's yes, because of:\n", map { "  $_\n" } @all;
 exit 10;

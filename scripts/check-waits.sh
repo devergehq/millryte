@@ -49,7 +49,28 @@ mkdir -p "$M/a/.cargo"; echo 1 > "$M/a/.cargo/config.toml"; that "also a folder"
 mkdir -p "$M/web"; echo 1 > "$M/web/new.ts"; that "a new file beside a folder that is taken out waits" waits "  web/new.ts"
 mkdir -p "$M/web/app"; echo 1 > "$M/web/app/look.ts"; that "one inside it does not" goes
 mkdir -p "$M/web/app"; echo 1 > "$M/web/app/sign.ts"; that "unless it is named again" waits "  web/app/sign.ts"
+# What a Mac takes for the same name.
+echo 1 > "$M/Build.rs"; that "a name in other case waits" waits "  Build.rs"
+echo 1 > "$M/build.r"$'\u017f'; that "and one with a letter that counts as the same" waits "  build.r"
+mkdir -p "$M/.Cargo"; echo 1 > "$M/.Cargo/config.toml"; that "a folder, too" waits "  .Cargo/config.toml"
+ln -s elsewhere "$M/.cargo"; that "a link in place of a folder waits" waits "  .cargo"
+echo 1 > "$M/.cargoes"; that "but not a longer name" goes
+mkdir -p "$M/Web/app"; echo 1 > "$M/Web/app/look.ts"; that "what is taken out has to have the very name" waits "  Web/app/look.ts"
+mkdir -p "$M/web"; ln -s ../src "$M/web/app"; that "and has to be a folder" waits "  web/app"
 WAS="$BEFORE"; git -C "$M" reset -q --hard "$WAS"
+
+# A slip in the list.
+slip() { git -C "$M" reset -q --hard "$WAS"; printf '%b\n' "$1" >> "$M/.github/waits.txt"; }
+slip " src/words.rs"; that "a space before a line is said" waits "white space at an end of the line \"src/words.rs\""
+slip "src/words.rs "; that "and after it" waits "white space at an end of the line \"src/words.rs\""
+slip "src/words.rs\\r"; that "and the line end of Windows" waits "white space at an end of the line \"src/words.rs\""
+slip "src/update"; that "and a folder without its slash" waits "src/update is a folder"
+
+# The list on main has a line that was not there when the branch began.
+echo "src/words.rs" >> "$M/.github/waits.txt"; commit "$M"
+git -C "$M" update-ref refs/remotes/origin/main HEAD; git -C "$M" reset -q --hard "$WAS"
+echo 2 > "$M/src/words.rs"; that "the list on main counts as well" waits "  src/words.rs"
+git -C "$M" update-ref -d refs/remotes/origin/main
 
 change() { sed -i.x -e "$2" "$M/$1"; rm "$M/$1.x"; }
 change Cargo.toml 's/"1.0.0"/"1.1.0"/'; change Cargo.lock 's/"1.0.0"/"1.1.0"/'; that "the program's own version does not wait" goes
@@ -65,6 +86,8 @@ tools "$(head_of "$T")" 1.1.0; that "one with a listed file that changed waits" 
 tools "$(head_of "$T")" 1.1.0 "$DIR/nowhere"; that "one that comes from somewhere else waits" waits "where tool comes from"
 git -C "$T" checkout -q -b list "$OLD"; echo "src/look.rs" >> "$T/.github/waits.txt"; commit "$T"
 tools "$(head_of "$T")" 1.0.0; that "a list waits if it changes, also if it does not name itself" waits "  tool: .github/waits.txt"
+git -C "$T" checkout -q -b slips "$OLD"; echo "src/confrim.rs" >> "$T/.github/waits.txt"; commit "$T"
+tools "$(head_of "$T")" 1.0.0; that "a name that is not there is said for a tool" waits "  tool: .github/waits.txt: there is no src/confrim.rs"
 git -C "$T" checkout -q -b aside "$OLD"; echo 9 > "$T/src/look.rs"; commit "$T"; ASIDE="$(head_of "$T")"
 git -C "$T" checkout -q main; tools "$ASIDE" 1.0.0; commit "$M"; KEPT="$WAS" WAS="$(head_of "$M")"
 tools "$(head_of "$T")" 1.1.0; that "a commit that does not follow from the old one waits" waits "does not follow from the old one"
@@ -82,6 +105,9 @@ tools "$TWO" 1.0.1 "$DIR/nowhere"; that "and one whose changes cannot be seen" w
 that "a commit that is not there is no yes" test "$CODE" != 0 -a "$CODE" != 10
 
 # The real list: a name that does not exist would let its file through. One for any folder can be there for later.
-MISSING="$(grep -v '^#' "$ROOT/.github/waits.txt" | grep . | grep -v '^\*/' | while read -r F; do F="${F#!}"; [[ -e "$ROOT/$F" ]] || echo "$F"; done)"
+MISSING="$(grep -v '^#' "$ROOT/.github/waits.txt" | grep . | grep -v '^\*/' | while IFS= read -r F; do
+  F="${F#!}"; IS="$(git -C "$ROOT" ls-files -- ":(literal)$F")"
+  if [[ "$F" == */ ]]; then [[ -n "$IS" ]]; else [[ "$IS" == "$F" ]]; fi || echo "$F"
+done)"
 echo "$MISSING" > "$DIR/said"; that "everything on Millryte's own list is there" test -z "$MISSING"
 exit $BAD

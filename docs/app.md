@@ -338,9 +338,11 @@ whatever file it is in**, and that no program can see.
 of a tool in `resources/tools.json` waits if a file on that tool's own list changed, and always if the tool has no list or its changes
 cannot be seen. GitHub cannot see two of the tools, which are private, so there each new version of them waits.
 
-A pull request could change the check itself. So whoever merges runs the one that is on main:
+A pull request could change the check itself, and the list on main can have more lines than when the branch began. So whoever merges
+runs the check that is on main. It reads the list there as well:
 
 ```
+git fetch origin
 git show origin/main:scripts/waits.pl | perl - "$(git merge-base origin/main <commit>)" <commit>
 ```
 
