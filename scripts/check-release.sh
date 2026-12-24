@@ -323,7 +323,7 @@ cat > "$DIR/server.py" <<'P'
 import base64, functools, http.server, sys
 class S(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
-        if self.headers.get("Authorization") != "Basic " + base64.b64encode(b"x-access-token:right").decode():
+        if self.headers.get("Authorization") != "Basic " + base64.b64encode(b"x-access-token:made-up-token-7291").decode():
             self.send_response(401); self.send_header("WWW-Authenticate", "Basic"); self.send_header("Content-Length", "0"); self.end_headers()
         else: super().do_GET()
     def log_message(self, *a): pass
@@ -337,8 +337,8 @@ sed -i '' -e "s|\"$R/floor\"|\"$AT\"|" "$H/resources/tools.json"
 mkdir "$DIR/sources"
 that "a private tool without a token stops it" eval '! TOKEN= step sources "$DIR/sources" && grep -q "floor cannot be read, and there is no token" "$DIR/said"'
 that "and so does a wrong one" eval '! TOKEN=wrong step sources "$DIR/sources" && grep -q "cannot be read with this token" "$DIR/said" && ! grep -q wrong "$DIR/said"'
-that "with the right one it is copied, and the others are left alone" eval 'TOKEN=right step sources "$DIR/sources" && [[ "$(ls "$DIR/sources")" == floor.git ]]'
-that "the token is in no file afterwards" eval '! grep -rq right "$DIR/sources" "$DIR/gitconfig-there" "$TMPDIR"'
+that "with the right one it is copied, and the others are left alone" eval 'TOKEN=made-up-token-7291 step sources "$DIR/sources" && [[ "$(ls "$DIR/sources")" == floor.git ]]'
+that "the token is in no file afterwards" eval '! grep -rqa -e made-up-token-7291 -e eC1hY2Nlc3MtdG9rZW4 "$DIR/sources" "$DIR/gitconfig-there" "$TMPDIR"'
 kill "$SERVER"; wait "$SERVER" 2>/dev/null
 that "and the build gets the copy under the tool's own address" eval '[[ "$(GIT_CONFIG_GLOBAL="$DIR/gitconfig-there" git ls-remote "$AT" HEAD | cut -f1)" == "$(head_of floor)" ]]'
 git -C "$H" checkout -q .
