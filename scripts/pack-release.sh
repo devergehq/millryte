@@ -11,8 +11,8 @@
 # tools; if that commit is not on main of Millryte's own repository at GitHub, or did not set the version; and at whatever an
 # update would not take.
 #
-# An app of which a licence is missing is not packed: it may not be given to others. PRIVATE=1 packs it for our own Macs. The names of
-# the files then say "private", and no Millryte looks for such a name.
+# An app may not be given to others, and is not packed, if a licence is missing or if not everybody can read the commit of each tool.
+# PRIVATE=1 packs it for our own Macs. The names of the files then say "private", and no Millryte looks for such a name.
 #
 # NOT_NOTARIZED=1 is for trying it, also in a copy: it leaves out Apple's check, main is then that of `origin`, and the names of the
 # files say so.
@@ -27,10 +27,15 @@ BIN="$APP/Contents/MacOS/Millryte" FROM="$APP/Contents/Resources/built-from.json
 # Where the app looks for new versions, too: see src/update/release.rs. `origin` can be somebody's own copy.
 MAIN=https://github.com/devergehq/millryte
 
+LIST="$ROOT/resources/tools.json"
+if [[ "${PRIVATE:-}" != 1 ]]; then
+  WHY="$(not_public "$LIST")" || exit 64
+  [[ -z "$WHY" ]] || fail "This app may not be given to others, only used on our own Macs:
+$WHY"
+fi
+
 # Before anything in it is run.
-RULE='anchor apple generic and identifier "au.com.deverge.millryte" and certificate 1[field.1.2.840.113635.100.6.2.6] exists
- and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "X5QKPRCC72"'
-codesign --verify --deep --strict -R="$RULE" "$APP" 2>/dev/null || fail "it is not whole, or not signed by Deverge"
+codesign --verify --deep --strict -R="$OURS" "$APP" 2>/dev/null || fail "it is not whole, or not signed by Deverge"
 
 [[ -f "$FROM" ]] || fail "it was not built with --release"
 [[ "$("$BIN" --updates-itself)" == true ]] || fail "it does not update itself"
@@ -59,15 +64,7 @@ for SAYS in "$(field "$FROM" version)" "$(field "$APP/Contents/Info.plist" CFBun
 done
 on_main "$ROOT" "$MAIN" "$COMMIT"
 set_here "$ROOT" "$VERSION"
-# The commit has the list, so this can only differ if somebody made the app in another way.
-LIST="$ROOT/resources/tools.json"
-N="$(field "$LIST" tools)"
-[[ "$(field "$FROM" tools)" == "$N" ]] || fail "it has other tools than the list"
-for ((i = 0; i < N; i++)); do
-  for WHAT in name version commit repository; do
-    [[ "$(field "$FROM" "tools.$i.$WHAT")" == "$(field "$LIST" "tools.$i.$WHAT")" ]] || fail "it has other tools than the list"
-  done
-done
+same_tools "$LIST" "$FROM"
 no_traces "$APP"
 
 FILES=("${NAME%.zip}.built-from.json" "$NAME" "$NAME.sha256")

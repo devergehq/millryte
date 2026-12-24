@@ -28,6 +28,7 @@ scripts/bundle-mac.sh
 scripts/notarize.sh
 scripts/on-github.sh
 scripts/pack-release.sh
+scripts/publish-release.sh
 scripts/release-lib.sh
 scripts/sign-mac.sh
 */build.rs

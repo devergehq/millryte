@@ -1,6 +1,6 @@
 # shellcheck shell=bash
-# For the scripts that make a release: bundle-mac.sh --release, build-tools.sh, sign-mac.sh, notarize.sh, pack-release.sh and
-# on-github.sh. Not run by itself.
+# For the scripts that make a release: bundle-mac.sh --release, build-tools.sh, sign-mac.sh, notarize.sh, pack-release.sh,
+# publish-release.sh and on-github.sh. Not run by itself.
 
 # Git sets these for its hooks, for one. With GIT_DIR, every git here would work on that repository.
 # shellcheck disable=SC2046
@@ -68,6 +68,50 @@ not_for_others() { # <built-from.json>
   [[ $n == 0 ]] || echo "This app may not be given to others, only used on our own Macs:"
   for ((i = 0; i < n; i++)); do echo "  $(field "$1" "not_for_others.$i")"; done
 }
+
+# Only here can everybody read a tool. An address of another kind, such as ssh, would be read with the keys of this Mac.
+FOR_EVERYBODY=https://github.com/
+
+# Whether somebody without an account can read this commit, on the main branch. GitHub also hands out commits of proposals and of other
+# people's copies, so it is not enough that it knows one. Asked without anything of this Mac: no variables, no stored sign-in, and no
+# settings of git, which on-github.sh has point to a copy. No answer is a no, and so is being sent somewhere else.
+everybody_reads() ( # <repository> <commit>
+  [[ "$1" == "$FOR_EVERYBODY"* && "$2" =~ ^[0-9a-f]{40}$ ]] || exit 1
+  at="$(new_folder)" || exit 1
+  trap 'rm -rf "$at"' EXIT
+  nobody() {
+    env -i PATH=/usr/bin:/bin HOME="$at" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+      GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/usr/bin/false GIT_ALLOW_PROTOCOL="${FOR_EVERYBODY%%:*}" git -c credential.helper= -c http.followRedirects=false "$@" >/dev/null 2>&1
+  }
+  nobody init -q --bare --template= "$at/repo" && nobody -C "$at/repo" fetch -q --no-tags "$1" HEAD \
+    && nobody -C "$at/repo" merge-base --is-ancestor "$2" FETCH_HEAD
+)
+
+# Says which tools keep a version from being given to others, whatever their licences are. Nothing if there is none.
+not_public() { # <list>
+  local n i name commit from; n="$(field "$1" tools)" && [[ "$n" =~ ^[1-9][0-9]*$ ]] || fail "$1 has no tools"
+  for ((i = 0; i < n; i++)); do
+    name="$(field "$1" "tools.$i.name")" && commit="$(field "$1" "tools.$i.commit")" && from="$(field "$1" "tools.$i.repository")" \
+      || fail "tool $i needs a name, a commit and a repository"
+    everybody_reads "$from" "$commit" || echo "  $name: not everybody can read $commit on the main branch of $from"
+  done
+}
+
+# The commit has the list, so this can only differ if somebody made the app in another way.
+same_tools() { # <list> <built-from.json>
+  local n i what is; n="$(field "$1" tools)" || fail "$1 has no tools"
+  [[ "$(field "$2" tools)" == "$n" ]] || fail "it has other tools than the list"
+  for ((i = 0; i < n; i++)); do
+    for what in name version commit repository; do
+      is="$(field "$1" "tools.$i.$what")" && [[ "$(field "$2" "tools.$i.$what")" == "$is" ]] || fail "it has other tools than the list"
+    done
+  done
+}
+
+# The signature of Deverge's own app.
+# shellcheck disable=SC2034
+OURS='anchor apple generic and identifier "au.com.deverge.millryte" and certificate 1[field.1.2.840.113635.100.6.2.6] exists
+ and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "X5QKPRCC72"'
 
 # Which libraries a program is made of, for scripts/notices.pl: in <to>.metadata and <to>.tree. Without those that only take part in
 # the build, and all features that any program of the same repository asks for. It fetches the
