@@ -383,8 +383,12 @@ library in the finished programs and dashboards, and their texts.
 | Packages that others have packed into their own files | The source maps of those files name them. Their texts are in `resources/packed/`, one folder for each version |
 | Rust itself, and SQLite | Rust's own page, which comes with each version, and a sentence |
 
-**What this cannot see:** a package that has others packed into it and comes without a source map, or code that somebody copied by hand
-and does not mention.
+**What this cannot see:**
+
+- a package that has others packed into it and comes without a source map
+- code that somebody copied by hand and does not mention
+- a library that was copied into a tool's repository, has the tool's own licence and brings no text of its own: it looks like a part
+  of the tool
 
 A file counts as the text of a licence only if it has the words of that licence. `scripts/notices.pl` knows the licences that fit an app under Apache 2.0. **It has to say no to everything else until the maintainer has
 decided on it**: a licence that is not on its list, a text that is missing, a tool without a licence, a dashboard whose packages
