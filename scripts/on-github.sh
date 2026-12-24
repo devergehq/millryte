@@ -4,20 +4,24 @@
 #   tag <tag>             stops unless the tag is this commit's version, set by this commit, and the commit is on main
 #   versions              the Node and the versions of pnpm that the tools need, as lines for $GITHUB_OUTPUT
 #   sources <folder>      copies the tools' repositories that not everybody can read. TOKEN can read them
-#   build <folder>        the app without the certificate, as a zip. Says its sum, and nothing of what the build said
+#   build <folder>        the app without the certificate. Says nothing of what the build said
+#   wrap <folder> <not-signed|not-packed>     the app in this folder as a zip for the next job. Says its sum
 #   save <tag> <file...>  puts files on the draft release of this tag, and makes the draft if there is none
-#   fetch <tag> <sum> <folder>    gets the unsigned app back from the draft
+#   fetch <tag> <not-signed|not-packed> <sum> <folder>    gets the app of the job before from the draft
 #   certificate           puts the certificate in P12 (password: P12_PASSWORD) into a keychain of its own
 #   pack <app> <folder>   scripts/pack-release.sh, with PRIVATE=1 if the app may not be given to others
-#   clear <tag>           takes the unsigned app off the draft, if it is there
+#   clear <tag>           takes the apps that went from job to job off the draft, if they are there
 #
 # **Everybody can read what these steps print.** Two of the tools can be private, so nothing of theirs may be in it.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/release-lib.sh"
-LIST="$ROOT/resources/tools.json" MAIN=https://github.com/devergehq/millryte UNSIGNED=not-signed-not-a-release.zip
+LIST="$ROOT/resources/tools.json" MAIN=https://github.com/devergehq/millryte
 DO="${1:-}"; [[ $# == 0 ]] || shift
 needs() { [[ "$1" == "$2" ]] || fail "see the top of this file"; }
+
+# The app on its way from one job to the next. Nobody may take it for a release.
+between() { [[ "$1" == not-signed || "$1" == not-packed ]] || fail "see the top of this file"; echo "$1-not-a-release.zip"; }
 
 # Only a draft. A release that people can see is never touched.
 draft() { # <tag>. Fails if there is no release
@@ -75,9 +79,12 @@ build) needs $# 1
     ! grep -qxF "Millryte $(package_version < "$ROOT/Cargo.toml"), $(git -C "$ROOT" rev-parse HEAD)" "$LOG/log" || AT="Millryte itself"
     fail "the build stopped at: $AT. Why is not said here, because everybody can read this. The same commit says it on a Mac of ours:
   SIGN_ID=- scripts/bundle-mac.sh --release <folder>"
-  fi
-  ditto -c -k --sequesterRsrc --keepParent "$1/Millryte.app" "$1/$UNSIGNED"
-  echo "sum=$(sum_of "$1/$UNSIGNED")" ;;
+  fi ;;
+
+wrap) needs $# 2
+  ZIP="$(between "$2")"
+  ditto -c -k --sequesterRsrc --keepParent "$1/Millryte.app" "$1/$ZIP"
+  echo "sum=$(sum_of "$1/$ZIP")" ;;
 
 save) [[ $# -ge 2 ]] || fail "see the top of this file"
   TAG="$1"; shift
@@ -86,11 +93,12 @@ save) [[ $# -ge 2 ]] || fail "see the top of this file"
   draft "$TAG" || fail "there is no draft for $TAG"
   gh release upload "$TAG" "$@" --clobber ;;
 
-fetch) needs $# 3
+fetch) needs $# 4
+  ZIP="$(between "$2")"
   draft "$1" || fail "there is no draft for $1"
-  gh release download "$1" --pattern "$UNSIGNED" --dir "$3" || fail "the unsigned app is not on the draft. Run all jobs again, not only the one that failed"
-  [[ "$2" =~ ^[0-9a-f]{64}$ && "$(sum_of "$3/$UNSIGNED")" == "$2" ]] || fail "it is not the app that was built"
-  ditto -x -k "$3/$UNSIGNED" "$3" ;;
+  gh release download "$1" --pattern "$ZIP" --dir "$4" || fail "$ZIP is not on the draft. Run all jobs again, not only the one that failed"
+  [[ "$3" =~ ^[0-9a-f]{64}$ && "$(sum_of "$4/$ZIP")" == "$3" ]] || fail "it is not the app of the job before"
+  ditto -x -k "$4/$ZIP" "$4" ;;
 
 certificate) needs $# 0
   # It changes where this user's keychains are looked for.
@@ -121,7 +129,10 @@ clear) needs $# 1
   IS="$(gh release list --limit 100 --json tagName --jq '.[].tagName')" || fail "GitHub does not say which releases there are"
   grep -qxF "$1" <<< "$IS" || exit 0
   HAS="$(gh release view "$1" --json assets --jq '.assets[].name')" || fail "GitHub does not say what is on the draft"
-  ! grep -qxF "$UNSIGNED" <<< "$HAS" || gh release delete-asset "$1" "$UNSIGNED" --yes ;;
+  for WHICH in not-signed not-packed; do
+    ZIP="$(between "$WHICH")"
+    ! grep -qxF "$ZIP" <<< "$HAS" || gh release delete-asset "$1" "$ZIP" --yes
+  done ;;
 
 *) fail "see the top of this file" ;;
 esac

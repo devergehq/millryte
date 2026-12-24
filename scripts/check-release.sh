@@ -358,7 +358,10 @@ git -C "$H" reset -q --hard HEAD^
 
 # The rest with the app from above.
 printf '#!/bin/sh\necho PRIVATE WORDS; ditto "%s" "$2/Millryte.app"\n' "$APP" > "$H/scripts/bundle-mac.sh"
-that "a build that works says only the sum" eval 'step build "$DIR/there-app" && [[ "$(cat "$DIR/said")" =~ ^sum=[0-9a-f]{64}$ ]]'
+that "a build that works says nothing" eval 'step build "$DIR/there-app" && [[ -d "$DIR/there-app/Millryte.app" && ! -s "$DIR/said" ]]'
+that "the app is handed on under a name that is no release" eval 'step wrap "$DIR/there-app" not-packed && [[ -s "$DIR/there-app/not-packed-not-a-release.zip" ]]'
+that "and under no other name" eval '! step wrap "$DIR/there-app" Millryte'
+that "only its sum is said" eval 'step wrap "$DIR/there-app" not-signed && [[ "$(cat "$DIR/said")" =~ ^sum=[0-9a-f]{64}$ ]]'
 SUM="$(sed 's/sum=//' "$DIR/said")" U="$DIR/there-app/not-signed-not-a-release.zip"
 mkdir "$DIR/there"; export GH="$DIR/gh"; mkdir "$GH" # is: draft or public. files/: what is on it
 cat > "$DIR/there/gh" <<'P'
@@ -380,10 +383,11 @@ chmod +x "$DIR/there/gh"
 that "with no release there is nothing to clear" step clear v0.0.9
 that "the first file makes a draft" eval 'step save v0.0.9 "$U" && [[ "$(cat "$GH/is")" == draft && "$(ls "$GH/files")" == "${U##*/}" ]]'
 mkdir "$DIR/back"
-that "the app comes back whole" eval 'step fetch v0.0.9 "$SUM" "$DIR/back" && codesign --verify --deep --strict "$DIR/back/Millryte.app"'
-that "but not if somebody changed it" eval 'echo x >> "$GH/files/${U##*/}"; rm -r "$DIR/back"; mkdir "$DIR/back"; ! step fetch v0.0.9 "$SUM" "$DIR/back" && [[ ! -e "$DIR/back/Millryte.app" ]]'
-that "nor without a sum" eval '! step fetch v0.0.9 "" "$DIR/back"'
-that "at the end it is taken off, and the rest stays" eval 'echo x > "$DIR/x.zip"; step save v0.0.9 "$DIR/x.zip" && step clear v0.0.9 && [[ "$(ls "$GH/files")" == x.zip ]]'
+that "the app comes back whole" eval 'step fetch v0.0.9 not-signed "$SUM" "$DIR/back" && codesign --verify --deep --strict "$DIR/back/Millryte.app"'
+that "but not if somebody changed it" eval 'echo x >> "$GH/files/${U##*/}"; rm -r "$DIR/back"; mkdir "$DIR/back"; ! step fetch v0.0.9 not-signed "$SUM" "$DIR/back" && [[ ! -e "$DIR/back/Millryte.app" ]]'
+that "nor without a sum" eval '! step fetch v0.0.9 not-signed "" "$DIR/back"'
+that "at the end both are taken off, and the rest stays" eval 'echo x > "$DIR/x.zip"; step save v0.0.9 "$DIR/x.zip" "$DIR/there-app/not-packed-not-a-release.zip" &&
+  [[ "$(ls "$GH/files" | wc -l)" -eq 3 ]] && step clear v0.0.9 && [[ "$(ls "$GH/files")" == x.zip ]]'
 that "and once more is no fault" step clear v0.0.9
 echo public > "$GH/is"
 that "a release that people can see is not changed" eval '! step save v0.0.9 "$U" && grep -q "not a draft any more" "$DIR/said" && [[ "$(ls "$GH/files")" == x.zip ]]'
@@ -420,7 +424,17 @@ Y="$ROOT/.github/workflows/release.yml"
 that "every action is one exact commit" eval 'grep -q "uses:" "$Y" && ! grep "uses:" "$Y" | grep -qvE "@[0-9a-f]{40} #"'
 that "only a tag starts it" eval '[[ "$(sed -n "/^on:/,/^$/p" "$Y" | tr -d " \n")" == "on:push:tags:['"'v*'"']" ]]'
 that "it keeps no artifact and no cache" eval '! grep -v "^ *#" "$Y" | grep -qiE "artifact|cache"'
-that "the job that builds has no key" eval '[[ "$(sed -n "/^  build:/,/^  sign:/p" "$Y" | grep -o "secrets\.[A-Z0-9_]*" | tr "\n" " ")" == "secrets.TOOLS_READ_TOKEN " ]]'
+job() { awk -v J="  $1:" '/^  [a-z]+:$/ { on = ($0 == J) } on && !/^ *#/' "$Y"; }
+that "only the job that signs has a key, and the job that builds only the token" eval '[[ "$(for J in $(sed -n "/^jobs:/,\$s/^  \([a-z]*\):\$/\1/p" "$Y"); do
+  echo "$J: $(job "$J" | grep -oE "secrets[.[][A-Za-z0-9_]*|^    environment: .*" | sort -u | xargs)"; done)" == "check: 
+build: environment: release-build secrets.TOOLS_READ_TOKEN
+sign: environment: release secrets.ASC_ISSUER_ID secrets.ASC_KEY_ID secrets.ASC_KEY_P8 secrets.MACOS_CERT_P12 secrets.MACOS_CERT_PASSWORD
+pack: 
+clear: " ]]'
+# All of our scripts that it runs.
+that "the job that signs does not pack, and starts nothing out of the app" eval '
+  [[ "$(job sign | grep -oE "scripts/[a-z-]+\.sh( [a-z]+)?" | sort -u | xargs)" == "scripts/notarize.sh scripts/on-github.sh certificate scripts/on-github.sh fetch scripts/on-github.sh save scripts/on-github.sh wrap scripts/sign-mac.sh" ]] &&
+  ! job sign | grep -q "Contents/" && ! grep -qE "^ *\"?\\\$(C|APP|1)/|\\\$\(\"\\\$(C|APP|1)/" "$ROOT/scripts/sign-mac.sh" "$ROOT/scripts/notarize.sh"'
 
 if [[ "$SIGN_ID" == - ]]; then
   mkdir "$DIR/files"

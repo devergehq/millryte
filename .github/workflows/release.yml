@@ -37,19 +37,20 @@ jobs:
           fetch-depth: 0
       - run: scripts/on-github.sh tag "$GITHUB_REF_NAME"
 
-  # Code from many packages runs here, and on GitHub's Macs it can become root. So no key is ever in this job.
+  # Code from many packages runs here, and on GitHub's Macs it can become root. So this job never gets a key for signing. It can write to
+  # releases, because the app has to get out of it: that is why a person looks at the draft before publishing.
   build:
     name: build
     needs: check
     runs-on: macos-15
     timeout-minutes: 90
     # Only for TOOLS_READ_TOKEN. Once everybody can read all four tools, this line and the step "tools that are private" can go.
-    environment: release
+    environment: release-build
     permissions:
       # To save a draft.
       contents: write
     outputs:
-      sum: ${{ steps.build.outputs.sum }}
+      sum: ${{ steps.wrap.outputs.sum }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -69,32 +70,34 @@ jobs:
         env:
           TOKEN: ${{ secrets.TOOLS_READ_TOKEN }}
         run: mkdir "$RUNNER_TEMP/sources" && scripts/on-github.sh sources "$RUNNER_TEMP/sources"
-      - id: build
-        run: mkdir "$RUNNER_TEMP/app" && scripts/on-github.sh build "$RUNNER_TEMP/app" >> "$GITHUB_OUTPUT"
+      - run: mkdir "$RUNNER_TEMP/app" && scripts/on-github.sh build "$RUNNER_TEMP/app"
+      - id: wrap
+        run: scripts/on-github.sh wrap "$RUNNER_TEMP/app" not-signed >> "$GITHUB_OUTPUT"
       - env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/on-github.sh save "$GITHUB_REF_NAME" "$RUNNER_TEMP/app/not-signed-not-a-release.zip"
 
-  # Has the certificate and Apple's key, and builds nothing.
+  # Has the certificate and Apple's key. So it builds nothing, and starts nothing out of the app.
   sign:
-    name: sign and pack
+    name: sign
     needs: build
     runs-on: macos-15
     timeout-minutes: 90
     environment: release
     permissions:
       contents: write
+    outputs:
+      sum: ${{ steps.wrap.outputs.sum }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          fetch-depth: 0
       - env:
           GH_TOKEN: ${{ github.token }}
           # From the job, not from the draft: whoever can change a file there cannot change this.
           SUM: ${{ needs.build.outputs.sum }}
-        run: mkdir "$RUNNER_TEMP/app" "$RUNNER_TEMP/files" && scripts/on-github.sh fetch "$GITHUB_REF_NAME" "$SUM" "$RUNNER_TEMP/app"
+        run: mkdir "$RUNNER_TEMP/app" && scripts/on-github.sh fetch "$GITHUB_REF_NAME" not-signed "$SUM" "$RUNNER_TEMP/app"
       - name: certificate
         env:
           P12: ${{ secrets.MACOS_CERT_P12 }}
@@ -111,19 +114,42 @@ jobs:
           trap 'rm -f "$RUNNER_TEMP/key.p8"' EXIT
           printf '%s' "$ASC_KEY_P8" | /usr/bin/base64 --decode > "$RUNNER_TEMP/key.p8"
           scripts/notarize.sh "$RUNNER_TEMP/app/Millryte.app" --key "$RUNNER_TEMP/key.p8"
-      # Packing runs the app that was built, so the certificate goes first.
       - name: remove the certificate
         if: always()
         run: '[[ ! -e "$RUNNER_TEMP/millryte.keychain-db" ]] || security delete-keychain "$RUNNER_TEMP/millryte.keychain-db"'
+      - id: wrap
+        run: scripts/on-github.sh wrap "$RUNNER_TEMP/app" not-packed >> "$GITHUB_OUTPUT"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/on-github.sh save "$GITHUB_REF_NAME" "$RUNNER_TEMP/app/not-packed-not-a-release.zip"
+
+  # Packing starts the app, to ask it for its name and whether it would take the update. So it is a job without any secret.
+  pack:
+    name: pack
+    needs: sign
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SUM: ${{ needs.sign.outputs.sum }}
+        run: mkdir "$RUNNER_TEMP/app" "$RUNNER_TEMP/files" && scripts/on-github.sh fetch "$GITHUB_REF_NAME" not-packed "$SUM" "$RUNNER_TEMP/app"
       - run: scripts/on-github.sh pack "$RUNNER_TEMP/app/Millryte.app" "$RUNNER_TEMP/files"
       - env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/on-github.sh save "$GITHUB_REF_NAME" "$RUNNER_TEMP"/files/*
 
-  # A job of its own, because it also has to run if signing failed, was cancelled or never began.
+  # A job of its own, because it also has to run if one before it failed, was cancelled or never began.
   clear:
-    name: remove the unsigned app
-    needs: [check, build, sign]
+    name: remove what went between the jobs
+    needs: [check, build, sign, pack]
     if: always() && needs.check.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
