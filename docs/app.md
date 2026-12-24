@@ -371,6 +371,71 @@ Each step stops instead of guessing:
 - **Versions are never installed** by these scripts. If Rust, Node or pnpm is missing in the version that is listed, they say which.
 - **The packed file goes through the updater's own check**, the one that a user's Millryte makes.
 
+### On GitHub
+
+A tag does steps 2 to 4 on GitHub, and saves the files as a **draft** release. Nothing there publishes it: a person does that.
+
+1. The commit that raises `version` is merged to main.
+2. `git tag v<version> <commit>` and `git push origin v<version>`. The tag and its number are public at once, the draft is not.
+3. The draft is under "Releases", only for those who can write to this repository. If a licence is missing, its files say "private".
+4. **Publish it only if every job of the run is green**, the last one too. Otherwise files can be missing, or one that is no release is
+   still there. Look first: it has three files, all with the version in their names.
+
+| Job | What it does | What it can use |
+|---|---|---|
+| the tag | Stops unless the tag is the version of its commit, set by that commit, which is on main | nothing |
+| build | Builds the app without the certificate | the token that reads the private tools |
+| sign | Signs it and has Apple check it. Builds nothing, and starts nothing out of the app | the certificate and Apple's key |
+| pack | Packs it, and asks the app itself whether it would take the update | nothing |
+| remove what went between the jobs | Takes the two files off the draft that brought the app from job to job, also if something failed | nothing |
+
+**What the separate jobs do not do.** They keep the certificate away from code that comes from packages. Such code runs in "build", and
+as part of the app in "pack". Both jobs can write to this repository's releases, because only that shows them the draft. So it could change
+a release while the job runs, and in "build" use the token for the private tools. It cannot change main, and no Millryte takes an update that
+Deverge has not signed.
+
+**Everybody can read the log.** So it only names the tool that could not be built. Why is said on a Mac, with the same commit checked out:
+`SIGN_ID=- scripts/bundle-mac.sh --release <folder>`. If a job fails, run all jobs again, not only that one.
+
+**To set up once, by the maintainer:**
+
+1. An environment for signing, which only a tag `v*` can use. As an ordinary secret, a workflow on any branch could use them:
+
+   ```
+   gh api -X PUT repos/devergehq/millryte/environments/release --input - <<< '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}'
+   gh api -X POST repos/devergehq/millryte/environments/release/deployment-branch-policies -f name='v*' -f type=tag
+   ```
+
+2. A rule for tags, because GitHub runs the workflow of the commit that has the tag, and that one could leave out the check for main.
+   Settings, Rules, Rulesets, "New tag ruleset": active, for `v*`, with "Restrict creations", "Restrict updates" and
+   "Restrict deletions", and "Repository admin" on the bypass list. It keeps out everybody who is not an admin, and no program that
+   works with an admin's account.
+3. The secrets, with the names that Allele has. Without a pipe, `gh` asks for the value:
+
+   ```
+   /usr/bin/base64 -i DeveloperID.p12 | gh secret set MACOS_CERT_P12 -R devergehq/millryte --env release
+   gh secret set MACOS_CERT_PASSWORD -R devergehq/millryte --env release
+   /usr/bin/base64 -i AuthKey_XXXX.p8 | gh secret set ASC_KEY_P8 -R devergehq/millryte --env release
+   gh secret set ASC_KEY_ID -R devergehq/millryte --env release
+   gh secret set ASC_ISSUER_ID -R devergehq/millryte --env release
+   ```
+
+   The key is a team key of App Store Connect, not one of a person: `notarytool` is called with an issuer, which only a team key has.
+   Give it the role "Developer". Apple's manual names no smallest role; others report that this one is enough. The first tag shows it.
+   Afterwards, delete both files or keep them in the password manager. They should not stay in a folder.
+
+4. **Skip this if everybody can read all four tools.** Otherwise an environment of its own, so that the build never reaches the signing:
+
+   ```
+   gh api -X PUT repos/devergehq/millryte/environments/release-build --input - <<< '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}'
+   gh api -X POST repos/devergehq/millryte/environments/release-build/deployment-branch-policies -f name='v*' -f type=tag
+   gh secret set TOOLS_READ_TOKEN -R devergehq/millryte --env release-build
+   ```
+
+   The token is a fine-grained one of the organisation, for the private tools alone, with "Contents: read-only". Let it end after a few
+   days, and make a new one for the next release. Once all tools can be read by everybody, delete the token and this environment, and
+   take the step "tools that are private" and the line `environment: release-build` out of `release.yml`.
+
 ### The licences of what is inside
 
 The build collects them itself, nobody keeps a list by hand. "Licences" in the menu opens the page. It has the four tools, every

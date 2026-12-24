@@ -1,5 +1,6 @@
 # shellcheck shell=bash
-# For the scripts that make a release: bundle-mac.sh --release, build-tools.sh, notarize.sh and pack-release.sh. Not run by itself.
+# For the scripts that make a release: bundle-mac.sh --release, build-tools.sh, sign-mac.sh, notarize.sh, pack-release.sh and
+# on-github.sh. Not run by itself.
 
 # Git sets these for its hooks, for one. With GIT_DIR, every git here would work on that repository.
 # shellcheck disable=SC2046
@@ -27,6 +28,15 @@ one_commit() { # <folder of Millryte>
 on_main() { # <folder> <repository> <commit>
   GIT_TERMINAL_PROMPT=0 git -C "$1" fetch -q --no-tags "$2" HEAD || fail "$2 cannot be read"
   git -C "$1" merge-base --is-ancestor "$3" FETCH_HEAD 2>/dev/null || fail "$3 is not on the main branch of $2"
+}
+
+# So a version is one commit and no other, whoever packs it and wherever. A merge has several parents, and one of them can be the
+# commit that set it.
+set_here() { # <folder of Millryte> <version>
+  local before; for before in $(git -C "$1" rev-parse "HEAD^@"); do
+    [[ "$(git -C "$1" show "$before:Cargo.toml" | package_version)" != "$2" ]] \
+      || fail "version $2 is older than this commit. A release needs a number of its own, set in its last commit"
+  done
 }
 
 # Cargo also reads the settings in every folder above the one it builds in, and nothing turns that off.

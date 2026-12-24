@@ -111,15 +111,10 @@ if [[ "$MODE" != --release ]]; then
     cat "$ROOT/NOTICE" "$ROOT/LICENSE" | sed -e 's/&/\&amp;/g; s/</\&lt;/g'; echo '</pre>'; } > "$C/Resources/Licences.html"
 fi
 
-# Inside out, never --deep. The hardened runtime with no exceptions: otherwise another program could run inside
-# the app and be given a sign-in link. Every program has an identifier of its own, and only the app has the app's.
-SIGN=(codesign --force --options runtime --sign "${SIGN_ID:-Developer ID Application}")
-if [[ "$PROFILE" == release && "${SIGN_ID:-}" != "-" ]]; then SIGN+=(--timestamp); else SIGN+=(--timestamp=none); fi
 for ((i = 0; i < N; i++)); do
   P="$(field "$TABLE" "tools.$i.program")"
   NAME="$(field "$TABLE" "tools.$i.name")"
   cp "$TOOLS/$(basename "$P")" "$C/$P"
-  "${SIGN[@]}" --identifier "$ID.tool.$NAME" "$C/$P"
   # Such as "floor 0.4.3". Asked in an empty home folder, so that it can reach nobody's data.
   SAYS="$(env -i HOME="$EMPTY" PATH=/usr/bin:/bin MILLRYTE_SAFE_MODE=1 "$C/$P" --version </dev/null)" \
     || fail "$NAME does not say its version"
@@ -132,6 +127,7 @@ done
 BUILT_IN="$(cd "$C/Resources" && pwd)/millryte.json"
 BINS=(--bin millryte-app --bin millryte --bin launcher --bin millryte-helper)
 if [[ "$MODE" == --release ]]; then
+  echo "Millryte $VERSION, $COMMIT" >&2
   (cd "$ROOT" && clean "$OWN" "$RUST" MILLRYTE_UPDATES=1 MILLRYTE_TABLE="$BUILT_IN" \
     cargo build -q --release --locked --target-dir "$OWN/target" "${BINS[@]}")
   BIN="$OWN/target/release"
@@ -159,11 +155,9 @@ if [[ "$PROFILE" == release ]]; then
     [[ "$(LC_ALL=C grep -ac MILLRYTE_TEST "$C/$P" || true)" == 0 ]] || fail "$P has hooks for tests in it"
   done
 fi
-"${SIGN[@]}" --identifier "$ID.command" "$C/Helpers/millryte"
-"${SIGN[@]}" --identifier "$ID.launcher" "$C/Helpers/launcher"
-"${SIGN[@]}" --identifier "$ID.helper" "$C/Helpers/millryte-helper"
-"${SIGN[@]}" "$APP"
-codesign --verify --deep --strict "$APP"
+# After everything is built, so that nothing that takes part in a build runs between two signatures.
+STAMP=(); [[ "$PROFILE" != release ]] || STAMP=(--timestamp)
+"$ROOT/scripts/sign-mac.sh" "$APP" ${STAMP[@]+"${STAMP[@]}"}
 if [[ "$MODE" == --release ]]; then
   # Not every part goes through a compiler that replaces them.
   no_traces "$APP" "$WORK"
