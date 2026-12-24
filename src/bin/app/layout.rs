@@ -255,8 +255,10 @@ fn row(t: &ToolStatus) -> Entry {
         (_, State::Running) => t.note.as_ref().unwrap_or(&t.summary).clone(),
         _ => t.summary.clone(),
     };
+    // One line, whatever the tool wrote.
+    let below: Vec<_> = below.split_whitespace().collect();
     Entry {
-        below: short(&below),
+        below: short(&below.join(" ")),
         mark: Some(mark(t.state)),
         ..entry(&t.title, action)
     }
@@ -519,6 +521,8 @@ mod tests {
         assert_eq!(m[2].below, "a summary", "an exit code is for the log");
         let m = menu(&status(State::Refused, Some("this store is newer")));
         assert_eq!(m[2].below, "a summary: this store is newer");
+        let m = menu(&status(State::Refused, Some("this store\n\n is newer\n")));
+        assert_eq!(m[2].below, "a summary: this store is newer", "one line");
         let m = menu(&status(State::Refused, Some(&"é".repeat(300))));
         assert_eq!(
             m[2].below.chars().count(),
