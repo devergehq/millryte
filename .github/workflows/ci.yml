@@ -60,8 +60,9 @@ jobs:
       # It only says so. It cannot stop a merge, and a change to the check itself would get past it: see "Which changes wait" in docs/app.md.
       - run: |
           CODE=0; perl scripts/waits.pl HEAD^1 HEAD > waits.txt || CODE=$?
-          cat waits.txt; { echo '```'; cat waits.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # The warning first: a file's name could hold a command to GitHub that ends all others.
           [[ $CODE != 10 ]] || echo "::warning title=This waits for the maintainer's yes::$(tail -n +2 waits.txt | paste -sd, -)"
+          cat waits.txt; { echo '```'; cat waits.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           [[ $CODE == 0 || $CODE == 10 ]]
 
   release:

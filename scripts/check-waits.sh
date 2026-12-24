@@ -51,7 +51,7 @@ mkdir -p "$M/web/app"; echo 1 > "$M/web/app/look.ts"; that "one inside it does n
 mkdir -p "$M/web/app"; echo 1 > "$M/web/app/sign.ts"; that "unless it is named again" waits "  web/app/sign.ts"
 # What a Mac takes for the same name.
 echo 1 > "$M/Build.rs"; that "a name in other case waits" waits "  Build.rs"
-echo 1 > "$M/build.r"$'\u017f'; that "and one with a letter that counts as the same" waits "  build.r"
+echo 1 > "$M/build.r"$'\xc5\xbf'; that "and one with a letter that counts as the same" waits "  build.r"
 mkdir -p "$M/.Cargo"; echo 1 > "$M/.Cargo/config.toml"; that "a folder, too" waits "  .Cargo/config.toml"
 ln -s elsewhere "$M/.cargo"; that "a link in place of a folder waits" waits "  .cargo"
 echo 1 > "$M/.cargoes"; that "but not a longer name" goes
