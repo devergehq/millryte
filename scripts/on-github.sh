@@ -88,7 +88,8 @@ wrap) needs $# 2
 
 save) [[ $# -ge 2 ]] || fail "see the top of this file"
   TAG="$1"; shift
-  draft "$TAG" || gh release create "$TAG" --draft --verify-tag --title "Millryte $TAG" --generate-notes >/dev/null
+  # A draft can be published with one click, and at first it has an app that is no release. scripts/publish-release.sh gives it its name.
+  draft "$TAG" || gh release create "$TAG" --draft --verify-tag --title "PRIVATE, do not publish: Millryte $TAG" --generate-notes >/dev/null
   # Again: somebody could have made one in between.
   draft "$TAG" || fail "there is no draft for $TAG"
   gh release upload "$TAG" "$@" --clobber ;;
@@ -120,8 +121,9 @@ certificate) needs $# 0
 
 pack) needs $# 2
   WHY="$(not_for_others "$1/Contents/Resources/built-from.json")" || exit 64
-  # Which licences is in built-from.json, on the draft. Not here: it names libraries of the tools.
-  if [[ -n "$WHY" ]]; then echo "A licence is missing, so the files are for our own Macs only."; export PRIVATE=1; else unset PRIVATE; fi
+  WHY+="$(not_public "$LIST")" || exit 64
+  # Why is not said here. Which licences are missing is in built-from.json, on the draft: it names libraries of the tools.
+  if [[ -n "$WHY" ]]; then echo "The files are for our own Macs only."; export PRIVATE=1; else unset PRIVATE; fi
   "$ROOT/scripts/pack-release.sh" "$1" "$2" ;;
 
 clear) needs $# 1
