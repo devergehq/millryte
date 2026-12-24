@@ -1,0 +1,74 @@
+# A change to one of these files waits for the maintainer's yes, however small it is. Other fixes go out once they are reviewed.
+# Approved by the maintainer on 24 December 2026. A change to this list waits, too.
+#
+# A line is one file, or a folder if it ends with a slash. "*/" in front means: in any folder. "!" in front takes it out again: the last
+# line that fits decides. New files count, too. In a Cargo.toml and a Cargo.lock the program's own version number does not
+# count. A new version of a tool in resources/tools.json waits if a file on that tool's own list changed, and always if it has none.
+# scripts/waits.pl reads this.
+
+# 1. Opening a tool signed in
+src/links.rs
+src/xpc.rs
+
+# 2. The updater
+src/update/
+src/bin/helper.rs
+src/bin/launcher.rs
+src/bin/launcher/
+src/commands.rs
+
+# 3. Signing, and the check that the app is really ours
+src/seal.rs
+resources/Info.plist
+resources/agent.plist
+
+# 4. Releases
+scripts/build-tools.sh
+scripts/bundle-mac.sh
+scripts/notarize.sh
+scripts/pack-release.sh
+scripts/release-lib.sh
+*/build.rs
+*/.cargo/
+rust-toolchain.toml
+scripts/notices.pl
+scripts/pages-of.mjs
+scripts/check-release.sh
+scripts/check-bundle.sh
+.github/
+
+# 5. The agreement with the tools
+docs/tool-agreement.md
+
+# 6. This list, which is in .github/, and what reads it
+scripts/waits.pl
+scripts/check-waits.sh
+
+# 7. Who can reach the tools, and what they are started with
+src/names.rs
+src/ports.rs
+src/control.rs
+src/spawn.rs
+src/env.rs
+src/config.rs
+resources/millryte.json
+src/tool.rs
+src/supervisor.rs
+src/health.rs
+
+# 8. The app that holds all of it together
+src/app.rs
+src/lib.rs
+src/place.rs
+src/bin/millryte.rs
+src/bin/app/main.rs
+src/bin/app/menu.rs
+src/bin/app/layout.rs
+src/bin/app/service.rs
+
+# 9. Libraries
+*/Cargo.toml
+Cargo.lock
+
+# The proofs are no part of the app
+!proofs/

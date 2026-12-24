@@ -304,6 +304,7 @@ top of `src/bin/stand-in.rs`.
 cargo fmt --check && cargo clippy --all-targets && scripts/test.sh
 scripts/check-bundle.sh <folder with the four tools>
 scripts/check-release.sh
+scripts/check-waits.sh
 cargo test --test links -- --ignored --test-threads 4
 cargo test --test full -- --ignored
 scripts/check-launchd.sh
@@ -326,6 +327,24 @@ test app with an identifier of its own, has macOS run it, kills it, quits it, op
 Both need a "Developer ID Application" certificate, so they do not run in CI. With one,
 `MILLRYTE_TEST_SIGN="Developer ID Application" cargo test --test program` runs whole updates that ask for the real signature. `scripts/bundle-mac.sh` makes the
 bundle; the real identifier has to be asked for with `--real`, because opening that bundle adds it to your login items.
+
+## Which changes wait
+
+`.github/waits.txt` lists the files whose changes wait for the maintainer's yes, however small they are: signing in, the updater, signing,
+releases, libraries and what else touches security. Which files changed decides it, not the reviewer. **Anything new waits as well,
+whatever file it is in**, and that no program can see.
+
+`scripts/waits.pl` says it for your branch, and GitHub says it on each pull request. It only says so: it stops nothing. A new version
+of a tool in `resources/tools.json` waits if a file on that tool's own list changed, and always if the tool has no list or its changes
+cannot be seen. GitHub cannot see two of the tools, which are private, so there each new version of them waits.
+
+A pull request could change the check itself, and the list on main can have more lines than when the branch began. So whoever merges
+runs the check that is on main. It reads the list there as well:
+
+```
+git fetch origin
+git show origin/main:scripts/waits.pl | perl - "$(git merge-base origin/main <commit>)" <commit>
+```
 
 ## Making a release
 
@@ -364,8 +383,12 @@ library in the finished programs and dashboards, and their texts.
 | Packages that others have packed into their own files | The source maps of those files name them. Their texts are in `resources/packed/`, one folder for each version |
 | Rust itself, and SQLite | Rust's own page, which comes with each version, and a sentence |
 
-**What this cannot see:** a package that has others packed into it and comes without a source map, or code that somebody copied by hand
-and does not mention.
+**What this cannot see:**
+
+- a package that has others packed into it and comes without a source map
+- code that somebody copied by hand and does not mention
+- a library that was copied into a tool's repository, has the tool's own licence and brings no text of its own: it looks like a part
+  of the tool
 
 A file counts as the text of a licence only if it has the words of that licence. `scripts/notices.pl` knows the licences that fit an app under Apache 2.0. **It has to say no to everything else until the maintainer has
 decided on it**: a licence that is not on its list, a text that is missing, a tool without a licence, a dashboard whose packages
