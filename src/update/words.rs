@@ -131,7 +131,7 @@ pub fn found(f: &Found) -> (String, String) {
         Found::WentBack(v, why) => (
             went_back(v),
             format!(
-                "{}You can try it again. If it does not work, Millryte goes back by itself.",
+                "{}You can try this version again. If it does not work, Millryte goes back by itself.",
                 why.as_deref().map(|w| stop(w) + " ").unwrap_or_default()
             ),
         ),
@@ -488,7 +488,7 @@ mod tests {
             (
                 Found::WentBack(v(), why),
                 "Millryte 0.15.0 did not work here before",
-                "Floor: it does not answer. You can try it again. If it does not work, Millryte goes back by itself.",
+                "Floor: it does not answer. You can try this version again. If it does not work, Millryte goes back by itself.",
                 Some(
                     "Millryte 0.15.0 did not work here before. Floor: it does not answer. To try it again, choose Check for \
                      updates… in the menu.",
