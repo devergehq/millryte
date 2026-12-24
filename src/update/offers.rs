@@ -5,6 +5,7 @@ use super::begin::new_app;
 use super::fetch::Why;
 use super::helper::newer;
 use super::journal::{self, Owner, State};
+use super::news::News;
 use super::release::{self, is_version, Files, Not, Releases};
 use super::swap::App;
 use super::{store, words, CalledOff};
@@ -226,7 +227,10 @@ impl Offers {
             }
             _ => {
                 crate::tell!("millryte: the update to {} was not begun: {e}", o.version);
-                tools.update(Some(words::called_off(&o.version, e, |t| tools.title(t))));
+                let said = words::called_off(&o.version, e, |t| tools.title(t));
+                // It began with a click: see `install`.
+                tools.tell(News::put_off(&o.version, &said));
+                tools.update(Some(said));
             }
         }
         if matches!(e, CalledOff::Bad { .. }) {

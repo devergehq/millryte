@@ -558,6 +558,7 @@ fn stopped_after_every_step_it_ends_whole() {
         assert_eq!(v, if works { "1.3.0" } else { "1.2.0" });
         let want = if works { Outcome::Worked } else { Outcome::Bad };
         assert_eq!(w.report().outcome, want);
+        assert_eq!(w.report().safe, !works, "it went back with all its data");
         assert!(steps.len() >= 10);
         drop(w);
         let stops: Vec<usize> = (1..=steps.len()).collect();
@@ -581,6 +582,9 @@ fn stopped_after_every_step_it_ends_whole() {
             let v = w.is_whole(&what);
             if !works {
                 assert_eq!(v, "1.2.0", "{what}");
+            }
+            if w.report().outcome == Outcome::Bad {
+                assert!(w.report().safe, "{what}");
             }
             if works && was == State::Swapped {
                 assert_eq!(v, "1.3.0", "{what}");
@@ -1595,6 +1599,7 @@ fn giving_up_one_backup_is_no_answer_for_another() {
     v["stores"].as_array_mut().unwrap().push(rulebook);
     std::fs::write(&j, v.to_string()).unwrap();
     assert!(w.run(w.first(), "going back", &swap::exchange).is_err());
+    assert!(!w.report().safe, "nothing is back yet");
     std::fs::remove_dir_all(w.home().join("backups")).unwrap();
     let both = ["floor".to_string(), "rulebook".to_string()];
     for agreed in [&["floor"][..], &["floor", "rulebook"]] {
@@ -1606,6 +1611,8 @@ fn giving_up_one_backup_is_no_answer_for_another() {
         if !over {
             assert_eq!(w.said.borrow().last().unwrap().tools, both);
         }
+        assert_eq!(w.report().outcome, Outcome::Bad);
+        assert!(!w.report().safe, "a backup was given up");
     }
 }
 

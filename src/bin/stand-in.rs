@@ -46,7 +46,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Not the app's own, so that the two cannot be mixed up.
-const VERSION: &str = "0.0.1";
+/// scripts/show-update.sh builds two, so that a tool changes its version.
+const VERSION: &str = match option_env!("STAND_IN_VERSION") {
+    Some(v) => v,
+    None => "0.0.1",
+};
 
 struct Tool {
     name: String,

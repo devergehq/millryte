@@ -122,7 +122,7 @@ impl Plan {
     }
 }
 
-fn whole(at: &Path, what: &impl Serialize) -> Result<()> {
+pub(super) fn whole(at: &Path, what: &impl Serialize) -> Result<()> {
     rename_in(at, &serde_json::to_vec(what)?)
 }
 
@@ -166,6 +166,10 @@ pub struct Report {
     /// If it was taken back: the tools whose data was put back, and where the copy is of what each held just before.
     #[serde(default)]
     pub kept: Vec<(String, PathBuf)>,
+    /// The old version is back, and every store holds what it held before the update. A helper from before this was written does
+    /// not say so.
+    #[serde(default)]
+    pub safe: bool,
     /// If that was why: who had a store open. `why` says it, too, with numbers only.
     #[serde(default)]
     pub open: Option<Holding>,
@@ -182,6 +186,7 @@ impl Report {
             why: Some(why.into()),
             unchecked: vec![],
             kept: vec![],
+            safe: true,
             open: None,
         }
     }
@@ -791,7 +796,7 @@ impl Run<'_> {
         };
         self.step("not healthy");
         // Now, because a stop can lose it. The end writes it again only if it knows more.
-        self.report(&why, vec![]);
+        self.report(&why, None);
         self.pen.insist(|p| p.write(State::GoingBack))?;
         self.step("going back");
         self.back(lock)
@@ -1210,7 +1215,7 @@ impl Run<'_> {
             }
             _ => {}
         }
-        self.report(&how, if left.back { self.were_kept() } else { vec![] });
+        self.report(&how, left.back.then(|| self.were_kept()));
         self.step("reported");
         self.pen.insist(|p| p.write(State::Done))?;
         self.step("done");
@@ -1310,7 +1315,12 @@ impl Run<'_> {
     }
 
     /// Once, so it never holds anything up. If that fails, it is known here all the same, and `write_late` tries again.
-    fn report(&self, (outcome, why): &(Outcome, Option<String>), kept: Vec<(String, PathBuf)>) {
+    /// `kept`, once the old version and its data are back: see `Report`.
+    fn report(
+        &self,
+        (outcome, why): &(Outcome, Option<String>),
+        kept: Option<Vec<(String, PathBuf)>>,
+    ) {
         let stays = matches!(outcome, Outcome::Worked | Outcome::Kept);
         let plan = self.plan.as_ref().filter(|_| stays);
         let r = Report {
@@ -1320,7 +1330,8 @@ impl Run<'_> {
             to: self.j.to.clone(),
             why: why.clone(),
             unchecked: plan.map_or(vec![], |p| p.unchecked.clone()),
-            kept,
+            safe: kept.is_some() && !self.has_lost(),
+            kept: kept.unwrap_or_default(),
             open: self.open.borrow().clone(),
         };
         let done = (self.h.put)(&r);
@@ -1345,6 +1356,13 @@ impl Run<'_> {
             }
             std::thread::sleep(self.h.limits.between);
         }
+    }
+
+    /// Whether the user had to go on without the data of a tool.
+    fn has_lost(&self) -> bool {
+        [Answer::GiveUp, Answer::BeginEmpty]
+            .iter()
+            .any(|a| self.answer(*a).is_some())
     }
 
     /// Looked up on the disk, because the helper can have been started again since. Not of a tool whose backup was given up: it
@@ -1416,7 +1434,7 @@ impl super::restore::Hears for Run<'_> {
     }
 
     fn before_done(&self) {
-        self.report(&self.last_report(), self.were_kept());
+        self.report(&self.last_report(), Some(self.were_kept()));
     }
 }
 
