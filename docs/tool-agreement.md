@@ -558,15 +558,16 @@ different tools run side by side, and one that is slow or broken holds up no oth
   process looks again every 30 seconds, and says when the list has changed.
 - **Only tools and `ping`.** Any other method is refused.
 
-**The list of allowed tools** is `Contents/Resources/agent-tools.txt` in the app: a tool on each line, with its arguments. A tool that
+**The list of allowed tools** is `Contents/Resources/agent-tools.txt` in the app: a tool on each line, with its arguments and the values
+of an argument that takes only certain ones, such as `review_findings change[].became=fixed|still_open`. A tool that
 is not on it is not shown, also not from a kept list. A call to it is refused **under the lock, by the list of the app that would do
 it**, because the process can be older than the app, and an update can come between the question and the call. A tool with
 nothing on the list is not started. With an app that has no such file, the Floor and the rulebook are there as on the
 launcher's own list, and the desks are not: that app's desks have no MCP server.
 
 The arguments are not looked at in each call. A tool refuses those that it does not know, and before each release a test compares every
-argument that the real tools take with the list. It does not compare the *values* that an argument may have. So a tool must
-not have a value that signs off, and its own tests have to show that.
+argument and fixed value that the real tools take with the list. It cannot see what a tool does with free text. The tool's own tests have to
+show that.
 
 `floor mcp` and `rulebook mcp` stay as they are, for sessions that have them in their settings.
 
@@ -574,10 +575,21 @@ not have a value that signs off, and its own tests have to show that.
 
 - Offer only tools whose name begins with its own word, all in one answer to `tools/list`.
 - Refuse arguments that it does not know, also inside others: `"additionalProperties": false` in each object, and checked in the code.
-- Have no tool, argument or value that confirms, approves, answers for the user or activates anything. A test in its repository
-  calls every tool and compares all sign-offs before and after.
-- Keep the arguments of one tool under 5,000 bytes, which is where Codex begins to shorten them. All introductions together stay under
-  4,096 characters, where Claude Code cuts.
+- Give each argument in `inputSchema` exactly one `type`, and list the values in `enum` if only certain ones are allowed.
+- Have no tool, argument or value that
+  - confirms, approves, answers for the user or activates anything,
+  - changes something that the user has decided, also not by replacing or withdrawing it,
+  - settles a question that the user has not answered,
+  - or says that new commits need no new look.
+
+  A test in its repository calls every tool and compares all sign-offs before and after. A call may take one away because the text that
+  was signed off has changed. It never adds one.
+- Lose nothing by reading. No call is repeated, and an answer can be dropped on its way. So a tool that marks something as read can give
+  it once more.
+- Say where it reads or writes files, if it does, and refuse every other place.
+- Keep the arguments of one tool under 5,000 bytes, which is where Codex begins to shorten them.
+- Keep its introduction under **1,350 characters** if it is a desk's. Claude Code cuts all of them together at 4,096, and the Floor
+  has 826 and the rulebook 558 (December 2026).
 
 *Test.* `together::` in `tests/mcp.rs`, and `real_tools_offer_what_is_on_the_list_and_nothing_else` with the real four.
 

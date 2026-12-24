@@ -135,6 +135,9 @@ struct Session {
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 static NEWS: Condvar = Condvar::new();
+/// Held while a server is started. On macOS, Rust makes a pipe first and only then says that no other program inherits it. A
+/// server started in between by another thread would keep this one's pipes open, and `spawn` would wait until that server ends.
+static STARTS: Mutex<()> = Mutex::new(());
 
 fn with<T>(f: impl FnOnce(&mut Session) -> T) -> T {
     let mut s: MutexGuard<Option<Session>> = SESSION.lock().unwrap();
@@ -504,11 +507,15 @@ impl Mcp {
         server: &mut Option<Server>,
     ) -> Result<(Value, Value, u64), No> {
         // A tool with nothing on the list may have no MCP server at all, and nobody waits for one.
-        if self.among && app(&self.home).is_ok_and(|a| allowed(&a, self.name).is_empty()) {
-            return match journal::commands(&self.home) {
-                Commands::Run(swaps) => Ok((Value::Null, json!({ "tools": [] }), swaps)),
-                _ => Err(No::Because(self.waited())),
-            };
+        if self.among {
+            // Before the list. The other way round, an old list could be noted as the new app's, and never looked at again.
+            let commands = journal::commands(&self.home);
+            if app(&self.home).is_ok_and(|a| allowed(&a, self.name).is_empty()) {
+                return match commands {
+                    Commands::Run(swaps) => Ok((Value::Null, json!({ "tools": [] }), swaps)),
+                    _ => Err(No::Because(self.waited())),
+                };
+            }
         }
         let r = Request {
             id: "millryte".into(),
@@ -720,7 +727,11 @@ impl Mcp {
                     Ok(())
                 });
             }
-            match c.spawn() {
+            let started = {
+                let _one = STARTS.lock().unwrap();
+                c.spawn()
+            };
+            match started {
                 Ok(mut child) => {
                     let mut out = BufReader::new(child.stdout.take().expect("it is a pipe"));
                     let mut input = child.stdin.take().expect("it is a pipe");
@@ -971,5 +982,26 @@ mod tests {
         assert!(one.waiting.is_empty(), "3 never runs");
         assert_eq!(other.take().unwrap().id, 4);
         assert!(other.cancelled.is_none(), "it was for the call before");
+    }
+
+    /// It would stay for as long as the session does. Nobody outside can see that.
+    #[test]
+    fn a_cancel_leaves_nothing_of_a_request_that_all_have_a_part_in() {
+        for id in [7, 8] {
+            let r = Request {
+                id: id.into(),
+                method: "initialize".into(),
+                line: vec![],
+                came: Instant::now(),
+            };
+            share(&["floor", "rulebook"], r);
+        }
+        let cancel = r#"{"method":"notifications/cancelled","params":{"requestId":7}}"#;
+        heard(&["floor", "rulebook"], cancel.into());
+        with(|s| {
+            let left: Vec<_> = s.shared.iter().map(|a| &a.request.id).collect();
+            assert_eq!(left, [8]);
+            assert!(s.queues.values().all(|q| q.waiting.len() == 1));
+        });
     }
 }

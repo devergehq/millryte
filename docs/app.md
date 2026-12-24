@@ -478,7 +478,7 @@ MILLRYTE_TEST_REAL=<new folder> cargo test --test program --test mcp -- --ignore
 ```
 
 The part in `--test mcp` compares what the MCP servers of the four offer with `resources/agent-tools.txt`: each tool, and each
-argument, also inside others. If it finds a new one, the maintainer decides whether agents get it, and only then it goes on the list.
+argument, also inside others, and the values of one that takes only certain ones. If it finds a new one, the maintainer decides whether agents get it, and only then it goes on the list.
 
 All four go to a newer version whose stores have a higher number, once to stay there, and once to be taken back because another
 tool crashes. Meanwhile an agent writes to all four through the launcher. The stores are made up, and hold confirmed designs, an

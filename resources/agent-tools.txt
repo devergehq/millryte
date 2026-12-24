@@ -1,8 +1,8 @@
 # The tools that Millryte passes on to agents, each with its arguments. No other tool is shown, and a call to one is refused.
-# Each new line and each new argument waits for the maintainer's yes.
+# Each new line, argument and value waits for the maintainer's yes.
 #
 # A tool belongs to the program that its name begins with. An argument inside another is written with a dot, and "[]" stands for
-# each item of a list: "findings[].claim". The test with the real tools compares all of it.
+# each item of a list: "findings[].claim". One that takes only certain values has them, too: "size=small|large". The test with the real tools compares all of it.
 
 floor_brief
 floor_inbox

@@ -943,6 +943,14 @@ mod together {
     }
 
     #[test]
+    fn if_the_tools_speak_different_versions_the_session_gets_the_older_one() {
+        let m = with_both();
+        m.write("rules-on-start", r#"say() { printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$1}" | sed s/2025-11-25/2025-06-18/; }"#);
+        let mut s = m.connect_all();
+        assert_eq!(s.hello()["protocolVersion"], "2025-06-18");
+    }
+
+    #[test]
     fn a_tool_that_is_broken_in_any_way_costs_the_others_nothing() {
         let broken = [
             ("rules-on-start", "exit 1"),
@@ -1119,35 +1127,39 @@ mod together {
     }
 }
 
-/// One line of the list: a tool with every argument that its schema takes, also inside others. `.*` after one that takes anything.
+/// One line of the list: a tool with every argument that its schema takes, also inside others, and with the values of one that
+/// takes only certain ones. `.*` after one that takes anything.
 fn line(tool: &Value) -> String {
+    const KNOWN: &str =
+        " type description properties required items enum additionalProperties minimum maximum ";
     fn inside(schema: &Value, before: &str, all: &mut Vec<String>) {
-        let known = [
-            "type",
-            "description",
-            "properties",
-            "required",
-            "items",
-            "enum",
-        ];
-        let known = [&known[..], &["additionalProperties", "minimum", "maximum"]].concat();
         for word in schema.as_object().expect("a schema").keys() {
             // It could let more in than this sees.
-            assert!(known.contains(&word.as_str()), "{before}: {word}");
+            assert!(KNOWN.contains(&format!(" {word} ")), "{before}: {word}");
         }
-        if schema["items"].is_object() {
-            inside(&schema["items"], &format!("{before}[]"), all);
+        let kind = schema["type"].as_str();
+        let kind = kind.unwrap_or_else(|| panic!("{before}: one type, and not {}", schema["type"]));
+        if let Some(values) = schema["enum"].as_array() {
+            let values = values.iter().map(|v| v.as_str().expect("text"));
+            let values: Vec<_> = values.collect();
+            assert!(!values.concat().contains([' ', '|', '=']), "{before}");
+            all.push(format!("{before}={}", values.join("|")));
+        } else if !before.is_empty() && !before.ends_with("[]") {
+            all.push(before.into());
         }
-        if schema["type"] == "object" || schema["properties"].is_object() {
-            let dot = if before.is_empty() { "" } else { "." };
-            if schema["additionalProperties"] != false {
-                all.push(format!("{before}{dot}*"));
+        match kind {
+            "array" => inside(&schema["items"], &format!("{before}[]"), all),
+            "object" => {
+                let dot = if before.is_empty() { "" } else { "." };
+                if schema["additionalProperties"] != false {
+                    all.push(format!("{before}{dot}*"));
+                }
+                for (name, s) in schema["properties"].as_object().into_iter().flatten() {
+                    inside(s, &format!("{before}{dot}{name}"), all);
+                }
             }
-            for (name, s) in schema["properties"].as_object().into_iter().flatten() {
-                let name = format!("{before}{dot}{name}");
-                all.push(name.clone());
-                inside(s, &name, all);
-            }
+            "string" | "integer" | "number" | "boolean" => {}
+            other => panic!("{before}: {other}"),
         }
     }
     let mut all = vec![];
@@ -1159,16 +1171,34 @@ fn line(tool: &Value) -> String {
 
 #[test]
 fn a_line_of_the_list_shows_every_argument() {
-    let tool = json!({ "name": "shop_add", "inputSchema": { "type": "object", "additionalProperties": false, "properties": {
+    let with = |properties: Value| {
+        line(
+            &json!({ "name": "shop_add", "inputSchema": { "type": "object", "additionalProperties": false, "properties": properties } }),
+        )
+    };
+    let all = with(json!({
         "note": { "type": "string" },
+        "size": { "type": "string", "enum": ["small", "large"] },
         "answer": { "type": "object" },
+        "tags": { "type": "array", "items": { "type": "string", "enum": ["new", "old"] } },
         "items": { "type": "array", "items": { "type": "object", "additionalProperties": false, "properties": {
             "price": { "type": "integer" } } } },
-    } } });
+    }));
     assert_eq!(
-        line(&tool),
-        "shop_add answer answer.* items items[].price note"
+        all,
+        "shop_add answer answer.* items items[].price note size=small|large tags tags[]=new|old"
     );
+    // What could let anything in is refused, and not taken for an ordinary argument.
+    for unclear in [
+        json!({ "type": ["object", "null"] }),
+        json!({}),
+        json!({ "type": "array" }),
+        json!({ "type": "string", "pattern": "a" }),
+    ] {
+        let of = json!({ "note": unclear });
+        let said = std::panic::catch_unwind(|| with(of.clone()));
+        assert!(said.is_err(), "{of}");
+    }
 }
 
 /// The folder is from scripts/real-tools.sh. Made-up homes, and no store of the user's.
