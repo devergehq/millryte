@@ -125,6 +125,8 @@ pub enum Not {
     /// Another version than its release says. Only a download can be that, and it is only for the log.
     Other(String),
     Read(String),
+    /// There is no room to unpack it.
+    NoRoom(String),
 }
 
 impl std::fmt::Display for Not {
@@ -137,7 +139,7 @@ impl std::fmt::Display for Not {
             Not::Newer(than) => write!(f, "it is not newer than {than}, which you have"),
             Not::Version(v) => write!(f, "its version, {v}, is not made of three plain numbers"),
             Not::Other(v) => write!(f, "it is version {v}, and not the one of its release"),
-            Not::Read(e) => write!(f, "it could not be read: {e}"),
+            Not::Read(e) | Not::NoRoom(e) => write!(f, "it could not be read: {e}"),
         }
     }
 }
@@ -169,7 +171,7 @@ pub fn accept(
     };
     let size = std::fs::metadata(&files.zip).map_err(read)?.len();
     // Unpacked, it is two to three times as large.
-    store::room(into, size * 4).map_err(|e| Not::Read(e.to_string()))?;
+    store::room(into, size * 4).map_err(|e| Not::NoRoom(e.to_string()))?;
     // Unlike `ditto`, `tar` is documented to write nothing outside the folder, neither through `..` nor through a link.
     let (zip, to) = (text(&files.zip)?, text(into)?);
     let args = ["-x", "-f", &zip, "-C", &to];

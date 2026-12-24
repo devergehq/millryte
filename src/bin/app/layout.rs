@@ -4,10 +4,10 @@
 use millryte::status::{State, Status, ToolStatus};
 use millryte::supervisor::Act;
 use millryte::update::helper::{and, Answer, Told};
-use millryte::update::offers::Offer;
+use millryte::update::offers::{Look, Looking, Offer};
 use millryte::update::words::{self, Said};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -28,6 +28,8 @@ pub enum Action {
     PutBackByHand(Box<Told>),
     /// Install the version that waits. The names are the tools that the question named, if there was one.
     Install(String, Vec<String>, Option<Question>),
+    /// Look for a new version now, and answer in a window.
+    Check,
     /// Show these files in the Finder.
     Show(Vec<PathBuf>),
     /// The page of System Settings where macOS lets an app change other apps.
@@ -321,6 +323,28 @@ fn offer(s: &Status, o: &Offer) -> Entry {
     }
 }
 
+/// Asks whether there is a new version.
+fn check(s: &Status, l: &Look) -> Entry {
+    let label = match &l.now {
+        None => words::CHECK.into(),
+        Some(Looking::Asking) => "Checking for updates…".into(),
+        Some(Looking::Downloading(v)) => format!("Downloading Millryte {v}…"),
+    };
+    let updating = s.notice.is_some() || s.offer.as_ref().is_some_and(|o| o.trying);
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = now.map_or(0, |n| n.as_secs());
+    Entry {
+        below: l
+            .last
+            .map(|at| words::last_checked(at, now))
+            .unwrap_or_default(),
+        ..entry(
+            &label,
+            (l.now.is_none() && !updating).then_some(Action::Check),
+        )
+    }
+}
+
 /// What the user has to agree to before it is installed.
 pub fn although(s: &Status) -> Option<Question> {
     let o = s.offer.as_ref().filter(|o| !o.ask.is_empty())?;
@@ -380,8 +404,9 @@ pub fn menu(s: &Status) -> Vec<Entry> {
     } else {
         entry("Quit Millryte", Some(Action::Quit))
     };
+    all.push(line());
+    all.extend(s.look.as_ref().map(|l| check(s, l)));
     all.extend([
-        line(),
         entry("Licences", Some(Action::Licences)),
         Entry { key: "q", ..quit },
     ]);
@@ -485,6 +510,7 @@ mod tests {
             commands: vec![],
             names: vec![],
             update: None,
+            look: None,
             offer: None,
             tools: vec![tool],
         }
@@ -492,6 +518,55 @@ mod tests {
 
     fn click(state: State) -> Option<Action> {
         menu(&status(state, None))[2].action.clone()
+    }
+
+    #[test]
+    fn the_check_for_updates_stands_above_the_licences_and_is_grey_while_it_cannot_be_clicked() {
+        let mut s = status(State::Running, None);
+        let row = |s: &Status| {
+            let m = menu(s);
+            let e = &m[m.len() - 3];
+            (e.label.clone(), e.below.clone(), e.action.clone())
+        };
+        assert_ne!(
+            row(&s).0,
+            "Check for updates…",
+            "not in a build that never updates itself"
+        );
+        s.look = Some(Look::default());
+        let can = Some(Action::Check);
+        assert_eq!(
+            row(&s),
+            ("Check for updates…".into(), String::new(), can.clone())
+        );
+        assert_eq!(menu(&s)[menu(&s).len() - 2].label, "Licences");
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let last = Some(now.unwrap().as_secs());
+        s.look = Some(Look { last, now: None });
+        let (_, below, action) = row(&s);
+        assert!(below.starts_with("Last checked today at "), "{below}");
+        assert_eq!(action, can);
+        for (now, label) in [
+            (Looking::Asking, "Checking for updates…"),
+            (
+                Looking::Downloading("0.15.0".into()),
+                "Downloading Millryte 0.15.0…",
+            ),
+        ] {
+            s.look = Some(Look {
+                last,
+                now: Some(now),
+            });
+            assert_eq!(row(&s), (label.into(), below.clone(), None));
+        }
+        s.look = Some(Look::default());
+        s.offer = Some(Offer {
+            trying: true,
+            ..Offer::default()
+        });
+        assert_eq!(row(&s).2, None, "an update is being tried");
+        (s.offer, s.notice) = (None, Some(millryte::status::Notice::default()));
+        assert_eq!(row(&s).2, None, "an update is not finished");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! The `millryte` command: what the menu shows and does, for agents and for a terminal.
 
 use millryte::config::Config;
-use millryte::control::{ask, hand_over, Ask};
+use millryte::control::{self, ask, hand_over, Ask};
 use millryte::status::{State, Status};
 use millryte::supervisor::Act;
 use millryte::update::release::{Files, Not};
@@ -16,13 +16,14 @@ Usage: millryte <command>
   start <tool>       Start a tool, also one the app has stopped trying to start
   stop <tool>        Stop a tool until it is started again, or the app is
   restart <tool>
+  check              Look for a new version of Millryte now. If there is one, it waits in the menu
   update <file>      Give Millryte a new version of itself from a file. It waits in the menu
   mcp                For an agent's settings: a connection to the tools, for as long as its session lives
   version
 
 <tool> is drafting-desk, review-desk, floor or rulebook.
 
-Exit codes: 0 done, 1 the tool did not get there or the file was not accepted, 64 wrong use, 69 Millryte is not running.
+Exit codes: 0 done, 1 the tool did not get there, the file was not accepted, or the check did not work, 64 wrong use, 69 Millryte is not running.
 ";
 
 fn fail(code: i32, why: &str) -> ! {
@@ -112,6 +113,17 @@ fn update(file: &str) -> ! {
     }
 }
 
+fn check() -> ! {
+    match control::check(&home()) {
+        Ok((good, text)) => {
+            millryte::answer!("{text}");
+            std::process::exit(i32::from(!good))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotConnected => fail(69, &e.to_string()),
+        Err(_) => fail(69, words::NO_ANSWER_TO_CHECK),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -124,6 +136,7 @@ fn main() {
         ["start", tool] => act(Act::Start, tool),
         ["stop", tool] => act(Act::Stop, tool),
         ["update", file] => update(file),
+        ["check"] => check(),
         ["restart", tool] => act(Act::Restart, tool),
         // For the app, which must not ask macOS this itself. Not in the help.
         ["port-holder", port] => match port.parse().ok().and_then(millryte::ports::holder) {

@@ -22,8 +22,10 @@ pub struct Fetch {
 pub enum Why {
     /// No connection. The server knows nothing of this request.
     Offline(String),
-    /// The server was reached, but gave no whole answer or none of use. Or this Mac could not take it.
+    /// The server was reached, but gave no whole answer or none of use.
     Other(String),
+    /// This Mac could not take it, for example because its disk is full.
+    Here(String),
     /// An address that is not at one of the hosts. Nothing was sent there.
     Elsewhere(String),
     /// The server said something other than 200.
@@ -36,7 +38,7 @@ pub enum Why {
 impl std::fmt::Display for Why {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Why::Offline(e) | Why::Other(e) => f.write_str(e),
+            Why::Offline(e) | Why::Other(e) | Why::Here(e) => f.write_str(e),
             Why::Elsewhere(at) => write!(f, "it leads to {at}, which is not one of the hosts"),
             Why::Status(s) => write!(f, "the server answered {s}"),
             Why::Circle => f.write_str("it leads from one address to the next and never ends"),
@@ -73,7 +75,7 @@ impl Fetch {
                     return match size {
                         Ok(n) if n <= most => Ok(()),
                         Ok(_) => Err(Why::TooBig),
-                        Err(e) => Err(Why::Other(e.to_string())),
+                        Err(e) => Err(Why::Here(e.to_string())),
                     };
                 }
                 (300..=399, Some(next)) => url = next,
@@ -100,7 +102,7 @@ impl Fetch {
         let protocol = format!("={}", origin.split(':').next().unwrap_or("https"));
         let to = to
             .to_str()
-            .ok_or_else(|| Why::Other("a path that is not UTF-8".into()))?;
+            .ok_or_else(|| Why::Here("a path that is not UTF-8".into()))?;
         let (most, seconds) = (most.to_string(), limit.as_secs().max(1).to_string());
         // `-q` first, or the user's own settings for curl count.
         #[rustfmt::skip]
@@ -118,6 +120,7 @@ impl Fetch {
                 Ok((status, (!next.is_empty()).then(|| next.to_owned())))
             }
             Some((Exit::Code(63), _)) => Err(Why::TooBig),
+            Some((Exit::Code(23), _)) => Err(Why::Here("the file could not be written".into())),
             // No address, no connection, too slow, or no HTTPS: a network that wants a login first answers in the host's place.
             Some((e @ Exit::Code(6 | 7 | 28 | 35 | 60), _)) => Err(Why::Offline(format!(
                 "no connection to {}: curl: {e}",
@@ -187,6 +190,15 @@ mod tests {
     }
 
     const S: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn what_this_mac_cannot_write_is_not_the_servers_fault() {
+        let (at, _) = server(|_| ok("abc"));
+        let d = tempfile::tempdir().unwrap();
+        // A folder is in the place of the file.
+        let e = fetch(&[&at]).get(&format!("{at}/x"), d.path(), 100, S);
+        assert!(matches!(e, Err(Why::Here(_))), "{e:?}");
+    }
 
     #[test]
     fn a_redirect_is_followed_only_to_a_host_that_is_allowed() {

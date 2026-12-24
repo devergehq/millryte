@@ -628,6 +628,7 @@ mod tests {
                 commands: vec![],
                 names: vec![],
                 update: None,
+                look: None,
                 offer: None,
                 tools,
             };

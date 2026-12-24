@@ -138,13 +138,29 @@ pub fn last(home: &Path, title: impl Fn(&str) -> String) -> Option<words::Said> 
         helper::Outcome::Worked => to == now,
         _ => helper::newer(&to, &now),
     };
-    words::ended(&r, until, title).filter(|_| of_use)
+    let mut said = words::ended(&r, until, title).filter(|_| of_use)?;
+    if !is_bad(home, &to) {
+        said.text = said.text.replace(words::NOT_AGAIN, "");
+    }
+    Some(said)
 }
 
-/// Whether this version is known not to work here. It is not offered again.
+/// Why this version did not work here, if so. Also when the user wants to try it again.
+pub fn did_not_work(home: &Path, version: &str) -> Option<helper::Report> {
+    let bad =
+        |r: &helper::Report| r.outcome == helper::Outcome::Bad && r.to.as_deref() == Some(version);
+    helper::Report::read(home).filter(bad)
+}
+
+/// Whether this version is known not to work here. It is not offered again, unless the user has asked for that.
 pub fn is_bad(home: &Path, version: &str) -> bool {
-    helper::Report::read(home)
-        .is_some_and(|r| r.outcome == helper::Outcome::Bad && r.to.as_deref() == Some(version))
+    let again = || std::fs::read_to_string(helper::again_file(home));
+    did_not_work(home, version).is_some() && again().ok().as_deref() != Some(version)
+}
+
+/// The user wants to try this version again, although it did not work here. That holds until the next update ends.
+pub fn try_again(home: &Path, version: &str) -> std::io::Result<()> {
+    std::fs::write(helper::again_file(home), version)
 }
 
 /// Clear the journal, however long that takes: while it says `holding`, commands wait.

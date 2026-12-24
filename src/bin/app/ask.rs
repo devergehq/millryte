@@ -3,6 +3,7 @@
 use millryte::place::{self, Moved, Opened, There};
 use millryte::seal::Bad;
 use millryte::update::message::Message;
+use millryte::update::offers::Found;
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
@@ -19,7 +20,7 @@ const QUIT: &str = "Quit";
 const NOT_MOVED: &str = "Millryte could not be moved.";
 
 struct Window {
-    says: &'static str,
+    says: String,
     more: String,
     /// The first one is what Return does.
     buttons: &'static [&'static str],
@@ -38,7 +39,7 @@ fn window(there: &There) -> Window {
         ),
     };
     Window {
-        says,
+        says: says.into(),
         more: more.into(),
         buttons,
         distrusts: false,
@@ -47,7 +48,7 @@ fn window(there: &There) -> Window {
 
 fn says(says: &'static str, more: &str) -> Window {
     Window {
-        says,
+        says: says.into(),
         more: more.into(),
         buttons: &[QUIT],
         distrusts: false,
@@ -129,7 +130,7 @@ pub fn tell(why: &Why) {
 pub fn words(why: &Why) -> Message {
     let w = stopped(why);
     Message {
-        title: w.says.into(),
+        title: w.says,
         text: w.more,
     }
 }
@@ -140,6 +141,37 @@ pub fn cannot_start(why: &str) -> Message {
         title: COULD_NOT.into(),
         text: because(why, "It keeps trying by itself."),
     }
+}
+
+const INSTALL: &str = "Install";
+const LATER: &str = "Later";
+const TRY_AGAIN: &str = "Try Again";
+const NOT_NOW: &str = "Not Now";
+const OK: &str = "OK";
+
+/// What a look for a new version came to.
+fn result(f: &Found) -> Window {
+    let (says, more) = millryte::update::words::found(f);
+    let buttons: &[_] = match f {
+        Found::Ready(_) => &[INSTALL, LATER],
+        Found::WentBack(..) => &[TRY_AGAIN, NOT_NOW],
+        Found::NoConnection | Found::NoAnswer | Found::NotSaved(_) => &[TRY_AGAIN, OK],
+        Found::Newest(_) | Found::Unsound(_) | Found::Nothing(_) | Found::Updating => &[OK],
+    };
+    Window {
+        says,
+        more,
+        buttons,
+        distrusts: false,
+    }
+}
+
+/// Shows it, from the running app. Whether the user wants what the first of two buttons says.
+pub fn wants(f: &Found, mtm: MainThreadMarker) -> bool {
+    let w = result(f);
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    alert(&w, mtm).runModal() == NSAlertFirstButtonReturn && w.buttons.len() > 1
 }
 
 fn not_opened(more: &str) -> Window {
@@ -214,7 +246,7 @@ fn warning() -> Option<Retained<NSImage>> {
 
 fn alert(w: &Window, mtm: MainThreadMarker) -> Retained<NSAlert> {
     let a = NSAlert::new(mtm);
-    a.setMessageText(&NSString::from_str(w.says));
+    a.setMessageText(&NSString::from_str(&w.says));
     a.setInformativeText(&NSString::from_str(&w.more));
     let icon = if w.distrusts { warning() } else { icon() };
     if let Some(icon) = icon {
@@ -222,7 +254,7 @@ fn alert(w: &Window, mtm: MainThreadMarker) -> Retained<NSAlert> {
     }
     for b in w.buttons {
         let b = a.addButtonWithTitle(&NSString::from_str(b));
-        if b.title().to_string() == QUIT {
+        if [QUIT, LATER, NOT_NOW].contains(&b.title().to_string().as_str()) {
             b.setKeyEquivalent(&NSString::from_str("\u{1b}"));
         }
     }
@@ -267,6 +299,25 @@ pub fn draw(folder: Option<String>) {
         ("could-not-start", stopped(&Why::Failed("x".into()))),
         ("not-opened-marked", not_opened(MARKED)),
         ("not-opened", not_opened(NOT_STARTED)),
+        ("check-newest", result(&Found::Newest("0.14.0".into()))),
+        ("check-ready", result(&Found::Ready("0.15.0".into()))),
+        ("check-no-connection", result(&Found::NoConnection)),
+        ("check-no-answer", result(&Found::NoAnswer)),
+        (
+            "check-not-saved",
+            result(&Found::NotSaved(
+                "there is not enough room on the disk".into(),
+            )),
+        ),
+        (
+            "check-went-back",
+            result(&Found::WentBack(
+                "0.15.0".into(),
+                Some("Floor: it does not answer".into()),
+            )),
+        ),
+        ("check-unsound", result(&Found::Unsound("0.15.0".into()))),
+        ("check-nothing", result(&Found::Nothing("0.14.0".into()))),
     ] {
         let file = format!("{folder}/window-{name}.png");
         let done = png(&w, mtm).is_some_and(|b| std::fs::write(&file, b).is_ok());
@@ -325,6 +376,23 @@ mod tests {
         unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
         assert_eq!(child.wait().unwrap().code(), Some(0));
         assert!(asked.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_answer_to_a_check_has_the_agreed_buttons() {
+        let v = || "0.15.0".to_owned();
+        for (f, buttons) in [
+            (Found::Newest(v()), &["OK"][..]),
+            (Found::Ready(v()), &["Install", "Later"]),
+            (Found::NoConnection, &["Try Again", "OK"]),
+            (Found::NoAnswer, &["Try Again", "OK"]),
+            (Found::NotSaved("x".into()), &["Try Again", "OK"]),
+            (Found::WentBack(v(), None), &["Try Again", "Not Now"]),
+            (Found::Unsound(v()), &["OK"]),
+            (Found::Nothing(v()), &["OK"]),
+        ] {
+            assert_eq!(result(&f).buttons, buttons, "{f:?}");
+        }
     }
 
     #[test]

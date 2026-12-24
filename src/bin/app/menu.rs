@@ -1,5 +1,6 @@
 //! Shows `layout::menu` in the menu bar and does what is clicked.
 
+use crate::ask as window;
 use crate::icon;
 use crate::layout::{self, Action, Entry, Mark, Question};
 use block2::RcBlock;
@@ -8,7 +9,7 @@ use millryte::config::Config;
 use millryte::links::Links;
 use millryte::supervisor::{Act, Supervisor};
 use millryte::update::helper::{Answer, Told};
-use millryte::update::offers::Offers;
+use millryte::update::offers::{Found, Offers};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
@@ -148,6 +149,32 @@ fn open_file(file: &str) {
     NSWorkspace::sharedWorkspace().openURL(&u);
 }
 
+/// Looks for a new version, and shows what came of it. `again`: a version that did not work here, which the user wants to try
+/// once more.
+fn check(tools: Arc<Supervisor>, offers: Arc<Offers>, again: Option<String>) {
+    std::thread::spawn(move || {
+        let found = offers.check(again.as_deref());
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main thread");
+            if !window::wants(&found, mtm) {
+                return;
+            }
+            match found {
+                Found::Ready(v) => {
+                    let now = tools.status();
+                    // What the menu asks before the same click.
+                    let agreed = now.offer.as_ref().map_or(vec![], |o| o.ask.clone());
+                    if layout::although(&now).is_none_or(|q| ask(&q, mtm)) {
+                        offers.install(&v, agreed);
+                    }
+                }
+                Found::WentBack(v, _) => check(tools, offers, Some(v)),
+                _ => check(tools, offers, again),
+            }
+        });
+    });
+}
+
 fn act(a: Action, i: &Inside) {
     let tools = i.tools.clone();
     match a {
@@ -200,6 +227,11 @@ fn act(a: Action, i: &Inside) {
                     offers.install(&version, agreed);
                 }
             });
+        }
+        Action::Check => {
+            if let Some(offers) = i.offers.clone() {
+                check(tools, offers, None);
+            }
         }
         Action::Show(files) => show(&files),
         Action::AllowInSettings => open_in_browser(ALLOW),

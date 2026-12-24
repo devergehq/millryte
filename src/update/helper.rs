@@ -198,6 +198,11 @@ impl Report {
     }
 
     pub fn put(&self, home: &Path) -> Result<()> {
+        // It was for one more try, and this is how that one ended.
+        match std::fs::remove_file(again_file(home)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         whole(&report_file(home), self)
     }
 }
@@ -253,6 +258,11 @@ pub fn forget(home: &Path) {
 
 pub fn report_file(home: &Path) -> PathBuf {
     home.join("update-result.json")
+}
+
+/// The version that did not work and that the user wants to try again.
+pub fn again_file(home: &Path) -> PathBuf {
+    home.join("update-again")
 }
 
 /// Every wait of the helper.
