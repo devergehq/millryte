@@ -428,9 +428,24 @@ fn a_second_click_does_nothing_while_the_first_is_at_work() {
         w.said(),
         "Millryte 0.9.0 was not installed. The battery is low. Nothing was changed."
     );
+    let n = w
+        .tools
+        .news()
+        .expect("the user has clicked, and may not look at the menu again");
+    assert_eq!(n.title, "Millryte 0.9.0 was not installed");
+    assert_eq!(n.text, "The battery is low. Nothing was changed.");
+    let said = w.said();
+    w.tools.in_menu(&n);
+    assert_eq!(w.said(), said, "the menu has said it");
+    assert_eq!(w.tools.news(), None, "once");
     assert_eq!((w.waits(), w.there()), (some("0.9.0"), some("0.9.0")));
     w.click(&[]);
     assert_eq!(w.said(), "", "that was the last one");
+    // The user is asked for permission, and says yes later.
+    w.tools.in_menu(&n);
+    assert_eq!(w.said(), said);
+    w.tools.told(&n);
+    assert_eq!(w.said(), "", "the notification says it now");
     w.ends.send(Ok(())).unwrap();
     soon("the app ends", || w.left.load(SeqCst) == 1);
     assert_eq!(w.begun.lock().unwrap().len(), 2);
@@ -466,6 +481,7 @@ fn the_user_is_asked_once_for_each_click_about_tools_that_do_not_work() {
         let o = w.offer().unwrap();
         assert_eq!(o.may, may);
         assert_eq!((o.ask, o.asked), (vec!["floor".to_owned()], n));
+        assert_eq!(w.tools.news(), None, "the question is on the screen");
         assert_eq!(w.said(), "");
     }
     w.click(&["floor"]);

@@ -78,6 +78,15 @@ fn main() {
         tools.quit();
         std::process::exit(0);
     });
+    // It has no way to show anything.
+    let (tools, home) = (app.tools.clone(), config.home.clone());
+    std::thread::spawn(move || loop {
+        if let Some(n) = tools.news() {
+            n.write_down(&home);
+            tools.told(&n);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    });
     if let Some(file) = opened {
         click_each(&app.tools, &format!("{}.links", config.identifier), file);
     }

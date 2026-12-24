@@ -26,6 +26,7 @@ pub mod journal;
 pub mod lock;
 pub mod look;
 pub mod message;
+pub mod news;
 pub mod offers;
 pub mod power;
 pub mod release;
@@ -126,20 +127,27 @@ impl std::fmt::Display for CalledOff {
     }
 }
 
+/// How long the menu says what is not a problem.
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// When this was written, if it is still so for the app that runs now. Somebody can have put another version in place by hand since.
+fn of_use(home: &Path, r: &helper::Report) -> Option<std::time::SystemTime> {
+    let (now, to) = (crate::version(), r.to.as_deref()?);
+    let so = match r.outcome {
+        helper::Outcome::Worked => to == now,
+        _ => helper::newer(to, &now),
+    };
+    let at = std::fs::metadata(helper::report_file(home)).and_then(|m| m.modified());
+    at.ok().filter(|_| so)
+}
+
 /// What to tell the user about the last update, for the app that runs now. The result is best effort, so it can be missing.
 pub fn last(home: &Path, title: impl Fn(&str) -> String) -> Option<words::Said> {
     let r = helper::Report::read(home)?;
-    let (now, to) = (crate::version(), r.to.clone()?);
-    let at = std::fs::metadata(helper::report_file(home)).and_then(|m| m.modified());
     // What works needs no line for ever.
-    let until = at.ok()? + Duration::from_secs(24 * 60 * 60);
-    // Somebody can have put another version in place by hand since. Then this is no longer so.
-    let of_use = match r.outcome {
-        helper::Outcome::Worked => to == now,
-        _ => helper::newer(&to, &now),
-    };
-    let mut said = words::ended(&r, until, title).filter(|_| of_use)?;
-    if !is_bad(home, &to) {
+    let until = of_use(home, &r)? + DAY;
+    let mut said = words::ended(&r, until, title)?;
+    if !is_bad(home, r.to.as_deref()?) {
         said.text = said.text.replace(words::NOT_AGAIN, "");
     }
     Some(said)

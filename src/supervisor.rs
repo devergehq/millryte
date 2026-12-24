@@ -5,6 +5,7 @@ use crate::status::{Notice, State, Status, ToolStatus};
 use crate::tool::{Msg, Runner, Shared};
 use crate::update;
 use crate::update::helper::{Answer, Told};
+use crate::update::news::News;
 use crate::update::offers::{Found, Look, Offer};
 use crate::update::words::{self, Said};
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,8 @@ pub struct Supervisor {
     /// Looks for a new version now. As `file`.
     check: OnceLock<OnCheck>,
     look: Mutex<Option<Look>>,
+    /// For a notification.
+    news: Mutex<Option<News>>,
 }
 
 impl Supervisor {
@@ -78,6 +81,7 @@ impl Supervisor {
             file: OnceLock::new(),
             check: OnceLock::new(),
             look: Mutex::default(),
+            news: Mutex::default(),
         }
     }
 
@@ -166,6 +170,7 @@ impl Supervisor {
             file: OnceLock::new(),
             check: OnceLock::new(),
             look: Mutex::default(),
+            news: Mutex::default(),
         })
     }
 
@@ -218,6 +223,29 @@ impl Supervisor {
     /// About an update that is over, or was not begun. In the menu and in the status.
     pub fn update(&self, said: Option<Said>) {
         *self.update.lock().unwrap() = said;
+    }
+
+    pub fn tell(&self, n: News) {
+        *self.news.lock().unwrap() = Some(n);
+    }
+
+    /// What a notification has to say now, once. Whoever takes it shows it, and then says `told` or `in_menu`.
+    pub fn news(&self) -> Option<News> {
+        self.news.lock().unwrap().take()
+    }
+
+    /// macOS has shown it.
+    pub fn told(&self, n: &News) {
+        n.told(&self.home);
+        let mut update = self.update.lock().unwrap();
+        if *update == Some(n.said()) {
+            *update = None;
+        }
+    }
+
+    /// macOS does not show it, or not yet. If the menu says something about an update already, that is the same or more.
+    pub fn in_menu(&self, n: &News) {
+        self.update.lock().unwrap().get_or_insert_with(|| n.said());
     }
 
     pub(crate) fn offer(&self, o: Option<Offer>) {

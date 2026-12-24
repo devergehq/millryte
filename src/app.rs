@@ -1,7 +1,7 @@
 //! What an app does at its start, with or without a menu.
 
 use crate::commands;
-use crate::config::{Config, Timing};
+use crate::config::{Config, Timing, ToolConfig};
 use crate::control;
 use crate::names;
 use crate::status::{self, Notice, ToolStatus};
@@ -10,6 +10,7 @@ use crate::update::again::{Again, Seen, Went, NO_PROCESS};
 use crate::update::begin::Begin;
 use crate::update::jobs::Launchd;
 use crate::update::journal::{self, Owner, State};
+use crate::update::news;
 use crate::update::offers::{Offers, With};
 use crate::update::release::Releases;
 use crate::update::{self, Helper, Patience, Start};
@@ -96,10 +97,11 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
     });
     let home = config.home.clone();
     let real = config.real;
+    let table = config.tools.clone();
     match start {
         // The update is over but for its helper, which only has to go away.
         Start::Go => {
-            say_the_end(&home, &tools);
+            say_the_end(&home, &table, &tools);
             begin_names(real, &home, &tools);
             if let Some(w) = watch {
                 std::thread::spawn(move || {
@@ -111,6 +113,7 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
             }
         }
         Start::Check => {
+            news::remember(&home);
             if let Some(w) = watch {
                 let tools = tools.clone();
                 std::thread::spawn(move || {
@@ -128,7 +131,7 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
                     tools.say(Some(Notice::from_helper(t, |n| tools.title(n))));
                 });
                 tools.accept_changes();
-                say_the_end(&home, &tools);
+                say_the_end(&home, &table, &tools);
                 // Not before: a tool is started again when it gets its name, and the helper would find it down.
                 begin_names(real, &home, &tools);
             });
@@ -227,14 +230,18 @@ pub fn offers(
 
 /// How the last update ended. The helper can write that late, up to when it closes the update, and before that nobody can begin
 /// another one.
-fn say_the_end(home: &Path, tools: &Arc<Supervisor>) {
-    let last = |home: &Path, tools: &Supervisor| {
+fn say_the_end(home: &Path, table: &[ToolConfig], tools: &Arc<Supervisor>) {
+    let table = table.to_owned();
+    let last = move |home: &Path, tools: &Supervisor| {
         // Asked first: what is there after the end stays.
         let open = journal::read(home).is_ok_and(|j| j.owner == Owner::Helper);
         let said = update::last(home, |t| tools.title(t));
         let wait = open && said.is_none();
         if !wait {
             tools.update(said);
+            if let Some(n) = news::due(home, &table, |t| tools.title(t)) {
+                tools.tell(n);
+            }
         }
         wait
     };

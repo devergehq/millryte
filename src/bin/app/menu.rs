@@ -3,6 +3,7 @@
 use crate::ask as window;
 use crate::icon;
 use crate::layout::{self, Action, Entry, Mark, Question};
+use crate::notify;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use millryte::config::Config;
@@ -31,6 +32,8 @@ use std::time::{Duration, Instant};
 
 struct Inside {
     tools: Arc<Supervisor>,
+    /// Where a test copy writes its news, which shows none.
+    writes_news: Option<PathBuf>,
     /// Not in an app that does not update itself.
     offers: Option<Arc<Offers>>,
     /// How many times the menu has asked about tools that do not work.
@@ -107,6 +110,21 @@ fn quit(tools: Arc<Supervisor>) {
         // 0: macOS leaves the app down until the next login, or until it is opened.
         std::process::exit(0);
     });
+}
+
+thread_local! {
+    /// On the main thread, for `open`.
+    static MENU: RefCell<Option<Retained<Menu>>> = const { RefCell::new(None) };
+}
+
+/// As a click on the icon. On the main thread, which it keeps until the menu is closed.
+pub fn open() {
+    let menu = MENU.with(|m| m.borrow().clone());
+    if let (Some(menu), Some(mtm)) = (menu, MainThreadMarker::new()) {
+        if let Some(b) = menu.ivars().item.button(mtm) {
+            unsafe { b.performClick(None) };
+        }
+    }
 }
 
 /// Two buttons. Return means no.
@@ -247,6 +265,7 @@ impl Menu {
         tools: Arc<Supervisor>,
         offers: Option<Arc<Offers>>,
         links: Links,
+        writes_news: Option<PathBuf>,
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
@@ -256,6 +275,7 @@ impl Menu {
         item.setMenu(Some(&menu));
         let inside = Inside {
             tools,
+            writes_news,
             offers,
             asked: Cell::new(0),
             links,
@@ -284,6 +304,15 @@ impl Menu {
                     Action::Install(o.version.clone(), o.ask.clone(), Some(q)),
                     i,
                 );
+            }
+        }
+        if let Some(n) = i.tools.news() {
+            match &i.writes_news {
+                Some(home) => {
+                    n.write_down(home);
+                    i.tools.told(&n);
+                }
+                None => notify::show(n, i.tools.clone()),
             }
         }
         let icon = (layout::says(&now), layout::beside_icon(&now));
@@ -419,12 +448,21 @@ fn symbol(m: Mark) -> Option<Retained<NSImage>> {
     )
 }
 
-/// Does not return.
-pub fn run(tools: Arc<Supervisor>, offers: Option<Arc<Offers>>, links: Links) -> ! {
+/// Does not return. With `writes_news`, news go to a file in this folder, and macOS is never asked about notifications.
+pub fn run(
+    tools: Arc<Supervisor>,
+    offers: Option<Arc<Offers>>,
+    links: Links,
+    writes_news: Option<PathBuf>,
+) -> ! {
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let menu = Menu::new(tools, offers, links, mtm);
+    if writes_news.is_none() {
+        notify::listen();
+    }
+    let menu = Menu::new(tools, offers, links, writes_news, mtm);
+    MENU.with(|m| m.replace(Some(menu.clone())));
     app.setDelegate(Some(ProtocolObject::from_ref(&*menu)));
     menu.refresh(mtm);
     let each_second = RcBlock::new(move |_: NonNull<NSTimer>| menu.refresh(mtm));

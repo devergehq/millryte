@@ -28,6 +28,8 @@ pub struct Said {
     pub open: Vec<String>,
     /// Only for the app itself, to know when this need not be said any more.
     #[serde(skip)]
+    pub until: Option<SystemTime>,
+    #[serde(skip)]
     pub unchecked: Option<Box<Unchecked>>,
 }
 
@@ -52,6 +54,10 @@ pub fn still(
     title: impl Fn(&str) -> String,
 ) {
     let Some(s) = said else { return };
+    if s.until.is_some_and(|u| now >= u) {
+        *said = None;
+        return;
+    }
     let Some(u) = &mut s.unchecked else { return };
     u.tools.retain(|t| !works(t));
     if u.tools.is_empty() || now >= u.until {
@@ -350,18 +356,89 @@ pub fn ended(r: &Report, until: SystemTime, title: impl Fn(&str) -> String) -> O
     if !r.kept.is_empty() {
         let names: Vec<String> = r.kept.iter().map(|(t, _)| t.clone()).collect();
         let tools = and(&all(&names));
-        said.text += &if names.len() == 1 {
-            format!(
-                " {tools} has its data from before the update again. A copy of what it held after the update is kept."
-            )
-        } else {
-            format!(
-                " {tools} have their data from before the update again. Copies of what they held after the update are kept."
-            )
-        };
+        said.text += &put_back(&names, &tools);
         said.kept = r.kept.iter().map(|(_, at)| at.clone()).collect();
     }
     Some(said)
+}
+
+fn put_back(names: &[String], tools: &str) -> String {
+    if names.len() == 1 {
+        format!(
+            " {tools} has its data from before the update again. A copy of what it held after the update is kept."
+        )
+    } else {
+        format!(
+            " {tools} have their data from before the update again. Copies of what they held after the update are kept."
+        )
+    }
+}
+
+/// A tool of this version, by its title.
+pub struct Change {
+    pub title: String,
+    /// Before and now, if both are known.
+    pub versions: Option<(String, String)>,
+}
+
+/// The notification about a version that works: the title and the text. `unchecked` did not work before, neither in the app nor
+/// on a copy of its data.
+pub fn news_installed(
+    to: &str,
+    tools: &[Change],
+    unchecked: &[String],
+    title: impl Fn(&str) -> String,
+) -> (String, String) {
+    let versions = |c: &Change| c.versions.clone();
+    let new = |c: &Change| {
+        let (old, now) = versions(c).filter(|(o, n)| o != n)?;
+        Some(format!("{} {old} → {now}", c.title))
+    };
+    let news: Vec<String> = tools.iter().filter_map(new).collect();
+    let mut all = vec![];
+    if !news.is_empty() {
+        all.push(format!("{}.", news.join(", ")));
+    }
+    // Only if that is known of each.
+    if tools.iter().all(|c| c.versions.is_some()) {
+        all.extend(match (news.len(), tools.len() - news.len()) {
+            (_, 0) => None,
+            (0, _) => Some("The tools are unchanged.".to_owned()),
+            (_, 1) => Some("The other tool is unchanged.".to_owned()),
+            _ => Some("The other tools are unchanged.".to_owned()),
+        });
+    }
+    if !unchecked.is_empty() {
+        let names: Vec<String> = unchecked.iter().map(|t| title(t)).collect();
+        all.push(format!(
+            "{} already had a problem before the update.",
+            and(&names)
+        ));
+    }
+    (format!("Millryte {to} is installed"), all.join(" "))
+}
+
+/// About a version that was taken back.
+pub fn news_went_back(r: &Report, title: impl Fn(&str) -> String) -> Option<(String, String)> {
+    let (from, to) = (r.from.as_deref()?, r.to.as_deref()?);
+    let names: Vec<String> = r.kept.iter().map(|(t, _)| title(t)).collect();
+    let data = if r.safe {
+        " No data was lost.".to_owned()
+    } else if names.is_empty() {
+        String::new()
+    } else {
+        put_back(&names, &and(&names))
+    };
+    let title = format!("Millryte {to} did not work");
+    Some((title, format!("{from} is running again.{data}")))
+}
+
+/// About a version that was not installed after a click. The reason is the menu's.
+pub fn news_put_off(to: &str, said: &Said) -> (String, String) {
+    let title = format!("Millryte {to} was not installed");
+    let text = said.text.strip_prefix(&format!("{title}. "));
+    let text = text.unwrap_or(&said.text).to_owned();
+    (title, text)
 }
 
 /// Why the update to this version was not begun. Nothing real has changed.
@@ -415,6 +492,7 @@ mod tests {
             why: Some("Floor: it does not answer".into()),
             unchecked: vec![],
             kept: vec![],
+            safe: false,
             open: None,
         }
     }
@@ -555,6 +633,69 @@ mod tests {
         assert_eq!(
             last_checked(at(31, 8, 0), at(32, 7, 0)),
             "Last checked yesterday at 08:00"
+        );
+    }
+
+    #[test]
+    fn what_a_notification_says() {
+        let tool = |title: &str, old: &str, now: &str| Change {
+            title: title.into(),
+            versions: (!old.is_empty()).then(|| (old.into(), now.into())),
+        };
+        let desk = || tool("Drafting Desk", "0.12.0", "0.13.0");
+        let floor = || tool("Floor", "0.5.2", "0.5.2");
+        let book = || tool("Rulebook", "0.2.5", "0.2.5");
+        let says = |tools: &[Change], unchecked: &[&str]| {
+            let unchecked: Vec<_> = unchecked.iter().map(|u| (*u).to_owned()).collect();
+            let (title, text) = news_installed("0.14.0", tools, &unchecked, title);
+            assert_eq!(title, "Millryte 0.14.0 is installed");
+            text
+        };
+        assert_eq!(
+            says(&[desk(), floor(), book()], &[]),
+            "Drafting Desk 0.12.0 → 0.13.0. The other tools are unchanged."
+        );
+        assert_eq!(says(&[floor(), book()], &[]), "The tools are unchanged.");
+        assert_eq!(
+            says(&[desk(), floor()], &["floor"]),
+            "Drafting Desk 0.12.0 → 0.13.0. The other tool is unchanged. Floor already had a problem before the update."
+        );
+        assert_eq!(says(&[desk()], &[]), "Drafting Desk 0.12.0 → 0.13.0.");
+        // Nothing is claimed about one whose version is not known.
+        let unknown = || tool("Floor", "", "");
+        assert_eq!(
+            says(&[desk(), unknown()], &[]),
+            "Drafting Desk 0.12.0 → 0.13.0."
+        );
+        assert_eq!(says(&[unknown()], &[]), "");
+
+        let mut r = report(Outcome::Bad);
+        r.safe = true;
+        r.kept = vec![("floor".into(), "/b/floor.db".into())];
+        let (t, text) = news_went_back(&r, title).unwrap();
+        assert_eq!(t, "Millryte 0.9.0 did not work");
+        assert_eq!(text, "0.8.0 is running again. No data was lost.");
+        // Not known, as from a helper that does not say so.
+        r.safe = false;
+        assert_eq!(
+            news_went_back(&r, title).unwrap().1,
+            "0.8.0 is running again. Floor has its data from before the update again. A copy of what it held after the update \
+             is kept."
+        );
+        r.kept.clear();
+        assert_eq!(
+            news_went_back(&r, title).unwrap().1,
+            "0.8.0 is running again."
+        );
+
+        let low = CalledOff::Later("The battery is low".into());
+        let off = |e| news_put_off("0.9.0", &called_off("0.9.0", e, title));
+        assert_eq!(
+            off(&low),
+            (
+                "Millryte 0.9.0 was not installed".into(),
+                "The battery is low. Nothing was changed.".into()
+            )
         );
     }
 
