@@ -58,12 +58,7 @@ for SAYS in "$(field "$FROM" version)" "$(field "$APP/Contents/Info.plist" CFBun
   [[ "$SAYS" == "$VERSION" ]] || fail "it says that it is $SAYS, and here is $VERSION"
 done
 on_main "$ROOT" "$MAIN" "$COMMIT"
-# So a version is one commit and no other, whoever packs it and wherever. A merge has several parents, and one of them can be the
-# commit that set it.
-for BEFORE in $(git -C "$ROOT" rev-parse "HEAD^@"); do
-  [[ "$(git -C "$ROOT" show "$BEFORE:Cargo.toml" | package_version)" != "$VERSION" ]] \
-    || fail "version $VERSION is older than this commit. A release needs a number of its own, set in its last commit"
-done
+set_here "$ROOT" "$VERSION"
 # The commit has the list, so this can only differ if somebody made the app in another way.
 LIST="$ROOT/resources/tools.json"
 N="$(field "$LIST" tools)"

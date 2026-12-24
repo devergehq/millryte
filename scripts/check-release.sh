@@ -236,7 +236,7 @@ cat > "$DIR/apple/xcrun" <<'P'
 #!/bin/sh
 echo "$1 $2" >> "$ASKED"
 case "$1 $2" in
-  "notarytool submit") [ -z "$STATUS" ] || echo "{ \"id\": \"abc\", \"status\": \"$STATUS\" }"; exit "${SUBMIT:-0}" ;;
+  "notarytool submit") echo "$*" > "$ASKED.how"; [ -z "$STATUS" ] || echo "{ \"id\": \"abc\", \"status\": \"$STATUS\" }"; exit "${SUBMIT:-0}" ;;
   "notarytool log") echo "what Apple found" ;;
   "stapler staple") exit "${STAPLE:-0}" ;;
   "stapler validate") exit "${VALIDATE:-0}" ;;
@@ -258,6 +258,12 @@ that "an error where the answer should be is not taken for one" eval '! apple ST
 rm "$DIR/apple/plutil"
 that "an answer that does not get into the app stops it" eval '! apple STATUS=Accepted STAPLE=1 && ! apple STATUS=Accepted VALIDATE=1'
 that "and so does a no from macOS" eval '! apple STATUS=Accepted SPCTL=3'
+that "it signs in with what is stored on this Mac" grep -qF -- "--keychain-profile me --wait" "$ASKED.how"
+with_key() { : > "$ASKED"; env "$@" STATUS=Accepted PATH="$DIR/apple:$PATH" "$ROOT/scripts/notarize.sh" "$DIR/some/Millryte.app" --key "$DIR/key.p8" > "$DIR/said" 2>&1; }
+echo key > "$DIR/key.p8"
+that "or with a team key" eval 'with_key ASC_KEY_ID=K1 ASC_ISSUER_ID=I1 && grep -qF -- "--key $DIR/key.p8 --key-id K1 --issuer I1 --wait" "$ASKED.how"'
+that "but not with half of one" eval '! with_key ASC_KEY_ID=K1 ASC_ISSUER_ID= && [[ ! -s "$ASKED" ]]'
+: > "$DIR/key.p8"; that "nor with an empty one" eval '! with_key ASC_KEY_ID=K1 ASC_ISSUER_ID=I1 && [[ ! -s "$ASKED" ]]'
 
 # ---- The whole app, from a copy of this repository as it is here, with the made-up tools on its list.
 M="$DIR/millryte"; mkdir "$M" "$DIR/app"; git init -q "$M"
@@ -293,6 +299,128 @@ that "it has the licences of everything inside" eval '
   [[ -s "$APP/Contents/Resources/Licences-Rust.html" && -s "$APP/Contents/Resources/NOTICE" && -s "$APP/Contents/Resources/LICENSE" ]]'
 that "and may be given to others" eval '[[ "$(plutil -extract not_for_others raw "$APP/Contents/Resources/built-from.json")" == 0 ]]'
 that "a finished app is not replaced" no "is not replaced" release
+
+# ---- The steps on GitHub, in a copy of the app's repository. GitHub, Apple and the keychain are stand-ins.
+H="$DIR/on-github"; git clone -q "$M" "$H"; git clone -q --bare "$M" "$DIR/public.git"
+cp "$GIT_CONFIG_GLOBAL" "$DIR/gitconfig-there"
+printf '[url "%s"]\n insteadOf = https://github.com/devergehq/millryte\n' "$DIR/public.git" >> "$DIR/gitconfig-there"
+step() { GIT_CONFIG_GLOBAL="$DIR/gitconfig-there" PATH="$DIR/there:$PATH" "$H/scripts/on-github.sh" "$@" > "$DIR/said" 2>&1; }
+that "the tag of this version is taken" step tag v0.0.9
+that "but not that of another version" no "this commit is version 0.0.9" step tag v0.0.8
+for T in v0.0.9-1 0.0.9 v0.0 vnext; do that "nor $T" no "looks like v1.2.3" step tag "$T"; done
+git -C "$DIR/public.git" update-ref refs/heads/main "$(git -C "$M" rev-parse HEAD^)"
+that "nor on a commit that is not on main" no "is not on the main branch" step tag v0.0.9
+commit "$H" later; git -C "$H" push -q "$DIR/public.git" +HEAD:main
+that "nor on a commit after the one that set the version" no "is older than this commit" step tag v0.0.9
+git -C "$H" reset -q --hard HEAD^
+
+that "it knows which Node and pnpm the tools need" eval 'step versions && [[ "$(cat "$DIR/said")" == "node=$NODE
+pnpm=$PNPM $PNPM" ]]'
+
+# A server that wants a password, for a private tool.
+mkdir "$DIR/served"; git clone -q --bare "$R/floor" "$DIR/served/floor.git"; git -C "$DIR/served/floor.git" update-server-info
+cat > "$DIR/server.py" <<'P'
+import base64, functools, http.server, sys
+class S(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.headers.get("Authorization") != "Basic " + base64.b64encode(b"x-access-token:right").decode():
+            self.send_response(401); self.send_header("WWW-Authenticate", "Basic"); self.send_header("Content-Length", "0"); self.end_headers()
+        else: super().do_GET()
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), functools.partial(S, directory=sys.argv[1]))
+open(sys.argv[2], "w").write(str(s.server_port)); s.serve_forever()
+P
+python3 "$DIR/server.py" "$DIR/served" "$DIR/port" & SERVER=$!
+for ((n = 0; n < 100; n++)); do [[ ! -s "$DIR/port" ]] || break; sleep 0.1; done
+AT="http://127.0.0.1:$(cat "$DIR/port")/floor.git"
+sed -i '' -e "s|\"$R/floor\"|\"$AT\"|" "$H/resources/tools.json"
+mkdir "$DIR/sources"
+that "a private tool without a token stops it" eval '! TOKEN= step sources "$DIR/sources" && grep -q "floor cannot be read, and there is no token" "$DIR/said"'
+that "and so does a wrong one" eval '! TOKEN=wrong step sources "$DIR/sources" && grep -q "cannot be read with this token" "$DIR/said" && ! grep -q wrong "$DIR/said"'
+that "with the right one it is copied, and the others are left alone" eval 'TOKEN=right step sources "$DIR/sources" && [[ "$(ls "$DIR/sources")" == floor.git ]]'
+that "the token is in no file afterwards" eval '! grep -rq right "$DIR/sources" "$DIR/gitconfig-there" "$TMPDIR"'
+kill "$SERVER"; wait "$SERVER" 2>/dev/null
+that "and the build gets the copy under the tool's own address" eval '[[ "$(GIT_CONFIG_GLOBAL="$DIR/gitconfig-there" git ls-remote "$AT" HEAD | cut -f1)" == "$(head_of floor)" ]]'
+git -C "$H" checkout -q .
+
+# What a private tool says when it cannot be built.
+change floor src/main.rs "echo 'compile_error!(\"PRIVATE WORDS\");' >>"
+list > "$H/resources/tools.json"; undo; git -C "$R/floor" branch -q broken "$(field "$H/resources/tools.json" tools.2.commit)"
+git -C "$R/floor" symbolic-ref HEAD refs/heads/broken; commit "$H" broken; mkdir "$DIR/there-app"
+that "a tool that cannot be built is named" no "the build stopped at: floor." step build "$DIR/there-app"
+that "and nothing else is said about it" eval '[[ "$(wc -l < "$DIR/said")" -eq 2 ]] && ! grep -q -e PRIVATE -e "$DIR" -e error "$DIR/said"'
+# So that the check above can fail.
+that "though the build itself does say it" eval '! SIGN_ID=- "$H/scripts/bundle-mac.sh" --release "$DIR/there-app" > "$DIR/said" 2>&1 && grep -q "PRIVATE WORDS" "$DIR/said"'
+git -C "$R/floor" symbolic-ref HEAD refs/heads/main; git -C "$H" reset -q --hard HEAD^
+sed -i '' -e '1,/^version/s/^version = .*/version = "0.0.10"/' "$H/Cargo.toml"; commit "$H" "without the lock file"
+that "and so is Millryte itself" no "the build stopped at: Millryte itself." step build "$DIR/there-app"
+git -C "$H" reset -q --hard HEAD^
+
+# The rest with the app from above.
+printf '#!/bin/sh\necho PRIVATE WORDS; ditto "%s" "$2/Millryte.app"\n' "$APP" > "$H/scripts/bundle-mac.sh"
+that "a build that works says only the sum" eval 'step build "$DIR/there-app" && [[ "$(cat "$DIR/said")" =~ ^sum=[0-9a-f]{64}$ ]]'
+SUM="$(sed 's/sum=//' "$DIR/said")" U="$DIR/there-app/not-signed-not-a-release.zip"
+mkdir "$DIR/there"; export GH="$DIR/gh"; mkdir "$GH" # is: draft or public. files/: what is on it
+cat > "$DIR/there/gh" <<'P'
+#!/bin/bash
+echo "$*" >> "$GH/asked"
+[[ "$1" == release ]] || exit 9
+case "$2" in
+  list) [[ ! -e "$GH/is" ]] || echo v0.0.9 ;;
+  view) [[ -e "$GH/is" ]] || exit 1
+        case "$*" in *isDraft*) if [[ "$(cat "$GH/is")" == draft ]]; then echo true; else echo false; fi ;; *assets*) ls "$GH/files" ;; esac ;;
+  create) [[ " $* " == *" --draft "* && " $* " == *" --verify-tag "* ]] && echo draft > "$GH/is" || echo public > "$GH/is"; mkdir -p "$GH/files" ;;
+  upload) shift 3; for F in "$@"; do [[ "$F" == --* ]] || cp "$F" "$GH/files/"; done ;;
+  download) [[ -e "$GH/files/$5" ]] && cp "$GH/files/$5" "$7/" ;;
+  delete-asset) rm "$GH/files/$4" ;;
+  *) exit 9 ;;
+esac
+P
+chmod +x "$DIR/there/gh"
+that "with no release there is nothing to clear" step clear v0.0.9
+that "the first file makes a draft" eval 'step save v0.0.9 "$U" && [[ "$(cat "$GH/is")" == draft && "$(ls "$GH/files")" == "${U##*/}" ]]'
+mkdir "$DIR/back"
+that "the app comes back whole" eval 'step fetch v0.0.9 "$SUM" "$DIR/back" && codesign --verify --deep --strict "$DIR/back/Millryte.app"'
+that "but not if somebody changed it" eval 'echo x >> "$GH/files/${U##*/}"; rm -r "$DIR/back"; mkdir "$DIR/back"; ! step fetch v0.0.9 "$SUM" "$DIR/back" && [[ ! -e "$DIR/back/Millryte.app" ]]'
+that "nor without a sum" eval '! step fetch v0.0.9 "" "$DIR/back"'
+that "at the end it is taken off, and the rest stays" eval 'echo x > "$DIR/x.zip"; step save v0.0.9 "$DIR/x.zip" && step clear v0.0.9 && [[ "$(ls "$GH/files")" == x.zip ]]'
+that "and once more is no fault" step clear v0.0.9
+echo public > "$GH/is"
+that "a release that people can see is not changed" eval '! step save v0.0.9 "$U" && grep -q "not a draft any more" "$DIR/said" && [[ "$(ls "$GH/files")" == x.zip ]]'
+that "no step ever publishes one" eval '! grep -q -e "release edit" -e "draft=false" "$GH/asked" && ! grep -q "release edit" "$ROOT/scripts/on-github.sh" "$ROOT/.github/workflows/release.yml"'
+
+that "the certificate is never put into a keychain outside GitHub" eval '! GITHUB_ACTIONS= P12=eA== P12_PASSWORD=x step certificate && grep -q "only for GitHub" "$DIR/said"'
+cat > "$DIR/there/security" <<'P'
+#!/bin/bash
+echo "$1" >> "$GH/keychain"
+case "$1" in
+  find-identity) for ((i = 1; i <= CERTS; i++)); do echo "  $i) 0123456789ABCDEF0123456789ABCDEF0123456$i \"Developer ID Application: Somebody (TEAM)\""; done ;;
+  list-keychains) [[ $# -gt 3 ]] && printf '%s\n' "${@:5}" > "$GH/keychains" || echo '    "/a folder/login.keychain-db"' ;;
+esac
+P
+chmod +x "$DIR/there/security"; export GITHUB_ENV="$DIR/github-env"
+cert() { : > "$GITHUB_ENV"; GITHUB_ACTIONS=true RUNNER_TEMP="$DIR" P12="$(echo made-up | /usr/bin/base64)" P12_PASSWORD="the password" CERTS="$1" step certificate; }
+that "the certificate's fingerprint is handed on" eval 'cert 1 && [[ "$(cat "$GITHUB_ENV")" == SIGN_ID=0123456789ABCDEF0123456789ABCDEF01234561 ]]'
+that "the other keychains stay" eval '[[ "$(cat "$GH/keychains")" == "$DIR/millryte.keychain-db
+/a folder/login.keychain-db" ]]'
+that "and the certificate is in no file" eval '[[ -z "$(left)" ]] && ! grep -q "the password" "$DIR/said"'
+that "none stops it, and so do two" eval '! cert 0 && ! cert 2 && [[ ! -s "$GITHUB_ENV" ]]'
+rm "$DIR/there/security"
+
+# With a stand-in for the packing itself, which is checked below.
+printf '#!/bin/sh\necho "private: ${PRIVATE:-no}"\n' > "$H/scripts/pack-release.sh"
+that "an app for everybody is packed as one" eval 'PRIVATE=1 step pack "$APP" "$DIR" && [[ "$(cat "$DIR/said")" == "private: no" ]]'
+rm -rf "$DIR/back"; mkdir "$DIR/back"; ditto "$APP" "$DIR/back/Millryte.app"; B="$DIR/back/Millryte.app"
+plutil -insert not_for_others.0 -string "PRIVATE WORDS" "$B/Contents/Resources/built-from.json"
+that "one with a licence missing is packed for our own Macs, without saying which" eval 'step pack "$B" "$DIR" && grep -qx "private: 1" "$DIR/said" && ! grep -q "PRIVATE WORDS" "$DIR/said"'
+that "an app that was built without the certificate can be signed later" eval '! codesign --verify --deep --strict "$B" 2>/dev/null && SIGN_ID=- "$ROOT/scripts/sign-mac.sh" "$B" --timestamp 2>"$DIR/said" && codesign --verify --deep --strict "$B"'
+that "and each program keeps its own identifier" eval '[[ "$(for P in MacOS/Millryte Helpers/millryte Helpers/launcher Helpers/millryte-helper Helpers/floor; do codesign -dv "$B/Contents/$P" 2>&1 | sed -n "s/^Identifier=au.com.deverge.//p"; done | tr "\n" " ")" == "millryte millryte.command millryte.launcher millryte.helper millryte.tool.floor " ]]'
+
+Y="$ROOT/.github/workflows/release.yml"
+that "every action is one exact commit" eval 'grep -q "uses:" "$Y" && ! grep "uses:" "$Y" | grep -qvE "@[0-9a-f]{40} #"'
+that "only a tag starts it" eval '[[ "$(sed -n "/^on:/,/^$/p" "$Y" | tr -d " \n")" == "on:push:tags:['"'v*'"']" ]]'
+that "it keeps no artifact and no cache" eval '! grep -v "^ *#" "$Y" | grep -qiE "artifact|cache"'
+that "the job that builds has no key" eval '[[ "$(sed -n "/^  build:/,/^  sign:/p" "$Y" | grep -o "secrets\.[A-Z0-9_]*" | tr "\n" " ")" == "secrets.TOOLS_READ_TOKEN " ]]'
 
 if [[ "$SIGN_ID" == - ]]; then
   mkdir "$DIR/files"
