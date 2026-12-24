@@ -334,6 +334,20 @@ fn a_version_that_went_back_is_tried_again_only_when_the_user_says_so() {
 }
 
 #[test]
+fn a_try_again_that_cannot_be_noted_leaves_what_waits_as_it_is() {
+    const NEXT: &str = "999.0.0";
+    let w = World::new();
+    w.file("0.9.0", 1).unwrap();
+    w.release(NEXT, APP);
+    Report::not_begun(NEXT, "Floor: no").write(&w.home());
+    // Nothing can be written where the note belongs.
+    std::fs::create_dir(w.home().join("update-again")).unwrap();
+    let found = w.offers.check(Some(NEXT));
+    assert!(matches!(found, Found::NotSaved(_)), "{found:?}");
+    assert_eq!((w.waits(), w.there()), (some("0.9.0"), some("0.9.0")));
+}
+
+#[test]
 fn a_download_that_does_not_pass_is_said_and_not_tried_again() {
     let w = World::new();
     w.release("0.9.0", "test.somebody.else");
