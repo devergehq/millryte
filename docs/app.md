@@ -98,6 +98,7 @@ one, and loses the helper for good at each one, while an agent writes.
 | `message.rs` | The helper's one message, for when no app can say what is in the way |
 | `power.rs` | No update on battery power below 20% |
 | `offers.rs`, `release.rs`, `fetch.rs` | Finding, getting, checking and offering a new version |
+| `news.rs`, `src/bin/app/notify.rs` | What a notification says after an update, and showing it |
 | `words.rs` | Every text about a new version and about an update that is over, or could not begin |
 
 - **A tool that does not work already** does not stop an update. If its current version does not run on its copy, only the
@@ -110,6 +111,16 @@ one, and loses the helper for good at each one, while an agent writes.
   once more when the helper has closed the update. Nothing waits for this file: if it cannot be written, the helper tries again
   for ten seconds once the app and the tools run. It can be missing, and then the menu says nothing. That a tool was not checked is said until it runs, and
   for a day at most.
+- **A notification says it, too:** that a version is installed, with the tools that changed; that it did not work, and which one
+  runs again; or that it was not installed after a click. A click on it opens the menu, but only once macOS has brought
+  the app to the front: that would close it again. There is one for each update, also
+  across restarts: `~/.millryte/update-news.json` has what was told, and which versions the tools had before. "No data was
+  lost" is only said if the helper has written that every store holds what it held before.
+- **macOS asks for permission when there is something to say for the first time**, and never before. Until the user has answered,
+  and if the answer is no, the menu says the same for a day, with "Notifications are off. Turn them on…" below it, which opens
+  System Settings. If the user allows them there, the notification comes within seconds. macOS can also refuse without asking,
+  as it does for an app in /tmp. A test copy never asks. It writes its news to `logs/news.log`,
+  unless its bundle has the file `Contents/Resources/test-notify`, as those of `scripts/show-update.sh` do.
 - **What a store held before its backup was put back** is kept beside the backup. The menu shows it in the Finder, and
   `helper.log` and `millryte status` give the path.
 - **Whether macOS lists Millryte as switched off** comes from `launchctl print-disabled`. It is not known yet whether the

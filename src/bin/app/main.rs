@@ -7,6 +7,7 @@ mod ask;
 mod icon;
 mod layout;
 mod menu;
+mod notify;
 mod service;
 
 use millryte::config::{Config, Timing};
@@ -32,6 +33,16 @@ fn releases(config: &Config, _bundle: &std::path::Path) -> Option<(Releases, Dur
         return Releases::for_a_test(_bundle).map(|r| (r, some, some));
     }
     (UPDATES && config.real).then(|| (Releases::real(), offers::FIRST, offers::EVERY))
+}
+
+/// A test copy may not put anything on the screen, above all not macOS's question for permission. One that is to be looked at has
+/// this file.
+fn shows_news(config: &Config, _bundle: &Path) -> bool {
+    #[cfg(debug_assertions)]
+    if _bundle.join("Contents/Resources/test-notify").exists() {
+        return true;
+    }
+    config.real
 }
 
 /// In a test copy, this file is a click on the version that waits. Its lines are the tools for which the user has agreed.
@@ -262,7 +273,8 @@ fn main() {
         }
         offers
     });
-    menu::run(app.tools.clone(), offers, links)
+    let writes_news = (!shows_news(&config, &bundle)).then(|| config.home.clone());
+    menu::run(app.tools.clone(), offers, links, writes_news)
 }
 
 /// launchd gives a job nowhere to write. Best effort: the app is worth more than its log.

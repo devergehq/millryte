@@ -3,8 +3,9 @@
 use crate::ask as window;
 use crate::icon;
 use crate::layout::{self, Action, Entry, Mark, Question};
+use crate::notify;
 use block2::RcBlock;
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchTime};
 use millryte::config::Config;
 use millryte::links::Links;
 use millryte::supervisor::{Act, Supervisor};
@@ -20,7 +21,7 @@ use objc2_app_kit::{
     NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
 };
 use objc2_foundation::{
-    NSArray, NSMutableAttributedString, NSObject, NSObjectProtocol, NSRange, NSRunLoop,
+    NSArray, NSBundle, NSMutableAttributedString, NSObject, NSObjectProtocol, NSRange, NSRunLoop,
     NSRunLoopCommonModes, NSString, NSTimer, NSURL,
 };
 use std::cell::{Cell, RefCell};
@@ -31,10 +32,14 @@ use std::time::{Duration, Instant};
 
 struct Inside {
     tools: Arc<Supervisor>,
+    /// Where a test copy writes its news, which shows none.
+    writes_news: Option<PathBuf>,
     /// Not in an app that does not update itself.
     offers: Option<Arc<Offers>>,
     /// How many times the menu has asked about tools that do not work.
     asked: Cell<u32>,
+    /// Seconds since macOS was last asked whether notifications are allowed by now.
+    since: Cell<u32>,
     links: Links,
     item: Retained<NSStatusItem>,
     menu: Retained<NSMenu>,
@@ -90,6 +95,9 @@ define_class!(
 /// Privacy & Security, App Management.
 const ALLOW: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles";
 
+/// Notifications, at this app.
+const NOTIFICATIONS: &str = "x-apple.systempreferences:com.apple.Notifications-Settings.extension";
+
 /// Through macOS and not the `open` command, whose arguments other programs can read. From any thread.
 pub fn open_in_browser(address: &str) {
     let address = address.to_string();
@@ -107,6 +115,55 @@ fn quit(tools: Arc<Supervisor>) {
         // 0: macOS leaves the app down until the next login, or until it is opened.
         std::process::exit(0);
     });
+}
+
+thread_local! {
+    /// On the main thread, for `open`.
+    static MENU: RefCell<Option<Retained<Menu>>> = const { RefCell::new(None) };
+}
+
+/// After a click on a notification macOS brings this app to the front, and that closes a menu that is open already. So the menu
+/// waits for it.
+pub fn open_in_front() {
+    look(InFront::default());
+}
+
+fn look(mut so_far: InFront) {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    let front = NSApplication::sharedApplication(mtm).isActive();
+    if so_far.may_open(front) {
+        return open();
+    }
+    let next = DispatchTime::try_from(LOOK).unwrap_or(DispatchTime::NOW);
+    let _ = DispatchQueue::main().after(next, move || look(so_far));
+}
+
+const LOOK: Duration = Duration::from_millis(50);
+
+/// What was seen while the menu waits.
+#[derive(Clone, Copy, Default)]
+struct InFront {
+    looks: u32,
+    in_front: u32,
+}
+
+impl InFront {
+    /// In front for two looks, or macOS is not going to do it: after two seconds it opens anyway.
+    fn may_open(&mut self, front: bool) -> bool {
+        self.looks += 1;
+        self.in_front = if front { self.in_front + 1 } else { 0 };
+        self.in_front >= 2 || LOOK * (self.looks - 1) >= Duration::from_secs(2)
+    }
+}
+
+/// As a click on the icon. On the main thread, which it keeps until the menu is closed.
+fn open() {
+    let menu = MENU.with(|m| m.borrow().clone());
+    if let (Some(menu), Some(mtm)) = (menu, MainThreadMarker::new()) {
+        if let Some(b) = menu.ivars().item.button(mtm) {
+            unsafe { b.performClick(None) };
+        }
+    }
 }
 
 /// Two buttons. Return means no.
@@ -235,6 +292,11 @@ fn act(a: Action, i: &Inside) {
         }
         Action::Show(files) => show(&files),
         Action::AllowInSettings => open_in_browser(ALLOW),
+        Action::Notifications => {
+            let id = NSBundle::mainBundle().bundleIdentifier();
+            let id = id.map_or(String::new(), |id| format!("?id={id}"));
+            open_in_browser(&format!("{NOTIFICATIONS}{id}"));
+        }
         Action::LoginItems => unsafe {
             objc2_service_management::SMAppService::openSystemSettingsLoginItems();
         },
@@ -247,6 +309,7 @@ impl Menu {
         tools: Arc<Supervisor>,
         offers: Option<Arc<Offers>>,
         links: Links,
+        writes_news: Option<PathBuf>,
         mtm: MainThreadMarker,
     ) -> Retained<Self> {
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
@@ -256,8 +319,10 @@ impl Menu {
         item.setMenu(Some(&menu));
         let inside = Inside {
             tools,
+            writes_news,
             offers,
             asked: Cell::new(0),
+            since: Cell::new(0),
             links,
             item,
             menu,
@@ -284,6 +349,22 @@ impl Menu {
                     Action::Install(o.version.clone(), o.ask.clone(), Some(q)),
                     i,
                 );
+            }
+        }
+        if let Some(n) = i.tools.news() {
+            match &i.writes_news {
+                Some(home) => {
+                    n.write_down(home);
+                    i.tools.told(&n);
+                }
+                None => notify::show(n, i.tools.clone()),
+            }
+        }
+        if now.notifications_off && i.writes_news.is_none() {
+            // Not each second, because that can go on for a day.
+            i.since.set((i.since.get() + 1) % 5);
+            if i.since.get() == 0 {
+                notify::again(i.tools.clone());
             }
         }
         let icon = (layout::says(&now), layout::beside_icon(&now));
@@ -419,12 +500,21 @@ fn symbol(m: Mark) -> Option<Retained<NSImage>> {
     )
 }
 
-/// Does not return.
-pub fn run(tools: Arc<Supervisor>, offers: Option<Arc<Offers>>, links: Links) -> ! {
+/// Does not return. With `writes_news`, news go to a file in this folder, and macOS is never asked about notifications.
+pub fn run(
+    tools: Arc<Supervisor>,
+    offers: Option<Arc<Offers>>,
+    links: Links,
+    writes_news: Option<PathBuf>,
+) -> ! {
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let menu = Menu::new(tools, offers, links, mtm);
+    if writes_news.is_none() {
+        notify::listen();
+    }
+    let menu = Menu::new(tools, offers, links, writes_news, mtm);
+    MENU.with(|m| m.replace(Some(menu.clone())));
     app.setDelegate(Some(ProtocolObject::from_ref(&*menu)));
     menu.refresh(mtm);
     let each_second = RcBlock::new(move |_: NonNull<NSTimer>| menu.refresh(mtm));
@@ -440,6 +530,26 @@ pub fn run(tools: Arc<Supervisor>, offers: Option<Arc<Offers>>, links: Links) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_waits_until_the_app_is_in_front_because_that_would_close_it() {
+        let opens = |front: &dyn Fn(u32) -> bool| {
+            let mut f = InFront::default();
+            (0..100).find(|n| f.may_open(front(*n))).unwrap()
+        };
+        assert_eq!(opens(&|_| true), 1, "it was in front before the click");
+        assert_eq!(opens(&|n| n >= 5), 6, "macOS takes a moment");
+        assert_eq!(
+            opens(&|n| n == 2 || n >= 5),
+            6,
+            "it was in front and is not any more"
+        );
+        assert_eq!(
+            LOOK * opens(&|_| false),
+            Duration::from_secs(2),
+            "macOS does not do it"
+        );
+    }
 
     #[test]
     fn a_long_text_below_an_entry_leaves_no_empty_line_and_none_of_it_stays() {

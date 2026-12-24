@@ -363,6 +363,23 @@ impl World {
         std::fs::write(self.root().join("go"), "").unwrap();
     }
 
+    /// All that a notification would have said. Also after another start of the app.
+    fn told(&self, want: &str) {
+        let news =
+            || std::fs::read_to_string(self.home().join("logs/news.log")).unwrap_or_default();
+        // If the app ends just before it has noted that, it tells it again, and macOS puts the second in the place of the first.
+        let noted =
+            || std::fs::read_to_string(self.home().join("update-news.json")).unwrap_or_default();
+        self.soon("the news", S(20), || noted().contains(r#""told":true"#));
+        self.jobs.restart(APP).unwrap();
+        self.soon("the app runs again", S(30), || {
+            ask(&self.home(), &Ask::Status)
+                .is_ok_and(|s| s.tools.iter().all(|t| t.state == Tool::Running))
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(news(), want, "{}", self.log());
+    }
+
     fn report(&self) -> Option<Report> {
         serde_json::from_slice(&std::fs::read(helper::report_file(&self.home())).ok()?).ok()
     }
@@ -502,6 +519,10 @@ fn a_good_version_stays_and_a_bad_one_is_taken_back_while_an_agent_writes() {
                 });
                 w.is_whole(version, store, written, words);
                 assert_eq!(w.report().unwrap().outcome, outcome, "{words}\n{}", w.log());
+                if words == GOOD {
+                    // No tool has a version in these tables, so nothing is said about that.
+                    w.told("Millryte 1.3.0 is installed\n\n");
+                }
                 assert!(written > 20, "{written}");
                 println!("{words}: {written} notes\n{}", w.log());
             });
@@ -1364,6 +1385,7 @@ fn after_a_bad_version_the_menu_says_so_and_where_the_newer_data_is() {
         w.soon("it is over", S(60), || over(&w));
     });
     w.is_whole("1.2.0", 1, written, BAD);
+    w.told("Millryte 1.3.0 did not work\n1.2.0 is running again. No data was lost.\n");
     let s = said(&w).expect("the menu says how it ended");
     let start = "Millryte 1.3.0 did not work, so you have the version from before.";
     assert!(s.text.starts_with(start), "{}", s.text);

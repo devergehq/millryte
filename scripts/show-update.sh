@@ -11,11 +11,15 @@
 # 1.1.0  Floor still does not work, and its data would change: Millryte asks first. Afterwards: "Not checked: Floor".
 # 1.2.0  Floor works again, so nothing is asked. Rulebook works on the copy and crashes after the exchange, so 1.1.0 comes back, and what 1.2.0 left is kept.
 #
+# After each update there is a notification that begins with "TEST". Before the first one, macOS asks whether that is allowed. The
+# answer stays in System Settings, Notifications, also after "end".
+#
 # The tools are stand-ins. The identifier, the ports and the folder are the test's own. It needs the signing identity.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ID=test.millryte.sitting
-DIR=/tmp/millryte-sitting
+# Not in /tmp: macOS lets no app there send a notification, and does not ask the user either.
+DIR="$HOME/millryte-sitting"
 APP="$DIR/Applications/Millryte.app"
 PORT=28300
 JOB="gui/$(id -u)/$ID"
@@ -39,14 +43,16 @@ table() { # <words for floor> <words for rulebook>
   tool rulebook Rulebook $((PORT + 4)) "$2"; echo "] }"
 }
 
-version() { # <version> <words for floor> <words for rulebook>
+version() { # <version> <words for floor> <words for rulebook> <folder of its tools>
   local out="$DIR/$1" app="$DIR/$1/Millryte.app"
   mkdir "$out"
   table "$2" "$3" > "$out/table.json"
-  "$ROOT/scripts/bundle-mac.sh" --test "$ID" "$out/table.json" "$DIR/tools" "$out" > "$out/said" 2>&1 \
+  "$ROOT/scripts/bundle-mac.sh" --test "$ID" "$out/table.json" "$DIR/$4" "$out" > "$out/said" 2>&1 \
     || { cat "$out/said"; fail "no bundle of $1"; }
   echo "$1" > "$app/Contents/Resources/test-version"
   echo "http://127.0.0.1:$PORT" > "$app/Contents/Resources/test-github"
+  # Its notifications are real ones, so macOS asks for permission after the first update.
+  touch "$app/Contents/Resources/test-notify"
   plutil -replace CFBundleShortVersionString -string "$1" "$app/Contents/Info.plist"
   codesign --force --options runtime --timestamp=none --sign "${SIGN_ID:-Developer ID Application}" "$app" 2>/dev/null
   # As a release, and as the app unpacks it.
@@ -63,14 +69,18 @@ RULE="anchor apple generic and identifier \"$ID\" and certificate 1[field.1.2.84
 case "${1:-}" in
   build)
     [[ ! -e "$DIR" ]] || fail "$DIR is there already: run \"end\" first"
-    mkdir -p "$DIR/tools" "$DIR/releases" "$DIR/data" "$DIR/Applications"
-    cargo build -q --manifest-path "$ROOT/Cargo.toml" --bin stand-in
+    mkdir -p "$DIR/tools" "$DIR/tools-new" "$DIR/releases" "$DIR/data" "$DIR/Applications"
+    # The notification names Drafting Desk, which is 0.13.0 in the newer versions.
+    STAND_IN_VERSION=0.13.0 cargo build -q --manifest-path "$ROOT/Cargo.toml" --bin stand-in
+    cp "$ROOT/target/debug/stand-in" "$DIR/tools-new/drafting-desk"
+    STAND_IN_VERSION=0.12.0 cargo build -q --manifest-path "$ROOT/Cargo.toml" --bin stand-in
     for t in drafting-desk review-desk floor rulebook; do cp "$ROOT/target/debug/stand-in" "$DIR/tools/$t"; done
+    for t in review-desk floor rulebook; do cp "$DIR/tools/$t" "$DIR/tools-new/$t"; done
     # Floor has data from when it still worked.
     sqlite3 "$DIR/data/floor.db" "PRAGMA journal_mode=WAL; CREATE TABLE notes(text TEXT); INSERT INTO notes VALUES ('a post'); PRAGMA user_version=1;" >/dev/null
-    version 1.0.0 store=1,exit=78 store=1
-    version 1.1.0 store=2,exit=78 store=1
-    version 1.2.0 store=2 store=2,outside,crash=300
+    version 1.0.0 store=1,exit=78 store=1 tools
+    version 1.1.0 store=2,exit=78 store=1 tools-new
+    version 1.2.0 store=2 store=2,outside,crash=300 tools-new
     ditto "$DIR/1.0.0/Millryte.app" "$APP"
     cat > "$DIR/server.py" <<'P'
 import http.server, os, sys
@@ -117,7 +127,7 @@ P
     for a in "$APP" "$DIR"/{1.0.0,1.1.0,1.2.0}/{,unpacked/}Millryte.app "$DIR/home/update/Millryte.app"; do
       "$LSREGISTER" -u "$a" 2>/dev/null || true
     done
-    rm -rf /tmp/millryte-sitting
+    rm -rf "$HOME/millryte-sitting"
     BAD=0
     gone() { if [[ -z "$2" ]]; then echo "ok    no $1 is left"; else echo "LEFT  $1: $2"; BAD=1; fi; }
     gone "job" "$(jobs_left)"

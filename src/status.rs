@@ -24,6 +24,9 @@ pub struct Status {
     /// About an update that is over, or was not begun.
     #[serde(default)]
     pub update: Option<Said>,
+    /// macOS did not show what `update` says, because the user has not allowed notifications.
+    #[serde(default)]
+    pub notifications_off: bool,
     /// A newer version, which waits for a click in the menu.
     #[serde(default)]
     pub offer: Option<Offer>,
