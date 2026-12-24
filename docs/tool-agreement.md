@@ -582,8 +582,11 @@ show that.
   - settles a question that the user has not answered,
   - or says that new commits need no new look.
 
-  A test in its repository calls every tool and compares all sign-offs before and after. A call may take one away because the text that
-  was signed off has changed. It never adds one.
+  **An agent may rewrite its own text,** such as a brief, also when the user has confirmed it. That takes the confirmation off, and the
+  user is asked again. It may not touch the user's own choices: a decision, a finding they kept, an answer.
+
+  A test in its repository calls every tool and compares all sign-offs and choices before and after. A sign-off may go because its text
+  has changed. None is ever added, and no choice changes.
 - Lose nothing by reading. No call is repeated, and an answer can be dropped on its way. So a tool that marks something as read can give
   it once more.
 - Say where it reads or writes files, if it does, and refuse every other place.
