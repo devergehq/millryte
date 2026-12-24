@@ -17,6 +17,7 @@ Usage: millryte <command>
   stop <tool>        Stop a tool until it is started again, or the app is
   restart <tool>
   update <file>      Give Millryte a new version of itself from a file. It waits in the menu
+  mcp                For an agent's settings: a connection to the tools, for as long as its session lives
   version
 
 <tool> is drafting-desk, review-desk, floor or rulebook.
