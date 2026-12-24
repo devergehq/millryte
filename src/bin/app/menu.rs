@@ -4,6 +4,7 @@ use crate::icon;
 use crate::layout::{self, Action, Entry, Mark, Question};
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
+use millryte::config::Config;
 use millryte::links::Links;
 use millryte::supervisor::{Act, Supervisor};
 use millryte::update::helper::{Answer, Told};
@@ -141,13 +142,22 @@ fn show(files: &[PathBuf]) {
     }
 }
 
+fn open_file(file: &str) {
+    let u = NSURL::fileURLWithPath(&NSString::from_str(file));
+    NSWorkspace::sharedWorkspace().openURL(&u);
+}
+
 fn act(a: Action, i: &Inside) {
     let tools = i.tools.clone();
     match a {
         Action::Open(tool) => i.links.open(&tool),
         Action::Log(file) => {
-            let u = NSURL::fileURLWithPath(&NSString::from_str(&file));
-            NSWorkspace::sharedWorkspace().openURL(&u);
+            open_file(&file);
+        }
+        Action::Licences => {
+            if let Ok(b) = Config::bundle() {
+                open_file(&b.join("Contents/Resources/Licences.html").to_string_lossy());
+            }
         }
         // Kept by `clicked`, which has the list.
         Action::OpenWhenUp { .. } => {}

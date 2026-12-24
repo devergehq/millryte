@@ -352,6 +352,28 @@ Each step stops instead of guessing:
 - **Versions are never installed** by these scripts. If Rust, Node or pnpm is missing in the version that is listed, they say which.
 - **The packed file goes through the updater's own check**, the one that a user's Millryte makes.
 
+### The licences of what is inside
+
+The build collects them itself, nobody keeps a list by hand. "Licences" in the menu opens the page. It has the four tools, every
+library in the finished programs and dashboards, and their texts.
+
+| What | Where the list comes from |
+|---|---|
+| Libraries in Rust | `cargo tree` for each program, without those that only help to build it |
+| npm packages in a dashboard | `scripts/pages-of.mjs` notes them while the pages are made. The lock file lists several hundred more that never get in |
+| Packages that others have packed into their own files | The source maps of those files name them. Their texts are in `resources/packed/`, one folder for each version |
+| Rust itself, and SQLite | Rust's own page, which comes with each version, and a sentence |
+
+**What this cannot see:** a package that has others packed into it and comes without a source map, or code that somebody copied by hand
+and does not mention.
+
+A file counts as the text of a licence only if it has the words of that licence. `scripts/notices.pl` knows the licences that fit an app under Apache 2.0. **It has to say no to everything else until the maintainer has
+decided on it**: a licence that is not on its list, a text that is missing, a tool without a licence, a dashboard whose packages
+nobody knows, or a packed one that is not in `resources/packed/`. A new version of mermaid can bring such a one: take the text from
+that package at npm. Such an app is still built, for our own Macs. It says that it may not be given to others, and why: at the end of the
+build, on the page and in `built-from.json`. `scripts/pack-release.sh` then refuses it. With `PRIVATE=1` it packs it under names
+with "private" in them, which no Millryte takes for an update.
+
 "Repeatable" means the same commits, libraries, compilers and settings. It does not mean the same bytes: a signature has the time in
 it, and a dashboard has a random number in the names of some files. `NOT_NOTARIZED=1 scripts/pack-release.sh` is for trying it
 without Apple. The files then say so in their names.

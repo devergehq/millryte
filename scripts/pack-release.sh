@@ -11,6 +11,9 @@
 # tools; if that commit is not on main of Millryte's own repository at GitHub, or did not set the version; and at whatever an
 # update would not take.
 #
+# An app of which a licence is missing is not packed: it may not be given to others. PRIVATE=1 packs it for our own Macs. The names of
+# the files then say "private", and no Millryte looks for such a name.
+#
 # NOT_NOTARIZED=1 is for trying it, also in a copy: it leaves out Apple's check, main is then that of `origin`, and the names of the
 # files say so.
 set -euo pipefail
@@ -33,7 +36,10 @@ codesign --verify --deep --strict -R="$RULE" "$APP" 2>/dev/null || fail "it is n
 [[ "$("$BIN" --updates-itself)" == true ]] || fail "it does not update itself"
 ! LC_ALL=C grep -aq MILLRYTE_TEST "$BIN" || fail "it is a debug build"
 
+WHY="$(not_for_others "$FROM")" || exit 64
+[[ -z "$WHY" || "${PRIVATE:-}" == 1 ]] || fail "$WHY"
 ZIP="$("$BIN" --zip-name)"
+[[ "${PRIVATE:-}" != 1 ]] || ZIP="${ZIP%.zip}-private.zip"
 if [[ "${NOT_NOTARIZED:-}" == 1 ]]; then
   NAME="${ZIP%.zip}-not-notarized.zip" MAIN="$(git -C "$ROOT" remote get-url origin)"
 else

@@ -52,6 +52,24 @@ clean() {
     CFLAGS="-ffile-prefix-map=$w=/build" "$@"
 }
 
+# Says why a release may not be given to others. Nothing if it may. Fails if it does not say either.
+not_for_others() { # <built-from.json>
+  local n i; n="$(field "$1" not_for_others)" && [[ "$n" =~ ^[0-9]+$ ]] || fail "$1 does not say whether it may be given to others"
+  [[ $n == 0 ]] || echo "This app may not be given to others, only used on our own Macs:"
+  for ((i = 0; i < n; i++)); do echo "  $(field "$1" "not_for_others.$i")"; done
+}
+
+# Which libraries a program is made of, for scripts/notices.pl: in <to>.metadata and <to>.tree. Without those that only take part in
+# the build, and all features that any program of the same repository asks for. It fetches the
+# few that only tests need: cargo wants to have all of the lock file.
+inside() { # <folder of the program> <to> <command that runs cargo...>
+  local at="$1" to="$2" on; shift 2
+  on="$(uname -m)"; on="${on/arm64/aarch64}-apple-darwin"
+  (cd "$at" && "$@" cargo metadata -q --format-version 1 --locked --filter-platform "$on" > "$to.metadata" \
+    && "$@" cargo tree -q --locked --workspace -e normal,no-proc-macro --target "$on" --prefix none --no-dedupe --format '{p}' \
+    | sed '/^$/d' | sort -u > "$to.tree") && [[ -s "$to.tree" ]] || fail "cargo does not say what is in ${to##*/}"
+}
+
 # The folder with exactly this version of Rust. Never installs one.
 rust_folder() { # <version>
   local arch; arch="$(uname -m)"; [[ "$arch" == arm64 ]] && arch=aarch64
