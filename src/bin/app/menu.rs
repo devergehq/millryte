@@ -13,12 +13,13 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAlert, NSAlertSecondButtonReturn, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSApplicationTerminateReply, NSCellImagePosition, NSColor, NSImage,
-    NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
-    NSVariableStatusItemLength, NSWorkspace,
+    NSApplicationDelegate, NSApplicationTerminateReply, NSCellImagePosition, NSColor, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration,
+    NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
 };
 use objc2_foundation::{
-    NSArray, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, NSURL,
+    NSArray, NSMutableAttributedString, NSObject, NSObjectProtocol, NSRange, NSRunLoop,
+    NSRunLoopCommonModes, NSString, NSTimer, NSURL,
 };
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -289,12 +290,7 @@ impl Menu {
             if line {
                 continue;
             }
-            it.setTitle(&NSString::from_str(&e.label));
-            it.setSubtitle(
-                (!e.below.is_empty())
-                    .then(|| NSString::from_str(&e.below))
-                    .as_deref(),
-            );
+            words(&it, &e.label, &e.below);
             it.setImage(e.mark.and_then(symbol).as_deref());
             it.setKeyEquivalent(&NSString::from_str(e.key));
             it.setEnabled(e.action.is_some() || !e.children.is_empty());
@@ -324,6 +320,41 @@ impl Menu {
             m.removeItemAtIndex(want.len() as isize);
         }
     }
+}
+
+/// What an item says, with smaller text below it. Not as the item's subtitle: from about 55 letters, macOS makes room for a second
+/// line of that and leaves it empty.
+fn words(it: &NSMenuItem, label: &str, below: &str) {
+    if below.is_empty() {
+        it.setAttributedTitle(None);
+        it.setTitle(&NSString::from_str(label));
+        return;
+    }
+    let all = NSMutableAttributedString::new();
+    let add = |text: &str, size, colour: Option<&NSColor>| {
+        let part = NSMutableAttributedString::from_nsstring(&NSString::from_str(text));
+        let whole = NSRange::new(0, part.length());
+        // SAFETY: a font and a colour are what these two names stand for.
+        unsafe {
+            part.addAttribute_value_range(
+                NSFontAttributeName,
+                &NSFont::menuFontOfSize(size),
+                whole,
+            );
+            if let Some(c) = colour {
+                part.addAttribute_value_range(NSForegroundColorAttributeName, c, whole);
+            }
+        }
+        all.appendAttributedString(&part);
+    };
+    // 0 is the menu's own size. macOS draws a switched-off item grey, whatever the colour here.
+    add(label, 0.0, None);
+    add(
+        &format!("\n{below}"),
+        NSFont::smallSystemFontSize(),
+        Some(&NSColor::secondaryLabelColor()),
+    );
+    it.setAttributedTitle(Some(&all));
 }
 
 fn symbol(m: Mark) -> Option<Retained<NSImage>> {
@@ -362,4 +393,29 @@ pub fn run(tools: Arc<Supervisor>, offers: Option<Arc<Offers>>, links: Links) ->
     }
     app.run();
     std::process::exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_text_below_an_entry_leaves_no_empty_line_and_none_of_it_stays() {
+        // SAFETY: the menu is never shown, and only this thread knows it.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (m, it) = (NSMenu::new(mtm), NSMenuItem::new(mtm));
+        m.addItem(&it);
+        let height = |below: &str| {
+            words(&it, "Floor", below);
+            m.size().height
+        };
+        let alone = height("");
+        let short = height("Running");
+        assert!(short > alone);
+        let long = "Would not start: this store is version 10, and I read up to 9. No…";
+        assert_eq!(height(long), short);
+        assert_eq!(it.title().to_string(), format!("Floor\n{long}"));
+        assert_eq!(height(""), alone);
+        assert_eq!(it.title().to_string(), "Floor");
+    }
 }
