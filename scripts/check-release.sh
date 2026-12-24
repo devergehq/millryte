@@ -423,6 +423,7 @@ case "$2" in
   view) [[ -e "$GH/is" ]] || exit 1
         case "$*" in *isDraft*) if [[ "$(cat "$GH/is")" == draft ]]; then echo true; else echo false; fi ;; *assets*) ls "$GH/files" ;; esac ;;
   create) [[ " $* " == *" --draft "* && " $* " == *" --verify-tag "* ]] && echo draft > "$GH/is" || echo public > "$GH/is"; mkdir -p "$GH/files" ;;
+  edit) [[ "$*" == "release edit v0.0.9 --draft --title PRIVATE, do not publish: Millryte v0.0.9" ]] || exit 9; echo "$6" > "$GH/title" ;;
   upload) shift 3; for F in "$@"; do [[ "$F" == --* ]] || cp "$F" "$GH/files/"; done ;;
   download) [[ -e "$GH/files/$5" ]] && cp "$GH/files/$5" "$7/" ;;
   delete-asset) rm "$GH/files/$4" ;;
@@ -434,6 +435,7 @@ that "with no release there is nothing to clear" step clear v0.0.9
 that "the first file makes a draft" eval 'step save v0.0.9 "$U" && [[ "$(cat "$GH/is")" == draft && "$(ls "$GH/files")" == "${U##*/}" ]]'
 that "and a draft says that nobody may publish it" grep -q -- "--title PRIVATE, do not publish" "$GH/asked"
 mkdir "$DIR/back"
+that "also one that was there with another title" eval 'echo "Millryte v0.0.9" > "$GH/title"; step save v0.0.9 "$U" && grep -q "^PRIVATE, do not publish" "$GH/title" && [[ "$(cat "$GH/is")" == draft ]]'
 that "the app comes back whole" eval 'step fetch v0.0.9 not-signed "$SUM" "$DIR/back" && codesign --verify --deep --strict "$DIR/back/Millryte.app"'
 that "but not if somebody changed it" eval 'echo x >> "$GH/files/${U##*/}"; rm -r "$DIR/back"; mkdir "$DIR/back"; ! step fetch v0.0.9 not-signed "$SUM" "$DIR/back" && [[ ! -e "$DIR/back/Millryte.app" ]]'
 that "nor without a sum" eval '! step fetch v0.0.9 not-signed "" "$DIR/back"'
@@ -442,7 +444,7 @@ that "at the end both are taken off, and the rest stays" eval 'echo x > "$DIR/x.
 that "and once more is no fault" step clear v0.0.9
 echo public > "$GH/is"
 that "a release that people can see is not changed" eval '! step save v0.0.9 "$U" && grep -q "not a draft any more" "$DIR/said" && [[ "$(ls "$GH/files")" == x.zip ]]'
-that "no step ever publishes one" eval '! grep -q -e "release edit" -e "draft=false" "$GH/asked" && ! grep -q "release edit" "$ROOT/scripts/on-github.sh" "$ROOT/.github/workflows/release.yml"'
+that "no step ever publishes one" eval '! grep "release edit" "$GH/asked" | grep -qv -- " --draft --title PRIVATE, " && ! grep -q "draft=false" "$GH/asked" "$ROOT/scripts/on-github.sh" "$ROOT/.github/workflows/release.yml" && ! grep "release edit" "$ROOT/scripts/on-github.sh" "$ROOT/.github/workflows/release.yml" | grep -qv -- " --draft --title "'
 
 that "the certificate is never put into a keychain outside GitHub" eval '! GITHUB_ACTIONS= P12=eA== P12_PASSWORD=x step certificate && grep -q "only for GitHub" "$DIR/said"'
 cat > "$DIR/there/security" <<'P'
@@ -505,7 +507,10 @@ site() { git -C "$P" push -qf "$DIR/site.git" HEAD:main "${1:-HEAD}:refs/tags/v0
 export WEB="$DIR/draft"; mkdir "$DIR/tools-there" "$DIR/ready"
 cat > "$DIR/tools-there/gh" <<'G'
 #!/bin/bash
-[[ "$1 $3" == "release v0.0.9" && " $* " == *" -R devergehq/millryte "* ]] || exit 9
+if [[ "$*" == "api -X POST repos/devergehq/millryte/releases/generate-notes -f tag_name=v0.0.9 --jq .body" ]]; then cat "$WEB/new-text"; exit; fi
+[[ " $* " == *" -R devergehq/millryte "* ]] || exit 9
+if [[ "$1 $2" == "release list" ]]; then [[ " $* " == *" --exclude-drafts "* ]] && cat "$WEB/out"; exit; fi
+[[ "$1 $3" == "release v0.0.9" ]] || exit 9
 case "$2" in
   view) [[ -e "$WEB/is" ]] || exit 1; cat "$WEB/is"; echo x >> "$WEB/looked"
         [[ ! -e "$WEB/changes" || "$(wc -l < "$WEB/looked")" -lt 2 ]] || echo x >> "$WEB/files/$(ls "$WEB/files" | head -1)"
@@ -522,7 +527,7 @@ Z0=Millryte-v0.0.9-macos J="$DIR/ready/Millryte.app/Contents/Resources/built-fro
 # The files as scripts/pack-release.sh makes them, with <command> run on the app before. $J is its built-from.json.
 ready() { rm -rf "$DIR/ready"; mkdir "$DIR/ready"; ditto "$APP" "$DIR/ready/Millryte.app"
   plutil -replace commit -string "$(git -C "$P" rev-parse HEAD)" "$J"; "$@"
-  rm -rf "$WEB"; mkdir -p "$WEB/files"; echo true > "$WEB/is"; printf '%s' "$OURS" > "$WEB/rule"; cp "$J" "$WEB/files/$Z0.built-from.json"
+  rm -rf "$WEB"; mkdir -p "$WEB/files"; echo true > "$WEB/is"; echo v0.0.8 > "$WEB/out"; echo "a new text" > "$WEB/new-text"; printf '%s' "$OURS" > "$WEB/rule"; cp "$J" "$WEB/files/$Z0.built-from.json"
   ditto -c -k --sequesterRsrc --keepParent "$DIR/ready/Millryte.app" "$WEB/files/$Z0.zip"; (cd "$WEB/files" && shasum -a 256 "$Z0.zip" > "$Z0.zip.sha256"); }
 publish() { GIT_CONFIG_GLOBAL="$DIR/gitconfig-site" PATH="$DIR/tools-there:$PATH" "$P/scripts/publish-release.sh" "${1:-v0.0.9}" > "$DIR/said" 2>&1; }
 stays() { no "$1" publish && [[ ! -e "$WEB/edit" ]]; }
@@ -537,6 +542,11 @@ that "nor one that is not the tag at GitHub" stays "at GitHub v0.0.9 is"
 site; that "nor under another tag" eval '! publish v0.0.8 && [[ ! -e "$WEB/edit" ]]'
 that "a version for everybody is published" eval 'publish && grep -q -- "--draft=false" "$WEB/edit"'
 that "with its name, as the latest, and not as a pre-release" eval 'grep -q -- "--title Millryte v0.0.9 " "$WEB/edit" && grep -q -- "--latest" "$WEB/edit" && grep -q -- "--prerelease=false" "$WEB/edit"'
+that "with a text that GitHub wrote anew" grep -q -- "--notes a new text --" "$WEB/edit"
+ready true; printf 'v0.0.8\nv0.0.10\n' > "$WEB/out"; that "but not if a newer one is out" stays "a newer version than v0.0.9 is out"
+ready true; rm "$WEB/out"; that "nor if GitHub does not say what is out" stays "does not say which versions"
+ready true; : > "$WEB/new-text"; that "nor without a new text" stays "does not write a text"
+ready true; : > "$WEB/out"; that "the very first version has none before it" publish
 rm "$WEB/edit"; echo false > "$WEB/is"; that "one that is out already is left alone" stays "is not a draft"
 ready true; mv "$R/floor" "$R/floor-closed"; that "nor one with a tool that not everybody can read any more" stays "floor: not everybody can read"
 that "PRIVATE=1 does not change that" eval 'export PRIVATE=1; stays "floor: not everybody can read"; X=$?; unset PRIVATE; [[ $X == 0 ]]'; mv "$R/floor-closed" "$R/floor"
@@ -550,6 +560,8 @@ ready plutil -replace tools.2.commit -string "$(head_of rulebook)" "$J"; that "n
 ready plutil -replace version -string 0.0.8 "$J"; that "nor if it says that it is another version" stays "it says that it is 0.0.8"
 ready true; echo x > "$DIR/more"; (cd "$DIR" && zip -q "$WEB/files/$Z0.zip" more); (cd "$WEB/files" && shasum -a 256 "$Z0.zip" > "$Z0.zip.sha256")
 that "nor with something beside the app in the zip" stays "something else than Millryte.app"
+ready true; echo "made up" | zip -qz "$WEB/files/$Z0.zip" 2>/dev/null >&2; (cd "$WEB/files" && shasum -a 256 "$Z0.zip" > "$Z0.zip.sha256")
+that "nor with a comment in the zip" stays "the zip has a comment"
 ready plutil -replace commit -string "$C" "$J"; that "nor if it was built from another commit" stays "it was built from"
 ready true; NOT_OURS=1 that "nor if somebody else signed it" stays "not signed by Deverge"
 NOT_CHECKED=1 that "nor if Apple has not checked it" stays "Apple has not checked it"

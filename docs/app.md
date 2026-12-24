@@ -405,7 +405,8 @@ on. No answer counts as no. It is asked each time:
 | `scripts/publish-release.sh` | It stops, and there is no way around it |
 
 **Never use the button "Publish release" on GitHub.** It checks nothing, and GitHub cannot take it away from an admin. So every draft is called
-"PRIVATE, do not publish" until `scripts/publish-release.sh` gives it its name. Delete the draft of a private version once it is installed
+"PRIVATE, do not publish" until `scripts/publish-release.sh` gives it its name. That script also has GitHub write the text anew, and stops if
+a newer version is out, because every app would be offered the older one. Delete the draft of a private version once it is installed
 and its files are kept somewhere else.
 
 **What this cannot see:** something in a public repository that should not be there.

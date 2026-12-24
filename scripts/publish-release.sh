@@ -12,7 +12,8 @@
 #   - the app was built from something else, a licence is missing, or not everybody can read the commit of each tool today
 #   - it is not signed by Deverge, or Apple has not checked it
 #   - the draft changed meanwhile
-# There is no way around any of it.
+#   - a newer version is out: every app would be offered the older one
+# There is no way around any of it. The text of the draft is not published: GitHub writes it anew.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/release-lib.sh"
@@ -52,6 +53,8 @@ gh release download "$TAG" -R "$REPO" --dir "$TMP" || fail "the files of the dra
 [[ "$(cat "$TMP/$NAME.zip.sha256")" == "$(sum_of "$TMP/$NAME.zip")  $NAME.zip" ]] || fail "the sum of the zip is wrong"
 mkdir "$TMP/app"
 ditto -x -k "$TMP/$NAME.zip" "$TMP/app" || fail "the zip cannot be unpacked"
+# The signature is about the app, not about the zip. A comment would be at its end.
+[[ "$(tail -c 22 "$TMP/$NAME.zip" | xxd -p -c 22)" =~ ^504b0506[0-9a-f]{32}0000$ ]] || fail "the zip has a comment"
 [[ "$(ls -A "$TMP/app")" == Millryte.app ]] || fail "the zip has something else than Millryte.app"
 APP="$TMP/app/Millryte.app"; FROM="$APP/Contents/Resources/built-from.json"
 
@@ -67,6 +70,11 @@ WHY="$(not_for_others "$FROM")" || exit 64
 codesign --verify --deep --strict -R="$OURS" "$APP" 2>/dev/null || fail "it is not whole, or not signed by Deverge"
 xcrun stapler validate "$APP" >/dev/null 2>&1 && codesign --verify -R=notarized "$APP" 2>/dev/null || fail "Apple has not checked it"
 
+OUT="$(gh release list -R "$REPO" --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName')" || fail "GitHub does not say which versions are out"
+[[ "$(printf '%s\n' "$OUT" "$TAG" | sort -V | tail -n 1)" == "$TAG" ]] || fail "a newer version than $TAG is out"
+# Somebody can have written into the draft what is not for everybody.
+TEXT="$(gh api -X POST "repos/$REPO/releases/generate-notes" -f tag_name="$TAG" --jq .body)" && [[ -n "$TEXT" ]] || fail "GitHub does not write a text for $TAG"
+
 [[ "$(draft)" == "$IS" ]] || fail "the draft changed while it was checked"
 # The latest one, and no "pre-release": the app does not look at those.
-gh release edit "$TAG" -R "$REPO" --verify-tag --title "Millryte $TAG" --prerelease=false --latest --draft=false
+gh release edit "$TAG" -R "$REPO" --verify-tag --title "Millryte $TAG" --notes "$TEXT" --prerelease=false --latest --draft=false

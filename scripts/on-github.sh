@@ -89,9 +89,11 @@ wrap) needs $# 2
 save) [[ $# -ge 2 ]] || fail "see the top of this file"
   TAG="$1"; shift
   # A draft can be published with one click, and at first it has an app that is no release. scripts/publish-release.sh gives it its name.
-  draft "$TAG" || gh release create "$TAG" --draft --verify-tag --title "PRIVATE, do not publish: Millryte $TAG" --generate-notes >/dev/null
-  # Again: somebody could have made one in between.
+  TITLE="PRIVATE, do not publish: Millryte $TAG"
+  draft "$TAG" || gh release create "$TAG" --draft --verify-tag --title "$TITLE" --generate-notes >/dev/null
+  # Again: somebody could have made one in between, with another title.
   draft "$TAG" || fail "there is no draft for $TAG"
+  gh release edit "$TAG" --draft --title "$TITLE" >/dev/null
   gh release upload "$TAG" "$@" --clobber ;;
 
 fetch) needs $# 4
