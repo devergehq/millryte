@@ -5,7 +5,7 @@ use crate::status::{Notice, State, Status, ToolStatus};
 use crate::tool::{Msg, Runner, Shared};
 use crate::update;
 use crate::update::helper::{Answer, Told};
-use crate::update::offers::Offer;
+use crate::update::offers::{Found, Look, Offer};
 use crate::update::words::{self, Said};
 use serde::{Deserialize, Serialize};
 use std::io::Result;
@@ -33,6 +33,8 @@ struct Tool {
 
 type OnFile = Box<dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync>;
 
+type OnCheck = Box<dyn Fn() -> Found + Send + Sync>;
+
 pub struct Supervisor {
     tools: Vec<Tool>,
     home: PathBuf,
@@ -48,6 +50,9 @@ pub struct Supervisor {
     offer: Mutex<Option<Offer>>,
     /// Takes a new version from a file. Not there in an app that does not update itself.
     file: OnceLock<OnFile>,
+    /// Looks for a new version now. As `file`.
+    check: OnceLock<OnCheck>,
+    look: Mutex<Option<Look>>,
 }
 
 impl Supervisor {
@@ -71,6 +76,8 @@ impl Supervisor {
             update: Mutex::default(),
             offer: Mutex::default(),
             file: OnceLock::new(),
+            check: OnceLock::new(),
+            look: Mutex::default(),
         }
     }
 
@@ -157,6 +164,8 @@ impl Supervisor {
             update: Mutex::default(),
             offer: Mutex::default(),
             file: OnceLock::new(),
+            check: OnceLock::new(),
+            look: Mutex::default(),
         })
     }
 
@@ -189,6 +198,7 @@ impl Supervisor {
             names: self.names.lock().unwrap().clone(),
             update,
             offer: self.offer.lock().unwrap().clone(),
+            look: self.look.lock().unwrap().clone(),
             tools,
         }
     }
@@ -212,6 +222,25 @@ impl Supervisor {
 
     pub(crate) fn offer(&self, o: Option<Offer>) {
         *self.offer.lock().unwrap() = o;
+    }
+
+    pub(crate) fn look(&self, l: Option<Look>) {
+        *self.look.lock().unwrap() = l;
+    }
+
+    pub(crate) fn on_check(&self, f: OnCheck) {
+        let _ = self.check.set(f);
+    }
+
+    /// For the command: looks for a new version now. As `file`.
+    pub fn check(&self) -> std::result::Result<String, String> {
+        let found = self.check.get().ok_or(words::NO_UPDATES)?();
+        let text = words::found_in_terminal(&found);
+        if found.is_answer() {
+            Ok(text)
+        } else {
+            Err(text)
+        }
     }
 
     pub(crate) fn on_file(&self, f: OnFile) {

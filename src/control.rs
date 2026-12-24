@@ -23,6 +23,8 @@ pub enum Ask {
     Update {
         folder: String,
     },
+    /// Look for a new version now.
+    Check,
 }
 
 /// Every request is answered with the state of all tools, or with why not.
@@ -82,16 +84,17 @@ fn one(mut c: UnixStream, s: &Supervisor) {
                 Answer::Error(format!("there is no tool named {tool}"))
             }
         }
-        Ok(Ask::Update { folder }) => {
-            let (accepted, text) = match s.file(&folder) {
-                Ok(t) => (true, t),
-                Err(t) => (false, t),
-            };
-            Answer::Said { accepted, text }
-        }
+        Ok(Ask::Update { folder }) => said(s.file(&folder)),
+        Ok(Ask::Check) => said(s.check()),
         Err(e) => Answer::Error(format!("not understood: {e}")),
     };
     let _ = writeln!(c, "{}", serde_json::to_string(&a).unwrap_or_default());
+}
+
+fn said(s: std::result::Result<String, String>) -> Answer {
+    let accepted = s.is_ok();
+    let (Ok(text) | Err(text)) = s;
+    Answer::Said { accepted, text }
 }
 
 /// Ask the app that runs in this folder.
@@ -106,7 +109,16 @@ pub fn ask(home: &Path, a: &Ask) -> Result<Status> {
 /// Hand it a new version. The app checks it first, and an update that is being tried has to end, which can take minutes.
 pub fn hand_over(home: &Path, folder: &str) -> Result<(bool, String)> {
     let folder = folder.into();
-    match exchange(home, &Ask::Update { folder }, Duration::from_secs(15 * 60))? {
+    long(home, &Ask::Update { folder }, 15)
+}
+
+/// Have it look for a new version. A download can take half an hour, and a look that is going on ends first.
+pub fn check(home: &Path) -> Result<(bool, String)> {
+    long(home, &Ask::Check, 65)
+}
+
+fn long(home: &Path, a: &Ask, minutes: u64) -> Result<(bool, String)> {
+    match exchange(home, a, Duration::from_secs(minutes * 60))? {
         Answer::Said { accepted, text } => Ok((accepted, text)),
         _ => Err(Error::other("another answer than expected")),
     }

@@ -11,7 +11,7 @@ use millryte::status::Notice;
 use millryte::supervisor::Supervisor;
 use millryte::update::begin::new_app;
 use millryte::update::helper::{Outcome, Report};
-use millryte::update::offers::{handed, Offer, Offers, With, HANDED};
+use millryte::update::offers::{handed, Found, Offer, Offers, With, HANDED};
 use millryte::update::swap::App;
 use millryte::update::CalledOff;
 use std::path::{Path, PathBuf};
@@ -204,6 +204,136 @@ fn a_newer_release_waits_and_nothing_else_is_ever_downloaded() {
 }
 
 #[test]
+fn a_check_asks_at_once_and_says_what_it_came_to() {
+    let w = World::new();
+    let mine = || "0.8.0".to_owned();
+    let none = format!("{}/o/r/releases", w.github.at);
+    w.github.put("/o/r/releases/latest", 302, &none, b"");
+    assert_eq!(w.offers.check(None), Found::Nothing(mine()));
+    w.github.put("/o/r/releases/latest", 500, "", b"");
+    let last = || w.tools.status().look.unwrap().last;
+    let before = last();
+    assert!(before.is_some());
+    assert_eq!(w.offers.check(None), Found::NoAnswer);
+    assert_eq!(last(), before, "that was no answer");
+    w.release("0.8.0", APP);
+    w.offers.look().unwrap();
+    let asked = w.github.times("/latest");
+    assert_eq!(w.offers.check(None), Found::Newest(mine()));
+    assert_eq!(
+        w.github.times("/latest"),
+        asked + 1,
+        "just after another look"
+    );
+    w.release("0.9.0", APP);
+    assert_eq!(w.offers.check(None), Found::Ready("0.9.0".into()));
+    assert_eq!((w.waits(), w.there()), (some("0.9.0"), some("0.9.0")));
+    assert_eq!(w.offers.check(None), Found::Ready("0.9.0".into()));
+    assert_eq!(w.github.times(".zip"), 1, "it is there already");
+    assert_eq!(w.tools.status().look.unwrap().now, None);
+    // The command says the same.
+    let said = w.tools.check().unwrap();
+    assert_eq!(
+        said,
+        "Millryte 0.9.0 is ready to install. It waits in the menu."
+    );
+    w.github.put("/o/r/releases/latest", 500, "", b"");
+    let said = w.tools.check().unwrap_err();
+    assert!(
+        said.starts_with("Millryte could not check for updates. GitHub"),
+        "{said}"
+    );
+}
+
+#[test]
+fn after_a_check_the_next_look_by_itself_has_time() {
+    let w = World::new();
+    w.release("0.8.0", APP);
+    let first = Duration::from_millis(1500);
+    w.offers.clone().run(first, Duration::from_secs(600));
+    w.offers.check(None);
+    std::thread::sleep(first * 2);
+    assert_eq!(w.github.times("/latest"), 1);
+}
+
+#[test]
+fn a_check_says_so_when_this_mac_cannot_save_the_download() {
+    let w = World::new();
+    w.release("0.9.0", APP);
+    std::fs::write(w.home().join("download"), "in the way").unwrap();
+    let why = "Millryte could not write to its own folder".into();
+    assert_eq!(w.offers.check(None), Found::NotSaved(why));
+}
+
+#[test]
+fn a_check_leaves_a_version_from_a_file_and_an_update_alone() {
+    let w = World::new();
+    w.file("0.9.1", 1).unwrap();
+    w.release("0.9.0", APP);
+    assert_eq!(w.offers.check(None), Found::Ready("0.9.1".into()));
+    assert_eq!((w.waits(), w.there()), (some("0.9.1"), some("0.9.1")));
+    assert_eq!(w.github.times(".zip"), 0, "nothing better is there to get");
+    let asked = w.github.times("/latest");
+    w.release("0.9.2", APP);
+    w.click(&[]);
+    let offers = w.offers.clone();
+    let check = std::thread::spawn(move || offers.check(None));
+    soon("it does not wait for the update", || check.is_finished());
+    assert_eq!(check.join().unwrap(), Found::Updating);
+    w.ends(Err(CalledOff::Later("x".into())));
+    let j = r#"{"format":1,"state":"swapped","owner":"helper","update":"1","swaps":1,"stores":[]}"#;
+    std::fs::write(w.home().join("journal.json"), j).unwrap();
+    assert_eq!(w.offers.check(None), Found::Updating);
+    assert_eq!(w.github.times("/latest"), asked, "nobody was asked");
+    assert_eq!((w.waits(), w.there()), (some("0.9.1"), some("0.9.1")));
+}
+
+#[test]
+fn a_check_gets_a_download_that_did_not_pass_once_more() {
+    let w = World::new();
+    w.release("0.9.0", "test.somebody.else");
+    w.offers.look().unwrap();
+    assert_eq!(w.offers.check(None), Found::Unsound("0.9.0".into()));
+    assert_eq!(w.github.times(".zip"), 2);
+    assert!(w.said().contains("did not pass the checks"));
+    w.release("0.9.0", APP);
+    assert_eq!(w.offers.check(None), Found::Ready("0.9.0".into()));
+    assert_eq!(w.said(), "", "it did pass now");
+}
+
+#[test]
+fn a_version_that_went_back_is_tried_again_only_when_the_user_says_so() {
+    // Newer than the program of this test, or what is said about it would be of no use.
+    const NEXT: &str = "999.0.0";
+    let w = World::new();
+    w.release(NEXT, APP);
+    let bad = |w: &World| Report::not_begun(NEXT, "Floor: no").write(&w.home());
+    bad(&w);
+    let went_back = || Found::WentBack(NEXT.into(), Some("Floor: no".into()));
+    assert_eq!(w.offers.check(None), went_back());
+    assert_eq!(
+        w.offers.check(Some("0.9.0")),
+        went_back(),
+        "that is another one"
+    );
+    assert_eq!((w.github.times(".zip"), w.waits()), (0, None));
+    assert_eq!(w.offers.check(Some(NEXT)), Found::Ready(NEXT.into()));
+    assert_eq!(
+        w.said(),
+        format!(
+            "Millryte {NEXT} does not work with your data, so it was not installed. Floor: no."
+        )
+    );
+    let w = w.restarted();
+    soon("it is offered again", || w.waits() == some(NEXT));
+    // It fails again, for the same reason.
+    bad(&w);
+    let w = w.restarted();
+    soon("it is gone", || !new_app(&w.home()).exists());
+    assert_eq!((w.waits(), w.offers.check(None)), (None, went_back()));
+}
+
+#[test]
 fn a_download_that_does_not_pass_is_said_and_not_tried_again() {
     let w = World::new();
     w.release("0.9.0", "test.somebody.else");
@@ -275,6 +405,8 @@ fn a_command_cannot_name_another_folder() {
     let other = Supervisor::idle(&config, Notice::default());
     let e = other.file("handed-1").unwrap_err();
     assert_eq!(e, "This build of Millryte does not update itself.");
+    assert_eq!(other.check().unwrap_err(), e);
+    assert_eq!(other.status().look, None, "so the menu has no such entry");
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! say different things.
 
 use crate::update::helper::Told;
-use crate::update::offers::Offer;
+use crate::update::offers::{Look, Offer};
 use crate::update::words::{self, Said};
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +27,9 @@ pub struct Status {
     /// A newer version, which waits for a click in the menu.
     #[serde(default)]
     pub offer: Option<Offer>,
+    /// Not there in an app that does not update itself.
+    #[serde(default)]
+    pub look: Option<Look>,
     pub tools: Vec<ToolStatus>,
 }
 

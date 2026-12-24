@@ -148,15 +148,22 @@ for a version and never replaces itself.
 | What a request says | "Millryte", and nothing about you, your Mac or your version. No cookies. The settings and proxy that you have for curl are not used |
 | What it gets | `Millryte-v<version>-macos.zip` and the same name with `.sha256`. Two requests to each host, once for each version |
 | What is checked | The sum. That every part is as it was signed, by Deverge. That it is the version that the release says, and newer than this one |
-| What you see | "Install Millryte ..." in the menu. Nothing while there is nothing newer or no internet |
+| What you see | "Install Millryte ..." in the menu. Nothing more while there is nothing newer or no internet |
+| When you ask | "Check for updates…" in the menu, or `millryte check`. It asks at once, also just after another look, and always says what it came to |
 
 - **A release that is marked as a pre-release is not found.** GitHub leaves it out.
 - **From a file:** `millryte update <file>`, with its `.sha256` beside it. It gets the same checks and waits in the menu too.
   The command makes a copy for the app, because macOS may not let the app read where the file is.
 - **One version waits at most.** Of two the newer one stays, and the other is deleted. It is checked again at each start.
-- **A version that did not work here is not offered again,** neither as a download nor as a file. The next one is.
+- **A version that did not work here is not offered again,** neither as a download nor as a file. The next one is. "Check for
+  updates…" says why it did not work, and "Try Again" there offers it once more. That is kept in `~/.millryte/update-again`
+  until the next update has ended, so a version that fails again is as before.
+- **A look that you ask for counts as any other:** the next one by itself is counted from it. While an update is going on, nobody
+  is asked, and the menu entry is grey. It is also grey during a look. What failed is never said as "the newest version".
+- **`millryte check`** ends with 0 if it got an answer: this is the newest version, a newer one waits, or there is none yet. It
+  ends with 1 if it could not find out, or if the version it found cannot be had.
 - **After an update that was refused or put off,** the version stays and is offered again, also one from a file.
-- **A download that does not pass the checks** is said in the menu, and not tried again before the next start.
+- **A download that does not pass the checks** is said in the menu, and not tried again before the next start, unless you ask for it.
 - The app that waits is `~/.millryte/update/Millryte.app`. `~/.millryte/download` is only used meanwhile.
 
 To see all of it in the menu, on a copy marked TEST with releases on this Mac: `scripts/show-update.sh`. It needs the

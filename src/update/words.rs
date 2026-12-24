@@ -2,7 +2,7 @@
 //! agreed to these words, so a change goes to them first. Tools come in by name, and `title` gives what the menu calls them.
 
 use super::helper::{and, Outcome, Report};
-use super::offers::Offer;
+use super::offers::{Found, Offer};
 use super::sessions::{Holding, Session};
 use super::CalledOff;
 use serde::{Deserialize, Serialize};
@@ -61,10 +61,16 @@ pub fn still(
     }
 }
 
+/// At the end of what is said about a version that did not work, as long as that is so.
+pub const NOT_AGAIN: &str = " It is not offered again.";
+
 pub const NO_UPDATES: &str = "This build of Millryte does not update itself.";
 /// By the command. The version waits once, however often it is handed over.
 pub const NO_ANSWER: &str =
     "Millryte did not answer. Look in its menu: if the version is not there, run this command again.";
+
+pub const NO_ANSWER_TO_CHECK: &str =
+    "Millryte did not answer. Look in its menu: a new version waits there.";
 
 pub fn accepted(version: &str) -> String {
     format!("Millryte {version} passed the checks and waits in the menu.")
@@ -93,6 +99,121 @@ pub fn offer(o: &Offer) -> (String, &'static str) {
     let more = if o.ask.is_empty() { "" } else { "…" };
     let below = "The tools restart and accept no changes for about a minute";
     (format!("Install Millryte {v}{more}"), below)
+}
+
+/// What a look for a new version came to: the title and the text of the window.
+pub fn found(f: &Found) -> (String, String) {
+    const NOT_CHECKED: &str = "Millryte could not check for updates";
+    let (title, text) = match f {
+        Found::Newest(now) => (
+            "You have the newest version".into(),
+            format!("Millryte {now}, checked just now."),
+        ),
+        Found::Ready(v) => (
+            format!("Millryte {v} is ready to install"),
+            "The tools restart and accept no changes for about a minute.".into(),
+        ),
+        Found::NoConnection => (
+            NOT_CHECKED.into(),
+            "This Mac has no connection to GitHub. Your version stays as it is.".into(),
+        ),
+        Found::NoAnswer => (
+            NOT_CHECKED.into(),
+            "GitHub did not give an answer that Millryte can use. Try again later.".into(),
+        ),
+        Found::NotSaved(why) => (
+            NOT_CHECKED.into(),
+            format!(
+                "The new version could not be saved on this Mac: {} Your version stays as it is.",
+                stop(why)
+            ),
+        ),
+        Found::WentBack(v, why) => (
+            went_back(v),
+            format!(
+                "{}You can try it again. If it does not work, Millryte goes back by itself.",
+                why.as_deref().map(|w| stop(w) + " ").unwrap_or_default()
+            ),
+        ),
+        Found::Unsound(v) => (
+            format!("Millryte {v} was not accepted"),
+            "Its download did not pass the checks. Nothing was changed.".into(),
+        ),
+        Found::Nothing(now) => (
+            "No version has been published yet".into(),
+            format!("You have Millryte {now}."),
+        ),
+        Found::Updating => (
+            "Millryte is being updated".into(),
+            "Try again in a minute.".into(),
+        ),
+    };
+    (title, text)
+}
+
+fn went_back(version: &str) -> String {
+    format!("Millryte {version} did not work here before")
+}
+
+/// The same for the command. There is no button in Terminal, so it says where to go on.
+pub fn found_in_terminal(f: &Found) -> String {
+    match f {
+        Found::Ready(_) => format!("{}. It waits in the menu.", found(f).0),
+        Found::WentBack(v, why) => {
+            let why = why.as_deref().map(|w| stop(w) + " ").unwrap_or_default();
+            let before = went_back(v);
+            format!("{before}. {why}To try it again, choose {CHECK} in the menu.")
+        }
+        _ => {
+            let (title, text) = found(f);
+            format!("{title}. {text}")
+        }
+    }
+}
+
+pub const CHECK: &str = "Check for updates…";
+
+/// Below it. Both are seconds since 1970, and the text has this Mac's own time.
+pub fn last_checked(at: u64, now: u64) -> String {
+    let local = |s: u64| {
+        let s = s as libc::time_t;
+        let mut t: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe { libc::localtime_r(&s, &mut t) };
+        t
+    };
+    let day = |t: &libc::tm| (t.tm_year, t.tm_yday);
+    let t = local(at);
+    // By the calendar, and not 24 hours ago: a day in spring is shorter.
+    let today = local(now);
+    let mut noon = today;
+    (noon.tm_hour, noon.tm_mday, noon.tm_isdst) = (12, noon.tm_mday - 1, -1);
+    let yesterday = local(unsafe { libc::mktime(&mut noon) }.max(0) as u64);
+    let when = if day(&t) == day(&today) {
+        "today".into()
+    } else if day(&t) == day(&yesterday) {
+        "yesterday".into()
+    } else {
+        let months = [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ];
+        format!(
+            "on {} {}",
+            t.tm_mday,
+            months[t.tm_mon.clamp(0, 11) as usize]
+        )
+    };
+    format!("Last checked {when} at {:02}:{:02}", t.tm_hour, t.tm_min)
 }
 
 /// Before the data of tools changes that do not work already: the title and the text. `tools` are what the menu calls them.
@@ -206,10 +327,10 @@ pub fn ended(r: &Report, until: SystemTime, title: impl Fn(&str) -> String) -> O
     let mut said = Said::default();
     said.text = match r.outcome {
         Outcome::Bad if r.update.is_none() => format!(
-            "Millryte {to} does not work with your data, so it was not installed.{why} It is not offered again."
+            "Millryte {to} does not work with your data, so it was not installed.{why}{NOT_AGAIN}"
         ),
         Outcome::Bad => format!(
-            "Millryte {to} did not work, so you have the version from before.{why} It is not offered again."
+            "Millryte {to} did not work, so you have the version from before.{why}{NOT_AGAIN}"
         ),
         Outcome::TryLater => format!("Millryte {to} was not installed.{why}"),
         Outcome::Refused => {
@@ -330,6 +451,110 @@ mod tests {
         assert_eq!(
             text(&r),
             "Millryte 0.9.0 is installed. Not checked: Floor and Rulebook."
+        );
+    }
+
+    /// The first seven are agreed.
+    #[test]
+    fn what_a_look_came_to() {
+        let v = || "0.15.0".to_owned();
+        let why = Some("Floor: it does not answer".to_owned());
+        const NOT: &str = "Millryte could not check for updates";
+        for (f, title, text, terminal) in [
+            (
+                Found::Newest("0.14.0".into()),
+                "You have the newest version",
+                "Millryte 0.14.0, checked just now.",
+                None,
+            ),
+            (
+                Found::Ready(v()),
+                "Millryte 0.15.0 is ready to install",
+                "The tools restart and accept no changes for about a minute.",
+                Some("Millryte 0.15.0 is ready to install. It waits in the menu."),
+            ),
+            (
+                Found::NoConnection,
+                NOT,
+                "This Mac has no connection to GitHub. Your version stays as it is.",
+                None,
+            ),
+            (
+                Found::NoAnswer,
+                NOT,
+                "GitHub did not give an answer that Millryte can use. Try again later.",
+                None,
+            ),
+            (
+                Found::WentBack(v(), why),
+                "Millryte 0.15.0 did not work here before",
+                "Floor: it does not answer. You can try it again. If it does not work, Millryte goes back by itself.",
+                Some(
+                    "Millryte 0.15.0 did not work here before. Floor: it does not answer. To try it again, choose Check for \
+                     updates… in the menu.",
+                ),
+            ),
+            (
+                Found::Unsound(v()),
+                "Millryte 0.15.0 was not accepted",
+                "Its download did not pass the checks. Nothing was changed.",
+                None,
+            ),
+            (
+                Found::Nothing("0.14.0".into()),
+                "No version has been published yet",
+                "You have Millryte 0.14.0.",
+                None,
+            ),
+            (
+                Found::NotSaved("there is not enough room on the disk".into()),
+                NOT,
+                "The new version could not be saved on this Mac: there is not enough room on the disk. Your version stays as \
+                 it is.",
+                None,
+            ),
+            (
+                Found::Updating,
+                "Millryte is being updated",
+                "Try again in a minute.",
+                None,
+            ),
+        ] {
+            assert_eq!(found(&f), (title.to_owned(), text.to_owned()));
+            let same = format!("{title}. {text}");
+            assert_eq!(found_in_terminal(&f), terminal.unwrap_or(&same));
+        }
+    }
+
+    #[test]
+    fn when_it_was_last_checked_is_said_by_the_calendar() {
+        let at = |day, hour, minute| {
+            let mut t: libc::tm = unsafe { std::mem::zeroed() };
+            (t.tm_year, t.tm_mon, t.tm_mday) = (126, 11, day);
+            (t.tm_hour, t.tm_min, t.tm_isdst) = (hour, minute, -1);
+            unsafe { libc::mktime(&mut t) as u64 }
+        };
+        let now = at(24, 16, 50);
+        assert_eq!(
+            last_checked(at(24, 16, 45), now),
+            "Last checked today at 16:45"
+        );
+        assert_eq!(
+            last_checked(at(24, 0, 5), now),
+            "Last checked today at 00:05"
+        );
+        assert_eq!(
+            last_checked(at(23, 23, 59), now),
+            "Last checked yesterday at 23:59"
+        );
+        assert_eq!(
+            last_checked(at(22, 9, 0), now),
+            "Last checked on 22 December at 09:00"
+        );
+        // On the first day of a year, yesterday was in the last one.
+        assert_eq!(
+            last_checked(at(31, 8, 0), at(32, 7, 0)),
+            "Last checked yesterday at 08:00"
         );
     }
 
