@@ -2,7 +2,7 @@
 # Check the scripts that make a release, with small made-up tools in repositories of its own: scripts/check-release.sh
 # It breaks each rule once and looks whether that stops it. It writes only to a folder of its own and never opens the app.
 #
-# Needs Node and pnpm (PNPM=<version>, 10.17.1 if not given) and fetches nothing else but Millryte's own libraries.
+# Needs jq, Node and pnpm (PNPM=<version>, 10.17.1 if not given) and fetches nothing else but Millryte's own libraries.
 # SIGN_ID=<fingerprint of the company's certificate> also checks the packing. Without it that part is left out, and says so.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -364,6 +364,31 @@ commit "$H" later; git -C "$H" push -q "$DIR/public.git" +HEAD:main
 that "nor on a commit after the one that set the version" no "is older than this commit" step tag v0.0.9
 git -C "$H" reset -q --hard HEAD^
 
+# Each line of $RUNS is a run: event, status, conclusion, and a commit if it is another one.
+export RUNS="$DIR/runs"; cat > "$DIR/runs-there" <<'P'
+#!/bin/bash
+# api <address> --jq <what>
+[[ $# == 4 && "$1 $3" == "api --jq" && "$2" == "repos/devergehq/millryte/actions/workflows/ci.yml/runs?head_sha="*"&per_page=100" && -e "$RUNS" ]] || exit 9
+C="${2#*head_sha=}"; C="${C%%&*}"
+while read -r EVENT STATUS END SHA; do
+  jq -n --arg e "$EVENT" --arg s "$STATUS" --arg c "$END" --arg h "${SHA:-$C}" '{event: $e, status: $s, conclusion: (if $c == "null" then null else $c end), head_sha: $h, html_url: "run-of-\($e)"}'
+done < "$RUNS" | jq -s '{workflow_runs: .}' | jq -r "$4"
+P
+chmod +x "$DIR/runs-there"; mkdir "$DIR/there"; ln -s "$DIR/runs-there" "$DIR/there/gh"
+runs() { printf '%s\n' "$@" > "$RUNS"; step passed; }
+that "a commit whose checks have passed is taken" runs "push completed success"
+that "also if they were started by hand, and more than once" runs "workflow_dispatch completed success" "push completed success"
+that "but not one whose checks never ran" no "the checks never ran" eval ': > "$RUNS"; step passed'
+that "nor one that only its pull request has checked" no "the checks never ran" runs "pull_request completed success"
+that "nor with the checks of another commit" no "the checks never ran" runs "push completed success 0123456789012345678901234567890123456789"
+for END in "completed failure" "completed cancelled" "completed timed_out" "completed skipped" "in_progress null" "queued null"; do
+  that "nor with a run that is: $END" no "$END run-of-push" runs "push $END"
+done
+that "a run that passed does not hide one that failed, which is named" no "completed failure run-of-push" runs "workflow_dispatch completed success" "push completed failure" "workflow_dispatch completed success"
+that "a pull request that failed does not matter" runs "pull_request completed failure" "push completed success"
+that "and no answer from GitHub is no yes" no "GitHub does not say" eval 'rm "$RUNS"; step passed'
+rm "$DIR/there/gh"
+
 that "it knows which Node and pnpm the tools need" eval 'step versions && [[ "$(cat "$DIR/said")" == "node=$NODE
 pnpm=$PNPM $PNPM" ]]'
 
@@ -392,7 +417,7 @@ that "the app is handed on under a name that is no release" eval 'step wrap "$DI
 that "and under no other name" eval '! step wrap "$DIR/there-app" Millryte'
 that "only its sum is said" eval 'step wrap "$DIR/there-app" not-signed && [[ "$(cat "$DIR/said")" =~ ^sum=[0-9a-f]{64}$ ]]'
 SUM="$(sed 's/sum=//' "$DIR/said")" U="$DIR/there-app/not-signed-not-a-release.zip"
-mkdir "$DIR/there"; export GH="$DIR/gh"; mkdir "$GH" # is: draft or public. files/: what is on it
+export GH="$DIR/gh"; mkdir "$GH" # is: draft or public. files/: what is on it
 cat > "$DIR/there/gh" <<'P'
 #!/bin/bash
 echo "$*" >> "$GH/asked"
@@ -465,9 +490,11 @@ that "every action is one exact commit" eval 'grep -q "uses:" "$Y" && ! grep "us
 that "only a tag starts it" eval '[[ "$(sed -n "/^on:/,/^$/p" "$Y" | tr -d " \n")" == "on:push:tags:['"'v*'"']" ]]'
 that "it keeps no artifact and no cache" eval '! grep -v "^ *#" "$Y" | grep -qiE "artifact|cache"'
 job() { awk -v J="  $1:" '/^  [a-z]+:$/ { on = ($0 == J) } on && !/^ *#/' "$Y"; }
-that "the first job asks for the tag and for the tools, and no fault is passed over" eval '
+that "the first job asks for the tag, for the checks and for the tools, and no fault is passed over" eval '
   [[ "$(job check | sed -n "s/^ *\(- \)*run: //p")" == "scripts/on-github.sh tag \"\$GITHUB_REF_NAME\"
+scripts/on-github.sh passed
 scripts/on-github.sh tools" ]] && ! grep -q "continue-on-error" "$Y"'
+that "and it can only read" eval '[[ "$(job check | sed -n "/^    permissions:/,/^    steps:/s/^      //p" | xargs)" == "contents: read actions: read" ]]'
 that "no job begins before the one that it needs" eval '[[ "$(for J in check build sign pack; do job "$J" | sed -n "s/^    needs: /$J: /p"; done)" == "build: check
 sign: build
 pack: sign" ]]'
@@ -495,6 +522,7 @@ site() { git -C "$P" push -qf "$DIR/site.git" HEAD:main "${1:-HEAD}:refs/tags/v0
 export WEB="$DIR/draft"; mkdir "$DIR/tools-there" "$DIR/ready"
 cat > "$DIR/tools-there/gh" <<'G'
 #!/bin/bash
+[[ "$2" != */ci.yml/runs* ]] || exec "$WEB/../runs-there" "$@"
 if [[ "$*" == "api -X POST repos/devergehq/millryte/releases/generate-notes -f tag_name=v0.0.9 --jq .body" ]]; then cat "$WEB/new-text"; exit; fi
 [[ " $* " == *" -R devergehq/millryte "* ]] || exit 9
 if [[ "$1 $2" == "release list" ]]; then [[ " $* " == *" --exclude-drafts "* ]] && cat "$WEB/out"; exit; fi
@@ -515,11 +543,14 @@ Z0=Millryte-v0.0.9-macos J="$DIR/ready/Millryte.app/Contents/Resources/built-fro
 # The files as scripts/pack-release.sh makes them, with <command> run on the app before. $J is its built-from.json.
 ready() { rm -rf "$DIR/ready"; mkdir "$DIR/ready"; ditto "$APP" "$DIR/ready/Millryte.app"
   plutil -replace commit -string "$(git -C "$P" rev-parse HEAD)" "$J"; "$@"
-  rm -rf "$WEB"; mkdir -p "$WEB/files"; echo true > "$WEB/is"; echo v0.0.8 > "$WEB/out"; echo "a new text" > "$WEB/new-text"; printf '%s' "$OURS" > "$WEB/rule"; cp "$J" "$WEB/files/$Z0.built-from.json"
+  rm -rf "$WEB"; mkdir -p "$WEB/files"; echo true > "$WEB/is"; echo "push completed success" > "$RUNS"; echo v0.0.8 > "$WEB/out"; echo "a new text" > "$WEB/new-text"; printf '%s' "$OURS" > "$WEB/rule"; cp "$J" "$WEB/files/$Z0.built-from.json"
   ditto -c -k --sequesterRsrc --keepParent "$DIR/ready/Millryte.app" "$WEB/files/$Z0.zip"; (cd "$WEB/files" && shasum -a 256 "$Z0.zip" > "$Z0.zip.sha256"); }
 publish() { GIT_CONFIG_GLOBAL="$DIR/gitconfig-site" PATH="$DIR/tools-there:$PATH" "$P/scripts/publish-release.sh" "${1:-v0.0.9}" > "$DIR/said" 2>&1; }
 stays() { no "$1" publish && [[ ! -e "$WEB/edit" ]]; }
 site; ready true; YML="$P/.github/workflows/release.yml"; cp "$YML" "$DIR/release.yml"
+that "a commit whose checks failed is not published" eval 'echo "push completed failure" > "$RUNS"; stays "not every run of the checks has passed"'
+that "nor one whose checks never ran" eval ': > "$RUNS"; stays "the checks never ran"'
+echo "push completed success" > "$RUNS"
 for LINE in '          TOKEN: ${{ secrets.TOOLS_READ_TOKEN }}' '    environment: release-build' '      - run: scripts/on-github.sh sources x'; do
   { cat "$DIR/release.yml"; echo "$LINE"; } > "$YML"; git -C "$P" commit -qa --amend --no-edit; site
   that "nothing is published while the release job has: ${LINE##*  }" stays "can still read private tools"

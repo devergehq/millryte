@@ -426,11 +426,20 @@ A tag does steps 2 to 4 on GitHub, and saves the files as a **draft** release. N
 
 | Job | What it does | What it can use |
 |---|---|---|
-| the tag | Stops unless the tag is the version of its commit, set by that commit, which is on main, and everybody can read the commit of each tool | nothing |
+| the tag | Stops unless the tag is the version of its commit, set by that commit, which is on main, the checks have passed for it, and everybody can read the commit of each tool | the list of runs, only to read |
 | build | Builds the app without the certificate | nothing |
 | sign | Signs it and has Apple check it. Builds nothing, and starts nothing out of the app | the certificate and Apple's key |
 | pack | Packs it, and asks the app itself whether it would take the update | nothing |
 | remove what went between the jobs | Takes the two files off the draft that brought the app from job to job, also if something failed | nothing |
+
+**No release without passed checks.** Every run of `ci.yml` for exactly this commit must have passed, and there must be one. The runs of its
+pull request do not count: they tested it together with the main branch of that time. `scripts/publish-release.sh` asks the same.
+
+| What it says | What to do |
+|---|---|
+| The checks never ran | `gh workflow run CI -R devergehq/millryte --ref main`, while the commit is the newest of main |
+| One still runs | Wait. Then run all jobs of the release again |
+| One failed | Find out why. If the commit is not at fault, run that one again: `gh run rerun <id> --failed`. A new run does not count for it |
 
 **What the separate jobs do not do.** They keep the certificate away from code that comes from packages. Such code runs in "build", and
 as part of the app in "pack". Both jobs can write to this repository's releases, because only that shows them the draft. So it could change
