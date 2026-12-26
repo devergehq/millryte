@@ -45,6 +45,8 @@ that "and does without AppKit" eval '[[ "$SAYS" == *libSystem* && "$SAYS" != *Ap
 that "nothing changed after the app was signed" codesign --verify --deep --strict "$DIR/out/Millryte.app"
 # The icon that Info.plist names.
 icon() { echo "$1/Contents/Resources/$(plutil -extract CFBundleIconFile raw "$1/Contents/Info.plist").icns"; }
+name() { plutil -extract CFBundleName raw "$1/Contents/Info.plist"; }
+that "it is called Millryte" eval '[[ "$(name "$DIR/out/Millryte.app")" == Millryte ]]'
 that "it has the icon" cmp -s "$(icon "$DIR/out/Millryte.app")" "$ROOT/resources/icon.icns"
 for NAME in icon icon-test; do
   iconutil -c iconset -o "$DIR/$NAME.iconset" "$ROOT/resources/$NAME.icns"
@@ -56,6 +58,7 @@ sed 's/"au.com.deverge.millryte"/"test.millryte.icon"/' "$ROOT/resources/millryt
 mkdir "$DIR/test"
 that "a test copy is made" eval '"$ROOT/scripts/bundle-mac.sh" --test test.millryte.icon "$DIR/test.json" "$DIR/tools" "$DIR/test" >"$DIR/said" 2>&1'
 that "and its icon says TEST" cmp -s "$(icon "$DIR/test/Millryte.app")" "$ROOT/resources/icon-test.icns"
+that "and it is called Millryte TEST" eval '[[ "$(name "$DIR/test/Millryte.app")" == "Millryte TEST" ]]'
 mkdir "$DIR/pictures"
 SAYS="$("$DIR/test/Millryte.app/Contents/MacOS/Millryte" --draw-windows "$DIR/pictures")"
 that "and its windows find the icon in the bundle" grep -q "^icon: yes$" <<<"$SAYS"

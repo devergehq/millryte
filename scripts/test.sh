@@ -102,12 +102,16 @@ clean() {
   rmdir "$dir" 2>/dev/null || true
 }
 trap clean EXIT
-# Not TERM and HUP: bash would only answer them once all tests have ended. Without a trap of their own it ends at once, and cleans.
+# TERM and HUP get one only for the moment below: bash would answer them once all tests have ended. Without a trap of their own it
+# ends at once, and cleans.
 trap 'exit 130' INT
 
 if [ $where = memory ]; then
   # 2 GB at most. It takes only what is written.
+  # Here, and only here, TERM and HUP wait: ended in between, the script would not know which disk to remove.
+  trap 'exit 143' TERM HUP
   device=$(hdiutil attach -nomount ram://4194304 | awk '{print $1; exit}')
+  trap - TERM HUP
 fi
 # Also when this script is killed.
 ( trap '' INT TERM HUP

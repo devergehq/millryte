@@ -41,7 +41,7 @@ cat > "$DIR/job.plist" <<P
 P
 plutil -lint -s "$DIR/job.plist"
 
-cat <<'T'
+cat <<T
 In a moment macOS shows ONE message in the middle of the screen. It is only a test:
 
     TEST: Millryte could not finish an update
@@ -53,6 +53,7 @@ In a moment macOS shows ONE message in the middle of the screen. It is only a te
 Click its button. If you don't, it goes away after two minutes. Your tools go on running as before.
 
 Please watch for one thing: does macOS ask you for a permission, or show a note such as "Background Items Added"?
+A question about access to a drive or a folder does not count: it can come from where this test keeps its files ($DIR).
 
 T
 read -r -p "Press Return to show it, or Ctrl-C to stop here. " _
