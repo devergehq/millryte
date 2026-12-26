@@ -59,15 +59,10 @@ rules.example.test {
 Run `sudo caddy run` in that folder. macOS lets only an administrator open port 443 on `127.0.0.1`, so without `sudo` it stops with
 "permission denied".
 
-**Do not take the `default_bind` line out to get rid of that error.** Caddy would then start without `sudo`, but listen on all of this
-Mac's addresses. Reading a page needs no sign-in, so whoever can reach the proxy can read what is on the pages. With the line, only
-programs on this Mac can.
-
 `tls internal` makes the certificates on your Mac. At its first start Caddy adds its own authority to the certificates that your Mac
 trusts. While Caddy runs, `sudo caddy untrust` takes it out again.
 
-**With another proxy**, two things matter: it has to pass on the `Host` as the browser sent it, as Caddy does, and to listen only where you want it
-to.
+**Another proxy** has to pass on the `Host` as the browser sent it, as Caddy does.
 
 ## 3. Settings
 
