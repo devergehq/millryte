@@ -464,8 +464,16 @@ Y="$ROOT/.github/workflows/release.yml"
 that "every action is one exact commit" eval 'grep -q "uses:" "$Y" && ! grep "uses:" "$Y" | grep -qvE "@[0-9a-f]{40} #"'
 that "only a tag starts it" eval '[[ "$(sed -n "/^on:/,/^$/p" "$Y" | tr -d " \n")" == "on:push:tags:['"'v*'"']" ]]'
 that "it keeps no artifact and no cache" eval '! grep -v "^ *#" "$Y" | grep -qiE "artifact|cache"'
-that "the first job asks for the tag and for the tools" eval '[[ "$(sed -n "/^  check:/,/^  build:/p" "$Y" | grep -oE "on-github\.sh [a-z]+" | xargs)" == "on-github.sh tag on-github.sh tools" ]]'
 job() { awk -v J="  $1:" '/^  [a-z]+:$/ { on = ($0 == J) } on && !/^ *#/' "$Y"; }
+that "the first job asks for the tag and for the tools, and no fault is passed over" eval '
+  [[ "$(job check | sed -n "s/^ *\(- \)*run: //p")" == "scripts/on-github.sh tag \"\$GITHUB_REF_NAME\"
+scripts/on-github.sh tools" ]] && ! grep -q "continue-on-error" "$Y"'
+that "no job begins before the one that it needs" eval '[[ "$(for J in check build sign pack; do job "$J" | sed -n "s/^    needs: /$J: /p"; done)" == "build: check
+sign: build
+pack: sign" ]]'
+# plutil reads the list of tools, and only macOS has it.
+that "every job but the last is on macOS, and that one reads no list" eval '[[ "$(for J in check build sign pack clear; do job "$J" | sed -n "s/^    runs-on: /$J: /p"; done | grep -v ": macos-")" == "clear: ubuntu-24.04" ]] &&
+  ! sed -n "/^clear)/,/;;/p" "$ROOT/scripts/on-github.sh" | grep -qE "field|plutil|not_public|not_for_others"'
 that "only the job that signs has a key" eval '[[ "$(for J in $(sed -n "/^jobs:/,\$s/^  \([a-z]*\):\$/\1/p" "$Y"); do
   echo "$J: $(job "$J" | grep -oE "secrets[.[][A-Za-z0-9_]*|^    environment: .*" | sort -u | xargs)"; done)" == "check: 
 build: 
@@ -511,10 +519,12 @@ ready() { rm -rf "$DIR/ready"; mkdir "$DIR/ready"; ditto "$APP" "$DIR/ready/Mill
   ditto -c -k --sequesterRsrc --keepParent "$DIR/ready/Millryte.app" "$WEB/files/$Z0.zip"; (cd "$WEB/files" && shasum -a 256 "$Z0.zip" > "$Z0.zip.sha256"); }
 publish() { GIT_CONFIG_GLOBAL="$DIR/gitconfig-site" PATH="$DIR/tools-there:$PATH" "$P/scripts/publish-release.sh" "${1:-v0.0.9}" > "$DIR/said" 2>&1; }
 stays() { no "$1" publish && [[ ! -e "$WEB/edit" ]]; }
-echo '          TOKEN: ${{ secrets.TOOLS_READ_TOKEN }}' >> "$P/.github/workflows/release.yml"
-git -C "$P" commit -qa --amend --no-edit; site; ready true
-that "nothing is published while the release job can still read private tools" stays "can still read private tools"
-sed -i '' -e '/TOOLS_READ_TOKEN/d' "$P/.github/workflows/release.yml"
+site; ready true; YML="$P/.github/workflows/release.yml"; cp "$YML" "$DIR/release.yml"
+for LINE in '          TOKEN: ${{ secrets.TOOLS_READ_TOKEN }}' '    environment: release-build' '      - run: scripts/on-github.sh sources x'; do
+  { cat "$DIR/release.yml"; echo "$LINE"; } > "$YML"; git -C "$P" commit -qa --amend --no-edit; site
+  that "nothing is published while the release job has: ${LINE##*  }" stays "can still read private tools"
+done
+cp "$DIR/release.yml" "$YML"
 for LINE in '# TOKEN: ${{ secrets.TOOLS_READ_TOKEN }}' ''; do echo "$LINE" >> "$P/.github/workflows/release.yml"; done
 git -C "$P" commit -qa --amend --no-edit
 that "nor a commit that GitHub does not have on main" stays "is not on the main branch"

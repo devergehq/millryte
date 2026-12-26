@@ -25,7 +25,8 @@ jobs:
     name: the tag
     # A copy of this repository has nothing to release.
     if: github.repository == 'devergehq/millryte'
-    runs-on: ubuntu-24.04
+    # The list of tools is read with plutil, which only macOS has.
+    runs-on: macos-15
     timeout-minutes: 5
     permissions:
       contents: read
