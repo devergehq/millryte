@@ -7,6 +7,7 @@
 # Run it with the commit of the tag checked out. It gets the files from the draft and believes nothing that the draft says about
 # them. It stops if
 #   - the tag, here and at GitHub, is not this commit, which set the version and is on main
+#   - the checks have not passed for this commit
 #   - release.yml can read private tools. It could until 0.15.0, and may not again: see docs/app.md
 #   - the draft does not have exactly the three files of a version for everybody, or a sum is wrong
 #   - the app was built from something else, a licence is missing, or not everybody can read the commit of each tool today
@@ -25,6 +26,7 @@ COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
 # A tag with a text of its own has the commit in a second line.
 AT="$(GIT_TERMINAL_PROMPT=0 git ls-remote "https://github.com/$REPO" "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n 1 | cut -f1)"
 [[ "$AT" == "$COMMIT" ]] || fail "at GitHub $TAG is ${AT:-not there}, and here is $COMMIT"
+"$ROOT/scripts/on-github.sh" passed
 
 # So that nobody forgets it. A comment may name them.
 JOBS="$(sed 's/^ *#.*//' "$ROOT/.github/workflows/release.yml")"
