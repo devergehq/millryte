@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # For the scripts that make a release: bundle-mac.sh --release, build-tools.sh, sign-mac.sh, notarize.sh, pack-release.sh,
-# publish-release.sh and on-github.sh. Not run by itself.
+# publish-release.sh and on-github.sh. The scripts that check or show something take their folder from here, too. Not run by itself.
 
 # Git sets these for its hooks, for one. With GIT_DIR, every git here would work on that repository.
 # shellcheck disable=SC2046

@@ -4,7 +4,8 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TOOLS="$(cd "$1" && pwd)" || exit 64
-DIR="$(mktemp -d)"; trap 'rm -rf "$DIR"' EXIT
+. "$ROOT/scripts/release-lib.sh"
+DIR="$(new_folder)" || exit 1; trap 'rm -rf "${DIR:?}"' EXIT
 export SIGN_ID=-
 BAD=0
 that() { if "${@:2}"; then echo "ok    $1"; else echo "FAIL  $1"; BAD=1; fi; }

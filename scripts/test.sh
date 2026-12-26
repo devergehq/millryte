@@ -51,8 +51,13 @@ cargo test --locked --no-run 2>&1 | tee target/test-programs.txt | grep -v Execu
 sed -n 's/^ *Executable \(unittests \)\{0,1\}\([^ ]*\) (\(.*\))$/\2 \3/p' target/test-programs.txt > target/test-programs
 [ -s target/test-programs ] || { echo "It does not build."; exit 1; }
 
-dir=$(mktemp -d /tmp/mr.XXXX)
-logs=$(mktemp -d /tmp/millryte-tests.XXXX)
+# Not new_folder of release-lib.sh: the path of a socket must be short, see tests/budget.
+dir=$(mktemp -d "${TMPDIR:-/tmp}/mr.XXXX")
+dir=$(cd "$dir" && pwd -P)
+# Those of the last run only.
+rm -rf target/test-logs
+mkdir target/test-logs
+logs=$PWD/target/test-logs
 device=
 watcher=
 
@@ -97,7 +102,8 @@ clean() {
   rmdir "$dir" 2>/dev/null || true
 }
 trap clean EXIT
-trap 'exit 130' INT TERM HUP
+# Not TERM and HUP: bash would only answer them once all tests have ended. Without a trap of their own it ends at once, and cleans.
+trap 'exit 130' INT
 
 if [ $where = memory ]; then
   # 2 GB at most. It takes only what is written.

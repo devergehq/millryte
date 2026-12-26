@@ -2,7 +2,8 @@
 # Check scripts/waits.pl in small repositories of its own: scripts/check-waits.sh
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DIR="$(cd "$(mktemp -d)" && pwd -P)"; trap 'rm -rf "$DIR"' EXIT
+. "$ROOT/scripts/release-lib.sh"
+DIR="$(new_folder)" || exit 1; trap 'rm -rf "${DIR:?}"' EXIT
 export GIT_CONFIG_GLOBAL="$DIR/gitconfig"
 printf '[user]\n name = Test\n email = test@example.com\n[commit]\n gpgsign = false\n[init]\n defaultBranch = main\n' > "$GIT_CONFIG_GLOBAL"
 BAD=0

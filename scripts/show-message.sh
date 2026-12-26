@@ -14,12 +14,13 @@ JOB="gui/$(id -u)/$ID"
 
 # All of it before the question, so that the message comes at once after it.
 echo "Building and signing the helper. This can take a minute, and shows nothing yet."
-DIR="$(mktemp -d /tmp/millryte-message.XXXXXX)"
+. "$ROOT/scripts/release-lib.sh"
+DIR="$(new_folder)"
 gone() { ! launchctl print "$JOB" >/dev/null 2>&1; }
 finish() {
   gone || launchctl bootout "$JOB" 2>/dev/null || true
   for ((k = 0; k < 50; k++)); do gone && break; sleep 0.2; done
-  if [[ "$DIR" == /tmp/millryte-message.* ]]; then rm -rf "$DIR"; fi
+  if [[ "$DIR" == */millryte.?????? ]]; then rm -rf "${DIR:?}"; fi
   if gone && [[ ! -e "$DIR" ]]; then echo "Removed: the job and its folder."; else echo "STILL THERE: $JOB or $DIR"; fi
 }
 trap finish EXIT

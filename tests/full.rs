@@ -11,7 +11,7 @@ struct Disk {
 
 impl Disk {
     fn new() -> Disk {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("small.dmg");
         let ok = |args: &[&str]| {
             let o = Command::new("/usr/bin/hdiutil")

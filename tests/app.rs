@@ -38,7 +38,7 @@ fn headless(dir: &Path, env: &[(&str, &str)]) -> Child {
 impl App {
     fn new(env: &[(&str, &str)]) -> App {
         let budget = Budget::take(3);
-        // A socket's path must be short, and the usual temporary folder is not.
+        // A socket's path must be short.
         let dir = tempfile::tempdir_in(budget::short()).unwrap();
         let tool = |name: &str| {
             serde_json::json!({ "name": name, "title": name, "port": free(),

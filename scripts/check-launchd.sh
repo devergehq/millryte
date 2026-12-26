@@ -9,7 +9,8 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ID="test.millryte.app-$$"
-DIR="$(mktemp -d /tmp/millryte-check.XXXXXX)"
+. "$ROOT/scripts/release-lib.sh"
+DIR="$(new_folder)" || exit 1
 JOB="gui/$(id -u)/$ID"
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 FAILED=0
@@ -29,7 +30,7 @@ finish() {
   # Both copies, while their files are still there.
   "$LSREGISTER" -u "$APP" 2>/dev/null
   "$LSREGISTER" -u "$DIR/changed/Millryte.app" 2>/dev/null
-  if [[ "$DIR" == /tmp/millryte-check.* ]]; then rm -rf "$DIR"; fi
+  if [[ "$DIR" == */millryte.?????? ]]; then rm -rf "${DIR:?}"; fi
   [[ $FAILED == 0 ]] && echo "all passed" || echo "some failed"
   exit $FAILED
 }

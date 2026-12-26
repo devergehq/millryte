@@ -10,11 +10,21 @@ use std::time::Duration;
 /// half as many, GitHub's Mac with three cores needed much longer.
 const ALL: usize = 30;
 
-/// Where tests put their folders. The path of a socket must be short, and the usual temporary folder is not. `scripts/test.sh` names
-/// another disk here.
+/// Where tests put their folders: on the disk that `scripts/test.sh` names, or in TMPDIR, or in /tmp if that is not set.
+///
+/// macOS allows 103 bytes for the path of a socket. The longest here is `<this>/t/.tmpXXXXXX/app-home/app.sock`.
 #[allow(dead_code)]
 pub fn short() -> PathBuf {
-    std::env::var_os("MILLRYTE_TEST_DIR").map_or("/tmp".into(), PathBuf::from)
+    let set = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    let at = set("MILLRYTE_TEST_DIR").or_else(|| set("TMPDIR"));
+    let at = at.map_or("/tmp".into(), PathBuf::from);
+    let long = at.as_os_str().len();
+    assert!(
+        long <= 72,
+        "{} has {long} bytes, and the sockets of the tests allow 72. Set TMPDIR to a shorter folder.",
+        at.display()
+    );
+    at
 }
 
 /// In a terminal, a program may have 256 files open. The tests in one file, side by side, come close to that.
