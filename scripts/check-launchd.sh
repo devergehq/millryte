@@ -79,7 +79,7 @@ image() {
     hdiutil create -quiet -srcfolder "$DIR/in" -format UDZO "$DIR/a.dmg" || return 1
     # In two steps: hdiutil mounts nothing in a folder on an external drive. The volume is on the last line.
     # TERM and HUP wait for it: ended in between, the script would not know which disk to remove.
-    trap 'exit 143' TERM HUP
+    trap 'FAILED=1; exit 143' TERM HUP
     DEVICE="$(hdiutil attach -nomount "$DIR/a.dmg" | awk 'END { print $1 }')"
     trap - TERM HUP
     [[ "$DEVICE" == /dev/* ]] || return 1
