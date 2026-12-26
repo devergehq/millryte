@@ -377,7 +377,8 @@ P
 chmod +x "$DIR/runs-there"; mkdir "$DIR/there"; ln -s "$DIR/runs-there" "$DIR/there/gh"
 runs() { printf '%s\n' "$@" > "$RUNS"; step passed; }
 that "a commit whose checks have passed is taken" runs "push completed success"
-that "also if they were started by hand, and more than once" runs "workflow_dispatch completed success" "push completed success"
+that "also if they were only started by hand" runs "workflow_dispatch completed success"
+that "and if there is more than one run" runs "workflow_dispatch completed success" "push completed success"
 that "but not one whose checks never ran" no "the checks never ran" eval ': > "$RUNS"; step passed'
 that "nor one that only its pull request has checked" no "the checks never ran" runs "pull_request completed success"
 that "nor with the checks of another commit" no "the checks never ran" runs "push completed success 0123456789012345678901234567890123456789"
@@ -385,6 +386,7 @@ for END in "completed failure" "completed cancelled" "completed timed_out" "comp
   that "nor with a run that is: $END" no "$END run-of-push" runs "push $END"
 done
 that "a run that passed does not hide one that failed, which is named" no "completed failure run-of-push" runs "workflow_dispatch completed success" "push completed failure" "workflow_dispatch completed success"
+that "nor one that was started by hand and failed" no "completed failure run-of-workflow_dispatch" runs "workflow_dispatch completed failure" "push completed success"
 that "a pull request that failed does not matter" runs "pull_request completed failure" "push completed success"
 that "and no answer from GitHub is no yes" no "GitHub does not say" eval 'rm "$RUNS"; step passed'
 rm "$DIR/there/gh"

@@ -415,7 +415,8 @@ and its files are kept somewhere else.
 
 ### On GitHub
 
-A tag does steps 2 to 4 on GitHub, and saves the files as a **draft** release. Nothing there publishes it: a person does that, with step 5.
+A tag does steps 2 to 4 of the table under "Making a release" on GitHub, and saves the files as a **draft** release. Nothing there
+publishes it: a person does that, with step 5 of that table.
 
 1. The commit that raises `version` is merged to main.
 2. **Wait until the checks on main have passed for that commit.** With it checked out, `scripts/on-github.sh passed` says nothing then, and
