@@ -2,13 +2,18 @@ name: CI
 
 on:
   pull_request:
+  # Two changes that each pass alone can fail together.
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # A newer commit of a pull request ends the run of the older one. Every other run has a group of its own: in a shared one, GitHub would
+  # also drop a run that still waits, and a commit of main would stay untested.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -74,7 +79,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup show
-      # With made-up tools: two of the real ones are private. The packing needs the certificate, so it is checked on a Mac of ours.
+      # With made-up tools: building the real ones takes much longer. The packing needs the certificate, so it is checked on a Mac of ours.
       - run: |
           corepack prepare pnpm@10.17.1
           PNPM=10.17.1 scripts/check-release.sh

@@ -2,6 +2,7 @@
 # The steps of .github/workflows/release.yml, here so that scripts/check-release.sh can try them. Each does one thing:
 #
 #   tag <tag>             stops unless the tag is this commit's version, set by this commit, and the commit is on main
+#   passed                stops unless every run of the checks for this commit has passed, and there is one
 #   versions              the Node and the versions of pnpm that the tools need, as lines for $GITHUB_OUTPUT
 #   tools                 stops unless everybody can read the commit of each tool
 #   build <folder>        the app without the certificate. Says nothing of what the build said
@@ -37,6 +38,18 @@ tag) needs $# 1
   [[ "$1" == "v$VERSION" ]] || fail "the tag is $1, and this commit is version $VERSION"
   on_main "$ROOT" "$MAIN" "$(git -C "$ROOT" rev-parse HEAD)"
   set_here "$ROOT" "$VERSION" ;;
+
+passed) needs $# 0
+  COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
+  # Not those of a pull request: they test it together with the main branch of that time. One that passed does not hide one that failed.
+  RUNS="$(gh api "repos/devergehq/millryte/actions/workflows/ci.yml/runs?head_sha=$COMMIT&per_page=100" --jq ".workflow_runs[]
+    | select(.head_sha == \"$COMMIT\" and (.event == \"push\" or .event == \"workflow_dispatch\")) | \"\(.status) \(.conclusion) \(.html_url)\"")" \
+    || fail "GitHub does not say whether the checks have passed for this commit"
+  [[ -n "$RUNS" ]] || fail "the checks never ran for this commit. Start them, and when they have passed, run all jobs again"
+  BAD="$(grep -v '^completed success ' <<< "$RUNS" || true)"
+  [[ -z "$BAD" ]] || fail "not every run of the checks has passed for this commit. Wait for one that still runs. Look into one that failed, and then
+run that one again, because another one does not count for it:
+$BAD" ;;
 
 versions) needs $# 0
   NODE="" PNPM=""
