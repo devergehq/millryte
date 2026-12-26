@@ -271,10 +271,11 @@ Settings… in the menu, or `~/.millryte/settings.json`. The rules are in `src/h
 - **"Restart All Tools" reads the file again**, for a name that was written into it by hand. It waits for nobody either.
 - **What was typed on an open page and not sent stays there**, in all four tools. A restart ends the sign-in, so sign in again with Open
   before you send it. A page at a name that the tool no longer has keeps the text too, but cannot send it: copy it to the new address.
-- **If the file cannot be used**, no tool gets a name from it, and Settings and the log say why. The file stays as it is until
-  somebody saves.
+- **A wrong name in the file turns off only itself.** Settings shows it in its field, with the reason, and the log has it too. If the file
+  cannot be read at all, no tool gets a name, and Settings says why. The file stays as it is until somebody saves.
 - **A name that is refused** is said below its field, and nothing can be saved: anything that is not a host name, the same name twice,
-  and names that end in `.localhost`. Those are for test copies, which take no others. So a copy never has the name of a real tool.
+  the four tools' own names such as `floor.localhost`, and names that end in `.test-copy.localhost`. Those are for test copies, which
+  take no others. So a copy never has the name of a real tool.
 - **`millryte` cannot change a name.** Any program can use that command, and a sign-in link goes to this name. A program that can write
   to the user's files could change `settings.json`, though. The app does not protect against that, as part 7 of the agreement says.
 

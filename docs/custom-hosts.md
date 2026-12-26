@@ -4,7 +4,8 @@ Each tool in Millryte always works at its own address, such as `http://floor.loc
 name. Millryte then tells the tool to accept that name, and opens it with `https://`. **The rest is up to you.** Any way is fine that
 brings `https://<your name>` to the tool's port on this Mac.
 
-This page shows one, with [Caddy](https://caddyserver.com) and made-up names.
+This page shows one, with [Caddy](https://caddyserver.com) and made-up names. **It is an example that we have not tried.** It follows
+Caddy's documentation.
 
 | Step | What it does |
 |---|---|

@@ -22,6 +22,20 @@ const REAL: [(&str, &str); 4] = [
     ("rulebook", "Rulebook"),
 ];
 
+/// Only for test copies, and the only names that they take.
+const COPIES: &str = "test-copy.localhost";
+
+/// What the file says.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Saved {
+    /// The names that the tools get.
+    pub hosts: Hosts,
+    /// As it stands in the file, also what cannot be used. For the window, which then says what is wrong with it.
+    pub typed: Hosts,
+    /// Why the file cannot be read as a whole. No tool gets a name then.
+    pub unreadable: Option<String>,
+}
+
 pub fn file(home: &Path) -> PathBuf {
     home.join("settings.json")
 }
@@ -76,19 +90,34 @@ fn one(typed: &str, tool: &ToolConfig, real: bool) -> std::result::Result<Option
         return Err(format!("This name belongs to {title}"));
     }
     // Browsers do not keep sign-ins apart by port, so a copy and a real tool must never have the same name.
-    match (real, label.is_some()) {
-        (true, true) => Err("Names that end in .localhost are for test copies".into()),
-        (false, false) => Err("A test copy takes only names that end in .localhost".into()),
+    let copies = name
+        .strip_suffix(COPIES)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
+    match (real, copies) {
+        (true, true) => Err(format!("Names that end in .{COPIES} are for test copies")),
+        (false, false) => Err(format!(
+            "A test copy takes only names that end in .{COPIES}"
+        )),
         _ => Ok(Some(name.into())),
     }
 }
 
-/// All the fields together. What is wrong is said for each tool on its own.
+/// All the fields together: the names, or what is wrong with each that is wrong.
 pub fn check(
     typed: &Hosts,
     config: &[ToolConfig],
     real: bool,
 ) -> std::result::Result<Hosts, Hosts> {
+    let (good, wrong) = sorted(typed, config, real);
+    if wrong.is_empty() {
+        Ok(good)
+    } else {
+        Err(wrong)
+    }
+}
+
+/// The names that are good, and for each other one why not.
+fn sorted(typed: &Hosts, config: &[ToolConfig], real: bool) -> (Hosts, Hosts) {
     let (mut good, mut wrong) = (Hosts::new(), Hosts::new());
     for t in config {
         let field = typed.get(&t.name).map_or("", String::as_str);
@@ -109,11 +138,7 @@ pub fn check(
             }
         }
     }
-    if wrong.is_empty() {
-        Ok(good)
-    } else {
-        Err(wrong)
-    }
+    (good, wrong)
 }
 
 fn whole(home: &Path) -> Result<Value> {
@@ -133,37 +158,35 @@ fn whole(home: &Path) -> Result<Value> {
     }
 }
 
-/// What is saved, and why it does not count, if so. Then every tool has only its own address: a name that a tool refuses would
-/// keep it from starting.
-pub fn read(home: &Path, tools: &[ToolConfig], real: bool) -> (Hosts, Option<String>) {
-    let bad = |why: String| {
-        crate::tell!("millryte: {}: {why}", file(home).display());
-        let text = format!("The saved names cannot be used: {why}");
-        (Hosts::new(), Some(text))
-    };
+/// A name that is wrong is left out, because its tool would not start with it. The others count.
+pub fn read(home: &Path, tools: &[ToolConfig], real: bool) -> Saved {
+    let say = |why: &str| crate::tell!("millryte: {}: {why}", file(home).display());
     let all = match whole(home) {
         Ok(v) => v,
-        Err(e) => return bad(e.to_string()),
+        Err(e) => {
+            say(&e.to_string());
+            return Saved {
+                unreadable: Some(format!("The saved names cannot be used: {e}")),
+                ..Saved::default()
+            };
+        }
     };
     let mut typed = Hosts::new();
     for t in tools {
         match &all["hosts"][&t.name] {
             Value::Null => {}
-            Value::String(s) => {
-                typed.insert(t.name.clone(), s.clone());
-            }
-            _ => return bad(format!("{} has no name but something else", t.title)),
+            Value::String(s) => drop(typed.insert(t.name.clone(), s.clone())),
+            other => drop(typed.insert(t.name.clone(), other.to_string())),
         }
     }
-    match check(&typed, tools, real) {
-        Ok(good) => (good, None),
-        Err(wrong) => {
-            let title = |n: &String| tools.iter().find(|t| t.name == *n).map(|t| &t.title);
-            let all = wrong
-                .iter()
-                .filter_map(|(n, why)| Some(format!("{}: {why}", title(n)?)));
-            bad(all.collect::<Vec<_>>().join(". "))
-        }
+    let (hosts, wrong) = sorted(&typed, tools, real);
+    for (tool, why) in &wrong {
+        say(&format!("the name for {tool} is not used: {why}"));
+    }
+    Saved {
+        hosts,
+        typed,
+        unreadable: None,
     }
 }
 
@@ -223,6 +246,9 @@ mod tests {
             ("https://floor.example.test", Some("floor.example.test")),
             ("floor", Some("floor")),
             ("a-1.2b.test", Some("a-1.2b.test")),
+            ("my.localhost", Some("my.localhost")),
+            ("a.floor.localhost", Some("a.floor.localhost")),
+            ("my-test-copy.localhost", Some("my-test-copy.localhost")),
             (&long, Some(&long)),
         ] {
             assert_eq!(floor(typed, true).unwrap().as_deref(), is, "{typed}");
@@ -261,7 +287,8 @@ mod tests {
             ("localhost", "always works"),
             ("floor.localhost", "Floor always works at this name"),
             ("rulebook.localhost", "belongs to Rulebook"),
-            ("my.localhost", "for test copies"),
+            ("my.test-copy.localhost", "for test copies"),
+            ("test-copy.localhost", "for test copies"),
         ] {
             let said = floor(typed, true).unwrap_err();
             assert!(said.contains(why), "{typed}: {said}");
@@ -271,14 +298,17 @@ mod tests {
     #[test]
     fn a_test_copy_cannot_take_a_name_that_a_real_tool_can_have() {
         assert_eq!(
-            floor("my-copy.localhost", false).unwrap().unwrap(),
-            "my-copy.localhost"
+            floor("my.test-copy.localhost", false).unwrap().unwrap(),
+            "my.test-copy.localhost"
         );
         for name in [
             "floor.example.test",
             "floor.localhost",
             "rulebook.localhost",
-            "my-copy.localhost",
+            "my.localhost",
+            "my-test-copy.localhost",
+            "test-copy.localhost",
+            "my.test-copy.localhost",
         ] {
             assert!(
                 floor(name, true).is_err() || floor(name, false).is_err(),

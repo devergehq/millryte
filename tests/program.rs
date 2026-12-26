@@ -1239,7 +1239,7 @@ fn a_custom_host_stays_through_an_update_that_works_and_one_that_does_not() {
         |&(words, last)| {
             let w = World::new(words, "");
             let file = millryte::hosts::file(&w.home());
-            let text = r#"{"hosts":{"floor":"my-copy.localhost"},"later":true}"#;
+            let text = r#"{"hosts":{"floor":"my.test-copy.localhost"},"later":true}"#;
             std::fs::write(&file, text).unwrap();
             let answers = |host: &str| {
                 let at = (Ipv4Addr::LOCALHOST, w.port).into();
@@ -1254,7 +1254,7 @@ fn a_custom_host_stays_through_an_update_that_works_and_one_that_does_not() {
             });
             let own = format!("floor.localhost:{}", w.port);
             w.soon("both addresses", S(30), || {
-                answers("my-copy.localhost") == Some(200) && answers(&own) == Some(200)
+                answers("my.test-copy.localhost") == Some(200) && answers(&own) == Some(200)
             });
             assert_eq!(answers("other.localhost"), Some(403));
             assert_eq!(std::fs::read_to_string(&file).unwrap(), text);

@@ -141,7 +141,8 @@ fn label(s: &str, font: &NSFont, mtm: MainThreadMarker) -> Retained<NSTextField>
 impl Settings {
     fn new(tools: Arc<Supervisor>, mtm: MainThreadMarker) -> Retained<Self> {
         let status = tools.status();
-        let (saved, problem) = tools.hosts();
+        let saved = tools.hosts();
+        let problem = saved.unreadable;
         let first = 82.0;
         let high = first + EACH * status.tools.len() as f64 + 104.0;
         let size = NSRect::new(NSPoint::ZERO, NSSize::new(WIDE, high));
@@ -173,7 +174,7 @@ impl Settings {
             let name = label(&t.title, &normal, mtm);
             name.setAlignment(NSTextAlignment::Right);
             put(&name, EDGE, top + 4.0, FIELDS - EDGE - 10.0, 17.0);
-            let own = saved.get(&t.name).map_or("", String::as_str);
+            let own = saved.typed.get(&t.name).map_or("", String::as_str);
             let field = NSTextField::textFieldWithString(&text(own), mtm);
             field.setFont(Some(&normal));
             field.setPlaceholderString(Some(&text("Only localhost")));
@@ -288,6 +289,8 @@ impl Settings {
             i.save.setTarget(Some(&this));
             link.setTarget(Some(&this));
         }
+        // A name in the file can be wrong, too.
+        this.look(None);
         this
     }
 

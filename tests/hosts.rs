@@ -206,7 +206,7 @@ fn a_saved_name_is_there_from_the_first_start_on() {
         std::thread::sleep(MS(1));
     };
     assert_eq!(r.runs("floor", Some(NAME)), first);
-    assert_eq!(r.tools.hosts(), (typed(&[("floor", NAME)]), None));
+    assert_eq!(r.tools.hosts().hosts, typed(&[("floor", NAME)]));
 
     // Set while the tool is stopped: it is not started for that, and has the name when it starts.
     r.tools.act("floor", Act::Stop);
@@ -229,24 +229,32 @@ fn with_a_file_that_cannot_be_used_the_tools_run_at_localhost_and_it_is_kept() {
         ("what", "expected value"),
         ("[]", "not as Millryte writes it"),
         (r#"{"hosts":[]}"#, "not as Millryte writes it"),
-        (r#"{"hosts":{"floor":5}}"#, "Floor has no name"),
-        (r#"{"hosts":{"floor":"a_b"}}"#, "Floor: Use only letters"),
-        // It says so also when the other name is good.
-        (
-            r#"{"hosts":{"floor":"1.2.3.4","rulebook":"a.test"}}"#,
-            "Floor: This is an address",
-        ),
     ] {
         let r = Run::new(true, Some(text));
         r.runs("floor", None);
         r.runs("rulebook", None);
-        let (saved, said) = r.tools.hosts();
-        assert!(saved.is_empty());
+        let saved = r.tools.hosts();
+        assert!(saved.hosts.is_empty());
+        let said = saved.unreadable;
         assert!(said.as_ref().unwrap().contains(why), "{text}: {said:?}");
         assert_eq!(r.file(), text, "nobody has saved");
         r.tools.set_hosts(&typed(&[("floor", NAME)])).unwrap();
         r.runs("floor", Some(NAME));
-        assert_eq!(r.tools.hosts().1, None);
+        assert_eq!(r.tools.hosts().unreadable, None);
+    }
+}
+
+#[test]
+fn a_wrong_name_in_the_file_turns_off_only_itself() {
+    for wrong in [r#""a_b""#, "5", r#""1.2.3.4""#, r#""rules.example.test""#] {
+        let text = format!(r#"{{"hosts":{{"floor":"rules.example.test","rulebook":{wrong}}}}}"#);
+        let r = Run::new(true, Some(&text));
+        r.runs("floor", Some("rules.example.test"));
+        r.runs("rulebook", None);
+        let saved = r.tools.hosts();
+        assert_eq!(saved.unreadable, None);
+        assert_eq!(saved.typed["rulebook"], wrong.trim_matches('"'));
+        assert_eq!(r.file(), text, "nobody has saved");
     }
 }
 
@@ -272,7 +280,10 @@ fn what_is_refused_changes_nothing() {
     let why = r.tools.set_hosts(&typed(&[("floor", NAME)])).unwrap_err();
     assert!(why.starts_with("Not saved: "), "{why}");
     std::thread::sleep(MS(300));
-    assert_eq!((r.starts("floor"), r.tools.hosts().0), (pid, Hosts::new()));
+    assert_eq!(
+        (r.starts("floor"), r.tools.hosts().hosts),
+        (pid, Hosts::new())
+    );
     assert!(!hosts::file(&r.config.home).exists());
 }
 
@@ -326,14 +337,14 @@ fn restarting_all_waits_for_nobody_and_reads_the_file_again() {
     // By hand, while the app runs. It has not looked yet.
     let text = format!(r#"{{"hosts":{{"floor":"{NAME}"}}}}"#);
     std::fs::write(hosts::file(&r.config.home), text).unwrap();
-    assert_eq!(r.tools.hosts().0, Hosts::new());
+    assert_eq!(r.tools.hosts().hosts, Hosts::new());
     let asked = Instant::now();
     r.tools.restart_all();
     r.stops_at_once("floor", floor, asked);
     r.stops_at_once("rulebook", rulebook, asked);
     let floor = r.runs("floor", Some(NAME));
     assert_ne!(r.runs("rulebook", None), rulebook, "all of them");
-    assert_eq!(r.tools.hosts(), (typed(&[("floor", NAME)]), None));
+    assert_eq!(r.tools.hosts().hosts, typed(&[("floor", NAME)]));
     std::thread::sleep(MS(500));
     assert_eq!(r.starts("floor"), floor, "once");
 
@@ -356,7 +367,7 @@ fn restarting_all_waits_for_nobody_and_reads_the_file_again() {
     std::fs::write(hosts::file(&r.config.home), "what").unwrap();
     r.tools.restart_all();
     r.runs("rulebook", None);
-    assert!(r.tools.hosts().1.is_some());
+    assert!(r.tools.hosts().unreadable.is_some());
 }
 
 #[test]
@@ -364,23 +375,23 @@ fn a_test_copy_never_gets_a_name_that_a_real_tool_can_have() {
     // Also if somebody writes it into the file.
     let r = Run::new(false, Some(r#"{"hosts":{"floor":"floor.example.test"}}"#));
     r.runs("floor", None);
-    assert!(r
-        .tools
-        .hosts()
-        .1
-        .unwrap()
-        .contains("A test copy takes only"));
-    for name in [NAME, "floor.localhost", "review-desk.localhost"] {
+    assert_eq!(r.tools.hosts().hosts, Hosts::new());
+    for name in [
+        NAME,
+        "floor.localhost",
+        "review-desk.localhost",
+        "my.localhost",
+    ] {
         assert!(
             r.tools.set_hosts(&typed(&[("floor", name)])).is_err(),
             "{name}"
         );
     }
     r.tools
-        .set_hosts(&typed(&[("floor", "my-copy.localhost")]))
+        .set_hosts(&typed(&[("floor", "my.test-copy.localhost")]))
         .unwrap();
-    r.runs("floor", Some("my-copy.localhost"));
-    assert_eq!(r.code(0, "my-copy.localhost", "GET", None), 200);
+    r.runs("floor", Some("my.test-copy.localhost"));
+    assert_eq!(r.code(0, "my.test-copy.localhost", "GET", None), 200);
 }
 
 /// Each of the four, in the version of the release: both addresses, no other, and only over https. `MILLRYTE_TEST_REAL` is the folder
@@ -458,6 +469,17 @@ fn real_tools_answer_at_both_addresses_and_at_no_other() {
                 (400..500).contains(&used(&name, &origin)),
                 "{name} from {origin}"
             );
+        }
+    }
+    // What the rules allow and could be strange to a tool, which then would not start.
+    for ending in ["mine.localhost", "a-1.2b", "x.floor.localhost"] {
+        let name = |tool: &str| format!("my-{tool}.{ending}");
+        let all = r.config.tools.iter();
+        let all = all.map(|t| (t.name.clone(), name(&t.name))).collect();
+        r.tools.set_hosts(&all).unwrap();
+        for (i, t) in r.config.tools.iter().enumerate() {
+            r.runs(&t.name, Some(&name(&t.name)));
+            assert_eq!(r.code(i, &name(&t.name), "GET", None), 200);
         }
     }
     r.tools.set_hosts(&Hosts::new()).unwrap();

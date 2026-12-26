@@ -238,7 +238,7 @@ fn it_is_used_with_the_keyboard_alone(home: &Path) {
     assert!(!w.button("Save").isEnabled());
     w.key("\r");
     assert!(w.open(), "Return does nothing now");
-    assert_eq!(w.tools.hosts().0.len(), 1, "nothing is saved");
+    assert_eq!(w.tools.hosts().hosts.len(), 1, "nothing is saved");
 
     // It stays while the name is no better, and goes away as soon as it is.
     w.go_to(3);
@@ -249,7 +249,7 @@ fn it_is_used_with_the_keyboard_alone(home: &Path) {
     assert!(w.button("Save").isEnabled());
     assert!(w.key("\r"));
     assert!(!w.open());
-    let saved = w.tools.hosts().0;
+    let saved = w.tools.hosts().hosts;
     assert_eq!(saved["floor"], "floor.example.test");
     assert_eq!(saved["rulebook"], "rules.example.test");
 
@@ -258,7 +258,7 @@ fn it_is_used_with_the_keyboard_alone(home: &Path) {
     w.types("desk.example.test");
     assert!(w.key("\u{1b}"));
     assert!(!w.open());
-    assert_eq!(w.tools.hosts().0, saved, "Esc saves nothing");
+    assert_eq!(w.tools.hosts().hosts, saved, "Esc saves nothing");
 
     let edit = settings::keys(w.mtm).itemAtIndex(0).unwrap().submenu();
     let edit = edit.unwrap();
@@ -282,12 +282,21 @@ fn it_says_why_nothing_was_saved_and_stays(home: &Path) {
     assert!(!w.open());
 }
 
-fn it_says_that_the_file_cannot_be_used(home: &Path) {
+fn it_says_what_in_the_file_cannot_be_used(home: &Path) {
     let last = Window::new(home, Some("what")).says().pop().unwrap();
     assert!(
         last.starts_with("The saved names cannot be used: "),
         "{last}"
     );
+
+    // Only one name is wrong: it stands in its field, with the reason below.
+    let text = r#"{"hosts":{"floor":"floor.example.test","rulebook":"a_b"}}"#;
+    let w = Window::new(home, Some(text));
+    assert_eq!(w.typed(), ["", "", "floor.example.test", "a_b"]);
+    assert!(w.below(3).starts_with("Use only letters"));
+    assert_eq!(w.below(2), OWN[2]);
+    assert_eq!(w.says().pop().unwrap(), RESTARTS);
+    assert!(!w.button("Save").isEnabled());
 }
 
 fn main() {
@@ -310,8 +319,8 @@ fn main() {
         it_says_why_nothing_was_saved_and_stays,
     );
     run(
-        "it_says_that_the_file_cannot_be_used",
-        it_says_that_the_file_cannot_be_used,
+        "it_says_what_in_the_file_cannot_be_used",
+        it_says_what_in_the_file_cannot_be_used,
     );
     // As Rust says it, for scripts/test.sh.
     println!("test result: ok. 4 passed; 0 failed");

@@ -324,7 +324,7 @@ mod tests {
             tickets: Mutex::default(),
             open: Box::new(move |a| tx.send(a.to_string()).unwrap()),
         }));
-        let at_name = "https://my-copy.localhost/#sign-in=A".to_string();
+        let at_name = "https://my.test-copy.localhost/#sign-in=A".to_string();
         let own = format!("http://floor.localhost:{port}/#sign-in=A");
         let is_opened = |link: &String| {
             links.0.tickets.lock().unwrap().give("floor", "a", now());
@@ -349,7 +349,7 @@ mod tests {
         };
         has(None);
         assert!(!is_opened(&at_name) && is_opened(&own));
-        has(Some("my-copy.localhost"));
+        has(Some("my.test-copy.localhost"));
         assert!(is_opened(&at_name) && is_opened(&own));
         assert!(!is_opened(&"https://other.localhost/#sign-in=A".into()));
         set("");

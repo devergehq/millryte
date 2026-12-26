@@ -1,7 +1,7 @@
 //! All the tools together.
 
 use crate::config::{Config, Timing, ToolConfig};
-use crate::hosts::{self, Hosts};
+use crate::hosts::{self, Hosts, Saved};
 use crate::status::{Notice, State, Status, ToolStatus};
 use crate::tool::{Msg, Runner, Shared};
 use crate::update;
@@ -46,7 +46,7 @@ pub struct Supervisor {
     commands: Mutex<Vec<String>>,
     table: Vec<ToolConfig>,
     /// The custom host names, and why the saved ones do not count, if so.
-    hosts: Mutex<(Hosts, Option<String>)>,
+    hosts: Mutex<Saved>,
     /// About the last update.
     update: Mutex<Option<Said>>,
     /// A newer version that waits.
@@ -155,7 +155,7 @@ impl Supervisor {
                 tx: tx.clone(),
                 rx,
                 changes,
-                hostname: hosts.0.get(&t.name).cloned(),
+                hostname: hosts.hosts.get(&t.name).cloned(),
             };
             let thread = std::thread::Builder::new()
                 .name(t.name.clone())
@@ -310,8 +310,8 @@ impl Supervisor {
         *self.commands.lock().unwrap() = wrong;
     }
 
-    /// The custom host names as they are saved, and why they do not count, if so.
-    pub fn hosts(&self) -> (Hosts, Option<String>) {
+    /// The custom host names as they are saved.
+    pub fn hosts(&self) -> Saved {
         self.hosts.lock().unwrap().clone()
     }
 
@@ -339,7 +339,11 @@ impl Supervisor {
             // One that keeps its name is left alone.
             let _ = t.tx.send(Msg::Name(new.get(&t.name).cloned()));
         }
-        *now = (new, None);
+        *now = Saved {
+            typed: new.clone(),
+            hosts: new,
+            unreadable: None,
+        };
         Ok(())
     }
 
@@ -357,7 +361,7 @@ impl Supervisor {
             let mut now = self.hosts.lock().unwrap();
             *now = hosts::read(&self.home, &self.table, self.real);
             for t in &self.tools {
-                let _ = t.tx.send(Msg::Name(now.0.get(&t.name).cloned()));
+                let _ = t.tx.send(Msg::Name(now.hosts.get(&t.name).cloned()));
             }
         }
         for t in all {
