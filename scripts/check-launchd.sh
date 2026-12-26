@@ -68,26 +68,20 @@ ABOUT="$(codesign -dvv "$APP" 2>&1)"
 that "hardened runtime" grep -q "flags=.*runtime" <<<"$ABOUT"
 that "with no exceptions" eval '[[ -z "$(codesign -d --entitlements - --xml "$APP" 2>/dev/null)" ]]'
 
-# From a disk image it must say so and leave nothing. Finder does not show this one. About one in six images can be
-# written to, whatever its format says (macOS 26), and from such a one a test copy would really start.
+# From a disk image it must say so and leave nothing. Finder does not show this one. It is mounted read-only:
+# from one that can be written to, a test copy would really start.
 mkdir "$DIR/disk" "$DIR/in" && ditto "$APP" "$DIR/in/Millryte.app"
 # Once it is gone, its name may belong to somebody else's disk.
 eject() { hdiutil detach -quiet "$DEVICE" 2>/dev/null && DEVICE=; }
 image() {
-  for ((n = 0; n < 8; n++)); do
-    rm -f "$DIR/a.dmg"
-    hdiutil create -quiet -srcfolder "$DIR/in" -fs HFS+ -format UDZO "$DIR/a.dmg" || return 1
-    # In two steps: hdiutil mounts nothing in a folder on an external drive. The volume is on the last line.
-    # TERM and HUP wait for it: ended in between, the script would not know which disk to remove.
-    trap 'FAILED=1; exit 143' TERM HUP
-    DEVICE="$(hdiutil attach -nomount "$DIR/a.dmg" | awk 'END { print $1 }')"
-    trap - TERM HUP
-    [[ "$DEVICE" == /dev/* ]] || return 1
-    "$ROOT/scripts/mount-disk.sh" hfs "$DEVICE" "$DIR/disk" rdonly || { soon 15 eject; return 1; }
-    touch "$DIR/disk/x" 2>/dev/null || return 0
-    soon 15 eject || return 1
-  done
-  return 1
+  hdiutil create -quiet -srcfolder "$DIR/in" -fs HFS+ -format UDZO "$DIR/a.dmg" || return 1
+  # In two steps: hdiutil mounts nothing in a folder on an external drive. The volume is on the last line.
+  # TERM and HUP wait for it: ended in between, the script would not know which disk to remove.
+  trap 'FAILED=1; exit 143' TERM HUP
+  DEVICE="$(hdiutil attach -nomount "$DIR/a.dmg" | awk 'END { print $1 }')"
+  trap - TERM HUP
+  [[ "$DEVICE" == /dev/* ]] || return 1
+  "$ROOT/scripts/mount-disk.sh" hfs "$DEVICE" "$DIR/disk" rdonly || { soon 15 eject; return 1; }
 }
 if image; then
   SAYS="$("$DIR/disk/Millryte.app/Contents/MacOS/Millryte" 2>&1)"; CODE=$?

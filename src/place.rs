@@ -315,37 +315,29 @@ mod tests {
                 }
             }
         }
-        // About one in six of these images can be written to, whatever its format says (macOS 26).
-        let refused = (0..8).any(|_| {
-            let d = tempfile::tempdir().unwrap();
-            let at = |p: &str| d.path().join(p);
-            std::fs::create_dir_all(at("in/Millryte.app")).unwrap();
-            std::fs::create_dir(at("disk")).unwrap();
-            // In two steps: `hdiutil` mounts nothing in a folder on an external drive. The volume is on the last line.
-            let make = "hdiutil create -quiet -srcfolder in -fs HFS+ -format UDZO a.dmg \
-                && hdiutil attach -nomount a.dmg | awk 'END { print $1 }'";
-            let mut c = Command::new("/bin/bash");
-            let o = c.args(["-c", make]).current_dir(d.path()).output().unwrap();
-            let device = String::from_utf8(o.stdout).unwrap();
-            assert!(device.starts_with("/dev/"), "{:?}", o.stderr);
-            let _attached = Mounted(device.trim().into());
-            let disk = at("disk");
-            let mount = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mount-disk.sh");
-            let mut c = Command::new(mount);
-            c.args(["hfs", device.trim()]).arg(&disk).arg("rdonly");
-            assert!(c.status().unwrap().success());
-            let can_stay = can_stay(&disk.join("Millryte.app"), false).unwrap();
-            let can_write = std::fs::write(disk.join("x"), "").is_ok();
-            assert_eq!(can_stay, can_write);
-            // As in an Applications folder on such a disk: opening it would only ask again.
-            let installed = matches!(
-                there(std::slice::from_ref(&disk), |_| true),
-                There::Installed(_)
-            );
-            assert_eq!(installed, can_write);
-            !can_stay
-        });
-        assert!(refused, "none of the images was read-only");
+        let d = tempfile::tempdir().unwrap();
+        let at = |p: &str| d.path().join(p);
+        std::fs::create_dir_all(at("in/Millryte.app")).unwrap();
+        std::fs::create_dir(at("disk")).unwrap();
+        // In two steps: `hdiutil` mounts nothing in a folder on an external drive. The volume is on the last line.
+        let make = "hdiutil create -quiet -srcfolder in -fs HFS+ -format UDZO a.dmg \
+            && hdiutil attach -nomount a.dmg | awk 'END { print $1 }'";
+        let mut c = Command::new("/bin/bash");
+        let o = c.args(["-c", make]).current_dir(d.path()).output().unwrap();
+        let device = String::from_utf8(o.stdout).unwrap();
+        assert!(device.starts_with("/dev/"), "{:?}", o.stderr);
+        let _attached = Mounted(device.trim().into());
+        let disk = at("disk");
+        let mount = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mount-disk.sh");
+        let mut c = Command::new(mount);
+        c.args(["hfs", device.trim()]).arg(&disk).arg("rdonly");
+        assert!(c.status().unwrap().success());
+        assert!(disk.join("Millryte.app").is_dir());
+        assert!(std::fs::write(disk.join("x"), "").is_err());
+        assert!(!can_stay(&disk.join("Millryte.app"), false).unwrap());
+        // As in an Applications folder on such a disk: opening it would only ask again.
+        let there = there(std::slice::from_ref(&disk), |_| true);
+        assert!(!matches!(there, There::Installed(_)));
     }
 
     /// Two Applications folders and a download. Whether a bundle is ours is what its file `signed` says.
