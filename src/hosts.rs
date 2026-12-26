@@ -3,7 +3,7 @@
 //! The app passes the name to the tool, and that is all. How it reaches this Mac is the user's own business, so nothing here
 //! looks at the network. A tool always answers at its own `localhost` address too.
 
-use crate::config::{Config, ToolConfig};
+use crate::config::ToolConfig;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{Error, ErrorKind, Result, Write};
@@ -135,18 +135,18 @@ fn whole(home: &Path) -> Result<Value> {
 
 /// What is saved, and why it does not count, if so. Then every tool has only its own address: a name that a tool refuses would
 /// keep it from starting.
-pub fn read(config: &Config) -> (Hosts, Option<String>) {
+pub fn read(home: &Path, tools: &[ToolConfig], real: bool) -> (Hosts, Option<String>) {
     let bad = |why: String| {
-        crate::tell!("millryte: {}: {why}", file(&config.home).display());
+        crate::tell!("millryte: {}: {why}", file(home).display());
         let text = format!("The saved names cannot be used: {why}");
         (Hosts::new(), Some(text))
     };
-    let all = match whole(&config.home) {
+    let all = match whole(home) {
         Ok(v) => v,
         Err(e) => return bad(e.to_string()),
     };
     let mut typed = Hosts::new();
-    for t in &config.tools {
+    for t in tools {
         match &all["hosts"][&t.name] {
             Value::Null => {}
             Value::String(s) => {
@@ -155,10 +155,10 @@ pub fn read(config: &Config) -> (Hosts, Option<String>) {
             _ => return bad(format!("{} has no name but something else", t.title)),
         }
     }
-    match check(&typed, &config.tools, config.real) {
+    match check(&typed, tools, real) {
         Ok(good) => (good, None),
         Err(wrong) => {
-            let title = |n: &String| config.tools.iter().find(|t| t.name == *n).map(|t| &t.title);
+            let title = |n: &String| tools.iter().find(|t| t.name == *n).map(|t| &t.title);
             let all = wrong
                 .iter()
                 .filter_map(|(n, why)| Some(format!("{}: {why}", title(n)?)));

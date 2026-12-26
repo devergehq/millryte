@@ -276,6 +276,89 @@ fn what_is_refused_changes_nothing() {
     assert!(!hosts::file(&r.config.home).exists());
 }
 
+impl Run {
+    /// Somebody types into the page right now, and has not sent it.
+    fn types(&self, tool: usize) {
+        let own = self.config.tools[tool].host();
+        let body = r#"{"unsent":true}"#;
+        let ask = format!(
+            "POST /use HTTP/1.1\r\nHost: {own}\r\nOrigin: http://{own}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, self.config.tools[tool].port));
+        let m = http::ask(at, &ask, Duration::from_secs(5)).unwrap();
+        assert_eq!(m.code(), Some(204));
+        let name = &self.config.tools[tool].name;
+        let end = Instant::now() + Duration::from_secs(40);
+        while !(self.now(name).unsent && self.now(name).last_use.is_some()) {
+            assert!(Instant::now() < end);
+            std::thread::sleep(MS(5));
+        }
+    }
+
+    /// It is told to end at once. How long it takes for that is its own business.
+    #[track_caller]
+    fn stops_at_once(&self, tool: &str, pid: i32, asked: Instant) {
+        while self.now(tool).pid == Some(pid) && self.now(tool).state == State::Running {
+            assert!(asked.elapsed() < Duration::from_secs(2), "it waits");
+            std::thread::sleep(MS(1));
+        }
+    }
+}
+
+#[test]
+fn a_saved_name_waits_for_no_page_in_use_and_no_unsent_text() {
+    let r = Run::new(true, None);
+    let pid = r.runs("floor", None);
+    r.types(0);
+    let asked = Instant::now();
+    r.tools.set_hosts(&typed(&[("floor", NAME)])).unwrap();
+    r.stops_at_once("floor", pid, asked);
+    r.runs("floor", Some(NAME));
+}
+
+#[test]
+fn restarting_all_waits_for_nobody_and_reads_the_file_again() {
+    let r = Run::new(true, None);
+    let (floor, rulebook) = (r.runs("floor", None), r.runs("rulebook", None));
+    r.types(0);
+    r.types(1);
+    // By hand, while the app runs. It has not looked yet.
+    let text = format!(r#"{{"hosts":{{"floor":"{NAME}"}}}}"#);
+    std::fs::write(hosts::file(&r.config.home), text).unwrap();
+    assert_eq!(r.tools.hosts().0, Hosts::new());
+    let asked = Instant::now();
+    r.tools.restart_all();
+    r.stops_at_once("floor", floor, asked);
+    r.stops_at_once("rulebook", rulebook, asked);
+    let floor = r.runs("floor", Some(NAME));
+    assert_ne!(r.runs("rulebook", None), rulebook, "all of them");
+    assert_eq!(r.tools.hosts(), (typed(&[("floor", NAME)]), None));
+    std::thread::sleep(MS(500));
+    assert_eq!(r.starts("floor"), floor, "once");
+
+    // A tool that the user has stopped stays so, and has the name when it starts.
+    r.tools.act("rulebook", Act::Stop);
+    let end = Instant::now() + Duration::from_secs(40);
+    while r.now("rulebook").state != State::Stopped {
+        assert!(Instant::now() < end);
+        std::thread::sleep(MS(5));
+    }
+    let text = r#"{"hosts":{"rulebook":"rules.example.test"}}"#;
+    std::fs::write(hosts::file(&r.config.home), text).unwrap();
+    r.tools.restart_all();
+    r.runs("floor", None);
+    assert_eq!(r.now("rulebook").state, State::Stopped);
+    r.tools.act("rulebook", Act::Start);
+    r.runs("rulebook", Some("rules.example.test"));
+
+    // As at a start of the app.
+    std::fs::write(hosts::file(&r.config.home), "what").unwrap();
+    r.tools.restart_all();
+    r.runs("rulebook", None);
+    assert!(r.tools.hosts().1.is_some());
+}
+
 #[test]
 fn a_test_copy_never_gets_a_name_that_a_real_tool_can_have() {
     // Also if somebody writes it into the file.

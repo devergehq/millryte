@@ -1,5 +1,6 @@
 //! The window of an app that was opened from anywhere but Applications. See src/place.rs.
 
+use crate::settings;
 use millryte::place::{self, Moved, Opened, There};
 use millryte::seal::Bad;
 use millryte::update::message::Message;
@@ -8,7 +9,7 @@ use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy,
-    NSBitmapImageFileType, NSBitmapImageRep, NSImage,
+    NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSView,
 };
 use objc2_foundation::{NSDictionary, NSString};
 use std::path::Path;
@@ -320,15 +321,26 @@ pub fn draw(folder: Option<String>) {
         ("check-nothing", result(&Found::Nothing("0.14.0".into()))),
     ] {
         let file = format!("{folder}/window-{name}.png");
-        let done = png(&w, mtm).is_some_and(|b| std::fs::write(&file, b).is_ok());
-        millryte::answer!("{file}: {}", if done { "written" } else { "failed" });
+        let a = alert(&w, mtm);
+        a.layout();
+        written(&file, a.window().contentView());
+    }
+    let settings = settings::drawn(Path::new(&folder), mtm);
+    for (name, w) in &settings {
+        // With its frame, which has the title.
+        let view = w.contentView().and_then(|v| unsafe { v.superview() });
+        written(&format!("{folder}/window-{name}.png"), view);
     }
 }
 
-fn png(w: &Window, mtm: MainThreadMarker) -> Option<Vec<u8>> {
-    let a = alert(w, mtm);
-    a.layout();
-    let view = a.window().contentView()?;
+fn written(file: &str, view: Option<Retained<NSView>>) {
+    let done = view
+        .and_then(|v| png(&v))
+        .is_some_and(|b| std::fs::write(file, b).is_ok());
+    millryte::answer!("{file}: {}", if done { "written" } else { "failed" });
+}
+
+fn png(view: &NSView) -> Option<Vec<u8>> {
     let rep: Retained<NSBitmapImageRep> =
         view.bitmapImageRepForCachingDisplayInRect(view.bounds())?;
     view.cacheDisplayInRect_toBitmapImageRep(view.bounds(), &rep);

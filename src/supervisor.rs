@@ -80,7 +80,7 @@ impl Supervisor {
             notice: Mutex::new(Some(why)),
             commands: Mutex::default(),
             table: config.tools.clone(),
-            hosts: Mutex::new(hosts::read(config)),
+            hosts: Mutex::new(hosts::read(&config.home, &config.tools, config.real)),
             update: Mutex::default(),
             offer: Mutex::default(),
             file: OnceLock::new(),
@@ -142,7 +142,7 @@ impl Supervisor {
         let logs = config.home.join("logs");
         std::fs::create_dir_all(&logs)?;
         // Before the first start, so that no tool has to start twice.
-        let hosts = hosts::read(config);
+        let hosts = hosts::read(&config.home, &config.tools, config.real);
         let tools = config.tools.iter().map(|t| {
             let (tx, rx) = channel();
             let shared = Arc::new(Mutex::new(Shared::new(t, &logs)));
@@ -341,6 +341,28 @@ impl Supervisor {
         }
         *now = (new, None);
         Ok(())
+    }
+
+    /// Read the file again, for names that somebody wrote into it, and start every tool again at once, also while its page is
+    /// used. Not a tool that the user has stopped: that one has the name when it starts.
+    pub fn restart_all(&self) {
+        // The menu does not offer it now.
+        if self.notice.lock().unwrap().is_some() {
+            return;
+        }
+        // Before the names: a tool that gets another one is stopping already.
+        let mut all = self.status().tools;
+        all.retain(|t| !matches!(t.state, State::Stopped | State::Stopping));
+        {
+            let mut now = self.hosts.lock().unwrap();
+            *now = hosts::read(&self.home, &self.table, self.real);
+            for t in &self.tools {
+                let _ = t.tx.send(Msg::Name(now.0.get(&t.name).cloned()));
+            }
+        }
+        for t in all {
+            self.act(&t.name, Act::Restart);
+        }
     }
 
     pub(crate) fn tool(&self, tool: &str) -> Option<ToolStatus> {

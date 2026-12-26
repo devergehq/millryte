@@ -9,6 +9,11 @@ default-run = "millryte"
 description = "A menu-bar app that runs a set of local developer tools and keeps them running."
 
 # What each program is: see "The programs" in docs/app.md.
+# On the main thread, which a window needs and Rust's own test program keeps for itself.
+[[test]]
+name = "settings"
+harness = false
+
 [[bin]]
 name = "millryte-app"
 path = "src/bin/app/main.rs"
@@ -32,8 +37,8 @@ serde_json = "1"
 block2 = "0.6"
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "block2"] }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSRange", "NSRunLoop", "NSString", "NSTimer", "NSURL", "objc2-core-foundation"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSAlert", "NSApplication", "NSAttributedString", "NSBezierPath", "NSBitmapImageRep", "NSButton", "NSButtonCell", "NSCell", "NSColor", "NSControl", "NSEvent", "NSFont", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWindow", "NSWorkspace", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSNotification", "NSRange", "NSRunLoop", "NSString", "NSTimer", "NSURL", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSAccessibility", "NSAccessibilityProtocols", "NSAlert", "NSAppearance", "NSApplication", "NSAttributedString", "NSBezierPath", "NSBitmapImageRep", "NSButton", "NSButtonCell", "NSCell", "NSColor", "NSControl", "NSEvent", "NSFont", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSLayoutConstraint", "NSParagraphStyle", "NSText", "NSTextField", "NSView", "NSWindow", "NSWorkspace", "objc2-core-foundation"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 objc2-service-management = { version = "0.3", features = ["SMAppService"] }
 

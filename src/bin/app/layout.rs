@@ -38,6 +38,8 @@ pub enum Action {
     LoginItems,
     /// The page where the user allows Millryte's notifications.
     Notifications,
+    /// The window with the custom host names.
+    Settings,
     /// The page in the bundle with the licences of everything inside.
     Licences,
     Quit,
@@ -408,6 +410,10 @@ pub fn menu(s: &Status) -> Vec<Entry> {
     all.push(line());
     all.extend(s.look.as_ref().map(|l| check(s, l)));
     all.extend([
+        Entry {
+            key: ",",
+            ..entry("Settings…", Some(Action::Settings))
+        },
         entry("Licences", Some(Action::Licences)),
         Entry { key: "q", ..quit },
     ]);
@@ -471,15 +477,6 @@ pub fn ready(waiting: &mut Vec<Waiting>, s: &Status) -> Vec<String> {
         !given_up && !t.needs_attention && Instant::now() < w.until
     });
     open
-}
-
-/// What "Restart All Tools" restarts: not a tool that the user has stopped.
-pub fn to_restart(s: &Status) -> Vec<String> {
-    s.tools
-        .iter()
-        .filter(|t| !matches!(t.state, State::Stopped | State::Stopping))
-        .map(|t| t.name.clone())
-        .collect()
 }
 
 #[cfg(test)]
@@ -551,7 +548,7 @@ mod tests {
         let mut s = status(State::Running, None);
         let row = |s: &Status| {
             let m = menu(s);
-            let e = &m[m.len() - 3];
+            let e = &m[m.len() - 4];
             (e.label.clone(), e.below.clone(), e.action.clone())
         };
         assert_ne!(
@@ -565,7 +562,15 @@ mod tests {
             row(&s),
             ("Check for updates…".into(), String::new(), can.clone())
         );
-        assert_eq!(menu(&s)[menu(&s).len() - 2].label, "Licences");
+        let m = menu(&s);
+        let below: Vec<_> = m[m.len() - 3..]
+            .iter()
+            .map(|e| (&*e.label, e.key))
+            .collect();
+        assert_eq!(
+            below,
+            [("Settings…", ","), ("Licences", ""), ("Quit Millryte", "q")]
+        );
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
         let last = Some(now.unwrap().as_secs());
         s.look = Some(Look { last, now: None });
@@ -654,11 +659,12 @@ mod tests {
             "",
             "Floor",
             "",
+            "Settings…",
             "Licences",
             "Quit Millryte",
         ];
         assert_eq!(labels[2..], want);
-        assert!(m[..m.len() - 2].iter().all(|e| e.action.is_none()));
+        assert!(m[..m.len() - 3].iter().all(|e| e.action.is_none()));
         assert_eq!(m[m.len() - 2].action, Some(Action::Licences));
         assert!(s.needs_attention());
         s.notice.as_mut().unwrap().wrong = false;
@@ -705,6 +711,7 @@ mod tests {
             "",
             "Floor",
             "",
+            "Settings…",
             "Licences",
             "Quit Millryte",
         ];
@@ -757,7 +764,7 @@ mod tests {
         assert!(q.text.contains("some of its tools"));
         assert!(!m
             .iter()
-            .any(|e| e.label.contains("Finder") || e.label.contains("Settings")));
+            .any(|e| e.label.contains("Finder") || e.label.contains("System Settings")));
         // Without the old one it has to be downloaded, and this app must not be open then.
         let replace = m.iter().find(|e| e.label == "Quit Millryte to Replace It");
         assert!(matches!(
@@ -819,6 +826,7 @@ mod tests {
             "Open Login Items in System Settings",
             "Show the Kept Data in the Finder",
             "",
+            "Settings…",
             "Licences",
             "Quit Millryte",
         ];
@@ -890,9 +898,9 @@ mod tests {
         let last = |s: &Status| {
             let m = menu(s);
             let n = m.len();
-            assert_eq!(m[n - 3], line());
-            assert_eq!(m[n - 5], line(), "a group of its own");
-            m[n - 4].clone()
+            assert_eq!(m[n - 4], line());
+            assert_eq!(m[n - 6], line(), "a group of its own");
+            m[n - 5].clone()
         };
         s.offer = Some(Offer {
             version: "0.9.0".into(),
@@ -1030,12 +1038,5 @@ mod tests {
         ] {
             assert_eq!(rows(s), rows(State::Running), "{s:?}");
         }
-    }
-
-    #[test]
-    fn restarting_all_leaves_a_stopped_tool_alone() {
-        assert_eq!(to_restart(&status(State::Running, None)), ["floor"]);
-        assert_eq!(to_restart(&status(State::GaveUp, None)), ["floor"]);
-        assert!(to_restart(&status(State::Stopped, None)).is_empty());
     }
 }

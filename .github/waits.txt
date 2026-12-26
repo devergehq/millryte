@@ -71,6 +71,7 @@ src/bin/millryte.rs
 src/bin/app/main.rs
 src/bin/app/menu.rs
 src/bin/app/layout.rs
+src/bin/app/settings.rs
 src/bin/app/service.rs
 
 # 9. Libraries

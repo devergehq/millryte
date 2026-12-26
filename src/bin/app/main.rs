@@ -9,6 +9,7 @@ mod layout;
 mod menu;
 mod notify;
 mod service;
+mod settings;
 
 use millryte::config::{Config, Timing};
 use millryte::links::Links;
