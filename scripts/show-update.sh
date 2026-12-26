@@ -18,7 +18,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ID=test.millryte.sitting
-# Not in /tmp: macOS lets no app there send a notification, and does not ask the user either.
+# Not in TMPDIR, as everywhere else: macOS lets no app in /tmp send a notification, and does not ask the user either. "end" removes it.
 DIR="$HOME/millryte-sitting"
 APP="$DIR/Applications/Millryte.app"
 PORT=28300

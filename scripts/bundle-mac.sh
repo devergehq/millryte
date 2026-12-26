@@ -98,6 +98,8 @@ VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
 BUILD="$(git -C "$ROOT" rev-list --count HEAD)"
 sed -e "s/IDENTIFIER/$ID/; s/VERSION/$VERSION/; s/>BUILD</>$BUILD</" "$ROOT/resources/Info.plist" > "$C/Info.plist"
 sed -e "s/IDENTIFIER/$ID/g" "$ROOT/resources/agent.plist" > "$C/Library/LaunchAgents/$ID.plist"
+# macOS shows this name in its own messages.
+[[ "$MODE" != --test ]] || plutil -replace CFBundleName -string "Millryte TEST" "$C/Info.plist"
 plutil -lint -s "$C/Info.plist" "$C/Library/LaunchAgents/$ID.plist"
 # Going back exchanges this version for the one before. A policy of its own could keep the helper from doing that, and then no
 # release could repair it.

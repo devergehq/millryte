@@ -9,10 +9,12 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ID="test.millryte.app-$$"
-DIR="$(mktemp -d /tmp/millryte-check.XXXXXX)"
+. "$ROOT/scripts/release-lib.sh"
+DIR="$(new_folder)" || exit 1
 JOB="gui/$(id -u)/$ID"
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 FAILED=0
+DEVICE=
 ok() { echo "ok    $1"; }
 no() { echo "FAIL  $1"; FAILED=1; }
 that() { local what="$1"; shift; if "$@"; then ok "$what"; else no "$what"; fi; }
@@ -29,7 +31,9 @@ finish() {
   # Both copies, while their files are still there.
   "$LSREGISTER" -u "$APP" 2>/dev/null
   "$LSREGISTER" -u "$DIR/changed/Millryte.app" 2>/dev/null
-  if [[ "$DIR" == /tmp/millryte-check.* ]]; then rm -rf "$DIR"; fi
+  # Its own disk image, if it was stopped while that was attached.
+  if [[ "$DEVICE" == /dev/* ]]; then hdiutil detach -quiet -force "$DEVICE"; fi
+  if [[ "$DIR" == */millryte.?????? ]]; then rm -rf "${DIR:?}"; fi
   [[ $FAILED == 0 ]] && echo "all passed" || echo "some failed"
   exit $FAILED
 }
@@ -67,12 +71,19 @@ that "with no exceptions" eval '[[ -z "$(codesign -d --entitlements - --xml "$AP
 # From a disk image it must say so and leave nothing. Finder does not show this one. About one in six images can be
 # written to, whatever its format says (macOS 26), and from such a one a test copy would really start.
 mkdir "$DIR/disk" "$DIR/in" && ditto "$APP" "$DIR/in/Millryte.app"
-eject() { hdiutil detach -quiet "$DIR/disk" 2>/dev/null; }
+# Once it is gone, its name may belong to somebody else's disk.
+eject() { hdiutil detach -quiet "$DEVICE" 2>/dev/null && DEVICE=; }
 image() {
   for ((n = 0; n < 8; n++)); do
     rm -f "$DIR/a.dmg"
     hdiutil create -quiet -srcfolder "$DIR/in" -format UDZO "$DIR/a.dmg" || return 1
-    hdiutil attach -quiet -nobrowse -mountpoint "$DIR/disk" "$DIR/a.dmg" || return 1
+    # In two steps: hdiutil mounts nothing in a folder on an external drive. The volume is on the last line.
+    # TERM and HUP wait for it: ended in between, the script would not know which disk to remove.
+    trap 'FAILED=1; exit 143' TERM HUP
+    DEVICE="$(hdiutil attach -nomount "$DIR/a.dmg" | awk 'END { print $1 }')"
+    trap - TERM HUP
+    [[ "$DEVICE" == /dev/* ]] || return 1
+    diskutil quiet mount -mountOptions nobrowse -mountPoint "$DIR/disk" "$DEVICE" || { soon 15 eject; return 1; }
     touch "$DIR/disk/x" 2>/dev/null || return 0
     soon 15 eject || return 1
   done

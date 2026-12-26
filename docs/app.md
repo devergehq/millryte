@@ -323,6 +323,11 @@ scripts/check-launchd.sh
 
 **`scripts/test.sh` runs the same tests as `cargo test`, several files side by side.** Their folders are on a disk in memory, because an
 update forces each step onto the disk, and a Mac does only a few hundred of those in a second. GitHub runs `cargo test` on a real disk.
+The tests and the check scripts put their temporary folders where `TMPDIR` says, and remove them at the end. What tests share stays in
+Cargo's `target`, and so does what they said in the last run of `scripts/test.sh`, in `target/test-logs`: one run at a time in a checkout.
+`scripts/show-update.sh` has its folder in the home folder until `end`, because macOS lets no app in `/tmp` send a notification.
+`TMPDIR` must be short, because macOS allows 103 bytes for the path of a socket. If it is too long, the tests that need one say so.
+
 While you work, `scripts/test.sh --changed` runs only what your changes can affect, and says what it left out.
 
 What keeps the tests quick, and has to stay so in new ones:

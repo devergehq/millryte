@@ -14,12 +14,13 @@ JOB="gui/$(id -u)/$ID"
 
 # All of it before the question, so that the message comes at once after it.
 echo "Building and signing the helper. This can take a minute, and shows nothing yet."
-DIR="$(mktemp -d /tmp/millryte-message.XXXXXX)"
+. "$ROOT/scripts/release-lib.sh"
+DIR="$(new_folder)"
 gone() { ! launchctl print "$JOB" >/dev/null 2>&1; }
 finish() {
   gone || launchctl bootout "$JOB" 2>/dev/null || true
   for ((k = 0; k < 50; k++)); do gone && break; sleep 0.2; done
-  if [[ "$DIR" == /tmp/millryte-message.* ]]; then rm -rf "$DIR"; fi
+  if [[ "$DIR" == */millryte.?????? ]]; then rm -rf "${DIR:?}"; fi
   if gone && [[ ! -e "$DIR" ]]; then echo "Removed: the job and its folder."; else echo "STILL THERE: $JOB or $DIR"; fi
 }
 trap finish EXIT
@@ -40,7 +41,7 @@ cat > "$DIR/job.plist" <<P
 P
 plutil -lint -s "$DIR/job.plist"
 
-cat <<'T'
+cat <<T
 In a moment macOS shows ONE message in the middle of the screen. It is only a test:
 
     TEST: Millryte could not finish an update
@@ -52,6 +53,7 @@ In a moment macOS shows ONE message in the middle of the screen. It is only a te
 Click its button. If you don't, it goes away after two minutes. Your tools go on running as before.
 
 Please watch for one thing: does macOS ask you for a permission, or show a note such as "Background Items Added"?
+A question about access to a drive or a folder does not count: it can come from where this test keeps its files ($DIR).
 
 T
 read -r -p "Press Return to show it, or Ctrl-C to stop here. " _

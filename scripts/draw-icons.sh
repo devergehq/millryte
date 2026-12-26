@@ -2,8 +2,9 @@
 # Make resources/icon.icns and icon-test.icns from their drawings: scripts/draw-icons.sh
 # Only after a drawing has changed. It needs `rsvg-convert` (brew install librsvg).
 set -euo pipefail
+. "$(dirname "$0")/release-lib.sh"
 cd "$(dirname "$0")/../resources"
-DIR="$(mktemp -d)"; trap 'rm -rf "$DIR"' EXIT
+DIR="$(new_folder)"; trap 'rm -rf "${DIR:?}"' EXIT
 for NAME in icon icon-test; do
   mkdir "$DIR/$NAME.iconset"
   # Not 16 and 32: macOS 26 takes a tile that small for a wrong shape, and puts it on a grey one. Without them it makes

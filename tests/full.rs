@@ -7,32 +7,40 @@ use std::time::{Duration, Instant};
 
 struct Disk {
     dir: tempfile::TempDir,
+    device: String,
 }
 
 impl Disk {
     fn new() -> Disk {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("small.dmg");
-        let ok = |args: &[&str]| {
-            let o = Command::new("/usr/bin/hdiutil")
-                .args(args)
-                .output()
-                .unwrap();
+        let ok = |program: &str, args: &[&str]| {
+            let o = Command::new(program).args(args).output().unwrap();
             assert!(o.status.success(), "{o:?}");
+            String::from_utf8(o.stdout).unwrap()
         };
+        let hdiutil = "/usr/bin/hdiutil";
         let image = image.to_str().unwrap();
-        ok(&[
-            "create", "-size", "8m", "-fs", "HFS+", "-volname", "full", image,
-        ]);
-        let at = dir.path().join("d");
-        ok(&[
-            "attach",
-            "-nobrowse",
-            "-mountpoint",
-            at.to_str().unwrap(),
-            image,
-        ]);
-        Disk { dir }
+        ok(
+            hdiutil,
+            &[
+                "create", "-size", "8m", "-fs", "HFS+", "-volname", "full", image,
+            ],
+        );
+        // In two steps: `hdiutil` mounts nothing in a folder on an external drive. The volume is on the last line.
+        let said = ok(hdiutil, &["attach", "-nomount", image]);
+        let device = said.lines().last().unwrap().split_whitespace().next();
+        let device = device.unwrap().to_owned();
+        let disk = Disk { dir, device };
+        let at = disk.at();
+        std::fs::create_dir(&at).unwrap();
+        let at = at.to_str().unwrap();
+        let options = ["mount", "-mountOptions", "nobrowse", "-mountPoint", at];
+        ok(
+            "/usr/sbin/diskutil",
+            &[&options[..], &[&disk.device]].concat(),
+        );
+        disk
     }
     fn at(&self) -> PathBuf {
         self.dir.path().join("d")
@@ -49,7 +57,7 @@ impl Disk {
 impl Drop for Disk {
     fn drop(&mut self) {
         let _ = Command::new("/usr/bin/hdiutil")
-            .args(["detach", "-force", self.at().to_str().unwrap()])
+            .args(["detach", "-force", &self.device])
             .output();
     }
 }
