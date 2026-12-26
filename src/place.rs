@@ -332,7 +332,7 @@ mod tests {
             let disk = at("disk");
             let mount = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mount-disk.sh");
             let mut c = Command::new(mount);
-            c.args(["hfs", device.trim()]).arg(&disk);
+            c.args(["hfs", device.trim()]).arg(&disk).arg("rdonly");
             assert!(c.status().unwrap().success());
             let can_stay = can_stay(&disk.join("Millryte.app"), false).unwrap();
             let can_write = std::fs::write(disk.join("x"), "").is_ok();

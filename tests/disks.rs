@@ -113,21 +113,25 @@ fn a_command_that_gives_no_answer_is_ended_with_what_it_started() {
 #[test]
 fn a_disk_that_cannot_be_mounted_stops_the_test_and_says_why() {
     let d = tempfile::tempdir().unwrap();
-    let run = |kind: &str| {
+    let run = |kind: &str, more: &[&str]| {
         let mut c = Command::new(root().join("scripts/mount-disk.sh"));
-        let o = c.args([kind, "/dev/disk-of-nobody"]).arg(d.path());
+        let o = c
+            .args([kind, "/dev/disk-of-nobody"])
+            .arg(d.path())
+            .args(more);
         let o = o.output().unwrap();
         let said = String::from_utf8_lossy(&o.stderr).into_owned();
         (o.status.code(), said)
     };
     // The answer is that of the program for this file system: macOS was really asked.
-    for kind in ["apfs", "hfs"] {
-        let (code, said) = run(kind);
+    for (kind, more) in [("apfs", &[][..]), ("hfs", &[]), ("hfs", &["rdonly"])] {
+        let (code, said) = run(kind, more);
         assert_eq!(code, Some(1), "{said}");
         assert!(said.contains(&format!("mount_{kind}: ")), "{said}");
     }
-    assert_eq!(run("something").0, Some(64));
-    let (_, said) = run("apfs");
+    assert_eq!(run("something", &[]).0, Some(64));
+    assert_eq!(run("hfs", &["something"]).0, Some(64));
+    let (_, said) = run("apfs", &[]);
     assert!(
         said.contains("does not mount the disk of this test"),
         "{said}"
