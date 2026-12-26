@@ -3,7 +3,7 @@
 A small Mac app that runs a set of local developer tools and keeps them up to date. You say it "millwright": the person
 who installs a factory's machines and keeps them running.
 
-**It is young software.** Millryte copies the tools' data before each update, but keep backups of your own too.
+**It is young software.** Before an update changes a tool's data, Millryte keeps a copy of it. Keep backups of your own too.
 
 ## Install it
 
@@ -19,18 +19,32 @@ You need a Mac with an Apple chip and macOS 14.4 or later.
 From then on, a new version waits in the menu, and is installed when you click it. To look for one now, choose **Check for updates…**.
 
 **If the tools were installed before:** quit the old ones first. Millryte uses the same data and the same ports. A newer tool changes the
-data to its own form, and an older one cannot read it any more. So make a copy of the folders [below](#where-your-data-is) before you start.
+data to its own form, and an older one cannot read it any more. So make a copy of the folders [below](#where-your-data-is) before you start,
+and remove the old commands: they would find data that they cannot read.
 
 ### Commands and coding agents
 
-The commands are not on your PATH by themselves. These lines put them into `~/.local/bin`, which has to be on your PATH. If one is there
-already, `ln` says so and changes nothing:
+The app does not put its commands on your PATH. Once it has run, these lines put them into `~/.local/bin`:
 
 ```
 mkdir -p ~/.local/bin
 for c in millryte drafting-desk review-desk floor rulebook; do ln -s ~/.millryte/launcher ~/.local/bin/$c; done
-millryte status
 ```
+
+`ln` says "File exists" if an old command is there, and leaves it. Remove that one and run the lines again. macOS does not look in
+`~/.local/bin` by itself. If yours does not yet, add it and open a new terminal:
+
+```
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile
+```
+
+Then look whether each command is the new one. This has to show `.millryte/launcher` five times:
+
+```
+for c in millryte drafting-desk review-desk floor rulebook; do readlink "$(which $c)"; done
+```
+
+Review Desk also needs GitHub's own command, [`gh`](https://cli.github.com), signed in.
 
 One connection gives an agent the tools' own MCP tools. For Claude Code:
 
@@ -40,7 +54,8 @@ claude mcp add --scope user millryte -- ~/.local/bin/millryte mcp
 
 ### Where your data is
 
-Everything stays on your Mac. Millryte itself only asks GitHub for new versions, and [says nothing about you](docs/app.md#finding-a-new-version).
+Your data is kept on your Mac. Review Desk works with GitHub, and posts a review there only after you have approved it. Millryte itself only
+asks GitHub for new versions, and [says nothing about you](docs/app.md#finding-a-new-version).
 
 | Folder | What is in it |
 |---|---|
@@ -53,7 +68,14 @@ Everything stays on your Mac. Millryte itself only asks GitHub for new versions,
 /Applications/Millryte.app/Contents/MacOS/Millryte --unregister
 ```
 
-That stops Millryte and its start at login. Then move the app to the Trash. Your data stays until you delete the folders above.
+That stops Millryte and its start at login. Then move the app to the Trash. If you set up the commands and Claude Code, take those out too:
+
+```
+for c in millryte drafting-desk review-desk floor rulebook; do rm ~/.local/bin/$c; done
+claude mcp remove --scope user millryte
+```
+
+Your data stays until you delete the folders above.
 
 ## What it does
 
