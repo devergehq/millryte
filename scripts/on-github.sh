@@ -45,7 +45,7 @@ passed) needs $# 0
   RUNS="$(gh api "repos/devergehq/millryte/actions/workflows/ci.yml/runs?head_sha=$COMMIT&per_page=100" --jq ".workflow_runs[]
     | select(.head_sha == \"$COMMIT\" and (.event == \"push\" or .event == \"workflow_dispatch\")) | \"\(.status) \(.conclusion) \(.html_url)\"")" \
     || fail "GitHub does not say whether the checks have passed for this commit"
-  [[ -n "$RUNS" ]] || fail "the checks never ran for this commit. Start them on main, and when they have passed, run all jobs again"
+  [[ -n "$RUNS" ]] || fail "the checks never ran for this commit. Start them, and when they have passed, run all jobs again"
   BAD="$(grep -v '^completed success ' <<< "$RUNS" || true)"
   [[ -z "$BAD" ]] || fail "not every run of the checks has passed for this commit. Wait for one that still runs. Look into one that failed, and then
 run that one again, because another one does not count for it:

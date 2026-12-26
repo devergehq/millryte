@@ -418,10 +418,12 @@ and its files are kept somewhere else.
 A tag does steps 2 to 4 on GitHub, and saves the files as a **draft** release. Nothing there publishes it: a person does that, with step 5.
 
 1. The commit that raises `version` is merged to main.
-2. `git tag v<version> <commit>` and `git push origin v<version>`. The tag and its number are public at once, the draft is not.
-3. The draft is under "Releases", only for those who can write to this repository. Files that are only for our own Macs say
+2. **Wait until the checks on main have passed for that commit.** With it checked out, `scripts/on-github.sh passed` says nothing then, and
+   otherwise what is missing. A tag is public at once and is never moved, so if the commit turns out to be at fault, its number is lost.
+3. `git tag v<version> <commit>` and `git push origin v<version>`. The draft is not public.
+4. The draft is under "Releases", only for those who can write to this repository. Files that are only for our own Macs say
    "private".
-4. **Publish it only if every job of the run is green**, with `scripts/publish-release.sh v<version>`. It also looks whether files are
+5. **Publish it only if every job of the run is green**, with `scripts/publish-release.sh v<version>`. It also looks whether files are
    missing, or one that is no release is still there.
 
 | Job | What it does | What it can use |
@@ -437,9 +439,9 @@ pull request do not count: they tested it together with the main branch of that 
 
 | What it says | What to do |
 |---|---|
-| The checks never ran | `gh workflow run CI -R devergehq/millryte --ref main`, while the commit is the newest of main |
+| The checks never ran | `gh workflow run CI -R devergehq/millryte --ref main` while the commit is the newest of main, and later `--ref v<version>` |
 | One still runs | Wait. Then run all jobs of the release again |
-| One failed | Find out why. If the commit is not at fault, run that one again: `gh run rerun <id> --failed`. A new run does not count for it |
+| One failed | Find out why. If the commit is not at fault, run that one again: `gh run rerun <id> --failed`. A new run does not count for it. GitHub allows this for 30 days; after that, make a new version |
 
 **What the separate jobs do not do.** They keep the certificate away from code that comes from packages. Such code runs in "build", and
 as part of the app in "pack". Both jobs can write to this repository's releases, because only that shows them the draft. So it could change
