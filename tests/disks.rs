@@ -77,7 +77,7 @@ fn and_it_would_be_noticed() {
     for good in [
         "diskutil apfs addVolume x APFS y -nomount",
         "hdiutil attach -nomount a.dmg",
-        "scripts/mount-disk.sh \"$device\" \"$dir\"",
+        "scripts/mount-disk.sh apfs \"$device\" \"$dir\"",
     ] {
         assert_eq!(asks(good), None, "{good}");
     }
@@ -104,10 +104,21 @@ fn a_command_that_gives_no_answer_is_ended_with_what_it_started() {
 #[test]
 fn a_disk_that_cannot_be_mounted_stops_the_test_and_says_why() {
     let d = tempfile::tempdir().unwrap();
-    let mut c = Command::new(root().join("scripts/mount-disk.sh"));
-    let o = c.arg("/dev/disk-of-nobody").arg(d.path()).output().unwrap();
-    let said = String::from_utf8_lossy(&o.stderr).into_owned();
-    assert_eq!(o.status.code(), Some(1), "{said}");
+    let run = |kind: &str| {
+        let mut c = Command::new(root().join("scripts/mount-disk.sh"));
+        let o = c.args([kind, "/dev/disk-of-nobody"]).arg(d.path());
+        let o = o.output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        (o.status.code(), said)
+    };
+    // The answer is that of the program for this file system: macOS was really asked.
+    for kind in ["apfs", "hfs"] {
+        let (code, said) = run(kind);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains(&format!("mount_{kind}: ")), "{said}");
+    }
+    assert_eq!(run("something").0, Some(64));
+    let (_, said) = run("apfs");
     assert!(
         said.contains("does not mount the disk of this test"),
         "{said}"

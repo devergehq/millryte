@@ -76,14 +76,14 @@ eject() { hdiutil detach -quiet "$DEVICE" 2>/dev/null && DEVICE=; }
 image() {
   for ((n = 0; n < 8; n++)); do
     rm -f "$DIR/a.dmg"
-    hdiutil create -quiet -srcfolder "$DIR/in" -format UDZO "$DIR/a.dmg" || return 1
+    hdiutil create -quiet -srcfolder "$DIR/in" -fs HFS+ -format UDZO "$DIR/a.dmg" || return 1
     # In two steps: hdiutil mounts nothing in a folder on an external drive. The volume is on the last line.
     # TERM and HUP wait for it: ended in between, the script would not know which disk to remove.
     trap 'FAILED=1; exit 143' TERM HUP
     DEVICE="$(hdiutil attach -nomount "$DIR/a.dmg" | awk 'END { print $1 }')"
     trap - TERM HUP
     [[ "$DEVICE" == /dev/* ]] || return 1
-    "$ROOT/scripts/mount-disk.sh" "$DEVICE" "$DIR/disk" || { soon 15 eject; return 1; }
+    "$ROOT/scripts/mount-disk.sh" hfs "$DEVICE" "$DIR/disk" || { soon 15 eject; return 1; }
     touch "$DIR/disk/x" 2>/dev/null || return 0
     soon 15 eject || return 1
   done

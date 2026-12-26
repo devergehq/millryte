@@ -36,7 +36,7 @@ impl Disk {
         std::fs::create_dir(&at).unwrap();
         let at = at.to_str().unwrap();
         let mount = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mount-disk.sh");
-        ok(mount, &[&disk.device, at]);
+        ok(mount, &["hfs", &disk.device, at]);
         disk
     }
     fn at(&self) -> PathBuf {

@@ -322,7 +322,7 @@ mod tests {
             std::fs::create_dir_all(at("in/Millryte.app")).unwrap();
             std::fs::create_dir(at("disk")).unwrap();
             // In two steps: `hdiutil` mounts nothing in a folder on an external drive. The volume is on the last line.
-            let make = "hdiutil create -quiet -srcfolder in -format UDZO a.dmg \
+            let make = "hdiutil create -quiet -srcfolder in -fs HFS+ -format UDZO a.dmg \
                 && hdiutil attach -nomount a.dmg | awk 'END { print $1 }'";
             let mut c = Command::new("/bin/bash");
             let o = c.args(["-c", make]).current_dir(d.path()).output().unwrap();
@@ -332,7 +332,8 @@ mod tests {
             let disk = at("disk");
             let mount = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mount-disk.sh");
             let mut c = Command::new(mount);
-            assert!(c.arg(device.trim()).arg(&disk).status().unwrap().success());
+            c.args(["hfs", device.trim()]).arg(&disk);
+            assert!(c.status().unwrap().success());
             let can_stay = can_stay(&disk.join("Millryte.app"), false).unwrap();
             let can_write = std::fs::write(disk.join("x"), "").is_ok();
             assert_eq!(can_stay, can_write);
