@@ -285,13 +285,11 @@ impl World {
         script("pmset", text, &pmset);
         w.table = old;
         let (user, killed) = (w.root(), w.root().join("killed"));
-        let names = w.root().join("names");
         let env = [
             ("MILLRYTE_TEST_FAST", "1"),
             ("MILLRYTE_TEST_KILL", kill),
             ("MILLRYTE_TEST_KILLED", killed.to_str().unwrap()),
             ("MILLRYTE_TEST_PMSET", pmset.to_str().unwrap()),
-            ("MILLRYTE_TEST_NAMES", names.to_str().unwrap()),
         ];
         // Without the first one for a slow app.
         let env = &env[usize::from(slow > 0)..];
@@ -1231,31 +1229,35 @@ fn a_new_table_comes_and_goes_with_its_app() {
     });
 }
 
-/// A tool is started again when it gets its local name. While a version is checked, that would count against it.
+/// Forward and back. A tool has its name from its first start on: one that started again for it, while its version is checked, would
+/// count against that version.
 #[test]
-fn local_names_begin_at_a_start_and_after_a_check_but_never_during_one() {
+fn a_custom_host_stays_through_an_update_that_works_and_one_that_does_not() {
     each(
         PLACES,
         &[(GOOD, "1.3.0"), (BAD, "1.2.0")],
         |&(words, last)| {
             let w = World::new(words, "");
+            let file = millryte::hosts::file(&w.home());
+            let text = r#"{"hosts":{"floor":"my-copy.localhost"},"later":true}"#;
+            std::fs::write(&file, text).unwrap();
+            let answers = |host: &str| {
+                let at = (Ipv4Addr::LOCALHOST, w.port).into();
+                let m = millryte::http::get(at, host, "/health", S(2));
+                m.ok().and_then(|m| m.code())
+            };
             w.go();
             w.soon("a result", S(60), || w.report().is_some());
             w.soon("it is over", S(60), || over(&w));
-            let began = || std::fs::read_to_string(w.root().join("names")).unwrap_or_default();
-            w.soon("names begin in both", S(10), || {
-                // A line is written in pieces.
-                began().matches('\n').count() >= 2
+            w.soon("the right version", S(30), || {
+                w.runs().as_deref() == Some(last)
             });
-            let all = began();
-            let all: Vec<&str> = all.lines().collect();
-            assert_eq!(all[0], "1.2.0 Ok(None)");
-            assert!(all[1].starts_with(last), "{all:?}");
-            assert!(
-                matches!(all[1], s if s.ends_with("Ok(None)") || s.ends_with("Ok(Done)")),
-                "{all:?}"
-            );
-            assert_eq!(all.len(), 2, "{all:?}");
+            let own = format!("floor.localhost:{}", w.port);
+            w.soon("both addresses", S(30), || {
+                answers("my-copy.localhost") == Some(200) && answers(&own) == Some(200)
+            });
+            assert_eq!(answers("other.localhost"), Some(403));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
         },
     );
 }

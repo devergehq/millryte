@@ -1,6 +1,7 @@
 //! All the tools together.
 
-use crate::config::{Config, Timing};
+use crate::config::{Config, Timing, ToolConfig};
+use crate::hosts::{self, Hosts};
 use crate::status::{Notice, State, Status, ToolStatus};
 use crate::tool::{Msg, Runner, Shared};
 use crate::update;
@@ -43,8 +44,9 @@ pub struct Supervisor {
     notice: Mutex<Option<Notice>>,
     /// What is wrong with the commands on PATH.
     commands: Mutex<Vec<String>>,
-    /// Why the local names are off.
-    names: Mutex<Vec<String>>,
+    table: Vec<ToolConfig>,
+    /// The custom host names, and why the saved ones do not count, if so.
+    hosts: Mutex<(Hosts, Option<String>)>,
     /// About the last update.
     update: Mutex<Option<Said>>,
     /// A newer version that waits.
@@ -77,7 +79,8 @@ impl Supervisor {
             real: config.real,
             notice: Mutex::new(Some(why)),
             commands: Mutex::default(),
-            names: Mutex::default(),
+            table: config.tools.clone(),
+            hosts: Mutex::new(hosts::read(config)),
             update: Mutex::default(),
             offer: Mutex::default(),
             file: OnceLock::new(),
@@ -138,6 +141,8 @@ impl Supervisor {
     fn with(config: &Config, timing: Timing, changes: bool) -> Result<Supervisor> {
         let logs = config.home.join("logs");
         std::fs::create_dir_all(&logs)?;
+        // Before the first start, so that no tool has to start twice.
+        let hosts = hosts::read(config);
         let tools = config.tools.iter().map(|t| {
             let (tx, rx) = channel();
             let shared = Arc::new(Mutex::new(Shared::new(t, &logs)));
@@ -150,6 +155,7 @@ impl Supervisor {
                 tx: tx.clone(),
                 rx,
                 changes,
+                hostname: hosts.0.get(&t.name).cloned(),
             };
             let thread = std::thread::Builder::new()
                 .name(t.name.clone())
@@ -167,7 +173,8 @@ impl Supervisor {
             real: config.real,
             notice: Mutex::default(),
             commands: Mutex::default(),
-            names: Mutex::default(),
+            table: config.tools.clone(),
+            hosts: Mutex::new(hosts),
             update: Mutex::default(),
             offer: Mutex::default(),
             file: OnceLock::new(),
@@ -206,7 +213,6 @@ impl Supervisor {
             test_copy: !self.real || tools.iter().any(|t| t.stand_in),
             notice: self.notice.lock().unwrap().clone(),
             commands: self.commands.lock().unwrap().clone(),
-            names: self.names.lock().unwrap().clone(),
             update,
             notifications_off: off,
             offer: self.offer.lock().unwrap().clone(),
@@ -304,15 +310,37 @@ impl Supervisor {
         *self.commands.lock().unwrap() = wrong;
     }
 
-    pub(crate) fn names(&self, off: Vec<String>) {
-        *self.names.lock().unwrap() = off;
+    /// The custom host names as they are saved, and why they do not count, if so.
+    pub fn hosts(&self) -> (Hosts, Option<String>) {
+        self.hosts.lock().unwrap().clone()
     }
 
-    /// Give a tool its local name, or take it away. One that runs is started again.
-    pub(crate) fn name(&self, tool: &str, hostname: Option<String>) {
-        if let Some(t) = self.tools.iter().find(|t| t.name == tool) {
-            let _ = t.tx.send(Msg::Name(hostname));
+    /// What is wrong with these, for each tool on its own. For the fields, while somebody types.
+    pub fn check_hosts(&self, typed: &Hosts) -> std::result::Result<Hosts, Hosts> {
+        hosts::check(typed, &self.table, self.real)
+    }
+
+    /// Save the custom host names, and start those tools again whose name is another one now. Only the menu's window may: the
+    /// control socket takes orders from any program, and a sign-in link goes to this name.
+    pub fn set_hosts(&self, typed: &Hosts) -> std::result::Result<(), String> {
+        let new = self
+            .check_hosts(typed)
+            .map_err(|w| w.into_values().collect::<Vec<_>>().join(". "))?;
+        let mut now = self.hosts.lock().unwrap();
+        // A tool that is started again meanwhile would count against the new version.
+        if self.notice.lock().unwrap().as_ref().is_some_and(|n| n.busy) {
+            return Err("Not saved: an update is not finished yet".into());
         }
+        hosts::save(&self.home, &self.table, &new).map_err(|e| match e.kind() {
+            std::io::ErrorKind::StorageFull => "Not saved: the disk is full".into(),
+            _ => format!("Not saved: {e}"),
+        })?;
+        for t in &self.tools {
+            // One that keeps its name is left alone.
+            let _ = t.tx.send(Msg::Name(new.get(&t.name).cloned()));
+        }
+        *now = (new, None);
+        Ok(())
     }
 
     pub(crate) fn tool(&self, tool: &str) -> Option<ToolStatus> {

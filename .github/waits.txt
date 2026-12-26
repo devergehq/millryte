@@ -52,7 +52,7 @@ scripts/waits.pl
 scripts/check-waits.sh
 
 # 7. Who can reach the tools, and what they are started with
-src/names.rs
+src/hosts.rs
 src/ports.rs
 src/control.rs
 src/spawn.rs

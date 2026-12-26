@@ -116,7 +116,7 @@ impl Links {
     }
 
     fn order(&self, tool: &str) {
-        // Asked again after the wait: the local names may have gone on or off by then.
+        // Asked again after the wait: the user may have set another host name by then.
         let page = || self.0.tools.tool(tool).map(|t| t.page());
         let Some(now_at) = page() else {
             return;
@@ -294,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn a_link_to_the_local_name_is_opened_only_while_the_tool_has_that_name() {
+    fn a_link_to_the_custom_host_is_opened_only_while_the_tool_has_that_name() {
         let d = tempfile::tempdir().unwrap();
         let port = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -324,15 +324,19 @@ mod tests {
             tickets: Mutex::default(),
             open: Box::new(move |a| tx.send(a.to_string()).unwrap()),
         }));
-        let at_name = "https://app.floor.local/#sign-in=A".to_string();
+        let at_name = "https://my-copy.localhost/#sign-in=A".to_string();
         let own = format!("http://floor.localhost:{port}/#sign-in=A");
         let is_opened = |link: &String| {
             links.0.tickets.lock().unwrap().give("floor", "a", now());
             links.arrived("floor", "a", link);
             opened.try_recv().ok().as_ref() == Some(link)
         };
+        let set = |name: &str| {
+            let all = [("floor".to_string(), name.to_string())];
+            tools.set_hosts(&all.into()).unwrap();
+        };
         let has = |name: Option<&str>| {
-            tools.name("floor", name.map(Into::into));
+            set(name.unwrap_or_default());
             let until = std::time::Instant::now() + 20 * S;
             let is = || {
                 let t = tools.tool("floor").unwrap();
@@ -345,10 +349,10 @@ mod tests {
         };
         has(None);
         assert!(!is_opened(&at_name) && is_opened(&own));
-        has(Some("app.floor.local"));
+        has(Some("my-copy.localhost"));
         assert!(is_opened(&at_name) && is_opened(&own));
-        assert!(!is_opened(&"https://app.rulebook.local/#sign-in=A".into()));
-        tools.name("floor", None);
+        assert!(!is_opened(&"https://other.localhost/#sign-in=A".into()));
+        set("");
         let until = std::time::Instant::now() + 20 * S;
         let stopping = loop {
             let t = tools.tool("floor").unwrap();

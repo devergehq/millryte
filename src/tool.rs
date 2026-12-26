@@ -34,7 +34,7 @@ pub enum Msg {
     Release,
     /// Whether the tool accepts changes, from now on and after every start.
     Changes(bool),
-    /// The local name to run with, or none.
+    /// The custom host name to run with, or none.
     Name(Option<String>),
     Quit,
     /// Send a sign-in link for this ticket. The sender hears whether the tool was told.
@@ -157,6 +157,8 @@ pub struct Runner {
     pub rx: Receiver<Msg>,
     /// False while a new version is being checked.
     pub changes: bool,
+    /// The custom host name to begin with.
+    pub hostname: Option<String>,
 }
 
 struct Machine {
@@ -174,7 +176,7 @@ struct Machine {
     /// Counts processes, so that news of an earlier one is not taken for news of this one.
     run: u64,
     held: bool,
-    /// The local name for the next start.
+    /// The custom host name for the next start.
     hostname: Option<String>,
     /// Who waits for the process to be gone, during a hold.
     still: Option<Sender<()>>,
@@ -263,6 +265,7 @@ impl Runner {
 impl Machine {
     fn new(r: Runner) -> Machine {
         let now = Instant::now();
+        let hostname = r.hostname.clone();
         Machine {
             r,
             phase: Phase::Port {
@@ -277,7 +280,7 @@ impl Machine {
             answer_due: false,
             run: 0,
             held: false,
-            hostname: None,
+            hostname,
             still: None,
             put_off: false,
             logged: RefCell::default(),
@@ -803,6 +806,7 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             let mut m = Machine::new(Runner {
                 changes: true,
+                hostname: None,
                 shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
                 tool,
                 timing: Timing::default(),
@@ -840,6 +844,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut m = Machine::new(Runner {
             changes: true,
+            hostname: None,
             shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
             tool,
             timing: Timing {
@@ -882,6 +887,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut m = Machine::new(Runner {
             changes: true,
+            hostname: None,
             shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
             tool,
             timing: Timing::default(),
