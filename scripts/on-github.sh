@@ -3,7 +3,7 @@
 #
 #   tag <tag>             stops unless the tag is this commit's version, set by this commit, and the commit is on main
 #   versions              the Node and the versions of pnpm that the tools need, as lines for $GITHUB_OUTPUT
-#   sources <folder>      copies the tools' repositories that not everybody can read. TOKEN can read them
+#   tools                 stops unless everybody can read the commit of each tool
 #   build <folder>        the app without the certificate. Says nothing of what the build said
 #   wrap <folder> <not-signed|not-packed>     the app in this folder as a zip for the next job. Says its sum
 #   save <tag> <file...>  puts files on the draft release of this tag, and makes the draft if there is none
@@ -12,7 +12,7 @@
 #   pack <app> <folder>   scripts/pack-release.sh, with PRIVATE=1 if the app may not be given to others
 #   clear <tag>           takes the apps that went from job to job off the draft, if they are there
 #
-# **Everybody can read what these steps print.** Two of the tools can be private, so nothing of theirs may be in it.
+# **Everybody can read what these steps print.** So a failed build does not say why, and a missing licence is not named.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/release-lib.sh"
@@ -48,23 +48,10 @@ versions) needs $# 0
   done
   printf 'node=%s\npnpm=%s\n' "$NODE" "$PNPM" ;;
 
-sources) needs $# 1
-  # Git would otherwise keep the token in the keychain, where the build could find it.
-  G=(git -c credential.helper=)
-  export GIT_TERMINAL_PROMPT=0
-  ASK="$(new_folder)"; trap 'rm -rf "$ASK"' EXIT
-  printf '#!/bin/sh\nprintf "%%s\\n" "$TOKEN"\n' > "$ASK/ask"; chmod +x "$ASK/ask"
-  N="$(field "$LIST" tools)"
-  for ((i = 0; i < N; i++)); do
-    NAME="$(field "$LIST" "tools.$i.name")" FROM="$(field "$LIST" "tools.$i.repository")"
-    if GIT_ASKPASS=/usr/bin/false "${G[@]}" ls-remote -q "$FROM" HEAD >/dev/null 2>&1; then echo "$NAME: everybody can read it"; continue; fi
-    [[ -n "${TOKEN:-}" ]] || fail "$NAME cannot be read, and there is no token"
-    GIT_ASKPASS="$ASK/ask" "${G[@]}" clone -q --bare "${FROM/:\/\//://x-access-token@}" "$1/$NAME.git" >/dev/null 2>&1 \
-      || fail "$NAME cannot be read with this token"
-    # From here on, its address means the copy.
-    git config --global "url.$1/$NAME.git.insteadOf" "$FROM"
-    echo "$NAME: copied"
-  done ;;
+tools) needs $# 0
+  WHY="$(not_public "$LIST")" || exit 64
+  [[ -z "$WHY" ]] || fail "only what everybody can read is built here:
+$WHY" ;;
 
 build) needs $# 1
   LOG="$(new_folder)"; trap 'rm -rf "$LOG"' EXIT

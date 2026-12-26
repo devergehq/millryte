@@ -271,7 +271,7 @@ that "a sign-in in .netrc does not count" signed_in HOME="$DIR/me"
 that "nor one that a program gives" signed_in GIT_ASKPASS="$DIR/me/ask"
 that "nor a stored one" signed_in GIT_CONFIG_GLOBAL="$DIR/me/helper"
 that "nor one in a variable" signed_in GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $(printf me:secret | /usr/bin/base64)"
-that "nor a copy that stands in for it, as in the release job" signed_in GIT_CONFIG_GLOBAL="$DIR/me/copy"
+that "nor a copy that stands in for it" signed_in GIT_CONFIG_GLOBAL="$DIR/me/copy"
 list > "$DIR/list.json"
 that "a list of such tools is for everybody" eval '[[ -z "$(FOR_EVERYBODY="file://$R/" not_public "$DIR/list.json")" ]]'
 that "and one closed tool is named" eval 'sed "s|file://$R/floor|file://$R/closed|" "$DIR/list.json" > "$DIR/list2.json" && FOR_EVERYBODY="file://$R/" not_public "$DIR/list2.json" > "$DIR/said" && [[ "$(wc -l < "$DIR/said")" -eq 1 ]] && grep -q "^  floor: not everybody" "$DIR/said"'
@@ -367,33 +367,12 @@ git -C "$H" reset -q --hard HEAD^
 that "it knows which Node and pnpm the tools need" eval 'step versions && [[ "$(cat "$DIR/said")" == "node=$NODE
 pnpm=$PNPM $PNPM" ]]'
 
-# A server that wants a password, for a private tool.
-mkdir "$DIR/served"; git clone -q --bare "$R/floor" "$DIR/served/floor.git"; git -C "$DIR/served/floor.git" update-server-info
-cat > "$DIR/server.py" <<'P'
-import base64, functools, http.server, sys
-class S(http.server.SimpleHTTPRequestHandler):
-    def do_GET(self):
-        if self.headers.get("Authorization") != "Basic " + base64.b64encode(b"x-access-token:made-up-token-7291").decode():
-            self.send_response(401); self.send_header("WWW-Authenticate", "Basic"); self.send_header("Content-Length", "0"); self.end_headers()
-        else: super().do_GET()
-    def log_message(self, *a): pass
-s = http.server.HTTPServer(("127.0.0.1", 0), functools.partial(S, directory=sys.argv[1]))
-open(sys.argv[2], "w").write(str(s.server_port)); s.serve_forever()
-P
-python3 "$DIR/server.py" "$DIR/served" "$DIR/port" & SERVER=$!
-for ((n = 0; n < 100; n++)); do [[ ! -s "$DIR/port" ]] || break; sleep 0.1; done
-AT="http://127.0.0.1:$(cat "$DIR/port")/floor.git"
-sed -i '' -e "s|\"file://$R/floor\"|\"$AT\"|" "$H/resources/tools.json"
-mkdir "$DIR/sources"
-that "a private tool without a token stops it" eval '! TOKEN= step sources "$DIR/sources" && grep -q "floor cannot be read, and there is no token" "$DIR/said"'
-that "and so does a wrong one" eval '! TOKEN=wrong step sources "$DIR/sources" && grep -q "cannot be read with this token" "$DIR/said" && ! grep -q wrong "$DIR/said"'
-that "with the right one it is copied, and the others are left alone" eval 'TOKEN=made-up-token-7291 step sources "$DIR/sources" && [[ "$(ls "$DIR/sources")" == floor.git ]]'
-that "the token is in no file afterwards" eval '! grep -rqa -e made-up-token-7291 -e eC1hY2Nlc3MtdG9rZW4 "$DIR/sources" "$DIR/gitconfig-there" "$TMPDIR"'
-kill "$SERVER"; wait "$SERVER" 2>/dev/null
-that "and the build gets the copy under the tool's own address" eval '[[ "$(GIT_CONFIG_GLOBAL="$DIR/gitconfig-there" git ls-remote "$AT" HEAD | cut -f1)" == "$(head_of floor)" ]]'
+that "tools that everybody can read are built" step tools
+sed -i '' -e "s|file://$R/floor|file://$R/closed|" "$H/resources/tools.json"
+that "one that not everybody can read stops the first job" no "floor: not everybody can read" step tools
 git -C "$H" checkout -q .
 
-# What a private tool says when it cannot be built.
+# What a tool says when it cannot be built.
 change floor src/main.rs "echo 'compile_error!(\"PRIVATE WORDS\");' >>"
 list > "$H/resources/tools.json"; undo; git -C "$R/floor" branch -q broken "$(field "$H/resources/tools.json" tools.2.commit)"
 git -C "$R/floor" symbolic-ref HEAD refs/heads/broken; commit "$H" broken; mkdir "$DIR/there-app"
@@ -485,16 +464,17 @@ Y="$ROOT/.github/workflows/release.yml"
 that "every action is one exact commit" eval 'grep -q "uses:" "$Y" && ! grep "uses:" "$Y" | grep -qvE "@[0-9a-f]{40} #"'
 that "only a tag starts it" eval '[[ "$(sed -n "/^on:/,/^$/p" "$Y" | tr -d " \n")" == "on:push:tags:['"'v*'"']" ]]'
 that "it keeps no artifact and no cache" eval '! grep -v "^ *#" "$Y" | grep -qiE "artifact|cache"'
+that "the first job asks for the tag and for the tools" eval '[[ "$(sed -n "/^  check:/,/^  build:/p" "$Y" | grep -oE "on-github\.sh [a-z]+" | xargs)" == "on-github.sh tag on-github.sh tools" ]]'
 job() { awk -v J="  $1:" '/^  [a-z]+:$/ { on = ($0 == J) } on && !/^ *#/' "$Y"; }
-that "only the job that signs has a key, and the job that builds only the token" eval '[[ "$(for J in $(sed -n "/^jobs:/,\$s/^  \([a-z]*\):\$/\1/p" "$Y"); do
+that "only the job that signs has a key" eval '[[ "$(for J in $(sed -n "/^jobs:/,\$s/^  \([a-z]*\):\$/\1/p" "$Y"); do
   echo "$J: $(job "$J" | grep -oE "secrets[.[][A-Za-z0-9_]*|^    environment: .*" | sort -u | xargs)"; done)" == "check: 
-build: environment: release-build secrets.TOOLS_READ_TOKEN
+build: 
 sign: environment: release secrets.ASC_ISSUER_ID secrets.ASC_KEY_ID secrets.ASC_KEY_P8 secrets.MACOS_CERT_P12 secrets.MACOS_CERT_PASSWORD
 pack: 
 clear: " ]]'
 # GitHub does not mind small or capital letters here.
 that "and no secret is used in any other way, or outside a job" eval '
-  [[ "$(grep -v "^ *#" "$Y" | grep -oi secrets | wc -l)" -eq 6 && "$(grep -v "^ *#" "$Y" | grep -oE "\\\$\{\{ secrets\.[A-Z0-9_]+ \}\}" | sort -u | wc -l)" -eq 6 ]]'
+  [[ "$(grep -v "^ *#" "$Y" | grep -oi secrets | wc -l)" -eq 5 && "$(grep -v "^ *#" "$Y" | grep -oE "\\\$\{\{ secrets\.[A-Z0-9_]+ \}\}" | sort -u | wc -l)" -eq 5 ]]'
 # All of our scripts that it runs.
 that "the job that signs does not pack, and starts nothing out of the app" eval '
   [[ "$(job sign | grep -oE "scripts/[a-z-]+\.sh( [a-z]+)?" | sort -u | xargs)" == "scripts/notarize.sh scripts/on-github.sh certificate scripts/on-github.sh fetch scripts/on-github.sh save scripts/on-github.sh wrap scripts/sign-mac.sh" ]] &&
@@ -531,9 +511,10 @@ ready() { rm -rf "$DIR/ready"; mkdir "$DIR/ready"; ditto "$APP" "$DIR/ready/Mill
   ditto -c -k --sequesterRsrc --keepParent "$DIR/ready/Millryte.app" "$WEB/files/$Z0.zip"; (cd "$WEB/files" && shasum -a 256 "$Z0.zip" > "$Z0.zip.sha256"); }
 publish() { GIT_CONFIG_GLOBAL="$DIR/gitconfig-site" PATH="$DIR/tools-there:$PATH" "$P/scripts/publish-release.sh" "${1:-v0.0.9}" > "$DIR/said" 2>&1; }
 stays() { no "$1" publish && [[ ! -e "$WEB/edit" ]]; }
-site; ready true
+echo '          TOKEN: ${{ secrets.TOOLS_READ_TOKEN }}' >> "$P/.github/workflows/release.yml"
+git -C "$P" commit -qa --amend --no-edit; site; ready true
 that "nothing is published while the release job can still read private tools" stays "can still read private tools"
-sed -i '' -e '/TOOLS_READ_TOKEN/d' -e '/environment: release-build/d' -e '/on-github.sh sources/d' "$P/.github/workflows/release.yml"
+sed -i '' -e '/TOOLS_READ_TOKEN/d' "$P/.github/workflows/release.yml"
 for LINE in '# TOKEN: ${{ secrets.TOOLS_READ_TOKEN }}' ''; do echo "$LINE" >> "$P/.github/workflows/release.yml"; done
 git -C "$P" commit -qa --amend --no-edit
 that "nor a commit that GitHub does not have on main" stays "is not on the main branch"
