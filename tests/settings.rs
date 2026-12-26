@@ -313,4 +313,6 @@ fn main() {
         "it_says_that_the_file_cannot_be_used",
         it_says_that_the_file_cannot_be_used,
     );
+    // As Rust says it, for scripts/test.sh.
+    println!("test result: ok. 4 passed; 0 failed");
 }

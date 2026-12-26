@@ -235,7 +235,7 @@ impl Settings {
         let link_long = link.intrinsicContentSize().width;
         put(
             &link,
-            EDGE - 2.0 + long + 1.0,
+            EDGE - 2.0 + long + 3.0,
             below + 17.0,
             link_long,
             19.0,
