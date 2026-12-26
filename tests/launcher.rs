@@ -34,7 +34,8 @@ impl Mac {
 
     /// For a test that runs so many programs at once.
     fn with(programs: usize) -> Mac {
-        let m = Mac(tempfile::tempdir().unwrap(), Budget::take(programs));
+        let dir = tempfile::tempdir_in(budget::short()).unwrap();
+        let m = Mac(dir, Budget::take(programs));
         for d in [".millryte", "bin", "M.app/Contents/Helpers"] {
             std::fs::create_dir_all(m.at(d)).unwrap();
         }

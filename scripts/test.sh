@@ -7,7 +7,7 @@
 #   scripts/test.sh --changed   only what the changes since origin/main can affect, for while you work. It says what it left out.
 #                               Before a pull request, run everything. `--changed HEAD` counts only what is not committed yet.
 #
-# No more than 40 processes run at once: see tests/budget.
+# No more than 40 processes run at once: see tests/budget. One run at a time in a checkout: two would share target/test-logs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -51,13 +51,13 @@ cargo test --locked --no-run 2>&1 | tee target/test-programs.txt | grep -v Execu
 sed -n 's/^ *Executable \(unittests \)\{0,1\}\([^ ]*\) (\(.*\))$/\2 \3/p' target/test-programs.txt > target/test-programs
 [ -s target/test-programs ] || { echo "It does not build."; exit 1; }
 
-# Not new_folder of release-lib.sh: the path of a socket must be short, see tests/budget.
-dir=$(mktemp -d "${TMPDIR:-/tmp}/mr.XXXX")
-dir=$(cd "$dir" && pwd -P)
 # Those of the last run only.
 rm -rf target/test-logs
 mkdir target/test-logs
 logs=$PWD/target/test-logs
+# Not new_folder of release-lib.sh: the path of a socket must be short, see tests/budget.
+dir=$(mktemp -d "${TMPDIR:-/tmp}/mr.XXXX")
+dir=$(cd "$dir" && pwd -P)
 device=
 watcher=
 

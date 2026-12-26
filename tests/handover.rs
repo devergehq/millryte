@@ -1,5 +1,8 @@
 //! The app hands an update to its helper: two real processes, the second one started by the played service manager.
 
+// Only for the folder.
+#[allow(dead_code)]
+mod budget;
 mod service;
 
 use millryte::update::handover::{receive, Door};
@@ -54,7 +57,7 @@ struct World {
 
 impl World {
     fn new(how: &str) -> World {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(budget::short()).unwrap();
         let door = Door::open(dir.path()).unwrap();
         std::fs::write(dir.path().join("how"), how).unwrap();
         let w = World {
