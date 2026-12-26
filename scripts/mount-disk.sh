@@ -9,6 +9,7 @@ set -euo pipefail
 [[ $# == 3 && "$1" =~ ^(apfs|hfs)$ && "$2" == /dev/disk* && -d "$3" ]] || { echo "mount-disk.sh <apfs|hfs> </dev/disk...> <folder>" >&2; exit 64; }
 within="$(dirname "$0")/within.pl"
 no() { echo "macOS does not mount the disk of this test in $1 with the user's own rights: $2. Set TMPDIR to a folder on another drive." >&2; exit 1; }
-said="$(perl "$within" 20 /sbin/mount -t "$1" -o nobrowse,nosuid,nodev "$2" "$3" 2>&1)" || no "$3" "${said:-no reason given}"
+# noowners, as the disk service does it for an image: a new APFS disk belongs to root, and the test could not write to it.
+said="$(perl "$within" 20 /sbin/mount -t "$1" -o nobrowse,noowners,nosuid,nodev "$2" "$3" 2>&1)" || no "$3" "${said:-no reason given}"
 # Not only its word for it: a test would go on in the folder below.
 [[ "$(stat -f %d "$3")" != "$(stat -f %d "$3/..")" ]] || no "$3" "nothing is there afterwards"
