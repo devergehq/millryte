@@ -3,24 +3,74 @@
 A small Mac app that runs a set of local developer tools and keeps them up to date. You say it "millwright": the person
 who installs a factory's machines and keeps them running.
 
-**Status: being built.** There is nothing to install yet. How the app works is in [docs/app.md](docs/app.md).
+**It is young software.** Millryte copies the tools' data before each update, but keep backups of your own too.
 
-## What it will do
+## Install it
 
-- Start its tools at login, watch them, and restart one that crashes.
-- Open each tool in your browser, already signed in.
-- Open them at a [host name of your own](docs/custom-hosts.md), if you like. `localhost` always works.
-- Update all of them together, and go back if a new version does not work.
-- Give coding agents the same commands, whichever version is installed.
+You need a Mac with an Apple chip and macOS 14.4 or later.
 
-The tools it will run:
+1. Download `Millryte-v….zip` from the [newest release](https://github.com/devergehq/millryte/releases/latest) and open it. You get the app
+   Millryte.
+2. In the Finder, drag Millryte into your Applications folder.
+3. Open it there. macOS says that it was downloaded from the internet and asks whether to open it. Then its millstone is in the menu bar.
+4. macOS may say that Millryte can run in the background. That is how it starts at login.
+5. Click a tool in the menu. It opens in your browser, already signed in.
+
+From then on, a new version waits in the menu, and is installed when you click it. To look for one now, choose **Check for updates…**.
+
+**If the tools were installed before:** quit the old ones first. Millryte uses the same data and the same ports. A newer tool changes the
+data to its own form, and an older one cannot read it any more. So make a copy of the folders [below](#where-your-data-is) before you start.
+
+### Commands and coding agents
+
+The commands are not on your PATH by themselves. These lines put them into `~/.local/bin`, which has to be on your PATH. If one is there
+already, `ln` says so and changes nothing:
+
+```
+mkdir -p ~/.local/bin
+for c in millryte drafting-desk review-desk floor rulebook; do ln -s ~/.millryte/launcher ~/.local/bin/$c; done
+millryte status
+```
+
+One connection gives an agent the tools' own MCP tools. For Claude Code:
+
+```
+claude mcp add --scope user millryte -- ~/.local/bin/millryte mcp
+```
+
+### Where your data is
+
+Everything stays on your Mac. Millryte itself only asks GitHub for new versions, and [says nothing about you](docs/app.md#finding-a-new-version).
+
+| Folder | What is in it |
+|---|---|
+| `~/.drafting-desk`, `~/.review-desk`, `~/.floor`, `~/.rulebook` | The data of each tool |
+| `~/.millryte` | Millryte's own files, its logs, and the copies from before updates |
+
+### Remove it
+
+```
+/Applications/Millryte.app/Contents/MacOS/Millryte --unregister
+```
+
+That stops Millryte and its start at login. Then move the app to the Trash. Your data stays until you delete the folders above.
+
+## What it does
+
+- Starts its tools at login, watches them, and restarts one that crashes.
+- Opens each tool in your browser, already signed in.
+- Opens them at a [host name of your own](docs/custom-hosts.md), if you like. `localhost` always works.
+- Updates all of them together, and goes back if a new version does not work.
+- Gives coding agents the same commands, whichever version is installed.
+
+How it works is in [docs/app.md](docs/app.md). The tools:
 
 | Tool | What it is for |
 |---|---|
-| Drafting Desk | Designing a change before it is built |
+| [Drafting Desk](https://github.com/devergehq/drafting-desk) | Designing a change before it is built |
 | [Review Desk](https://github.com/devergehq/review-desk) | Reviewing pull requests with agents |
-| The Floor | A message board that agents share |
-| The rulebook | Rules agents follow, which only a person can make active |
+| [The Floor](https://github.com/devergehq/floor) | A message board that agents share |
+| [The rulebook](https://github.com/devergehq/rulebook) | Rules agents follow, which only a person can make active |
 
 Each tool keeps its own repository. This one holds the app, and [the list](resources/tools.json) of tool
 versions that belong together. A release [builds exactly those](docs/app.md#making-a-release).
