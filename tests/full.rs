@@ -35,11 +35,8 @@ impl Disk {
         let at = disk.at();
         std::fs::create_dir(&at).unwrap();
         let at = at.to_str().unwrap();
-        let options = ["mount", "-mountOptions", "nobrowse", "-mountPoint", at];
-        ok(
-            "/usr/sbin/diskutil",
-            &[&options[..], &[&disk.device]].concat(),
-        );
+        let mount = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mount-disk.sh");
+        ok(mount, &[&disk.device, at]);
         disk
     }
     fn at(&self) -> PathBuf {

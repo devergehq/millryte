@@ -119,10 +119,9 @@ fi
   clean ) >/dev/null 2>&1 &
 watcher=$!; disown
 if [ $where = memory ]; then
-  container=$(diskutil apfs createContainer "$device" | sed -n 's/.*Created new APFS Container \(disk[0-9]*\).*/\1/p')
-  volume=$(diskutil apfs addVolume "$container" APFS millryte-tests -nomount | sed -n 's/.*Created new APFS Volume \(disk[0-9s]*\).*/\1/p')
-  # Not in the Finder.
-  diskutil mount -mountOptions nobrowse -mountPoint "$dir" "$volume" >/dev/null
+  container=$(scripts/within.pl 60 diskutil apfs createContainer "$device" | sed -n 's/.*Created new APFS Container \(disk[0-9]*\).*/\1/p')
+  volume=$(scripts/within.pl 60 diskutil apfs addVolume "$container" APFS millryte-tests -nomount | sed -n 's/.*Created new APFS Volume \(disk[0-9s]*\).*/\1/p')
+  scripts/mount-disk.sh "/dev/$volume" "$dir" || { echo "Or run the tests without a disk of their own: scripts/test.sh --disk" >&2; exit 1; }
 fi
 mkdir "$dir/t"
 export ONLY="$only" MILLRYTE_TEST_DIR="$dir" TMPDIR="$dir/t/" LOGS="$logs"

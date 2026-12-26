@@ -83,7 +83,7 @@ image() {
     DEVICE="$(hdiutil attach -nomount "$DIR/a.dmg" | awk 'END { print $1 }')"
     trap - TERM HUP
     [[ "$DEVICE" == /dev/* ]] || return 1
-    diskutil quiet mount -mountOptions nobrowse -mountPoint "$DIR/disk" "$DEVICE" || { soon 15 eject; return 1; }
+    "$ROOT/scripts/mount-disk.sh" "$DEVICE" "$DIR/disk" || { soon 15 eject; return 1; }
     touch "$DIR/disk/x" 2>/dev/null || return 0
     soon 15 eject || return 1
   done

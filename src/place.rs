@@ -330,9 +330,9 @@ mod tests {
             assert!(device.starts_with("/dev/"), "{:?}", o.stderr);
             let _attached = Mounted(device.trim().into());
             let disk = at("disk");
-            let mut c = Command::new("/usr/sbin/diskutil");
-            c.args(["quiet", "mount", "-mountOptions", "nobrowse", "-mountPoint"]);
-            assert!(c.arg(&disk).arg(device.trim()).status().unwrap().success());
+            let mount = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/mount-disk.sh");
+            let mut c = Command::new(mount);
+            assert!(c.arg(device.trim()).arg(&disk).status().unwrap().success());
             let can_stay = can_stay(&disk.join("Millryte.app"), false).unwrap();
             let can_write = std::fs::write(disk.join("x"), "").is_ok();
             assert_eq!(can_stay, can_write);

@@ -328,6 +328,9 @@ Cargo's `target`, and so does what they said in the last run of `scripts/test.sh
 `scripts/show-update.sh` has its folder in the home folder until `end`, because macOS lets no app in `/tmp` send a notification.
 The file of a real launchd job is in `~/millryte-test-job-file.<name of the job>` while the test runs, because launchd refuses one on a drive
 that is mounted without owners, as external ones often are. That is for `--test links`, `--test jobs` and `scripts/show-message.sh`.
+A disk for a test is mounted only by `scripts/mount-disk.sh`, with the user's own rights. macOS's disk service would ask for the
+administrator's password if the folder is on such a drive, and wait for ever. If macOS refuses, the run stops and says so. `tests/disks.rs`
+looks for scripts and tests that mount in another way.
 `TMPDIR` must be short, because macOS allows 103 bytes for the path of a socket. If it is too long, the tests that need one say so.
 
 While you work, `scripts/test.sh --changed` runs only what your changes can affect, and says what it left out.
