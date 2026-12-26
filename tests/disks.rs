@@ -38,8 +38,14 @@ fn asks(text: &str) -> Option<&'static str> {
     if folder || after("diskutil", 6).iter().any(mounts) {
         return Some("the disk service mounts, and can ask for a password");
     }
-    let attach = |w: &Vec<&str>| w.contains(&"attach") && !w.contains(&"-nomount");
-    if after("hdiutil", 6).iter().any(attach) {
+    // `mount` is another word for `attach`, and `create` can do it, too.
+    let attach = |w: &Vec<&str>| {
+        let does = ["attach", "mount", "mountvol"]
+            .iter()
+            .any(|a| w.contains(a));
+        does && !w.contains(&"-nomount")
+    };
+    if words.contains(&"-attach") || after("hdiutil", 6).iter().any(attach) {
         return Some("an image is attached without -nomount");
     }
     None
@@ -71,6 +77,9 @@ fn and_it_would_be_noticed() {
         "let o = [\"mount\", \"-mountPoint\", at]; ok(\"/usr/sbin/diskutil\", &o);",
         "diskutil mountDisk disk9",
         "hdiutil attach a.dmg",
+        "hdiutil mount a.dmg",
+        "hdiutil mountvol disk9s1",
+        "hdiutil create -quiet -size 8m -fs HFS+ -volname a -attach a.dmg",
     ] {
         assert!(asks(bad).is_some(), "{bad}");
     }

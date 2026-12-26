@@ -47,7 +47,8 @@ case "$DO" in
   make) make ;;
   remove) remove "$NAME" ;;
   keep)
-    trap '' INT TERM HUP
+    # PIPE too: a test that is killed before it has read "made" leaves nobody who listens.
+    trap '' INT TERM HUP PIPE
     make || exit 1
     echo made
     read -r _

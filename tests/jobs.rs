@@ -195,6 +195,24 @@ fn the_folder_of_a_job_goes_also_when_the_test_is_killed() {
     only_its_own_job_was_ended(d.path(), &format!("killed-{}", other.id()));
 }
 
+/// Killed before it has heard that there is a folder: nobody reads what the keeper says.
+#[test]
+fn the_folder_of_a_job_goes_also_when_nobody_waits_for_it() {
+    let d = tempfile::tempdir().unwrap();
+    let launchctl = no_jobs(d.path());
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let name = format!("nobody-{}", std::process::id());
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/job-folder.sh");
+    let mut keeper = std::process::Command::new(script);
+    keeper.arg("keep").args([d.path(), &launchctl]).arg(&name);
+    keeper.stdin(std::process::Stdio::null()).stdout(writer);
+    let o = keeper.output().unwrap();
+    assert!(folders(d.path()).is_empty(), "{o:?}");
+    // It was there: only then is its job ended.
+    only_its_own_job_was_ended(d.path(), &name);
+}
+
 /// The process that has ended for sure: a child that was waited for.
 fn ended() -> u32 {
     let mut c = std::process::Command::new("/usr/bin/true").spawn().unwrap();
