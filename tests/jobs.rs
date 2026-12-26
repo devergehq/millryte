@@ -32,8 +32,8 @@ fn script(d: &Path, label: &str, text: &str) -> Job {
     }
 }
 
-fn what_an_update_relies_on(jobs: &dyn Jobs, label: &str) {
-    let d = tempfile::tempdir().unwrap();
+/// `d`: for what the jobs read and write.
+fn what_an_update_relies_on(jobs: &dyn Jobs, label: &str, d: &Path) {
     let running = || match jobs.find(label) {
         Found::There(p) => p,
         _ => None,
@@ -43,7 +43,7 @@ fn what_an_update_relies_on(jobs: &dyn Jobs, label: &str) {
     jobs.remove(label).unwrap();
 
     // It runs at once, and a second one with its name is refused.
-    let job = script(d.path(), label, "exec sleep 600\n");
+    let job = script(d, label, "exec sleep 600\n");
     jobs.add(&job).unwrap();
     let first = soon("starts at once", running);
     assert!(jobs.add(&job).is_err());
@@ -54,12 +54,12 @@ fn what_an_update_relies_on(jobs: &dyn Jobs, label: &str) {
     let second = soon("comes back", || running().filter(|p| *p != first));
 
     // Restarted, it is another process, with what is in place now.
-    script(d.path(), label, "echo new > \"$0.new\"\nexec sleep 600\n");
+    script(d, label, "echo new > \"$0.new\"\nexec sleep 600\n");
     jobs.restart(label).unwrap();
     let third = soon("starts again", || running().filter(|p| *p != second));
     assert_ne!(first, third);
     soon("the new one", || {
-        d.path().join("job.sh.new").exists().then_some(())
+        d.join("job.sh.new").exists().then_some(())
     });
 
     // Removed, it is gone with its process.
@@ -71,9 +71,8 @@ fn what_an_update_relies_on(jobs: &dyn Jobs, label: &str) {
 
     // One that ends with 0 is not started again, and the job stays.
     let count = "echo x >> \"$0.count\"\n";
-    let job = script(d.path(), label, &format!("{count}exit 0\n"));
-    let times =
-        || std::fs::read_to_string(d.path().join("job.sh.count")).map_or(0, |s| s.len() / 2);
+    let job = script(d, label, &format!("{count}exit 0\n"));
+    let times = || std::fs::read_to_string(d.join("job.sh.count")).map_or(0, |s| s.len() / 2);
     jobs.add(&job).unwrap();
     soon("runs", || (times() == 1).then_some(()));
     std::thread::sleep(S(3));
@@ -81,7 +80,7 @@ fn what_an_update_relies_on(jobs: &dyn Jobs, label: &str) {
     jobs::removed(jobs, label, S(20)).unwrap();
 
     // One that ends with anything else is.
-    jobs.add(&script(d.path(), label, &format!("{count}exit 3\n")))
+    jobs.add(&script(d, label, &format!("{count}exit 3\n")))
         .unwrap();
     soon("again and again", || (times() >= 3).then_some(()));
     jobs::removed(jobs, label, S(20)).unwrap();
@@ -91,9 +90,9 @@ fn what_an_update_relies_on(jobs: &dyn Jobs, label: &str) {
 fn the_one_that_tests_play() {
     let label = "test.millryte.pretend";
     let p = service::Pretend::new();
-    what_an_update_relies_on(&p, label);
-    p.switch(label, false);
     let d = tempfile::tempdir().unwrap();
+    what_an_update_relies_on(&p, label, d.path());
+    p.switch(label, false);
     let job = script(d.path(), label, "exec sleep 600\n");
     assert!(p.add(&job).is_err(), "switched off");
     p.switch(label, true);
@@ -110,17 +109,17 @@ impl Drop for Tidy<'_> {
 }
 
 /// `cargo test --test jobs -- --ignored`. It gives the real service manager a job with a name of its own for some seconds,
-/// and keeps its file in a folder of its own, so that nothing is left for the next login.
+/// and keeps all of it in a folder of its own, so that nothing is left for the next login.
 #[test]
 #[ignore = "adds a job to this Mac's service manager for some seconds"]
 fn the_real_one() {
-    let label = format!("test.millryte.jobs-{}", std::process::id());
-    let folder = JobFolder::new(&label);
+    let folder = JobFolder::new("jobs", "");
+    let label = folder.label.clone();
     let real = Launchd {
         files: folder.path.clone(),
     };
     let tidy = Tidy(&real, label.clone());
-    what_an_update_relies_on(&real, &label);
+    what_an_update_relies_on(&real, &label, &folder.path);
     drop(tidy);
     assert_eq!(real.find(&label), Found::Gone);
 }
@@ -139,46 +138,45 @@ fn folders(d: &Path) -> Vec<std::path::PathBuf> {
     all.filter(|p| p.is_dir()).collect()
 }
 
-/// Both files that `Launchd` can leave.
-fn fill(folder: &JobFolder, label: &str) {
-    std::fs::write(folder.path.join(format!("{label}.plist")), "").unwrap();
-    std::fs::write(folder.path.join(format!(".{label}.new")), "").unwrap();
+/// As a job leaves it: with folders, and files in them.
+fn fill(folder: &Path) {
+    std::fs::create_dir_all(folder.join("home/logs")).unwrap();
+    std::fs::write(folder.join("home/logs/a"), "").unwrap();
+    std::fs::write(folder.join(".job.new"), "").unwrap();
 }
 
-fn only_its_own_job_was_ended(d: &Path, label: &str) {
-    let job = format!("gui/{}/{label}", unsafe { libc::getuid() });
+fn only_its_own_job_was_ended(d: &Path, name: &str) {
+    let job = format!("gui/{}/test.millryte.{name}", unsafe { libc::getuid() });
     let asked = std::fs::read_to_string(d.join("launchctl.asked")).unwrap();
     assert_eq!(asked, format!("bootout {job}\nprint {job}\n"));
 }
 
 #[test]
-fn the_folder_of_a_job_file_goes_with_the_test() {
+fn the_folder_of_a_job_goes_with_the_test() {
     let d = tempfile::tempdir().unwrap();
-    let label = "test.millryte.folder";
-    let folder = JobFolder::at(d.path(), label, &no_jobs(d.path()));
-    fill(&folder, label);
+    let folder = JobFolder::at(d.path(), &no_jobs(d.path()), "folder", "one");
+    fill(&folder.path);
     assert_eq!(folders(d.path()), std::slice::from_ref(&folder.path));
     drop(folder);
     assert!(folders(d.path()).is_empty());
-    only_its_own_job_was_ended(d.path(), label);
+    only_its_own_job_was_ended(d.path(), &format!("folder-{}-one", std::process::id()));
 }
 
 /// It starts itself again, and kills that one.
 #[test]
-fn the_folder_of_a_job_file_goes_also_when_the_test_is_killed() {
+fn the_folder_of_a_job_goes_also_when_the_test_is_killed() {
     const HERE: &str = "MILLRYTE_TEST_JOB_FOLDER";
-    let label = "test.millryte.killed";
     if let Some(d) = std::env::var_os(HERE) {
         let d = Path::new(&d);
-        let folder = JobFolder::at(d, label, &d.join("launchctl"));
-        fill(&folder, label);
+        let folder = JobFolder::at(d, &d.join("launchctl"), "killed", "");
+        fill(&folder.path);
         std::fs::write(d.join("ready"), "").unwrap();
         std::thread::sleep(S(60));
         return;
     }
     let d = tempfile::tempdir().unwrap();
     no_jobs(d.path());
-    let name = "the_folder_of_a_job_file_goes_also_when_the_test_is_killed";
+    let name = "the_folder_of_a_job_goes_also_when_the_test_is_killed";
     let mut other = std::process::Command::new(std::env::current_exe().unwrap())
         .args([name, "--exact"])
         .env(HERE, d.path())
@@ -194,5 +192,71 @@ fn the_folder_of_a_job_file_goes_also_when_the_test_is_killed() {
     soon("the folder goes", || {
         folders(d.path()).is_empty().then_some(())
     });
-    only_its_own_job_was_ended(d.path(), label);
+    only_its_own_job_was_ended(d.path(), &format!("killed-{}", other.id()));
+}
+
+/// The process that has ended for sure: a child that was waited for.
+fn ended() -> u32 {
+    let mut c = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    c.wait().unwrap();
+    c.id()
+}
+
+/// Its keeper was killed too, or the Mac was switched off.
+#[test]
+fn the_next_test_removes_what_a_killed_one_has_left_and_nothing_else() {
+    let d = tempfile::tempdir().unwrap();
+    let at = |n: &str| d.path().join(format!("millryte-test-job-file.{n}"));
+    let (dead, me) = (ended(), std::process::id());
+    let left = at(&format!("left-{dead}-one"));
+    let stay = [
+        at(&format!("left-{me}")),
+        at(&format!("left-{dead}-one.txt")),
+        at(&format!("LEFT-{dead}")),
+        at("notes"),
+        at(""),
+        d.path().join(format!("left-{dead}")),
+    ];
+    for f in stay.iter().chain([&left]) {
+        std::fs::create_dir(f).unwrap();
+        fill(f);
+    }
+    // A link with such a name, and one inside a folder that goes: what they lead to stays.
+    let link = at(&format!("link-{dead}"));
+    std::os::unix::fs::symlink(&stay[3], &link).unwrap();
+    std::os::unix::fs::symlink(&stay[3], left.join("to")).unwrap();
+
+    let folder = JobFolder::at(d.path(), &no_jobs(d.path()), "folder", "");
+    assert!(!left.exists());
+    only_its_own_job_was_ended(d.path(), &format!("left-{dead}-one"));
+    drop(folder);
+    for f in &stay {
+        assert!(f.join("home/logs/a").exists(), "{}", f.display());
+    }
+    assert!(link.is_symlink());
+}
+
+/// It would go on writing there.
+#[test]
+fn the_folder_stays_while_its_job_does_not_end() {
+    let d = tempfile::tempdir().unwrap();
+    let launchctl = no_jobs(d.path());
+    let name = format!("left-{}", ended());
+    let left = d.path().join(format!("millryte-test-job-file.{name}"));
+    std::fs::create_dir(&left).unwrap();
+    std::fs::write(&launchctl, "#!/bin/sh\nexit 0\n").unwrap();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/job-folder.sh");
+    let o = std::process::Command::new(script)
+        .arg("remove")
+        .env("JOB_FOLDER_TRIES", "2")
+        .args([d.path(), &launchctl])
+        .arg(&name)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        !o.status.success() && said.contains("does not end"),
+        "{said}"
+    );
+    assert!(left.exists());
 }

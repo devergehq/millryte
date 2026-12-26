@@ -5,35 +5,28 @@
 #   scripts/show-message.sh
 #
 # macOS runs the helper here as a job, as in a real update: signed, with no app, under a name of its own. The job and its
-# folders are removed at the end. No app, store, login item or setting is touched. It needs the signing identity (SIGN_ID).
+# folder, which is in the home folder while this runs, are removed at the end. No app, store, login item or setting is touched.
+# It needs the signing identity (SIGN_ID).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [[ -t 0 && -t 1 ]] || { echo "show-message: run this in a terminal, with a person in front of the screen" >&2; exit 64; }
-ID="test.millryte.message-$$"
+NAME="message-$$"
+ID="test.millryte.$NAME"
 JOB="gui/$(id -u)/$ID"
-# Only the job's file, and not in TMPDIR: launchd refuses one on a drive that is mounted without owners, as external ones often are.
-JOB_DIR="${HOME:?}/millryte-test-job-file.$ID"
+# All that the job reads and writes. Not in TMPDIR: launchd gives a job no access to an external drive.
+DIR="${HOME:?}/millryte-test-job-file.$NAME"
+folder() { "$ROOT/scripts/job-folder.sh" "$1" "$HOME" "$(command -v launchctl)" "$NAME"; } # make or remove
 
 # All of it before the question, so that the message comes at once after it.
 echo "Building and signing the helper. This can take a minute, and shows nothing yet."
-. "$ROOT/scripts/release-lib.sh"
-DIR="$(new_folder)"
-gone() { ! launchctl print "$JOB" >/dev/null 2>&1; }
-finish() {
-  gone || launchctl bootout "$JOB" 2>/dev/null || true
-  for ((k = 0; k < 50; k++)); do gone && break; sleep 0.2; done
-  if [[ "$DIR" == */millryte.?????? ]]; then rm -rf "${DIR:?}"; fi
-  rm -f "${JOB_DIR:?}/job.plist"
-  if [[ -d "$JOB_DIR" ]]; then rmdir "${JOB_DIR:?}" || true; fi
-  if gone && [[ ! -e "$DIR" && ! -e "$JOB_DIR" ]]; then echo "Removed: the job and its folders."; else echo "STILL THERE: $JOB, $DIR or $JOB_DIR"; fi
-}
+finish() { if folder remove; then echo "Removed: the job and its folder."; else echo "STILL THERE: $JOB or $DIR"; fi; }
 trap finish EXIT
+folder make
 
 cargo build -q --manifest-path "$ROOT/Cargo.toml" --bin millryte-helper
 cp "${CARGO_TARGET_DIR:-$ROOT/target}/debug/millryte-helper" "$DIR/helper"
 codesign --force --options runtime --timestamp=none --identifier "$ID" --sign "${SIGN_ID:-Developer ID Application}" "$DIR/helper"
-mkdir "$JOB_DIR"
-cat > "$JOB_DIR/job.plist" <<P
+cat > "$DIR/job.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -44,7 +37,7 @@ cat > "$JOB_DIR/job.plist" <<P
   <key>StandardErrorPath</key><string>$DIR/said</string>
 </dict></plist>
 P
-plutil -lint -s "$JOB_DIR/job.plist"
+plutil -lint -s "$DIR/job.plist"
 
 cat <<T
 In a moment macOS shows ONE message in the middle of the screen. It is only a test:
@@ -58,11 +51,10 @@ In a moment macOS shows ONE message in the middle of the screen. It is only a te
 Click its button. If you don't, it goes away after two minutes. Your tools go on running as before.
 
 Please watch for one thing: does macOS ask you for a permission, or show a note such as "Background Items Added"?
-A question about access to a drive or a folder does not count: it can come from where this test keeps its files ($DIR).
 
 T
 read -r -p "Press Return to show it, or Ctrl-C to stop here. " _
-launchctl bootstrap "gui/$(id -u)" "$JOB_DIR/job.plist"
+launchctl bootstrap "gui/$(id -u)" "$DIR/job.plist"
 for ((k = 0; k < 50; k++)); do [[ -s "$DIR/said" ]] && break; sleep 0.2; done
 echo "The helper says: $(cat "$DIR/said" 2>/dev/null || echo nothing)"
 # A Return that was pressed while waiting must not count as the answer.

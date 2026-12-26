@@ -41,21 +41,58 @@ fn domain() -> String {
 
 /// The job, removed when this is dropped, also after a failed check. That stops its tool too.
 struct App {
-    dir: tempfile::TempDir,
     /// Held until the job has ended.
-    _job: JobFolder,
-    label: String,
+    job: JobFolder,
     address: String,
+}
+
+/// Everything that the job reads and writes is in `dir`, also what it would look for in the user's home folder. Its `PATH` is
+/// not launchd's short one, so it does not start the user's shell, which can read anything.
+fn prepare(dir: &Path, label: &str, port: u16, stand_in: &str) -> PathBuf {
+    let at = |p: &str| dir.join(p).display().to_string();
+    for (from, to) in [
+        (env!("CARGO_BIN_EXE_headless"), "app"),
+        (env!("CARGO_BIN_EXE_stand-in"), "tool"),
+    ] {
+        std::fs::copy(from, at(to)).unwrap();
+    }
+    for d in ["user", "tmp"] {
+        std::fs::create_dir(at(d)).unwrap();
+    }
+    let table = serde_json::json!({ "identifier": label, "home": at("home"), "tools": [{
+        "name": "floor", "title": "Floor", "port": port, "program": at("tool"),
+        "env": { "STAND_IN_APP": label, "STAND_IN": stand_in },
+    }]});
+    std::fs::write(at("table.json"), table.to_string()).unwrap();
+    let (app, tables, opened, log) = (at("app"), at("table.json"), at("opened"), at("app.log"));
+    let (user, tmp, path) = (at("user"), at("tmp"), at("bin") + ":/usr/bin:/bin");
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+<key>Label</key><string>{label}</string>
+<key>ProgramArguments</key><array><string>{app}</string><string>{tables}</string>
+<string>--open</string><string>{opened}</string></array>
+<key>EnvironmentVariables</key><dict><key>HOME</key><string>{user}</string>
+<key>TMPDIR</key><string>{tmp}</string><key>PATH</key><string>{path}</string>
+<key>SHELL</key><string>/bin/sh</string></dict>
+<key>StandardErrorPath</key><string>{log}</string>
+<key>RunAtLoad</key><true/><key>ExitTimeOut</key><integer>15</integer>
+<key>MachServices</key><dict><key>{label}.links</key><true/></dict></dict></plist>"#
+    );
+    let file = dir.join(format!("{label}.plist"));
+    std::fs::write(&file, plist).unwrap();
+    file
 }
 
 impl App {
     /// `suffix`: what follows the app's identifier in the identifier it is signed with.
     fn new(name: &str, certificate: &str, suffix: &str, stand_in: &str) -> App {
-        let dir = tempfile::tempdir().unwrap();
-        let at = |p: &str| dir.path().join(p).display().to_string();
-        let label = format!("test.millryte.links-{}-{name}", std::process::id());
-        let program = at("app");
-        std::fs::copy(env!("CARGO_BIN_EXE_headless"), &program).unwrap();
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let job = JobFolder::new("links", name);
+        let file = prepare(&job.path, &job.label, port, stand_in);
+        let program = job.path.join("app").display().to_string();
         let (ok, out) = run(
             "/usr/bin/codesign",
             &[
@@ -63,7 +100,7 @@ impl App {
                 "--sign",
                 certificate,
                 "--identifier",
-                &format!("{label}{suffix}"),
+                &format!("{}{suffix}", job.label),
                 "--options",
                 "runtime",
                 "--timestamp=none",
@@ -71,35 +108,9 @@ impl App {
             ],
         );
         assert!(ok, "codesign: {out}");
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let table = serde_json::json!({ "identifier": label, "home": at("home"), "tools": [{
-            "name": "floor", "title": "Floor", "port": port, "program": env!("CARGO_BIN_EXE_stand-in"),
-            "env": { "STAND_IN_APP": label, "STAND_IN": stand_in },
-        }]});
-        std::fs::write(at("table.json"), table.to_string()).unwrap();
-        let plist = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
-<key>Label</key><string>{label}</string>
-<key>ProgramArguments</key><array><string>{program}</string><string>{}</string>
-<string>--open</string><string>{}</string></array>
-<key>StandardErrorPath</key><string>{}</string>
-<key>RunAtLoad</key><true/><key>ExitTimeOut</key><integer>15</integer>
-<key>MachServices</key><dict><key>{label}.links</key><true/></dict></dict></plist>"#,
-            at("table.json"),
-            at("opened"),
-            at("app.log"),
-        );
-        let job = JobFolder::new(&label);
-        let file = job.path.join(format!("{label}.plist"));
-        std::fs::write(&file, plist).unwrap();
         let app = App {
-            _job: job,
-            label,
+            job,
             address: format!("http://floor.localhost:{port}"),
-            dir,
         };
         let (ok, out) = run(
             "/bin/launchctl",
@@ -110,11 +121,11 @@ impl App {
     }
 
     fn file(&self, p: &str) -> String {
-        self.dir.path().join(p).display().to_string()
+        self.job.path.join(p).display().to_string()
     }
 
     fn read(&self, p: &str) -> String {
-        std::fs::read_to_string(self.dir.path().join(p)).unwrap_or_default()
+        std::fs::read_to_string(self.job.path.join(p)).unwrap_or_default()
     }
 
     /// The first address the app opened.
@@ -144,7 +155,7 @@ impl App {
 
     /// Everything written down by the app and its tool.
     fn said(&self) -> String {
-        let logs: Vec<PathBuf> = std::fs::read_dir(self.dir.path().join("home/logs"))
+        let logs: Vec<PathBuf> = std::fs::read_dir(self.job.path.join("home/logs"))
             .map(|d| d.map(|f| f.unwrap().path()).collect())
             .unwrap_or_default();
         let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
@@ -156,18 +167,38 @@ impl Drop for App {
     fn drop(&mut self) {
         run(
             "/bin/launchctl",
-            &["bootout", &format!("{}/{}", domain(), self.label)],
+            &["bootout", &format!("{}/{}", domain(), self.job.label)],
         );
         // The tool ends with it. Until then it writes in the folder that goes away now.
         let until = Instant::now() + Duration::from_secs(15);
         while run(
             "/bin/launchctl",
-            &["print", &format!("{}/{}", domain(), self.label)],
+            &["print", &format!("{}/{}", domain(), self.job.label)],
         )
         .0 && Instant::now() < until
         {
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+}
+
+/// macOS asks the user on the screen before a job may use an external drive, and the repository or TMPDIR can be on one.
+#[test]
+fn the_job_is_told_of_nothing_outside_its_folder() {
+    let d = tempfile::tempdir().unwrap();
+    let file = prepare(d.path(), "test.millryte.links-1", 1, "");
+    let texts = [file, d.path().join("table.json")].map(|f| std::fs::read_to_string(f).unwrap());
+    let told: Vec<&str> = texts
+        .iter()
+        .flat_map(|t| t.split(['"', '<', '>', ':']))
+        .filter(|w| w.starts_with('/') && !w.starts_with("//"))
+        .filter(|w| !["/usr/bin", "/bin", "/bin/sh"].contains(w))
+        // The end of an element.
+        .filter(|w| w[1..].contains('/'))
+        .collect();
+    assert_eq!(told.len(), 9, "{told:?}");
+    for w in told {
+        assert!(Path::new(w).starts_with(d.path()), "{w}");
     }
 }
 
