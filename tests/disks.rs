@@ -69,6 +69,7 @@ fn and_it_would_be_noticed() {
         "x || /usr/sbin/diskutil quiet mount disk9",
         "Command::new(\"/usr/sbin/diskutil\");\n c.args([\"quiet\", \"mount\"]);",
         "let o = [\"mount\", \"-mountPoint\", at]; ok(\"/usr/sbin/diskutil\", &o);",
+        "diskutil mountDisk disk9",
         "hdiutil attach a.dmg",
     ] {
         assert!(asks(bad).is_some(), "{bad}");
