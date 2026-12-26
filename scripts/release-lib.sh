@@ -74,7 +74,7 @@ FOR_EVERYBODY=https://github.com/
 
 # Whether somebody without an account can read this commit, on the main branch. GitHub also hands out commits of proposals and of other
 # people's copies, so it is not enough that it knows one. Asked without anything of this Mac: no variables, no stored sign-in, and no
-# settings of git, which on-github.sh has point to a copy. No answer is a no, and so is being sent somewhere else.
+# settings of git, which can point to a copy. No answer is a no, and so is being sent somewhere else.
 everybody_reads() ( # <repository> <commit>
   [[ "$1" == "$FOR_EVERYBODY"* && "$2" =~ ^[0-9a-f]{40}$ ]] || exit 1
   at="$(new_folder)" || exit 1

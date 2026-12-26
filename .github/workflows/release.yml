@@ -25,7 +25,8 @@ jobs:
     name: the tag
     # A copy of this repository has nothing to release.
     if: github.repository == 'devergehq/millryte'
-    runs-on: ubuntu-24.04
+    # The list of tools is read with plutil, which only macOS has.
+    runs-on: macos-15
     timeout-minutes: 5
     permissions:
       contents: read
@@ -36,6 +37,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - run: scripts/on-github.sh tag "$GITHUB_REF_NAME"
+      - run: scripts/on-github.sh tools
 
   # Code from many packages runs here, and on GitHub's Macs it can become root. So this job never gets a key for signing. It can write to
   # releases, because the app has to get out of it: that is why a person looks at the draft before publishing.
@@ -44,8 +46,6 @@ jobs:
     needs: check
     runs-on: macos-15
     timeout-minutes: 90
-    # Only for TOOLS_READ_TOKEN. Once everybody can read all four tools, this line and the step "tools that are private" can go.
-    environment: release-build
     permissions:
       # To save a draft.
       contents: write
@@ -66,10 +66,6 @@ jobs:
       - env:
           PNPM: ${{ steps.versions.outputs.pnpm }}
         run: for V in $PNPM; do corepack prepare "pnpm@$V"; done
-      - name: tools that are private
-        env:
-          TOKEN: ${{ secrets.TOOLS_READ_TOKEN }}
-        run: mkdir "$RUNNER_TEMP/sources" && scripts/on-github.sh sources "$RUNNER_TEMP/sources"
       - run: mkdir "$RUNNER_TEMP/app" && scripts/on-github.sh build "$RUNNER_TEMP/app"
       - id: wrap
         run: scripts/on-github.sh wrap "$RUNNER_TEMP/app" not-signed >> "$GITHUB_OUTPUT"

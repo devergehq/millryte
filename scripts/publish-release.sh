@@ -7,7 +7,7 @@
 # Run it with the commit of the tag checked out. It gets the files from the draft and believes nothing that the draft says about
 # them. It stops if
 #   - the tag, here and at GitHub, is not this commit, which set the version and is on main
-#   - release.yml can still read private tools. That has to go before the first version for everybody: see docs/app.md
+#   - release.yml can read private tools. It could until 0.15.0, and may not again: see docs/app.md
 #   - the draft does not have exactly the three files of a version for everybody, or a sum is wrong
 #   - the app was built from something else, a licence is missing, or not everybody can read the commit of each tool today
 #   - it is not signed by Deverge, or Apple has not checked it

@@ -398,6 +398,7 @@ on. No answer counts as no. It is asked each time:
 
 | Where | If one tool cannot be read by everybody |
 |---|---|
+| The job "the tag" on GitHub | It stops, and nothing is built |
 | The job "pack" on GitHub | The files get "private" names |
 | `scripts/pack-release.sh` | It stops. With `PRIVATE=1` it packs, under "private" names |
 | `scripts/publish-release.sh` | It stops, and there is no way around it |
@@ -409,9 +410,8 @@ and its files are kept somewhere else.
 
 **What this cannot see:** something in a public repository that should not be there.
 
-**Before the first version for everybody**, when everybody can read all four tools, one pull request takes private tools out of the release
-job: the step "tools that are private" and the line `environment: release-build` in `release.yml`. The first step of the job then has to
-stop if `not_public` names a tool. `scripts/publish-release.sh` publishes nothing before that. Then delete the token and the environment.
+**GitHub builds only from tools that everybody can read**, and has no token for others. `scripts/publish-release.sh` publishes nothing if
+`release.yml` names one again. A version with a tool that is still private can only be built on our own Macs.
 
 ### On GitHub
 
@@ -426,16 +426,15 @@ A tag does steps 2 to 4 on GitHub, and saves the files as a **draft** release. N
 
 | Job | What it does | What it can use |
 |---|---|---|
-| the tag | Stops unless the tag is the version of its commit, set by that commit, which is on main | nothing |
-| build | Builds the app without the certificate | the token that reads the private tools |
+| the tag | Stops unless the tag is the version of its commit, set by that commit, which is on main, and everybody can read the commit of each tool | nothing |
+| build | Builds the app without the certificate | nothing |
 | sign | Signs it and has Apple check it. Builds nothing, and starts nothing out of the app | the certificate and Apple's key |
 | pack | Packs it, and asks the app itself whether it would take the update | nothing |
 | remove what went between the jobs | Takes the two files off the draft that brought the app from job to job, also if something failed | nothing |
 
 **What the separate jobs do not do.** They keep the certificate away from code that comes from packages. Such code runs in "build", and
 as part of the app in "pack". Both jobs can write to this repository's releases, because only that shows them the draft. So it could change
-a release while the job runs, and in "build" use the token for the private tools. It cannot change main, and no Millryte takes an update that
-Deverge has not signed.
+a release while the job runs. It cannot change main, and no Millryte takes an update that Deverge has not signed.
 
 **Everybody can read the log.** So it only names the tool that could not be built. Why is said on a Mac, with the same commit checked out:
 `SIGN_ID=- scripts/bundle-mac.sh --release <folder>`. If a job fails, run all jobs again, not only that one.
@@ -466,17 +465,6 @@ Deverge has not signed.
    The key is a team key of App Store Connect, not one of a person: `notarytool` is called with an issuer, which only a team key has.
    Give it the role "Developer". Apple's manual names no smallest role; others report that this one is enough. The first tag shows it.
    Afterwards, delete both files or keep them in the password manager. They should not stay in a folder.
-
-4. **Skip this if everybody can read all four tools.** Otherwise an environment of its own, so that the build never reaches the signing:
-
-   ```
-   gh api -X PUT repos/devergehq/millryte/environments/release-build --input - <<< '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}'
-   gh api -X POST repos/devergehq/millryte/environments/release-build/deployment-branch-policies -f name='v*' -f type=tag
-   gh secret set TOOLS_READ_TOKEN -R devergehq/millryte --env release-build
-   ```
-
-   The token is a fine-grained one of the organisation, for the private tools alone, with "Contents: read-only". Let it end after a few
-   days, and make a new one for the next release. Once all tools can be read by everybody, it goes: see "What may be given to everybody".
 
 ### The licences of what is inside
 
