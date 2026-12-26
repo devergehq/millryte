@@ -30,6 +30,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      # To see whether the checks have passed.
+      actions: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -37,6 +39,9 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - run: scripts/on-github.sh tag "$GITHUB_REF_NAME"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/on-github.sh passed
       - run: scripts/on-github.sh tools
 
   # Code from many packages runs here, and on GitHub's Macs it can become root. So this job never gets a key for signing. It can write to
