@@ -161,7 +161,13 @@ impl Between {
         };
         Answer::ByHand.write(&self.home, &self.id, &[]).unwrap();
         unsafe { libc::kill(pid, libc::SIGTERM) };
+        // One that quits much later would be started again, and rightly: the click does not count for ever.
+        let end = std::time::Instant::now() + Duration::from_secs(20);
         while self.jobs.find(APP) != Found::There(None) {
+            assert!(
+                std::time::Instant::now() < end,
+                "the stand-in did not quit when it was asked to"
+            );
             std::thread::sleep(MS(5));
         }
         self.quit.store(true, SeqCst);
@@ -198,10 +204,11 @@ fn bundle(at: &Path, version: &str) {
     );
     std::fs::write(at.join("Contents/Info.plist"), list).unwrap();
     // Ends with 0 when it is asked to, as the real one does: then macOS does not start it again.
+    // Perl can miss a signal that comes just before a sleep, until that sleep is over. So each one is short, also compared with `term`.
     let run = format!(
         "exec /usr/bin/perl -e '$SIG{{TERM}} = sub {{ exit 0 }}; open F, \">$ARGV[0]\"; print F \"{version}\"; close F; \
          open F, \">$ARGV[0].pid\"; print F $$; close F; \
-         sleep 600 while 1' \"$1/runs\"\n"
+         select undef, undef, undef, 0.1 while 1' \"$1/runs\"\n"
     );
     std::fs::write(at.join("Contents/MacOS/Millryte"), run).unwrap();
 }
