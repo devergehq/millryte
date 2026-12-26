@@ -315,6 +315,11 @@ impl Supervisor {
         self.hosts.lock().unwrap().clone()
     }
 
+    /// As the file is now, with what somebody wrote into it since. The tools keep their names until it is saved or they all start again.
+    pub fn hosts_in_file(&self) -> Saved {
+        hosts::read(&self.home, &self.table, self.real)
+    }
+
     /// What is wrong with these, for each tool on its own. For the fields, while somebody types.
     pub fn check_hosts(&self, typed: &Hosts) -> std::result::Result<Hosts, Hosts> {
         hosts::check(typed, &self.table, self.real)

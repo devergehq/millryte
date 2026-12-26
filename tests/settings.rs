@@ -268,6 +268,26 @@ fn it_is_used_with_the_keyboard_alone(home: &Path) {
     assert_eq!(keys, ["z", "Z", "x", "c", "v", "a", "w"]);
 }
 
+fn a_name_written_into_the_file_while_the_app_runs_is_kept(home: &Path) {
+    let w = Window::new(home, Some(r#"{"hosts":{"floor":"floor.example.test"}}"#));
+    let text = r#"{"hosts":{"floor":"floor.example.test","rulebook":"rules.example.test"}}"#;
+    std::fs::write(hosts::file(home), text).unwrap();
+    let w = Window {
+        made: settings::made(w.tools.clone(), w.mtm),
+        ..w
+    };
+    assert_eq!(
+        w.typed(),
+        ["", "", "floor.example.test", "rules.example.test"]
+    );
+    w.go_to(0);
+    w.types("desk.example.test");
+    assert!(w.key("\r"));
+    let saved = w.tools.hosts_in_file().hosts;
+    assert_eq!(saved.len(), 3, "{saved:?}");
+    assert_eq!(w.tools.hosts().hosts, saved);
+}
+
 fn it_says_why_nothing_was_saved_and_stays(home: &Path) {
     let w = Window::new(home, None);
     w.go_to(0);
@@ -322,6 +342,10 @@ fn main() {
         "it_says_what_in_the_file_cannot_be_used",
         it_says_what_in_the_file_cannot_be_used,
     );
+    run(
+        "a_name_written_into_the_file_while_the_app_runs_is_kept",
+        a_name_written_into_the_file_while_the_app_runs_is_kept,
+    );
     // As Rust says it, for scripts/test.sh.
-    println!("test result: ok. 4 passed; 0 failed");
+    println!("test result: ok. 5 passed; 0 failed");
 }

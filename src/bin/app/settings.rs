@@ -141,7 +141,8 @@ fn label(s: &str, font: &NSFont, mtm: MainThreadMarker) -> Retained<NSTextField>
 impl Settings {
     fn new(tools: Arc<Supervisor>, mtm: MainThreadMarker) -> Retained<Self> {
         let status = tools.status();
-        let saved = tools.hosts();
+        // Not what the app has in mind: Save would write that over a name that somebody has put into the file.
+        let saved = tools.hosts_in_file();
         let problem = saved.unreadable;
         let first = 82.0;
         let high = first + EACH * status.tools.len() as f64 + 104.0;

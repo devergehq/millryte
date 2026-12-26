@@ -56,11 +56,15 @@ rules.example.test {
 }
 ```
 
-Run `caddy run` in that folder. `tls internal` makes the certificates on your Mac. At its first start Caddy asks for your password, to
-add its own authority to the certificates that your Mac trusts. `caddy untrust` takes it out again.
+Run `sudo caddy run` in that folder. macOS lets only an administrator open port 443 on `127.0.0.1`, so without `sudo` it stops with
+"permission denied".
 
-**Keep `127.0.0.1` in it.** Reading a page needs no sign-in, so whoever can reach the proxy can read what is on the pages. With this
-line, only programs on this Mac can.
+**Do not take the `default_bind` line out to get rid of that error.** Caddy would then start without `sudo`, but listen on all of this
+Mac's addresses. Reading a page needs no sign-in, so whoever can reach the proxy can read what is on the pages. With the line, only
+programs on this Mac can.
+
+`tls internal` makes the certificates on your Mac. At its first start Caddy adds its own authority to the certificates that your Mac
+trusts. While Caddy runs, `sudo caddy untrust` takes it out again.
 
 **With another proxy**, two things matter: it has to pass on the `Host` as the browser sent it, as Caddy does, and to listen only where you want it
 to.
@@ -75,8 +79,8 @@ once. You then sign in again: click the tool in the menu.
 | You see | Look at |
 |---|---|
 | The browser does not find the server | Step 1. `ping floor.example.test` has to show `127.0.0.1` |
-| It cannot connect | Step 2: the proxy does not run |
-| A warning about the certificate | Run `caddy trust` while Caddy runs, then start the browser again |
+| It cannot connect | Step 2: the proxy does not run. Was it started with `sudo`? |
+| A warning about the certificate | Run `sudo caddy trust` while Caddy runs, then start the browser again |
 | `502` | The tool does not run, or the port in the `Caddyfile` is another one. Settings shows each port |
 | The tool refuses the address | Step 3: the name in Settings is not the one in the address bar |
 
