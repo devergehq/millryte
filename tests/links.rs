@@ -48,11 +48,11 @@ struct App {
 
 /// Everything that the job reads and writes is in `dir`, also what it would look for in the user's home folder. Its `PATH` is
 /// not launchd's short one, so it does not start the user's shell, which can read anything.
-fn prepare(dir: &Path, label: &str, port: u16, stand_in: &str) -> PathBuf {
+fn prepare(dir: &Path, app: &Path, label: &str, port: u16, stand_in: &str) -> PathBuf {
     let at = |p: &str| dir.join(p).display().to_string();
     for (from, to) in [
-        (env!("CARGO_BIN_EXE_headless"), "app"),
-        (env!("CARGO_BIN_EXE_stand-in"), "tool"),
+        (app, "app"),
+        (Path::new(env!("CARGO_BIN_EXE_stand-in")), "tool"),
     ] {
         std::fs::copy(from, at(to)).unwrap();
     }
@@ -91,8 +91,10 @@ impl App {
             l.local_addr().unwrap().port()
         };
         let job = JobFolder::new("links", name);
-        let file = prepare(&job.path, &job.label, port, stand_in);
-        let program = job.path.join("app").display().to_string();
+        // Not signed in the home folder: `codesign` writes a second copy beside the program.
+        let d = tempfile::tempdir().unwrap();
+        let signed = d.path().join("app");
+        std::fs::copy(env!("CARGO_BIN_EXE_headless"), &signed).unwrap();
         let (ok, out) = run(
             "/usr/bin/codesign",
             &[
@@ -104,10 +106,11 @@ impl App {
                 "--options",
                 "runtime",
                 "--timestamp=none",
-                &program,
+                signed.to_str().unwrap(),
             ],
         );
         assert!(ok, "codesign: {out}");
+        let file = prepare(&job.path, &signed, &job.label, port, stand_in);
         let app = App {
             job,
             address: format!("http://floor.localhost:{port}"),
@@ -186,7 +189,8 @@ impl Drop for App {
 #[test]
 fn the_job_is_told_of_nothing_outside_its_folder() {
     let d = tempfile::tempdir().unwrap();
-    let file = prepare(d.path(), "test.millryte.links-1", 1, "");
+    let app = Path::new(env!("CARGO_BIN_EXE_headless"));
+    let file = prepare(d.path(), app, "test.millryte.links-1", 1, "");
     let texts = [file, d.path().join("table.json")].map(|f| std::fs::read_to_string(f).unwrap());
     let told: Vec<&str> = texts
         .iter()
