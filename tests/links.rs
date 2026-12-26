@@ -8,6 +8,9 @@
 //! screen, and every job, name and port is the test's own. They need the company's "Developer ID Application"
 //! certificate, so CI does not run them.
 
+mod launchd;
+
+use launchd::JobFolder;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -39,6 +42,8 @@ fn domain() -> String {
 /// The job, removed when this is dropped, also after a failed check. That stops its tool too.
 struct App {
     dir: tempfile::TempDir,
+    /// Held until the job has ended.
+    _job: JobFolder,
     label: String,
     address: String,
 }
@@ -87,15 +92,18 @@ impl App {
             at("opened"),
             at("app.log"),
         );
-        std::fs::write(at("job.plist"), plist).unwrap();
+        let job = JobFolder::new(&label);
+        let file = job.path.join(format!("{label}.plist"));
+        std::fs::write(&file, plist).unwrap();
         let app = App {
+            _job: job,
             label,
             address: format!("http://floor.localhost:{port}"),
             dir,
         };
         let (ok, out) = run(
             "/bin/launchctl",
-            &["bootstrap", &domain(), &app.file("job.plist")],
+            &["bootstrap", &domain(), file.to_str().unwrap()],
         );
         assert!(ok, "launchctl bootstrap: {out}");
         app
