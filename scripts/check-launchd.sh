@@ -73,7 +73,10 @@ image() {
   for ((n = 0; n < 8; n++)); do
     rm -f "$DIR/a.dmg"
     hdiutil create -quiet -srcfolder "$DIR/in" -format UDZO "$DIR/a.dmg" || return 1
-    hdiutil attach -quiet -nobrowse -mountpoint "$DIR/disk" "$DIR/a.dmg" || return 1
+    # In two steps: hdiutil mounts nothing in a folder on an external drive. The volume is on the last line.
+    DEVICE="$(hdiutil attach -nomount "$DIR/a.dmg" | awk 'END { print $1 }')"
+    [[ "$DEVICE" == /dev/* ]] || return 1
+    diskutil quiet mount -mountOptions nobrowse -mountPoint "$DIR/disk" "$DEVICE" || { hdiutil detach -quiet "$DEVICE"; return 1; }
     touch "$DIR/disk/x" 2>/dev/null || return 0
     soon 15 eject || return 1
   done

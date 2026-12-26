@@ -321,21 +321,24 @@ mod tests {
             let at = |p: &str| d.path().join(p);
             std::fs::create_dir_all(at("in/Millryte.app")).unwrap();
             std::fs::create_dir(at("disk")).unwrap();
-            for args in [
-                "create -quiet -srcfolder in -format UDZO a.dmg",
-                "attach -quiet -nobrowse -mountpoint disk a.dmg",
-            ] {
-                let mut c = Command::new("/usr/bin/hdiutil");
-                c.args(args.split(' ')).current_dir(d.path());
-                assert!(c.status().unwrap().success(), "{args}");
-            }
-            let disk = Mounted(at("disk"));
-            let can_stay = can_stay(&disk.0.join("Millryte.app"), false).unwrap();
-            let can_write = std::fs::write(disk.0.join("x"), "").is_ok();
+            // In two steps: `hdiutil` mounts nothing in a folder on an external drive. The volume is on the last line.
+            let make = "hdiutil create -quiet -srcfolder in -format UDZO a.dmg \
+                && hdiutil attach -nomount a.dmg | awk 'END { print $1 }'";
+            let mut c = Command::new("/bin/bash");
+            let o = c.args(["-c", make]).current_dir(d.path()).output().unwrap();
+            let device = String::from_utf8(o.stdout).unwrap();
+            assert!(device.starts_with("/dev/"), "{:?}", o.stderr);
+            let _attached = Mounted(device.trim().into());
+            let disk = at("disk");
+            let mut c = Command::new("/usr/sbin/diskutil");
+            c.args(["quiet", "mount", "-mountOptions", "nobrowse", "-mountPoint"]);
+            assert!(c.arg(&disk).arg(device.trim()).status().unwrap().success());
+            let can_stay = can_stay(&disk.join("Millryte.app"), false).unwrap();
+            let can_write = std::fs::write(disk.join("x"), "").is_ok();
             assert_eq!(can_stay, can_write);
             // As in an Applications folder on such a disk: opening it would only ask again.
             let installed = matches!(
-                there(std::slice::from_ref(&disk.0), |_| true),
+                there(std::slice::from_ref(&disk), |_| true),
                 There::Installed(_)
             );
             assert_eq!(installed, can_write);
