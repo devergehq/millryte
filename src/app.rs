@@ -3,7 +3,6 @@
 use crate::commands;
 use crate::config::{Config, Timing, ToolConfig};
 use crate::control;
-use crate::names;
 use crate::status::{self, Notice, ToolStatus};
 use crate::supervisor::Supervisor;
 use crate::update::again::{Again, Seen, Went, NO_PROCESS};
@@ -96,13 +95,11 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
         Start::Stay(why) => Supervisor::idle(config, why.clone()),
     });
     let home = config.home.clone();
-    let real = config.real;
     let table = config.tools.clone();
     match start {
         // The update is over but for its helper, which only has to go away.
         Start::Go => {
             say_the_end(&home, &table, &tools);
-            begin_names(real, &home, &tools);
             if let Some(w) = watch {
                 std::thread::spawn(move || {
                     while w.open() {
@@ -132,8 +129,6 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
                 });
                 tools.accept_changes();
                 say_the_end(&home, &table, &tools);
-                // Not before: a tool is started again when it gets its name, and the helper would find it down.
-                begin_names(real, &home, &tools);
             });
         }
         Start::Stay(why) => {
@@ -252,21 +247,6 @@ fn say_the_end(home: &Path, table: &[ToolConfig], tools: &Arc<Supervisor>) {
                 std::thread::sleep(Duration::from_secs(1));
             }
         });
-    }
-}
-
-fn begin_names(real: bool, home: &Path, tools: &Arc<Supervisor>) {
-    #[cfg(debug_assertions)]
-    if let Some(f) = std::env::var_os("MILLRYTE_TEST_NAMES") {
-        use std::io::Write;
-        let state = journal::read(home).map(|j| j.state);
-        let f = File::options().append(true).create(true).open(f);
-        let _ = f.and_then(|mut f| writeln!(f, "{} {state:?}", tools.status().version));
-    }
-    let _ = home;
-    // Never for a test copy: the proxy sends these names to the real tools.
-    if real {
-        names::watch(names::Look::default(), tools);
     }
 }
 

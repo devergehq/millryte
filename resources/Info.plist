@@ -20,8 +20,6 @@
 	<string>14.4</string>
 	<key>LSUIElement</key>
 	<true/>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>Millryte checks that other devices cannot open your tools. Without this, the tools' local names stay off. Everything else works.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © 2026 Deverge Consulting Pty Ltd and contributors</string>
 </dict>

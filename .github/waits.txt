@@ -52,7 +52,7 @@ scripts/waits.pl
 scripts/check-waits.sh
 
 # 7. Who can reach the tools, and what they are started with
-src/names.rs
+src/hosts.rs
 src/ports.rs
 src/control.rs
 src/spawn.rs
@@ -71,6 +71,7 @@ src/bin/millryte.rs
 src/bin/app/main.rs
 src/bin/app/menu.rs
 src/bin/app/layout.rs
+src/bin/app/settings.rs
 src/bin/app/service.rs
 
 # 9. Libraries

@@ -32,7 +32,7 @@ The app runs `<tool> serve --from-app` with no other option, and writes one line
 | `agreement` | This document's version. A tool that does not know it exits with 64 |
 | `ports` | File numbers of two open listeners: `127.0.0.1` first, then `::1`, on the same port |
 | `address` | The tool's own address. Always plain `http`, with the port. [Which ones a tool refuses](#which-address-a-tool-accepts) |
-| `hostname` | The local name behind the proxy, such as `app.floor.local`, or `null` while names are off (D-63) |
+| `hostname` | One more name that the user gave this tool, such as `floor.example.test`, or `null`. The app does not check where it leads |
 | `changes` | `false`: refuse every change made on the page, and start nothing that writes by itself |
 | `end_sign_ins` | `true`: forget every sign-in kept from an earlier run (D-44). Nothing to do while sign-ins live in memory |
 
@@ -798,7 +798,7 @@ sequenceDiagram
 | The rulebook, no passphrase yet | `<base>/#setup=<token>` | The right to set the passphrase, once (D-37) |
 | The rulebook, otherwise | `<base>/` | Nothing. The passphrase does the rest |
 
-`<base>` is `https://<hostname>` while names are on, and `address` otherwise.
+`<base>` is `https://<hostname>` when there is one, and `address` otherwise.
 
 *Example.* The user clicks Open on Drafting Desk. The app writes `{"open":"9f2c"}`, the desk says hello with `9f2c`, the app
 asks for it, and the reply is `http://drafting-desk.localhost:7341/#auth=<token>`. The browser opens, signed in.

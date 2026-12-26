@@ -9,6 +9,7 @@ who installs a factory's machines and keeps them running.
 
 - Start its tools at login, watch them, and restart one that crashes.
 - Open each tool in your browser, already signed in.
+- Open them at a [host name of your own](docs/custom-hosts.md), if you like. `localhost` always works.
 - Update all of them together, and go back if a new version does not work.
 - Give coding agents the same commands, whichever version is installed.
 

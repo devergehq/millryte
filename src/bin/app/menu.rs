@@ -4,6 +4,7 @@ use crate::ask as window;
 use crate::icon;
 use crate::layout::{self, Action, Entry, Mark, Question};
 use crate::notify;
+use crate::settings;
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use millryte::config::Config;
@@ -239,6 +240,12 @@ fn act(a: Action, i: &Inside) {
         Action::Log(file) => {
             open_file(&file);
         }
+        Action::Settings => {
+            // As for `Decide`.
+            DispatchQueue::main().exec_async(move || {
+                settings::open(tools, MainThreadMarker::new().expect("main thread"));
+            });
+        }
         Action::Licences => {
             if let Ok(b) = Config::bundle() {
                 open_file(&b.join("Contents/Resources/Licences.html").to_string_lossy());
@@ -251,11 +258,7 @@ fn act(a: Action, i: &Inside) {
             std::thread::spawn(move || tools.act(&tool, a));
         }
         Action::RestartAll => {
-            std::thread::spawn(move || {
-                for t in layout::to_restart(&tools.status()) {
-                    tools.act(&t, Act::Restart);
-                }
-            });
+            std::thread::spawn(move || tools.restart_all());
         }
         Action::Decide(told, a, q) => {
             // Not while the menu is still closing, and `clicked` must have ended: the timer goes on while the question is open.
