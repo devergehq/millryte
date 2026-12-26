@@ -18,9 +18,6 @@ pub struct Status {
     /// What is wrong with the commands on PATH, a line each.
     #[serde(default)]
     pub commands: Vec<String>,
-    /// Why the local names are off and what to do about it, a line each.
-    #[serde(default)]
-    pub names: Vec<String>,
     /// About an update that is over, or was not begun.
     #[serde(default)]
     pub update: Option<Said>,
@@ -78,9 +75,9 @@ impl Notice {
 pub struct ToolStatus {
     pub name: String,
     pub title: String,
-    /// Its own address on this Mac, which is there also while the local names are off.
+    /// Its own address on this Mac, which always works.
     pub address: String,
-    /// Its local name, while it runs with one.
+    /// The host name that the user has set, while it runs with one.
     #[serde(default)]
     pub hostname: Option<String>,
     pub state: State,
@@ -185,7 +182,7 @@ impl Status {
                 s += &format!("  {:wide$}  log: {}\n", "", t.log);
             }
         }
-        for c in self.commands.iter().chain(&self.names) {
+        for c in &self.commands {
             s += &format!("  {c}\n");
         }
         if let Some(o) = &self.offer {

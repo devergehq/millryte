@@ -32,11 +32,11 @@ affects() {
     tests/service/*) echo helper program whole ;;
     tests/github/* | tests/program.rs) echo program whole ;;
     # Another folder that tests share. The line after this one would match it, too.
-    tests/*/*) echo app launcher mcp names tools update helper program whole ;;
+    tests/*/*) echo app launcher mcp hosts tools update helper program whole ;;
     tests/*.rs) basename "$1" .rs ;;
     # The library, too: most tests use the supervisor, which uses most of it, or start the whole app.
-    src/*) echo app launcher mcp names tools update helper program ;;
-    *) echo app launcher mcp names tools update helper program whole ;;
+    src/*) echo app launcher mcp hosts tools update helper program ;;
+    *) echo app launcher mcp hosts tools update helper program whole ;;
   esac
 }
 if [ -n "$only" ]; then
@@ -130,7 +130,7 @@ sort -k1,1 target/test-programs | perl -e '
   my @few = qw(a_good_version_stays after_a_bad_version an_app_that_is_not_ours no_update_goes_on);
   my $few = $only && $only !~ / whole /;
   if ($only) {
-    my %slow = map { ("tests/$_.rs" => 1) } qw(app launcher mcp names tools update helper program);
+    my %slow = map { ("tests/$_.rs" => 1) } qw(app launcher mcp hosts tools update helper program);
     my @out = grep { $slow{$_->[0]} && $only !~ / \Q@{[$_->[0] =~ m{([a-z]+)\.rs}]}\E / } @all;
     my %out = map { ($_->[0] => 1) } @out;
     @all = grep { !$out{$_->[0]} } @all;

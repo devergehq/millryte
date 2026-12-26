@@ -467,7 +467,7 @@ fn main() {
     );
     c.that(
         "a tool accepts a hostname",
-        full(own, port, false, Some("app.floor.local"), true),
+        full(own, port, false, Some("floor.example.test"), true),
     );
     c.that(
         "a copy may not have one, whatever its address",
@@ -475,7 +475,7 @@ fn main() {
             "floor-1644.localhost",
             port,
             true,
-            Some("app.floor.local"),
+            Some("floor.example.test"),
             true,
         ),
     );

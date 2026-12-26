@@ -254,38 +254,31 @@ It says so once, in one message, and the details are in `app.log`. The rule is i
 - **It looks at the signature twice**, some seconds apart, because an app that is just being copied is not whole yet.
 - **At a terminal** there is no window, only the text. A test copy writes its messages to `logs/not-started.log` in its folder.
 
-## The local names
+## Custom hosts
 
-A tool's page has two addresses: its own, such as `http://floor.localhost:4777`, and a local name behind the proxy, such as
-`https://app.floor.local`. The name is on **only while no other device can reach the proxy** (`src/names.rs`, D-63). Its own
-address works in any case, also with Docker or the proxy stopped.
+A tool's page always works at its own address, such as `http://floor.localhost:4777`. **The user can give each tool one more name**:
+Settings… in the menu, or `~/.millryte/settings.json`. The rules are in `src/hosts.rs`, the window in `src/bin/app/settings.rs`.
 
-**Two signs, and both must say closed.** The app only looks. It never changes the proxy, Docker or the Mac's settings.
+```json
+{ "hosts": { "floor": "floor.example.test" } }
+```
 
-| | What Docker says | What answers at this Mac's addresses |
-|---|---|---|
-| It asks | Docker's list of running containers | Ports 80 and 443 at every address but loopback, IPv6 and VPN too, for each name |
-| Closed | Every port of the proxy is on loopback | Every connection is refused, never made, or dropped without an answer |
-| Open | Any other address | Any answer: a page, an error page, a refused handshake |
-| Not clear | Docker does not run or cannot be read, or nothing publishes both ports | Connected, and silent for 5 seconds. Also any other error, such as "no route" |
-
-- **It looks at the start and every 30 seconds.** Open turns the names off at once. Not clear is tried once more, then they go
-  off too. So they are off within a minute, also when a tool is slow to stop.
-- **They come on only at a quiet moment:** no page was used for ten minutes, and there is no unsent text from the last day.
-  Turning them on or off starts the tools again.
-- **A name comes on only if it leads to its tool's page:** the proxy sends `http://<name>/` on to `https://<name>/`, and the
-  name is found on this Mac only. Otherwise Open would show an error page.
-- **The menu and `millryte status` say why** the names are off, and how to close the proxy. If only some are off, there is a
-  line for each.
-- **macOS may ask whether Millryte may find devices on the local network.** The looking needs that, and so does finding a
-  `.local` name. If the user says no, the names stay off, and the menu says where to allow it: System Settings > Privacy &
-  Security > Local Network. macOS does not tell the app about the no. It says "no route" to one of the Mac's own addresses,
-  so the menu says "may". Not tried yet with the signed app.
-- **Never in a test copy.** The proxy sends these names to the real tools.
-
-With OrbStack's "expose ports to LAN" off, Docker can report a port as open while it is closed. The names then stay off, which
-is the safe mistake. To see what the app sees on this Mac, without changing anything:
-`cargo test --lib names -- --ignored --nocapture`.
+- **The app passes the name to the tool, and that is all.** The tool then also accepts it (`hostname` in the [agreement](tool-agreement.md#the-start-line)),
+  and Open uses `https://<name>`. The app doesn't look whether the name leads anywhere. It never turns one off, and it warns about
+  nothing. How the name reaches the Mac is the user's own business: [one way to set it up](custom-hosts.md).
+- **Always `https`, without a port.** So an entry in the hosts file is not enough: something has to answer at port 443 with a certificate.
+- **Save starts the changed tools again at once**, also while somebody uses their page. The others are left alone.
+- **"Restart All Tools" reads the file again**, for a name that was written into it by hand. It waits for nobody either.
+  Settings reads the file each time it opens. If you write into the file while the window is open, Save writes over it.
+- **What was typed on an open page and not sent stays there**, in all four tools. A restart ends the sign-in, so sign in again with Open
+  before you send it. A page at a name that the tool no longer has keeps the text too, but cannot send it: copy it to the new address.
+- **A wrong name in the file turns off only itself.** Settings shows it in its field, with the reason, and the log has it too. If the file
+  cannot be read at all, no tool gets a name, and Settings says why. The file stays as it is until somebody saves.
+- **A name that is refused** is said below its field, and nothing can be saved: anything that is not a host name, the same name twice,
+  the four tools' own names such as `floor.localhost`, and names that end in `.test-copy.localhost`. Those are for test copies, which
+  take no others. So a test copy of Millryte never has the name of a real tool.
+- **`millryte` cannot change a name.** Any program can use that command, and a sign-in link goes to this name. A program that can write
+  to the user's files could change `settings.json`, though. The app does not protect against that, as part 7 of the agreement says.
 
 ## Test copies
 
@@ -518,8 +511,10 @@ four programs of the release. It needs no certificate, and never opens a store o
 ```
 SIGN_ID=- scripts/bundle-mac.sh --release <folder>
 scripts/real-tools.sh <folder>/Millryte.app <new folder>
-MILLRYTE_TEST_REAL=<new folder> cargo test --test program --test mcp -- --ignored --nocapture real_tools
+MILLRYTE_TEST_REAL=<new folder> cargo test --test program --test mcp --test hosts -- --ignored --nocapture real_tools
 ```
+
+The part in `--test hosts` gives each of the four a custom host. Both addresses then have to work, and no other.
 
 The part in `--test mcp` compares what the MCP servers of the four offer with `resources/agent-tools.txt`: each tool, and each
 argument, also inside others, and the values of one that takes only certain ones. If it finds a new one, the maintainer decides whether agents get it, and only then it goes on the list.
@@ -535,29 +530,6 @@ tables again and fail at the first one, as the rulebook did. When a tool has cha
 stops and names it. Then correct the step in the script.
 
 **It does not show** that a tool's own next step keeps its data. When a tool raises its store number, put that version into `new/`.
-
-## At each release, the first one too: from a second device
-
-What this Mac asks itself never leaves it, so this needs a phone or another computer. It takes five minutes.
-
-1. On the Mac, check that the names are on: `millryte status` shows `https://app.floor.local`.
-2. On the Mac, run `ipconfig getifaddr en0`. That is its address, called `<mac>` here. If it prints nothing, use `en1`.
-3. **See that the device can reach the Mac at all.** Without this, a guest network would pass the test. On the Mac:
-   `cd "$(mktemp -d)" && python3 -m http.server 8765`. On the device, on the same Wi-Fi and with mobile data off, open
-   `http://<mac>:8765`. An empty list must appear. Then stop it on the Mac with Ctrl-C.
-4. On the device, open `http://<mac>` and then `https://<mac>`. **Neither may show anything from the Mac:** no page, no
-   error page of the proxy such as "404 page not found", and no warning about a certificate. "Cannot connect" is right.
-5. On another computer, also ask by name. Each line must end with an error, and none may print a page:
-
-   ```
-   for t in drafting-desk review-desk floor rulebook; do
-     curl -m 8 -k --resolve app.$t.local:443:<mac> https://app.$t.local/
-     curl -m 8 --resolve app.$t.local:80:<mac> http://app.$t.local/
-   done
-   ```
-
-Write down the date, the device and what step 4 showed. If anything was shown, the names must not stay on: say so before
-the release.
 
 ## At each release, from the second one on
 
