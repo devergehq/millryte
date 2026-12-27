@@ -521,8 +521,7 @@ impl Machine {
         self.run += 1;
         match self.start(path) {
             Ok(child) => {
-                self.set(State::Starting, "Starting", None);
-                self.shared(|s| {
+                self.set_and(State::Starting, "Starting", None, |s| {
                     s.status.pid = Some(child.pid);
                     s.status.hostname = self.hostname.clone();
                 });
@@ -609,7 +608,6 @@ impl Machine {
                     signal: libc::SIGTERM,
                     next,
                 };
-                self.shared(|s| s.status.hostname = None);
                 self.set(State::Stopping, "Stopping", None);
             }
             other => self.phase = other,
@@ -627,11 +625,8 @@ impl Machine {
             }
         };
         let exit = spawn::reap(child.pid);
-        self.shared(|s| {
-            s.status.pid = None;
-            s.status.hostname = None;
-        });
         if matches!(then, Some(Then::Quit)) {
+            self.shared(|s| s.status.pid = None);
             return true;
         }
         self.not_running();
@@ -677,8 +672,9 @@ impl Machine {
         }
         let at = now + t.restart_after * (1 << (n - 1));
         self.phase = Phase::Wait(at);
-        self.set(State::Restarting, "Crashed", Some(why));
-        self.shared(|s| s.retry_at = Some(at));
+        self.set_and(State::Restarting, "Crashed", Some(why), |s| {
+            s.retry_at = Some(at)
+        });
     }
 
     fn health(&mut self, h: std::result::Result<Health, String>) {
@@ -717,6 +713,18 @@ impl Machine {
     // ------------------------------------------------------------ what others see
 
     fn set(&self, state: State, summary: &str, reason: Option<String>) {
+        self.set_and(state, summary, reason, |_| {});
+    }
+
+    /// The state and all that belongs to it, in one step: whoever looks in between would take a tool that stops for one that runs
+    /// without a name. The process and the name last as long as the state that they belong to.
+    fn set_and(
+        &self,
+        state: State,
+        summary: &str,
+        reason: Option<String>,
+        and: impl FnOnce(&mut Shared),
+    ) {
         if state.needs_attention() || state == State::Restarting {
             // The menu shows this log when the user asks what is wrong, also when the tool never wrote a line.
             let why = reason
@@ -740,11 +748,21 @@ impl Machine {
             s.status.reason = reason;
             s.status.needs_attention = state.needs_attention();
             s.retry_at = None;
+            if state != State::Running {
+                s.status.hostname = None;
+            }
+            if !matches!(state, State::Running | State::Stopping) {
+                s.status.pid = None;
+            }
+            and(s);
         });
     }
 
     fn shared(&self, f: impl FnOnce(&mut Shared)) {
-        f(&mut self.r.shared.lock().unwrap());
+        let mut s = self.r.shared.lock().unwrap();
+        f(&mut s);
+        #[cfg(test)]
+        tests::SEEN.with_borrow_mut(|all| all.push(s.now()));
     }
 }
 
@@ -794,6 +812,79 @@ pub(crate) fn last_line(path: &Path, from: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Every status that somebody could have seen of the machines of this test.
+        pub(super) static SEEN: RefCell<Vec<ToolStatus>> = const { RefCell::new(vec![]) };
+    }
+
+    #[test]
+    fn nobody_sees_a_state_without_what_belongs_to_it() {
+        const NAME: &str = "floor.example.test";
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("logs")).unwrap();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        // It ends at once, because there is no file `serve`.
+        let tool: ToolConfig = serde_json::from_value(serde_json::json!({
+            "name": "floor", "title": "Floor", "port": port, "program": "/bin/cat"
+        }))
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut m = Machine::new(Runner {
+            changes: true,
+            hostname: Some(NAME.into()),
+            shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
+            tool,
+            timing: Timing::default(),
+            home: d.path().into(),
+            helper: "/no/such/helper".into(),
+            tx,
+            rx,
+        });
+        m.ports = Some(ports::tests::hold_again(port));
+        // What the threads of the machine report is not read here: the test says itself what happens, and when.
+        let healthy = |m: &mut Machine| {
+            m.launch_with("/usr/bin:/bin");
+            let h = serde_json::json!({
+                "agreement": AGREEMENT, "tool": "floor", "version": "1", "status": "ok", "safe_mode": false
+            });
+            m.health(Ok(serde_json::from_value(h).unwrap()));
+        };
+        // It crashes, is stopped because it gets another name, and is stopped by the user.
+        healthy(&mut m);
+        m.ended();
+        healthy(&mut m);
+        m.rename(None);
+        m.ended();
+        m.rename(Some(NAME.into()));
+        healthy(&mut m);
+        m.act(Act::Stop);
+        m.ended();
+
+        let seen = SEEN.take();
+        let of = |state| seen.iter().filter(move |s| s.state == state);
+        for state in [State::Running, State::Stopping, State::Restarting] {
+            assert!(of(state).count() > 0, "{state:?} was never there: {seen:?}");
+        }
+        for s in of(State::Running) {
+            assert!(s.pid.is_some() && s.hostname.is_some(), "{s:?}");
+        }
+        for s in of(State::Stopping) {
+            assert!(s.pid.is_some() && s.hostname.is_none(), "{s:?}");
+        }
+        for s in of(State::Starting) {
+            assert_eq!(s.pid.is_some(), s.hostname.is_some(), "{s:?}");
+        }
+        for s in of(State::Restarting) {
+            assert!(s.pid.is_none() && s.hostname.is_none(), "{s:?}");
+            assert!(s.summary.contains("starting again in"), "{s:?}");
+        }
+        for s in of(State::Stopped) {
+            assert!(s.pid.is_none() && s.hostname.is_none(), "{s:?}");
+        }
+    }
 
     #[test]
     fn a_tool_that_waits_for_its_path_or_its_next_try_does_not_start_during_a_hold() {
