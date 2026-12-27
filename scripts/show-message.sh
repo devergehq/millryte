@@ -5,25 +5,23 @@
 #   scripts/show-message.sh
 #
 # macOS runs the helper here as a job, as in a real update: signed, with no app, under a name of its own. The job and its
-# folder are removed at the end. No app, store, login item or setting is touched. It needs the signing identity (SIGN_ID).
+# folder, which is in the home folder while this runs, are removed at the end. No app, store, login item or setting is touched.
+# It needs the signing identity (SIGN_ID).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [[ -t 0 && -t 1 ]] || { echo "show-message: run this in a terminal, with a person in front of the screen" >&2; exit 64; }
-ID="test.millryte.message-$$"
+NAME="message-$$"
+ID="test.millryte.$NAME"
 JOB="gui/$(id -u)/$ID"
+# All that the job reads and writes. Not in TMPDIR: launchd gives a job no access to an external drive.
+DIR="${HOME:?}/millryte-test-job-file.$NAME"
+folder() { "$ROOT/scripts/job-folder.sh" "$1" "$HOME" "$(command -v launchctl)" "$NAME"; } # make or remove
 
 # All of it before the question, so that the message comes at once after it.
 echo "Building and signing the helper. This can take a minute, and shows nothing yet."
-. "$ROOT/scripts/release-lib.sh"
-DIR="$(new_folder)"
-gone() { ! launchctl print "$JOB" >/dev/null 2>&1; }
-finish() {
-  gone || launchctl bootout "$JOB" 2>/dev/null || true
-  for ((k = 0; k < 50; k++)); do gone && break; sleep 0.2; done
-  if [[ "$DIR" == */millryte.?????? ]]; then rm -rf "${DIR:?}"; fi
-  if gone && [[ ! -e "$DIR" ]]; then echo "Removed: the job and its folder."; else echo "STILL THERE: $JOB or $DIR"; fi
-}
+finish() { if folder remove; then echo "Removed: the job and its folder."; else echo "STILL THERE: $JOB or $DIR"; fi; }
 trap finish EXIT
+folder make
 
 cargo build -q --manifest-path "$ROOT/Cargo.toml" --bin millryte-helper
 cp "${CARGO_TARGET_DIR:-$ROOT/target}/debug/millryte-helper" "$DIR/helper"
@@ -53,7 +51,6 @@ In a moment macOS shows ONE message in the middle of the screen. It is only a te
 Click its button. If you don't, it goes away after two minutes. Your tools go on running as before.
 
 Please watch for one thing: does macOS ask you for a permission, or show a note such as "Background Items Added"?
-A question about access to a drive or a folder does not count: it can come from where this test keeps its files ($DIR).
 
 T
 read -r -p "Press Return to show it, or Ctrl-C to stop here. " _

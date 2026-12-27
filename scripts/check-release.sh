@@ -231,8 +231,8 @@ rm -r "$DIR/traces"; mkdir "$DIR/traces"; echo "nothing" > "$DIR/traces/a"; chmo
 that "a file that cannot be read stops it" eval '! (no_traces "$DIR/traces") 2>"$DIR/said" && grep -q "cannot be searched" "$DIR/said"'
 
 # ---- Whether everybody can read a tool. A server with one repository, which answers in many ways.
-mkdir "$DIR/web"; git clone -q --bare "$R/floor" "$DIR/web/floor.git"
-git -C "$R/floor" push -q "$DIR/web/floor.git" "$(git -C "$R/floor" commit-tree "HEAD^{tree}" -p HEAD -m proposal):refs/heads/proposal"
+# Its branch "proposal" comes along.
+git clone -q --bare "$R/floor" "$DIR/web/floor.git"
 git -C "$DIR/web/floor.git" update-server-info
 cat > "$DIR/web.py" <<'P'
 import base64, functools, http.server, sys
@@ -255,7 +255,7 @@ for ((n = 0; n < 100; n++)); do [[ ! -s "$DIR/web-port" ]] || break; sleep 0.1; 
 SITE="http://127.0.0.1:$(cat "$DIR/web-port")" C="$(head_of floor)"
 reads() { FOR_EVERYBODY="${ONLY:-$SITE/}" everybody_reads "$@"; }
 that "a commit on main that everybody can read is known as one" reads "$SITE/open/floor.git" "$C"
-that "one that is only on another branch is not" eval '! reads "$SITE/open/floor.git" "$(git -C "$DIR/web/floor.git" rev-parse proposal)"'
+that "one that is only on another branch is not" eval 'git -C "$DIR/web/floor.git" merge-base --is-ancestor "$PROPOSAL" proposal && ! reads "$SITE/open/floor.git" "$PROPOSAL"'
 that "nor one that is not there, or not a whole one" eval '! reads "$SITE/open/floor.git" 0123456789012345678901234567890123456789 && ! reads "$SITE/open/floor.git" "${C:0:12}" && ! reads "$SITE/open/floor.git" FETCH_HEAD && ! reads "$SITE/open/floor.git" ""'
 for HOW in closed moved empty cut 403 404 429 500 503; do that "nor is it one if the answer is: $HOW" eval '! reads "$SITE/$HOW/floor.git" "$C"'; done
 that "nor if nobody answers" eval '! ONLY=http://127.0.0.1:9/ reads http://127.0.0.1:9/floor.git "$C"'

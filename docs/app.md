@@ -326,6 +326,13 @@ update forces each step onto the disk, and a Mac does only a few hundred of thos
 The tests and the check scripts put their temporary folders where `TMPDIR` says, and remove them at the end. What tests share stays in
 Cargo's `target`, and so does what they said in the last run of `scripts/test.sh`, in `target/test-logs`: one run at a time in a checkout.
 `scripts/show-update.sh` has its folder in the home folder until `end`, because macOS lets no app in `/tmp` send a notification.
+A real launchd job has a folder of its own, `~/millryte-test-job-file.<name>`, with all that it reads and writes, about 13 MB for
+`--test links`. It is not in `TMPDIR`, because launchd gives a job no access to an external drive, and a program that asks for it brings up a
+question on the screen. That is for `--test links`, `--test jobs` and `scripts/show-message.sh`. `scripts/job-folder.sh` removes it at the
+end, also when the test is killed, and the next run removes what is still left of a test that no longer runs.
+A disk for a test is mounted only by `scripts/mount-disk.sh`, with the user's own rights. macOS's disk service would ask for the
+administrator's password if the folder is on such a drive, and wait for ever. If macOS refuses, the run stops and says so. `tests/disks.rs`
+looks for scripts and tests that mount in another way.
 `TMPDIR` must be short, because macOS allows 103 bytes for the path of a socket. If it is too long, the tests that need one say so.
 
 While you work, `scripts/test.sh --changed` runs only what your changes can affect, and says what it left out.
