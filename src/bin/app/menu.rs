@@ -3,6 +3,7 @@
 use crate::ask as window;
 use crate::icon;
 use crate::layout::{self, Action, Entry, Mark, Question};
+use crate::macs::Click;
 use crate::notify;
 use crate::settings;
 use block2::RcBlock;
@@ -96,6 +97,10 @@ define_class!(
 /// Privacy & Security, App Management.
 const ALLOW: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles";
 
+/// Privacy & Security, Local Network.
+const LOCAL_NETWORK: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork";
+
 /// Notifications, at this app.
 const NOTIFICATIONS: &str = "x-apple.systempreferences:com.apple.Notifications-Settings.extension";
 
@@ -169,6 +174,15 @@ fn open() {
 
 /// Two buttons. Return means no.
 fn ask(q: &Question, mtm: MainThreadMarker) -> bool {
+    let a = question(q, mtm);
+    // The app has no window, and another app is in front.
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    a.runModal() == NSAlertSecondButtonReturn
+}
+
+/// Not on the screen yet.
+pub fn question(q: &Question, mtm: MainThreadMarker) -> Retained<NSAlert> {
     let text = NSString::from_str;
     let a = NSAlert::new(mtm);
     a.setMessageText(&text(&q.title));
@@ -176,10 +190,7 @@ fn ask(q: &Question, mtm: MainThreadMarker) -> bool {
     let no = a.addButtonWithTitle(&text("Not Now"));
     no.setKeyEquivalent(&text("\r"));
     a.addButtonWithTitle(&text(q.yes));
-    // The app has no window, and another app is in front.
-    #[allow(deprecated)]
-    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
-    a.runModal() == NSAlertSecondButtonReturn
+    a
 }
 
 /// The helper looks for it. If it does not ask any more, the menu says by now how it went on.
@@ -233,6 +244,68 @@ fn check(tools: Arc<Supervisor>, offers: Arc<Offers>, again: Option<String>) {
     });
 }
 
+/// Nothing here waits for another Mac.
+fn about_macs(c: Click, tools: &Arc<Supervisor>, mtm: MainThreadMarker) {
+    let Some(link) = tools.link() else {
+        let more = "Millryte is still checking a new version. Try again when it is finished.";
+        return window::note("Not now.", more, mtm);
+    };
+    let done = match c {
+        Click::LetJoin => {
+            link.let_join();
+            true
+        }
+        Click::StopLetting => {
+            link.stop_letting();
+            true
+        }
+        Click::Approve(ticket, q) => !ask(&q, mtm) || link.answer(ticket, true),
+        Click::Refuse(ticket) => link.answer(ticket, false),
+        Click::Same(number, q) => !ask(&q, mtm) || link.same_number(&number, true),
+        Click::NotSame(number) => link.same_number(&number, false),
+        Click::StopJoining => {
+            link.stop_joining();
+            true
+        }
+        Click::Remove(id, q) => {
+            if ask(&q, mtm) {
+                link.remove(&id);
+            }
+            true
+        }
+        Click::Leave(q) => {
+            if ask(&q, mtm) {
+                if let Err(e) = link.leave() {
+                    window::note("This Mac could not leave.", &e, mtm);
+                }
+            }
+            true
+        }
+        Click::Join(host) => {
+            let mut typed = host;
+            let mut wrong = None;
+            while let Some(name) = window::name_of_mac(&typed, wrong.as_deref(), mtm) {
+                match link.join(&name) {
+                    Ok(()) => break,
+                    Err(e) => (typed, wrong) = (name, Some(e)),
+                }
+            }
+            true
+        }
+        Click::Seen => {
+            link.seen();
+            true
+        }
+        Click::AllowNetwork => {
+            open_in_browser(LOCAL_NETWORK);
+            true
+        }
+    };
+    if !done {
+        window::note("Too late.", millryte::link::words::GONE, mtm);
+    }
+}
+
 fn act(a: Action, i: &Inside) {
     let tools = i.tools.clone();
     match a {
@@ -244,6 +317,12 @@ fn act(a: Action, i: &Inside) {
             // As for `Decide`.
             DispatchQueue::main().exec_async(move || {
                 settings::open(tools, MainThreadMarker::new().expect("main thread"));
+            });
+        }
+        Action::Macs(c) => {
+            // As for `Decide`.
+            DispatchQueue::main().exec_async(move || {
+                about_macs(c, &tools, MainThreadMarker::new().expect("main thread"));
             });
         }
         Action::Licences => {
@@ -572,5 +651,72 @@ mod tests {
         assert_eq!(it.title().to_string(), format!("Floor\n{long}"));
         assert_eq!(height(""), alone);
         assert_eq!(it.title().to_string(), "Floor");
+    }
+
+    /// Not a test: pictures of what the menu holds about other Macs, for a person to look at. Nothing is shown on the screen, so macOS's
+    /// own frame, symbols and arrows are missing: a dot stands for a symbol. What opens to the side stands below, further in.
+    /// `MILLRYTE_PICTURES=<folder> cargo test --bin millryte-app -- --ignored pictures`
+    #[test]
+    #[ignore = "makes pictures"]
+    fn pictures() {
+        use crate::macs;
+        use objc2_app_kit::NSTextField;
+        // SAFETY: nothing of it is ever shown, and only this thread knows it.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let folder = std::env::var("MILLRYTE_PICTURES").unwrap();
+        fn add(all: &[Entry], deep: usize, to: &NSMutableAttributedString) {
+            let put = |text: &str, size: f64, colour: &NSColor| {
+                let part = NSMutableAttributedString::from_nsstring(&NSString::from_str(text));
+                let whole = NSRange::new(0, part.length());
+                // SAFETY: a font and a colour are what these two names stand for.
+                unsafe {
+                    let font = NSFont::menuFontOfSize(size);
+                    part.addAttribute_value_range(NSFontAttributeName, &font, whole);
+                    part.addAttribute_value_range(NSForegroundColorAttributeName, colour, whole);
+                }
+                to.appendAttributedString(&part);
+            };
+            let grey = NSColor::grayColor();
+            for e in all {
+                let far = "          ".repeat(deep);
+                if e.label.is_empty() {
+                    put(&format!("{far}————————————\n"), 9.0, &grey);
+                    continue;
+                }
+                let dot = match e.mark {
+                    Some(Mark::Good) => NSColor::systemGreenColor(),
+                    Some(Mark::Bad) => NSColor::systemOrangeColor(),
+                    Some(_) => NSColor::grayColor(),
+                    None => NSColor::clearColor(),
+                };
+                put(&format!("{far} ● "), 13.0, &dot);
+                let off = e.action.is_none() && e.children.is_empty();
+                let black = NSColor::blackColor();
+                put(&e.label, 13.0, if off { &grey } else { &black });
+                let more = if e.children.is_empty() {
+                    "\n"
+                } else {
+                    "  ›\n"
+                };
+                put(more, 13.0, &grey);
+                if !e.below.is_empty() {
+                    put(&format!("{far}       {}\n", e.below), 11.0, &grey);
+                }
+                add(&e.children, deep + 1, to);
+            }
+        }
+        for (name, l) in macs::examples() {
+            let mut top = Vec::from_iter(macs::entries(l.as_ref()));
+            top.extend(l.as_ref().map(macs::first).unwrap_or_default());
+            let all = NSMutableAttributedString::new();
+            add(&top, 0, &all);
+            let t = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+            t.setAttributedStringValue(&all);
+            t.setDrawsBackground(true);
+            t.setBackgroundColor(Some(&NSColor::whiteColor()));
+            t.sizeToFit();
+            let png = window::png(&t).unwrap();
+            std::fs::write(format!("{folder}/menu-{name}.png"), png).unwrap();
+        }
     }
 }

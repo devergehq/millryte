@@ -55,12 +55,12 @@ impl Link {
     }
 
     /// The user's answer to one question. The ticket is from the question that was on the screen, so a click that comes late answers
-    /// no other one.
-    pub fn answer(&self, ticket: u64, yes: bool) {
+    /// no other one. Whether that question was still open.
+    pub fn answer(&self, ticket: u64, yes: bool) -> bool {
         let mut s = self.0.lock();
         let s = &mut *s;
         let Some(n) = s.asking.iter().position(|a| a.shown.ticket == ticket) else {
-            return;
+            return false;
         };
         let _ = s.asking[n].answer.send(Some(yes));
         if yes {
@@ -72,6 +72,7 @@ impl Link {
             }
             self.0.settle(s);
         }
+        true
     }
 
     /// Takes a Mac off the list and ends its connection, as one step. It is cut off also if that cannot be saved: then the app goes on

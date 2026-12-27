@@ -1,6 +1,7 @@
 //! What the menu holds, as plain data. To arrange the menu differently, change `menu` here and nothing else:
 //! `menu.rs` shows whatever this returns, and does what each entry's `Action` says.
 
+use crate::macs;
 use millryte::status::{State, Status, ToolStatus};
 use millryte::supervisor::Act;
 use millryte::update::helper::{and, Answer, Told};
@@ -40,6 +41,8 @@ pub enum Action {
     Notifications,
     /// The window with the custom host names.
     Settings,
+    /// About other Macs.
+    Macs(crate::macs::Click),
     /// The page in the bundle with the licences of everything inside.
     Licences,
     Quit,
@@ -74,11 +77,11 @@ pub struct Entry {
     pub key: &'static str,
 }
 
-fn line() -> Entry {
+pub fn line() -> Entry {
     Entry::default()
 }
 
-fn entry(label: &str, action: Option<Action>) -> Entry {
+pub fn entry(label: &str, action: Option<Action>) -> Entry {
     Entry {
         label: label.into(),
         action,
@@ -97,7 +100,7 @@ fn mark(s: State) -> Mark {
 }
 
 /// Sentences in rows, none of them too wide and nothing left out.
-fn rows(text: &str) -> Vec<Entry> {
+pub fn rows(text: &str) -> Vec<Entry> {
     let mut all = Vec::new();
     for sentence in text.split_inclusive(". ") {
         let mut row = String::new();
@@ -234,7 +237,7 @@ fn answers(s: &Status, t: &Told) -> Vec<Entry> {
 /// A menu is as wide as its longest line.
 const WIDE: usize = 70;
 
-fn short(s: &str) -> String {
+pub fn short(s: &str) -> String {
     if s.chars().count() <= WIDE {
         return s.into();
     }
@@ -386,6 +389,12 @@ pub fn menu(s: &Status) -> Vec<Entry> {
                 ..entry("Manage Tools", None)
             },
         ]);
+        all.extend(macs::entries(s.link.as_ref()));
+        let first = s.link.as_ref().map(macs::first).unwrap_or_default();
+        if !first.is_empty() {
+            all.push(line());
+            all.extend(first);
+        }
     }
     if !s.commands.is_empty() {
         all.push(line());
@@ -432,7 +441,10 @@ pub fn beside_icon(s: &Status) -> &'static str {
 /// Shown when the pointer rests on the icon, and read out: the picture does not spell the name.
 pub fn says(s: &Status) -> String {
     let test = if s.test_copy { " TEST COPY" } else { "" };
-    let alert = if s.needs_attention() {
+    let macs = s.link.as_ref().is_some_and(|l| l.needs_attention());
+    let alert = if macs {
+        ", another Mac needs your attention"
+    } else if s.needs_attention() {
         ", a tool needs attention"
     } else {
         ""
@@ -599,6 +611,34 @@ mod tests {
         assert_eq!(row(&s).2, None, "an update is being tried");
         (s.offer, s.notice) = (None, Some(millryte::status::Notice::default()));
         assert_eq!(row(&s).2, None, "an update is not finished");
+    }
+
+    #[test]
+    fn other_macs_stand_in_the_menu_and_the_icon_calls_only_if_the_user_can_do_something() {
+        for (name, l) in macs::examples() {
+            let mut s = status(State::Running, None);
+            s.link = l;
+            let calls = [
+                "asking",
+                "compare",
+                "not-allowed",
+                "another-mac",
+                "removed",
+                "versions",
+                "join-again",
+                "wrong",
+            ];
+            assert_eq!(s.needs_attention(), calls.contains(&name), "{name}");
+            assert_eq!(says(&s).contains("another Mac"), s.needs_attention());
+            let all = menu(&s);
+            let macs = all
+                .iter()
+                .any(|e| e.label == "Other Macs" || macs::entries(s.link.as_ref()).is_none());
+            assert!(macs, "{name}");
+            assert!(!all
+                .windows(2)
+                .any(|w| w[0].label.is_empty() && w[1].label.is_empty()));
+        }
     }
 
     #[test]

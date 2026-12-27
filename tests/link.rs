@@ -94,6 +94,10 @@ impl Mac {
         })
     }
 
+    fn same(&self, yes: bool) {
+        assert!(self.link.same_number(&self.number(), yes));
+    }
+
     fn failed(&self) -> NotJoined {
         self.until("it did not fail", |s| match &s.joining {
             Some(Joining::Failed { why, .. }) => Some(why.clone()),
@@ -116,7 +120,7 @@ impl Mac {
         assert_eq!(q.number, n);
         assert_eq!(q.name, self.name);
         other.link.answer(q.ticket, true);
-        self.link.same_number(true);
+        self.same(true);
         self.state(LinkState::Connected);
         other.until("not on the list", |s| {
             s.macs
@@ -372,6 +376,11 @@ fn removing_cuts_off_also_when_it_cannot_be_saved() {
     hub.link.remove(&mac.id());
     mac.state(LinkState::Removed);
     assert!(hub.now().wrong.unwrap().contains("could not be saved"));
+    hub.link.seen();
+    assert!(
+        hub.now().wrong.is_some(),
+        "it cannot be put away while it is still so"
+    );
     closed(0o700);
     becomes("not saved later", || {
         !std::fs::read_to_string(keep::file(hub.dir.path()))
@@ -425,13 +434,13 @@ fn it_needs_a_yes_on_both_screens() {
         hub.now().macs.is_empty() && mac.now().joined.is_none(),
         "one yes is not enough"
     );
-    mac.link.same_number(false);
+    mac.same(false);
     hub.until("still asks", |s| s.asking.is_empty().then_some(()));
     assert!(hub.now().macs.is_empty());
     // Yes here, and refused there.
     mac.link.join(&hub.at()).unwrap();
     mac.number();
-    mac.link.same_number(true);
+    mac.same(true);
     hub.link.answer(hub.question().ticket, false);
     assert_eq!(mac.failed(), NotJoined::Refused);
     // Whoever was refused cannot ask again this time.
@@ -456,8 +465,8 @@ fn two_macs_that_ask_at_once_have_a_number_each_and_one_click_answers_one() {
         (&of("First").number, &of("Second").number),
         (&a.number(), &b.number())
     );
-    a.link.same_number(true);
-    b.link.same_number(true);
+    a.same(true);
+    b.same(true);
     hub.link.answer(of("Second").ticket, true);
     b.state(LinkState::Connected);
     assert_eq!(hub.now().macs.len(), 1);
@@ -479,10 +488,15 @@ fn a_second_request_takes_the_place_of_the_first_and_an_old_click_does_not_count
     hub.until("still asks", |s| s.asking.is_empty().then_some(()));
     mac.link.join(&hub.at()).unwrap();
     let new = hub.question();
+    mac.number();
+    assert!(
+        !mac.link.same_number(&old.number, true),
+        "the number of before"
+    );
     assert_ne!((old.ticket, &old.number), (new.ticket, &new.number));
     mac.number();
-    mac.link.same_number(true);
-    hub.link.answer(old.ticket, true);
+    mac.same(true);
+    assert!(!hub.link.answer(old.ticket, true));
     std::thread::sleep(Duration::from_millis(300));
     assert!(hub.now().macs.is_empty());
     hub.link.answer(new.ticket, true);

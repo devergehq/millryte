@@ -233,8 +233,10 @@ pub enum LinkState {
 }
 
 impl LinkState {
+    /// Not while the other Mac cannot be reached: a laptop away from home is that all day, and it comes back by itself.
     pub fn needs_attention(self) -> bool {
-        !matches!(self, LinkState::Connecting | LinkState::Connected)
+        use LinkState::*;
+        !matches!(self, Connecting | Connected | CannotReach)
     }
 }
 
@@ -521,7 +523,10 @@ impl Link {
     /// Put away what did not work, once the user has seen it.
     pub fn seen(&self) {
         let mut s = self.0.lock();
-        s.wrong = None;
+        // Until it is saved, that a removed Mac could come back has to stay there.
+        if !s.unsaved {
+            s.wrong = None;
+        }
         if matches!(s.joining, Some(Joining::Failed { .. })) {
             s.joining = None;
         }

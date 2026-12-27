@@ -24,6 +24,12 @@ pub fn port_taken(port: u16) -> String {
     format!("Other Macs cannot connect, because another program uses port {port}. Millryte keeps trying.")
 }
 
+/// The user has to be able to see it.
+pub const LISTENS: &str = "Millryte listens on the home network for these Macs";
+
+pub const GONE: &str =
+    "This request is over. Nothing was changed. Ask again on the Mac that wants to join.";
+
 /// The state of the link, and what it means or what to do.
 pub fn joined(j: &Joined) -> (String, String) {
     let n = &j.name;
@@ -160,7 +166,7 @@ pub fn lines(l: &LinkStatus) -> Vec<String> {
             .map(|m| format!("{}: {}", m.name, approved(m))),
     );
     if l.listens {
-        all.push("Millryte listens on the home network for these Macs.".into());
+        all.push(format!("{LISTENS}."));
     }
     all
 }

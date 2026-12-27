@@ -110,16 +110,20 @@ impl Link {
         Ok(())
     }
 
-    /// The user's answer: does the other Mac show the same number?
-    pub fn same_number(&self, yes: bool) {
+    /// The user's answer: does the other Mac show this number? Whether that question was still open.
+    pub fn same_number(&self, compared: &str, yes: bool) -> bool {
         let mut s = self.0.lock();
         let Some(Joining::Compare { name, number }) = s.joining.clone() else {
-            return;
+            return false;
         };
+        if number != compared {
+            return false;
+        }
         if let Some(tx) = &s.same {
             let _ = tx.send(Some(yes));
         }
         s.joining = yes.then_some(Joining::Waiting { name, number });
+        true
     }
 
     pub fn stop_joining(&self) {

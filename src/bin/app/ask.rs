@@ -1,6 +1,6 @@
 //! The window of an app that was opened from anywhere but Applications. See src/place.rs.
 
-use crate::settings;
+use crate::{macs, menu, settings};
 use millryte::place::{self, Moved, Opened, There};
 use millryte::seal::Bad;
 use millryte::update::message::Message;
@@ -9,9 +9,9 @@ use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy,
-    NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSView,
+    NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSTextField, NSView,
 };
-use objc2_foundation::{NSDictionary, NSString};
+use objc2_foundation::{NSDictionary, NSSize, NSString};
 use std::path::Path;
 use std::time::Duration;
 
@@ -175,6 +175,59 @@ pub fn wants(f: &Found, mtm: MainThreadMarker) -> bool {
     alert(&w, mtm).runModal() == NSAlertFirstButtonReturn && w.buttons.len() > 1
 }
 
+const JOIN: &str = "Join";
+
+/// Asks for the name of the Mac to join. `wrong`: why the last one was not taken.
+fn which_mac(
+    typed: &str,
+    wrong: Option<&str>,
+    mtm: MainThreadMarker,
+) -> (Retained<NSAlert>, Retained<NSTextField>) {
+    let how = "On the Mac with the records, choose Other Macs, Let Another Mac Join. The menu there then shows its name, such as \
+               studio.local.";
+    let w = Window {
+        says: "Which Mac do you want to join?".into(),
+        more: wrong.map_or(how.into(), |e| {
+            format!("{}.\n\n{how}", e.trim_end_matches('.'))
+        }),
+        buttons: &[JOIN, NOT_NOW],
+        distrusts: false,
+    };
+    let a = alert(&w, mtm);
+    let field = NSTextField::textFieldWithString(&NSString::from_str(typed), mtm);
+    field.setPlaceholderString(Some(&NSString::from_str("studio.local")));
+    field.setFrameSize(NSSize::new(230.0, 24.0));
+    a.setAccessoryView(Some(&field));
+    a.window().setInitialFirstResponder(Some(&field));
+    (a, field)
+}
+
+/// None if the user does not want to.
+pub fn name_of_mac(typed: &str, wrong: Option<&str>, mtm: MainThreadMarker) -> Option<String> {
+    let app = NSApplication::sharedApplication(mtm);
+    // For pasting.
+    if app.mainMenu().is_none() {
+        app.setMainMenu(Some(&settings::keys(mtm)));
+    }
+    let (a, field) = which_mac(typed, wrong, mtm);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    (a.runModal() == NSAlertFirstButtonReturn).then(|| field.stringValue().to_string())
+}
+
+/// Says something, from the running app.
+pub fn note(says: &str, more: &str, mtm: MainThreadMarker) {
+    let w = Window {
+        says: says.into(),
+        more: more.into(),
+        buttons: &[OK],
+        distrusts: false,
+    };
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    alert(&w, mtm).runModal();
+}
+
 fn not_opened(more: &str) -> Window {
     says("The installed Millryte could not be opened.", more)
 }
@@ -325,6 +378,28 @@ pub fn draw(folder: Option<String>) {
         a.layout();
         written(&file, a.window().contentView());
     }
+    for (name, wrong) in [
+        ("join", None),
+        ("join-refused", Some("A name on the network is one word")),
+    ] {
+        let (a, _) = which_mac(if wrong.is_some() { "my mac" } else { "" }, wrong, mtm);
+        a.layout();
+        written(
+            &format!("{folder}/window-{name}.png"),
+            a.window().contentView(),
+        );
+    }
+    for (name, q) in [
+        ("approve", macs::to_approve("Laptop", "338 963", true)),
+        ("compare", macs::to_compare("Studio", "338 963")),
+    ] {
+        let a = menu::question(&q, mtm);
+        a.layout();
+        written(
+            &format!("{folder}/window-{name}.png"),
+            a.window().contentView(),
+        );
+    }
     let settings = settings::drawn(Path::new(&folder), mtm);
     for (name, w) in &settings {
         // With its frame, which has the title.
@@ -340,7 +415,7 @@ fn written(file: &str, view: Option<Retained<NSView>>) {
     millryte::answer!("{file}: {}", if done { "written" } else { "failed" });
 }
 
-fn png(view: &NSView) -> Option<Vec<u8>> {
+pub fn png(view: &NSView) -> Option<Vec<u8>> {
     let rep: Retained<NSBitmapImageRep> =
         view.bitmapImageRepForCachingDisplayInRect(view.bounds())?;
     view.cacheDisplayInRect_toBitmapImageRep(view.bounds(), &rep);

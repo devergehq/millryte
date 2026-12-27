@@ -220,7 +220,8 @@ that a build needs no other tool.
 ## Other Macs
 
 In `src/link/`. One Mac can hold the records, and others join it. **A Mac that never joins another and lets none in opens nothing on the
-network and writes no file for this**, and `millryte status` says nothing about it. Tests show both. The menu has no entry for it yet.
+network and writes no file for this**, and `millryte status` says nothing about it. Tests show both.
+Its menu has one entry more, "Other Macs", to begin.
 
 | What | How |
 |---|---|
@@ -245,6 +246,15 @@ network and writes no file for this**, and `millryte status` says nothing about 
   own, and a click answers the one question that it was made for.
 - **Outside those minutes an unknown key gets nothing**, not even a question on the screen.
 - Nothing but the menu can change any of this. The app's socket and `millryte` only show it.
+- **A click that lets a Mac in or takes one away opens a window first**, which keeps the number it was opened for. The rows of an open menu
+  change each second, so a click there could be meant for another Mac. If the request is over by the time of the answer, the window says so.
+
+What the menu shows is in `src/bin/app/macs.rs`, and its texts are in `src/link/words.rs`, which `millryte status` uses, too. For pictures of every
+state, without showing anything on the screen:
+
+```
+MILLRYTE_PICTURES=<folder> cargo test --bin millryte-app -- --ignored pictures
+```
 
 ### Removing
 
