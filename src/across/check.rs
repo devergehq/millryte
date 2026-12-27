@@ -106,6 +106,7 @@ pub struct Allowed {
     mac: String,
     number: String,
     tool: &'static str,
+    name: String,
     what: What,
     waits: bool,
     start_within: u64,
@@ -122,6 +123,10 @@ impl Allowed {
     pub fn tool(&self) -> &'static str {
         self.tool
     }
+    /// The words of a command as in the list, or the name of an agent tool.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
     pub fn what(&self) -> &What {
         &self.what
     }
@@ -133,11 +138,24 @@ impl Allowed {
     pub fn start_within(&self) -> u64 {
         self.start_within
     }
+    /// The SHA-256 of what is to be run. Another one under the same number is another call.
+    pub fn sum(&self) -> String {
+        // As JSON, or two calls with their words divided in another way would be the same.
+        let all = match &self.what {
+            What::Command(words) => json!([self.tool, "command", words]),
+            What::AgentTool { name, arguments } => json!([self.tool, "tool", name, arguments]),
+        };
+        let all = all.to_string();
+        crate::update::release::sha256_of(all.as_bytes()).expect("it is in memory")
+    }
     /// For `MILLRYTE_CALLER`, part 2.
     pub fn caller(&self) -> &str {
         &self.caller
     }
 }
+
+/// The call, its tool, what is to be run, and whether that waits.
+type Looked = (Call, &'static str, What, bool);
 
 pub struct Check<'a, A> {
     pub lists: &'a Lists,
@@ -166,13 +184,33 @@ fn named(s: &str) -> &str {
 
 impl<A: Approved> Check<'_, A> {
     /// `mac` is the key that the connection has proved. `note` writes the number down, in one step with the last look at that key. A
-    /// call that it refuses is not run.
-    pub fn call(
+    /// call that it says no to is not run, also not if the reason is that the number is known already.
+    pub fn call<No: std::convert::From<Refused>>(
         &self,
         mac: &str,
         line: &[u8],
-        note: impl FnOnce(&Allowed) -> Result<(), Refused>,
-    ) -> Result<Allowed, Refused> {
+        note: impl FnOnce(&Allowed) -> Result<(), No>,
+    ) -> Result<Allowed, No> {
+        let (call, tool, what, waits) = self.look(mac, line)?;
+        // 5. and 6. The name and the right to sign off are those of this moment.
+        let noted = self.macs.while_approved(mac, |approved| {
+            let allowed = Allowed {
+                caller: caller(mac, approved, &call),
+                mac: mac.into(),
+                number: call.number,
+                tool,
+                name: call.command.unwrap_or_default(),
+                what,
+                waits,
+                start_within: call.start_within.min(START_WITHIN),
+            };
+            note(&allowed).map(|()| allowed)
+        });
+        noted.unwrap_or_else(|| Err(not_approved().into()))
+    }
+
+    /// Steps 1 to 4.
+    fn look(&self, mac: &str, line: &[u8]) -> Result<Looked, Refused> {
         // A tool refuses an id of another form, and one of this Mac in a call that was not made here. So no such object is made.
         if !is_id(self.me) {
             return Err(Refused::new(Code::Unavailable, "This Mac has no id"));
@@ -210,21 +248,7 @@ impl<A: Approved> Check<'_, A> {
         if !call.files.is_empty() || call.stdin.is_some() {
             return Err(no_files());
         }
-
-        // 5. and 6. The name and the right to sign off are those of this moment.
-        let noted = self.macs.while_approved(mac, |approved| {
-            let allowed = Allowed {
-                caller: caller(mac, approved, &call),
-                mac: mac.into(),
-                number: call.number,
-                tool,
-                what,
-                waits,
-                start_within: call.start_within.min(START_WITHIN),
-            };
-            note(&allowed).map(|()| allowed)
-        });
-        noted.ok_or_else(not_approved)?
+        Ok((call, tool, what, waits))
     }
 
     /// The words for the tool, and whether it waits.
@@ -496,7 +520,7 @@ mod tests {
         let noted = Cell::new(0);
         let said = check.call(mac, line, |_| {
             noted.set(noted.get() + 1);
-            Ok(())
+            Ok::<_, Refused>(())
         });
         assert_eq!(noted.get(), usize::from(said.is_ok()));
         said
@@ -944,7 +968,7 @@ mod tests {
                 me,
                 macs: &All,
             };
-            check.call(mac, line.as_bytes(), |_| Ok(()))
+            check.call(mac, line.as_bytes(), |_| Ok::<_, Refused>(()))
         };
         let allowed = ask(TOWER, LAPTOP).unwrap();
         let caller: Value = serde_json::from_str(allowed.caller()).unwrap();

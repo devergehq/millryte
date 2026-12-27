@@ -1,0 +1,728 @@
+//! The numbers of the calls that other Macs made, and what became of each: part 5. In `~/.millryte/calls.db`, for this user only.
+//!
+//! **A number that is known never runs again.** Each step is on the disk before the next one begins, so after a crash the store says at
+//! most too much: a call can be `unknown` although it never began, but never `never` although it did.
+//!
+//! **Times are from one clock that goes on while the Mac sleeps**, and that nobody can set. The usual one is asked only once, when the
+//! store is opened. Set back or forward later, it cannot make an old number look like a new one.
+
+use super::check::{Allowed, Code, Refused};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::BTreeSet;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
+
+const VERSION: i64 = 1;
+
+const SECOND: i64 = 1000;
+const MINUTE: i64 = 60 * SECOND;
+const HOUR: i64 = 60 * MINUTE;
+/// How long a result is kept, and a number.
+const RESULT: i64 = 24 * HOUR;
+const NUMBER: i64 = 30 * 24 * HOUR;
+/// The app writes down once a minute that it runs. After a longer pause nobody knows what is missing.
+const PAUSE: i64 = 5 * MINUTE;
+
+/// What came of a call that has ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ended {
+    pub exit: i32,
+    /// Standard output and standard error. `None` once they are too old to be kept, or if they were too large.
+    pub said: Option<(Vec<u8>, Vec<u8>)>,
+    pub too_large: bool,
+}
+
+/// What became of a number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Became {
+    /// It waits for its start, or runs.
+    Running,
+    Ended(Ended),
+    /// It never arrived, and will not be run any more.
+    Never,
+    /// It may have been done.
+    Unknown,
+    /// It waited, and Millryte ended it, for this reason.
+    Stopped(String),
+    TooOld,
+}
+
+/// Why a call that has passed the check is not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum No {
+    Refused(Refused),
+    /// The number was there already.
+    Known(Became),
+}
+
+impl From<Refused> for No {
+    fn from(r: Refused) -> No {
+        No::Refused(r)
+    }
+}
+
+/// Milliseconds.
+type Clock = Box<dyn Fn() -> i64 + Send + Sync>;
+
+pub struct Calls {
+    all: Mutex<Inner>,
+    /// A call has ended.
+    news: Condvar,
+    clock: Clock,
+}
+
+struct Inner {
+    db: Connection,
+    /// From when on every number is there.
+    whole: i64,
+    /// Calls whose end could not be written down.
+    not_written: BTreeSet<(String, String)>,
+}
+
+fn file(home: &Path) -> PathBuf {
+    home.join("calls.db")
+}
+
+/// Goes on while the Mac sleeps, which `Instant` does not.
+fn steady() -> i64 {
+    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    t.tv_sec * SECOND + t.tv_nsec / 1_000_000
+}
+
+fn unix() -> i64 {
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    since.map_or(0, |d| d.as_millis() as i64)
+}
+
+impl Calls {
+    /// An error means that every call has to be refused. The store is never replaced by an empty one, which would know nothing of the
+    /// calls that were already made.
+    pub fn open(home: &Path) -> Result<Calls, String> {
+        let ahead = unix() - steady();
+        Calls::with(home, Box::new(move || steady() + ahead))
+    }
+
+    fn with(home: &Path, clock: Clock) -> Result<Calls, String> {
+        let at = file(home);
+        let bad = |e: &dyn std::fmt::Display| format!("{} cannot be opened: {e}", at.display());
+        // Before SQLite makes it. The files beside it get the same rights from SQLite.
+        let made = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(&at)
+            .and_then(|f| f.set_permissions(std::fs::Permissions::from_mode(0o600)));
+        made.map_err(|e| bad(&e))?;
+        let now = clock();
+        let (db, whole) = open(&at, now).map_err(|e| bad(&e))?;
+        Ok(Calls {
+            all: Mutex::new(Inner {
+                db,
+                whole,
+                not_written: BTreeSet::new(),
+            }),
+            news: Condvar::new(),
+            clock,
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.all.lock().unwrap()
+    }
+
+    /// Once a minute. Also takes out what is too old.
+    pub fn tick(&self) -> rusqlite::Result<()> {
+        let mut all = self.lock();
+        let now = (self.clock)();
+        let t = all.db.transaction()?;
+        t.execute("UPDATE whole SET alive = ?1", [now])?;
+        t.execute(
+            "UPDATE calls SET out = NULL, err = NULL WHERE out IS NOT NULL AND ended <= ?1",
+            [now - RESULT],
+        )?;
+        t.execute(
+            "DELETE FROM calls WHERE at <= ?1 AND state NOT IN ('arrived', 'started')",
+            [now - NUMBER],
+        )?;
+        t.commit()
+    }
+
+    /// For the check, in its last step. After this the number can never be run again, and only the caller of the check may run it now.
+    pub fn note(&self, call: &Allowed) -> Result<(), No> {
+        let cannot = |e: rusqlite::Error| {
+            No::Refused(Refused::new(
+                Code::Unavailable,
+                format!("The call cannot be written down there: {e}"),
+            ))
+        };
+        let mut all = self.lock();
+        let now = (self.clock)();
+        let key = (call.mac(), call.number());
+        let t = all.db.transaction().map_err(cannot)?;
+        let before: Option<Option<String>> = t
+            .query_row(
+                "SELECT sum FROM calls WHERE mac = ?1 AND number = ?2",
+                key,
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(cannot)?;
+        match before {
+            None => {
+                t.execute(
+                    "INSERT INTO calls (mac, number, tool, command, sum, at, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'arrived')",
+                    params![key.0, key.1, call.tool(), call.name(), call.sum(), now],
+                )
+                .map_err(cannot)?;
+                // An error here can also come after it was written. Then the number is known, and the call is not run.
+                t.commit().map_err(cannot)
+            }
+            Some(Some(sum)) if sum != call.sum() => {
+                let why = "This number belongs to another call";
+                Err(No::Refused(Refused::new(Code::Malformed, why)))
+            }
+            Some(_) => {
+                drop(t);
+                Err(No::Known(all.became(key.0, key.1)))
+            }
+        }
+    }
+
+    /// Just before the tool starts, with the update lock held. **After an error it must not start.**
+    pub fn started(&self, call: &Allowed) -> Result<(), Refused> {
+        let all = self.lock();
+        let changed = all.db.execute(
+            "UPDATE calls SET state = 'started' WHERE mac = ?1 AND number = ?2 AND state = 'arrived'",
+            (call.mac(), call.number()),
+        );
+        let why = match changed {
+            Ok(1) => return Ok(()),
+            Ok(_) => "The call is not one that waits for its start".into(),
+            Err(e) => format!("The start of the call cannot be written down there: {e}"),
+        };
+        Err(Refused::new(Code::Unavailable, why))
+    }
+
+    /// It was noted and will not be started: its time was up, or the tool is not there.
+    pub fn given_up(&self, call: &Allowed) {
+        self.end(call, |db, key, now| {
+            db.execute(
+                "UPDATE calls SET state = 'never', ended = ?3 WHERE mac = ?1 AND number = ?2 AND state IN ('arrived', 'started')",
+                params![key.0, key.1, now],
+            )
+        });
+    }
+
+    pub fn ended(&self, call: &Allowed, e: &Ended) {
+        self.end(call, |db, key, now| {
+            let end = |said: Option<&(Vec<u8>, Vec<u8>)>| {
+                let (out, err) = said.map(|(out, err)| (out, err)).unzip();
+                db.execute(
+                    "UPDATE calls SET state = 'ended', ended = ?3, exit = ?4, large = ?5, out = ?6, err = ?7
+                     WHERE mac = ?1 AND number = ?2 AND state = 'started'",
+                    params![key.0, key.1, now, e.exit, e.too_large, out, err],
+                )
+            };
+            // Without room for what it said, that it has ended is still worth something.
+            end(e.said.as_ref()).or_else(|_| end(None))
+        });
+    }
+
+    /// Part 8.
+    pub fn stopped(&self, call: &Allowed, why: &str) {
+        self.end(call, |db, key, now| {
+            db.execute(
+                "UPDATE calls SET state = 'stopped', ended = ?3, why = ?4 WHERE mac = ?1 AND number = ?2 AND state = 'started'",
+                params![key.0, key.1, now, why],
+            )
+        });
+    }
+
+    fn end(
+        &self,
+        call: &Allowed,
+        write: impl FnOnce(&Connection, (&str, &str), i64) -> rusqlite::Result<usize>,
+    ) {
+        let mut all = self.lock();
+        let written = write(&all.db, (call.mac(), call.number()), (self.clock)());
+        if written != Ok(1) {
+            // Otherwise whoever asks would wait for an end that has been.
+            crate::tell!(
+                "The end of call {} cannot be written down: {written:?}",
+                call.number()
+            );
+            let key = (call.mac().into(), call.number().into());
+            all.not_written.insert(key);
+        }
+        self.news.notify_all();
+    }
+
+    /// The answer to an `ask`. `age` is how many seconds ago the number was made, by a clock that goes on during sleep. With `wait`, a call
+    /// that runs is waited for, for that long.
+    pub fn became(&self, mac: &str, number: &str, age: Option<u64>, wait: Duration) -> Became {
+        let until = Instant::now() + wait;
+        let mut all = self.lock();
+        loop {
+            let became = all.ask(mac, number, age, (self.clock)());
+            let left = until.saturating_duration_since(Instant::now());
+            if became != Became::Running || left.is_zero() {
+                return became;
+            }
+            all = self.news.wait_timeout(all, left).unwrap().0;
+        }
+    }
+}
+
+/// The store, and from when on it is whole.
+fn open(at: &Path, now: i64) -> Result<(Connection, i64), Box<dyn std::error::Error>> {
+    let mut db = Connection::open(at)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    // Really on the disk: macOS keeps a plain sync in the drive's own memory, where it is lost with the power.
+    db.execute_batch(
+        "PRAGMA auto_vacuum = FULL; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;",
+    )?;
+    let t = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let version: i64 = t.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    match version {
+        0 => t.execute_batch(
+            "CREATE TABLE calls (
+                mac TEXT NOT NULL, number TEXT NOT NULL,
+                tool TEXT, command TEXT,
+                sum TEXT,               -- SHA-256 of what is run. Never the arguments themselves
+                at INTEGER NOT NULL, ended INTEGER,
+                state TEXT NOT NULL CHECK (state IN ('arrived', 'started', 'ended', 'never', 'unknown', 'stopped')),
+                why TEXT, exit INTEGER, large INTEGER, out BLOB, err BLOB,
+                PRIMARY KEY (mac, number));
+             CREATE TABLE whole (since INTEGER NOT NULL, alive INTEGER NOT NULL);
+             PRAGMA user_version = 1;",
+        )?,
+        VERSION => {}
+        _ => {
+            return Err(format!("it is from another version of Millryte ({version})").into())
+        }
+    }
+    let known: Option<(i64, i64)> = t
+        .query_row("SELECT since, alive FROM whole", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let whole = match known {
+        Some((since, alive)) if alive <= now && now - alive <= PAUSE => since,
+        // New, from a copy, after a pause, or the clock was wrong.
+        _ => now,
+    };
+    t.execute("DELETE FROM whole", [])?;
+    t.execute("INSERT INTO whole VALUES (?1, ?2)", (whole, now))?;
+    // Nothing runs that this app has not started. No tool was started for what had only arrived.
+    t.execute(
+        "UPDATE calls SET ended = ?1, state = CASE state WHEN 'started' THEN 'unknown' ELSE 'never' END
+         WHERE state IN ('arrived', 'started')",
+        [now],
+    )?;
+    t.commit()?;
+    Ok((db, whole))
+}
+
+impl Inner {
+    /// A number that is there. If it cannot be read, nobody knows.
+    fn became(&self, mac: &str, number: &str) -> Became {
+        self.known(mac, number)
+            .ok()
+            .flatten()
+            .unwrap_or(Became::Unknown)
+    }
+
+    fn known(&self, mac: &str, number: &str) -> rusqlite::Result<Option<Became>> {
+        if self.not_written.contains(&(mac.into(), number.into())) {
+            return Ok(Some(Became::Unknown));
+        }
+        self.db
+            .query_row(
+                "SELECT state, exit, large, out, err, why FROM calls WHERE mac = ?1 AND number = ?2",
+                (mac, number),
+                |r| {
+                    Ok(match r.get::<_, String>(0)?.as_str() {
+                        "arrived" | "started" => Became::Running,
+                        "never" => Became::Never,
+                        "stopped" => Became::Stopped(r.get(5)?),
+                        "ended" => Became::Ended(Ended {
+                            exit: r.get(1)?,
+                            too_large: r.get(2)?,
+                            said: r.get::<_, Option<Vec<u8>>>(3)?.zip(r.get(4)?),
+                        }),
+                        _ => Became::Unknown,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    fn ask(&self, mac: &str, number: &str, age: Option<u64>, now: i64) -> Became {
+        match self.known(mac, number) {
+            Ok(None) => {}
+            Ok(Some(b)) => return b,
+            Err(_) => return Became::Unknown,
+        }
+        let age = age.map(|s| i64::try_from(s).unwrap_or(i64::MAX).saturating_mul(SECOND));
+        if age.is_some_and(|a| a >= NUMBER) {
+            return Became::TooOld;
+        }
+        // A second more, because it was counted in whole ones.
+        let never = age.is_some_and(|a| now - a - SECOND >= self.whole);
+        let state = if never { "never" } else { "unknown" };
+        // So that it is not run if it still arrives. If that cannot be made sure of, it is not said that nothing was done.
+        let noted = self.db.execute(
+            "INSERT INTO calls (mac, number, at, ended, state) VALUES (?1, ?2, ?3, ?3, ?4)",
+            params![mac, number, now, state],
+        );
+        if never && noted == Ok(1) {
+            Became::Never
+        } else {
+            Became::Unknown
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::check::{Approved, Check, Mac};
+    use super::super::list::Lists;
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
+
+    const LAPTOP: &str = "3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a";
+    const TOWER: &str = "c01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01d";
+    const DESK: &str = "d35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35c";
+    const NONE: Duration = Duration::ZERO;
+
+    struct All;
+    impl Approved for All {
+        fn while_approved<T>(&self, _: &str, f: impl FnOnce(&Mac) -> T) -> Option<T> {
+            Some(f(&Mac {
+                name: "Laptop".into(),
+                sign_off: false,
+            }))
+        }
+    }
+
+    struct Place {
+        home: tempfile::TempDir,
+        now: Arc<AtomicI64>,
+    }
+
+    impl Place {
+        fn new() -> Place {
+            Place {
+                home: tempfile::tempdir().unwrap(),
+                now: Arc::new(AtomicI64::new(1_800_000_000_000)),
+            }
+        }
+        fn open(&self) -> Calls {
+            self.try_open().unwrap()
+        }
+        fn try_open(&self) -> Result<Calls, String> {
+            let now = self.now.clone();
+            Calls::with(self.home.path(), Box::new(move || now.load(SeqCst)))
+        }
+        fn pass(&self, ms: i64) {
+            self.now.fetch_add(ms, SeqCst);
+        }
+        /// As if the app had run all the time.
+        fn run(&self, c: &Calls, ms: i64) {
+            for _ in 0..ms / MINUTE {
+                self.pass(MINUTE);
+            }
+            c.tick().unwrap();
+        }
+    }
+
+    fn number(n: u32) -> String {
+        format!("{n:032x}")
+    }
+
+    fn send(c: &Calls, mac: &str, n: u32, text: &str) -> Result<Allowed, No> {
+        let check = Check {
+            lists: Lists::built_in(),
+            me: TOWER,
+            macs: &All,
+        };
+        let line = json!({ "call": { "number": number(n), "kind": "command", "tool": "floor", "command": "say",
+            "args": [["", text]], "stdin": null, "start_within": 41, "from": {} } });
+        check.call(mac, line.to_string().as_bytes(), |a| c.note(a))
+    }
+
+    fn ask(c: &Calls, n: u32, age: u64) -> Became {
+        c.became(LAPTOP, &number(n), Some(age), NONE)
+    }
+
+    fn end(said: &str) -> Ended {
+        Ended {
+            exit: 3,
+            said: Some((said.into(), b"!".to_vec())),
+            too_large: false,
+        }
+    }
+
+    #[test]
+    fn a_number_that_is_known_never_runs_again() {
+        let p = Place::new();
+        let c = p.open();
+        let known = |c: &Calls| match send(c, LAPTOP, 1, "a") {
+            Err(No::Known(b)) => b,
+            other => panic!("{other:?}"),
+        };
+        let a = send(&c, LAPTOP, 1, "a").unwrap();
+        assert_eq!(known(&c), Became::Running);
+        c.started(&a).unwrap();
+        assert_eq!(known(&c), Became::Running);
+        assert!(c.started(&a).is_err(), "a second start");
+        c.ended(&a, &end("done"));
+        assert_eq!(known(&c), Became::Ended(end("done")));
+        assert!(c.started(&a).is_err());
+        // Another call under the same number.
+        assert!(
+            matches!(send(&c, LAPTOP, 1, "b"), Err(No::Refused(r)) if r.code == Code::Malformed)
+        );
+        drop(c);
+        assert_eq!(known(&p.open()), Became::Ended(end("done")));
+        // Another Mac's numbers are its own.
+        let c = p.open();
+        assert_eq!(c.became(DESK, &number(1), Some(0), NONE), Became::Unknown);
+        assert!(send(&c, DESK, 2, "a").is_ok());
+    }
+
+    /// The app is gone at each step, and is opened again.
+    #[test]
+    fn after_a_crash_nothing_is_called_undone_that_may_have_been_done() {
+        let p = Place::new();
+        let c = p.open();
+        send(&c, LAPTOP, 1, "a").unwrap();
+        let started = send(&c, LAPTOP, 2, "a").unwrap();
+        c.started(&started).unwrap();
+        let stopped = send(&c, LAPTOP, 3, "a").unwrap();
+        c.started(&stopped).unwrap();
+        c.stopped(&stopped, "The app was closed");
+        let late = send(&c, LAPTOP, 4, "a").unwrap();
+        c.given_up(&late);
+        drop(c);
+        p.pass(MINUTE);
+        let c = p.open();
+        assert_eq!(ask(&c, 1, 61), Became::Never);
+        assert_eq!(ask(&c, 2, 61), Became::Unknown);
+        assert_eq!(ask(&c, 3, 61), Became::Stopped("The app was closed".into()));
+        assert_eq!(ask(&c, 4, 61), Became::Never);
+    }
+
+    #[test]
+    fn what_never_arrived_is_not_run_when_it_arrives_after_all() {
+        let p = Place::new();
+        let c = p.open();
+        p.pass(MINUTE);
+        assert_eq!(ask(&c, 1, 10), Became::Never);
+        assert_eq!(
+            send(&c, LAPTOP, 1, "a").unwrap_err(),
+            No::Known(Became::Never)
+        );
+        // Not whole since then, or nobody knows since when.
+        assert_eq!(ask(&c, 2, 100), Became::Unknown);
+        assert_eq!(c.became(LAPTOP, &number(3), None, NONE), Became::Unknown);
+        for n in [2, 3] {
+            assert_eq!(
+                send(&c, LAPTOP, n, "a").unwrap_err(),
+                No::Known(Became::Unknown)
+            );
+        }
+        // Made in the second before it was whole.
+        assert_eq!(ask(&c, 4, 60), Became::Unknown);
+        assert_eq!(ask(&c, 5, 59), Became::Never);
+        assert_eq!(ask(&c, 6, u64::MAX), Became::TooOld);
+    }
+
+    #[test]
+    fn numbers_are_whole_only_if_the_app_was_never_away_for_long() {
+        // How long the app was away, and whether it still knows about a number from before.
+        for (away, whole) in [(0, true), (PAUSE, true), (PAUSE + 1, false), (-1, false)] {
+            let p = Place::new();
+            let c = p.open();
+            p.run(&c, 10 * MINUTE);
+            drop(c);
+            p.pass(away);
+            let c = p.open();
+            let age = (away.max(0) / SECOND) as u64 + 5;
+            let want = if whole {
+                Became::Never
+            } else {
+                Became::Unknown
+            };
+            assert_eq!(ask(&c, 1, age), want, "{away}");
+            p.run(&c, MINUTE);
+            assert_eq!(ask(&c, 2, 5), Became::Never, "{away}");
+        }
+    }
+
+    #[test]
+    fn an_older_store_that_is_put_back_does_not_say_never() {
+        let p = Place::new();
+        let c = p.open();
+        drop(c);
+        let copy = std::fs::read(file(p.home.path())).unwrap();
+        p.pass(10 * MINUTE);
+        let c = p.open();
+        let a = send(&c, LAPTOP, 1, "a").unwrap();
+        c.started(&a).unwrap();
+        c.ended(&a, &end("done"));
+        drop(c);
+        std::fs::write(file(p.home.path()), copy).unwrap();
+        assert_eq!(ask(&p.open(), 1, 1), Became::Unknown);
+    }
+
+    #[test]
+    fn results_go_after_a_day_and_numbers_after_thirty() {
+        let p = Place::new();
+        let c = p.open();
+        let a = send(&c, LAPTOP, 1, "a").unwrap();
+        c.started(&a).unwrap();
+        c.ended(&a, &end("done"));
+        let runs = send(&c, LAPTOP, 2, "a").unwrap();
+        c.started(&runs).unwrap();
+        p.run(&c, RESULT - MINUTE);
+        assert_eq!(ask(&c, 1, 0), Became::Ended(end("done")));
+        p.run(&c, MINUTE);
+        let without = Ended {
+            said: None,
+            ..end("")
+        };
+        assert_eq!(ask(&c, 1, 0), Became::Ended(without.clone()));
+        p.run(&c, NUMBER - RESULT - MINUTE);
+        assert_eq!(ask(&c, 1, 0), Became::Ended(without));
+        p.run(&c, MINUTE);
+        let age = (NUMBER / SECOND) as u64;
+        assert_eq!(ask(&c, 1, age), Became::TooOld);
+        // One that still runs is not forgotten.
+        assert_eq!(ask(&c, 2, age), Became::Running);
+    }
+
+    #[test]
+    fn whoever_asks_with_wait_hears_of_the_end() {
+        let p = Place::new();
+        let c = p.open();
+        let a = send(&c, LAPTOP, 1, "a").unwrap();
+        c.started(&a).unwrap();
+        let long = Duration::from_secs(20);
+        std::thread::scope(|s| {
+            let start = Instant::now();
+            let waits = s.spawn(|| c.became(LAPTOP, &number(1), Some(0), long));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waits.is_finished());
+            c.ended(&a, &end("done"));
+            assert_eq!(waits.join().unwrap(), Became::Ended(end("done")));
+            assert!(start.elapsed() < long / 2);
+        });
+        let b = send(&c, LAPTOP, 2, "a").unwrap();
+        c.started(&b).unwrap();
+        let short = Duration::from_millis(30);
+        assert_eq!(
+            c.became(LAPTOP, &number(2), Some(0), short),
+            Became::Running
+        );
+    }
+
+    /// Eight connections bring the same call at the same moment, and eight others ask for it.
+    #[test]
+    fn the_same_call_from_many_sides_is_run_once() {
+        let p = Place::new();
+        let c = p.open();
+        p.pass(MINUTE);
+        for n in 0..20 {
+            let (runs, nevers) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        if let Ok(a) = send(&c, LAPTOP, n, "a") {
+                            c.started(&a).unwrap();
+                            runs.fetch_add(1, SeqCst);
+                        }
+                    });
+                    s.spawn(|| {
+                        if ask(&c, n, 0) == Became::Never {
+                            nevers.fetch_add(1, SeqCst);
+                        }
+                    });
+                }
+            });
+            let (runs, nevers) = (runs.into_inner(), nevers.into_inner());
+            assert!(
+                (runs, nevers) == (1, 0) || (runs, nevers) == (0, 8),
+                "{runs} {nevers}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_used_is_left_as_it_is() {
+        let p = Place::new();
+        let at = file(p.home.path());
+        std::fs::write(
+            &at,
+            "not a database, and long enough to be looked at as one",
+        )
+        .unwrap();
+        let before = std::fs::read(&at).unwrap();
+        assert!(p.try_open().is_err());
+        assert_eq!(std::fs::read(&at).unwrap(), before);
+        let p = Place::new();
+        p.open()
+            .lock()
+            .db
+            .execute_batch("PRAGMA user_version = 2")
+            .unwrap();
+        assert!(p.try_open().err().unwrap().contains("another version"));
+    }
+
+    #[test]
+    fn without_a_place_to_write_no_call_is_run_and_nothing_is_called_undone() {
+        let p = Place::new();
+        let c = p.open();
+        p.pass(MINUTE);
+        let arrived = send(&c, LAPTOP, 1, "a").unwrap();
+        let runs = send(&c, LAPTOP, 2, "a").unwrap();
+        c.started(&runs).unwrap();
+        c.lock().db.execute_batch("PRAGMA query_only = ON").unwrap();
+        assert!(
+            matches!(send(&c, LAPTOP, 3, "a"), Err(No::Refused(r)) if r.code == Code::Unavailable)
+        );
+        assert_eq!(c.started(&arrived).unwrap_err().code, Code::Unavailable);
+        assert_eq!(ask(&c, 4, 5), Became::Unknown);
+        // Nobody waits for an end that has been.
+        c.ended(&runs, &end("done"));
+        assert_eq!(
+            c.became(LAPTOP, &number(2), Some(5), Duration::from_secs(9)),
+            Became::Unknown
+        );
+    }
+
+    #[test]
+    fn only_this_user_can_read_it_and_the_arguments_are_not_in_it() {
+        let p = Place::new();
+        let c = p.open();
+        send(&c, LAPTOP, 1, "a very secret thing").unwrap();
+        let mut files = 0;
+        for f in std::fs::read_dir(p.home.path()).unwrap() {
+            let f = f.unwrap().path();
+            files += 1;
+            assert_eq!(
+                f.metadata().unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{f:?}"
+            );
+            let text = std::fs::read(&f).unwrap();
+            assert!(!text.windows(11).any(|w| w == b"very secret"), "{f:?}");
+        }
+        assert!(files > 1, "what is new is in a file beside it");
+    }
+}
