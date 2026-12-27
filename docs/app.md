@@ -523,7 +523,7 @@ four programs of the release. It needs no certificate, and never opens a store o
 ```
 SIGN_ID=- scripts/bundle-mac.sh --release <folder>
 scripts/real-tools.sh <folder>/Millryte.app <new folder>
-MILLRYTE_TEST_REAL=<new folder> cargo test --lib --test program --test mcp --test hosts -- --ignored --nocapture real_tools
+MILLRYTE_TEST_REAL=<new folder> cargo test --no-fail-fast --lib --test program --test mcp --test hosts -- --ignored --nocapture real_tools
 ```
 
 The part in `--test hosts` gives each of the four a custom host. Both addresses then have to work, and no other.
@@ -532,7 +532,8 @@ The part in `--test mcp` compares what the MCP servers of the four offer with `r
 argument, also inside others, and the values of one that takes only certain ones. If it finds a new one, the maintainer decides whether agents get it, and only then it goes on the list.
 
 The part in `--lib` compares the commands of the four, by their `--help`, with `resources/mac-commands.txt`. A new command or argument
-fails it until it is on that list, or left off by name in the test. It also gives each tool a `MILLRYTE_CALLER` that cannot be read, which the
+fails it until it is on that list, or left off by name in the test. So does an argument whose value `--help` calls a path, such as `<PATH>` or `<BODY_FILE>`, until it has a mark for files. **It does not see what a tool
+hides from its `--help`.** Such a command is refused, because it is not on the list. The part also compares what the agent tools say of their arguments with the check: an object, a list or a plain value. And it gives each tool a `MILLRYTE_CALLER` that cannot be read, which the
 tool has to refuse. **The versions up to Drafting Desk 0.23.9, Review Desk 0.4.12, Floor 0.7.0 and rulebook 0.2.6 do not, so this part fails
 with them.** The list must not be given out with such a tool.
 

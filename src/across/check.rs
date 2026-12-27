@@ -364,7 +364,50 @@ fn read(line: &[u8]) -> Result<Call, Refused> {
     if !is_hex(&call.number, 32) {
         return Err(malformed("The number of the call cannot be read"));
     }
+    look_like_names(&call.from)?;
     Ok(call)
+}
+
+/// Part 3. These names are shown in terminals and on pages, and Allele's session is found by how its id begins. So each has to look like
+/// one. What is refused is said without the name itself, which could do in a terminal what it is refused for.
+fn look_like_names(from: &From) -> Result<(), Refused> {
+    // Also those that turn the direction of the text round, or end a line.
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    for (what, name) in [
+        ("project", &from.project),
+        ("workspace", &from.workspace),
+        ("session", &from.session),
+        ("name for the Floor", &from.agent.floor),
+        ("name for the rulebook", &from.agent.rulebook),
+    ] {
+        // An empty one is as if it was not there.
+        let Some(name) = name.as_deref().filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        let begins_well = name.starts_with(|c: char| c.is_ascii_alphanumeric());
+        let of_an_id = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+        let rule = if name.len() > 255 {
+            "is longer than 255 bytes"
+        } else if name.contains(hidden) {
+            "has a character that cannot be shown"
+        } else if what == "project" && (name.contains('/') || name == "." || name == "..") {
+            "is a path and not the name of a folder"
+        } else if what == "session" && name.contains('/') {
+            // A tool's store can have one between the Mac and the session. This would then be another Mac's agent.
+            "has a \"/\""
+        } else if what == "workspace"
+            && !(begins_well && (8..=64).contains(&name.len()) && name.bytes().all(of_an_id))
+        {
+            "is not 8 to 64 letters, digits and \"-\", beginning with a letter or digit"
+        } else {
+            continue;
+        };
+        return Err(malformed(format!("The {what} of this agent {rule}")));
+    }
+    Ok(())
 }
 
 /// Part 2. Whatever came that calls itself this is gone by now: only the fields of [`From`] were read.
@@ -670,6 +713,29 @@ mod tests {
                 "review_message",
                 json!({ "step": "approve" }),
             ),
+            (
+                "review-desk",
+                "review_message",
+                json!({ "step": ["approve"] }),
+            ),
+            (
+                "review-desk",
+                "review_findings",
+                json!({ "change": [{ "became": ["accepted"] }] }),
+            ),
+            (
+                "review-desk",
+                "review_brief",
+                json!({ "brief": ["positional", true] }),
+            ),
+            ("review-desk", "review_brief", json!({ "brief": "x" })),
+            ("review-desk", "review_read", json!({ "parts": "anything" })),
+            (
+                "review-desk",
+                "review_read",
+                json!({ "parts": [["anything"]] }),
+            ),
+            ("floor", "floor_say", json!({ "body": ["x", ["y"]] })),
         ] {
             refused(agent_tool(tool, name, with), Code::NotAllowed);
         }
@@ -753,6 +819,79 @@ mod tests {
             "sign_off": false, "call": NUMBER, "lost": [] });
         assert_eq!(caller, want);
         assert_eq!((allowed.mac(), allowed.number()), (LAPTOP, NUMBER));
+    }
+
+    #[test]
+    fn the_names_of_the_agent_are_passed_on_and_have_to_be_names() {
+        let with = |field: &str, v: &str| {
+            let mut call = command("floor", "who", json!([]));
+            match field.split_once('.') {
+                Some((a, b)) => call["from"][a][b] = json!(v),
+                None => call["from"][field] = json!(v),
+            }
+            call
+        };
+        let fields = [
+            "project",
+            "workspace",
+            "session",
+            "agent.floor",
+            "agent.rulebook",
+        ];
+        for field in fields {
+            // Empty is nobody.
+            for (v, want) in [("0a1b2c3d", json!("0a1b2c3d")), ("", json!(null))] {
+                let allowed = ask(with(field, v)).unwrap();
+                let caller: Value = serde_json::from_str(allowed.caller()).unwrap();
+                let at = format!("/{}", field.replace('.', "/"));
+                assert_eq!(caller.pointer(&at), Some(&want), "{field}");
+            }
+            let long = "a".repeat(256);
+            for bad in [
+                "a\nbcdefg",
+                "a\u{0}bcdefg",
+                "\u{1b}[2Jabcd",
+                "a\u{202e}bcde",
+                &long,
+            ] {
+                refused(with(field, bad), Code::Malformed);
+            }
+        }
+        // "é" as one character and as two, and an emoji that is made of three.
+        for good in ["caf\u{e9}", "cafe\u{301}", "🥐 \u{1f469}\u{200d}\u{1f373}"] {
+            assert!(ask(with("project", good)).is_ok(), "{good}");
+        }
+        for bad in ["../..", "a/b", "/", ".", ".."] {
+            refused(with("project", bad), Code::Malformed);
+        }
+        refused(with("session", "a/b"), Code::Malformed);
+        // Tools use this form for an agent.
+        assert!(ask(with("agent.floor", "bakery/9f2c1a7b")).is_ok());
+        let whole = "9f2c1a7b-0000-4000-8000-000000000001";
+        for good in ["9f2c1a7b", whole, &"a".repeat(64)] {
+            assert!(ask(with("workspace", good)).is_ok(), "{good}");
+        }
+        // A short one would fit more than one session.
+        let long = "a".repeat(65);
+        for bad in [
+            "9",
+            "9f2c1a7",
+            "-f2c1a7b",
+            "9f2c/a7b",
+            "9f2c a7b",
+            "ééééé",
+            &long,
+        ] {
+            refused(with("workspace", bad), Code::Malformed);
+        }
+        // It says which one and why, and not the name itself.
+        assert_eq!(
+            refused(with("project", "a\u{1b}[2J"), Code::Malformed),
+            "The project of this agent has a character that cannot be shown. Nothing was done."
+        );
+        let mut nobody = command("floor", "who", json!([]));
+        nobody["from"] = json!({ "project": null, "workspace": null, "session": null, "agent": { "floor": null, "rulebook": null } });
+        assert!(ask(nobody).is_ok());
     }
 
     #[test]
@@ -853,6 +992,8 @@ mod tests {
     fn it_says_which_commands_wait_and_for_how_long_a_start_may_take() {
         let inbox = |args| ask(command("floor", "inbox", args)).unwrap();
         assert!(inbox(json!([["--wait"]])).waits());
+        // Also with something behind it.
+        assert!(inbox(json!([["--wait"], ["--timeout", "5"]])).waits());
         assert!(!inbox(json!([["--timeout", "5"]])).waits());
         assert!(ask(command("floor", "report", json!([["--in", "5m"]])))
             .unwrap()

@@ -10,6 +10,30 @@ use std::sync::OnceLock;
 const COMMANDS: &str = include_str!("../../resources/mac-commands.txt");
 const AGENT_TOOLS: &str = include_str!("../../resources/agent-tools.txt");
 
+/// The arguments of agent tools that are a list of plain values, or, with `[]` at the end, one such list for each item.
+///
+/// `agent-tools.txt` has only their name, as if they took one value. For one that is missing here, a list is refused. The test with the real
+/// tools compares it with what they say themselves.
+const LISTS: [&str; 17] = [
+    "floor_join follow",
+    "floor_change affects",
+    "rulebook_propose evidence",
+    "rulebook_propose stages",
+    "rulebook_reword stages",
+    "review_brief brief.blind_pass.questions",
+    "review_brief brief.parts[].fixes",
+    "review_brief brief.problems[].detail_after",
+    "review_brief brief.problems[].detail_before",
+    "review_brief brief.support_table.columns",
+    "review_brief brief.support_table.rows",
+    "review_brief brief.support_table.rows[]",
+    "review_findings add[].evidence_ids",
+    "review_findings add[].fix_references",
+    "review_findings change[].evidence_ids",
+    "review_message answer.activity",
+    "review_message answer.cites",
+];
+
 /// Each tool, how the names of its agent tools begin, and whether all its commands take `--json`.
 const TOOLS: [(&str, &str, bool); 4] = [
     ("drafting-desk", "drafting_", false),
@@ -158,7 +182,7 @@ impl Lists {
             .get(name)
             .filter(|_| begins.is_some_and(|b| name.starts_with(b)))
             .ok_or(Unlisted::Tool)?;
-        inside(listed, "", with).map_err(Unlisted::Argument)
+        inside(name, listed, "", with).map_err(Unlisted::Argument)
     }
 }
 
@@ -168,37 +192,68 @@ pub enum Unlisted {
     Argument(String),
 }
 
-/// Every name at every depth has to be there, and a value that is one of a few has to be one of them.
-fn inside(listed: &Arguments, at: &str, v: &Value) -> Result<(), String> {
-    match v {
-        Value::Object(fields) => {
-            for (name, v) in fields {
-                let path = if at.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{at}.{name}")
-                };
-                // A name such as "brief.headline" would look like a listed argument inside another one.
-                let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-                if !plain || !listed.contains_key(&path) {
-                    return Err(path);
-                }
-                inside(listed, &path, v)?;
-            }
-            Ok(())
-        }
-        Value::Array(items) => {
-            let each = format!("{at}[]");
-            items.iter().try_for_each(|v| inside(listed, &each, v))
-        }
+/// What an argument has to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Object,
+    List,
+    /// A text, a number, or yes or no.
+    Plain,
+}
+
+fn shape(name: &str, listed: &Arguments, at: &str) -> Shape {
+    let goes_on = |with: &str| {
+        listed.keys().any(|k| {
+            k.strip_prefix(at)
+                .is_some_and(|rest| rest.starts_with(with))
+        })
+    };
+    if at.is_empty() || goes_on(".") {
+        Shape::Object
+    } else if goes_on("[]") || LISTS.iter().any(|l| l.split_once(' ') == Some((name, at))) {
+        Shape::List
+    } else {
+        Shape::Plain
+    }
+}
+
+/// Every name at every depth has to be there, with a value of its shape, and one that is one of a few has to be one of them. A tool could
+/// otherwise read a list in an object's place by position, and take what no name was looked at for.
+fn inside(name: &str, listed: &Arguments, at: &str, v: &Value) -> Result<(), String> {
+    let shape = shape(name, listed, at);
+    match (v, shape) {
         // As if it was left out.
-        Value::Null => Ok(()),
-        _ => match listed.get(at) {
-            Some(Some(only)) if !v.as_str().is_some_and(|v| only.iter().any(|o| o == v)) => {
-                Err(at.into())
+        (Value::Null, _) => Ok(()),
+        (Value::Object(fields), Shape::Object) => fields.iter().try_for_each(|(field, v)| {
+            let path = if at.is_empty() {
+                field.clone()
+            } else {
+                format!("{at}.{field}")
+            };
+            // A name such as "brief.headline" would look like a listed argument inside another one.
+            let plain = field
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if !plain || !listed.contains_key(&path) {
+                return Err(path);
             }
-            _ => Ok(()),
-        },
+            inside(name, listed, &path, v)
+        }),
+        (Value::Array(items), Shape::List) => {
+            let each = format!("{at}[]");
+            items
+                .iter()
+                .try_for_each(|v| inside(name, listed, &each, v))
+        }
+        (Value::String(_) | Value::Number(_) | Value::Bool(_), Shape::Plain) => {
+            match listed.get(at) {
+                Some(Some(only)) if !v.as_str().is_some_and(|v| only.iter().any(|o| o == v)) => {
+                    Err(at.into())
+                }
+                _ => Ok(()),
+            }
+        }
+        _ => Err(at.into()),
     }
 }
 
@@ -350,6 +405,98 @@ mod tests {
         assert_eq!(stands.count(), 1);
     }
 
+    /// **What a mark says is lost without a sound when the mark is.** An argument for a file would be text, and the tool would open that path
+    /// on this Mac. So each mark is here a second time, and a change of one needs both.
+    #[test]
+    fn no_mark_is_lost_and_none_is_new() {
+        let same = |have: Vec<String>, want: &str| {
+            let want: Vec<&str> = want
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            assert_eq!(have, want);
+        };
+        let lines = || lines(COMMANDS).map(|(_, parts)| parts);
+        let of = |wanted: fn(&str) -> bool| {
+            let of_line = |parts: Vec<&str>| {
+                let words = parts[2..].iter().take_while(|p| is_word(p));
+                let words: Vec<&str> = [parts[1]].into_iter().chain(words.copied()).collect();
+                let marks = parts[2..].iter().filter(|p| wanted(p));
+                marks
+                    .map(|m| format!("{} {m}", words.join(" ")))
+                    .collect::<Vec<_>>()
+            };
+            lines().flat_map(of_line).collect::<Vec<_>>()
+        };
+        same(
+            of(|p| p.split_once('=').is_some_and(|(_, mark)| !mark.is_empty())),
+            "
+            review-desk brief put --file=<-
+            review-desk draft put --file=<-
+            review-desk draft put --sections=<-
+            review-desk draft put --lint=<-
+            review-desk evidence put --file=<-
+            review-desk evidence put --dir=<@--file:evidence[].file,evidence[].thumb
+            review-desk finding add --file=<-
+            review-desk provenance sources --file=<-
+            review-desk provenance criteria --file=<-
+            review-desk provenance changes --file=<-
+            review-desk provenance lint --file=<-
+            review-desk post --go-ahead-file=<-
+            review-desk message reply --answer=<-
+            drafting-desk session new --source-file=<-
+            drafting-desk sheet add --body-file=<-
+            drafting-desk sheet add --mermaid-file=<-
+            drafting-desk sheet revise --body-file=<-
+            drafting-desk sheet revise --mermaid-file=<-
+            drafting-desk point add --options-file=<-
+            drafting-desk figure add --png=<
+            drafting-desk project export --repo=>docs/solution/*
+            drafting-desk linear import --dir=<*/linear-links.jsonl
+            drafting-desk linear import --file=<-
+            drafting-desk linear refresh --file=<!
+            drafting-desk import --file=<-
+            drafting-desk say --body-file=<-
+            drafting-desk export --repo=>docs/desk/*",
+        );
+        same(
+            of(|p| p.starts_with("waits:")),
+            "
+            floor inbox waits:--wait
+            floor report waits:--in
+            drafting-desk inbox waits:--wait",
+        );
+        let free = lines().filter(|l| l[0] == "free").map(|l| l[1..].join(" "));
+        same(
+            free.collect(),
+            "
+            drafting-desk POST /use
+            drafting-desk POST /api/auth
+            drafting-desk POST /api/projects/{slug}/questions
+            drafting-desk POST /api/sessions/{slug}/messages unless:stands
+            review-desk POST /use
+            review-desk POST /api/v1/developer/sign-in
+            review-desk POST /api/v1/reviews
+            review-desk POST /api/v1/reviews/{id}/messages
+            review-desk POST /api/v1/reviews/{id}/fresh-session
+            floor POST /sign-in
+            floor POST /use
+            floor POST /close
+            floor POST /reopen
+            rulebook POST /use",
+        );
+        // And the reader makes of them what they say.
+        let l = Lists::built_in();
+        let special = |c: &Command| {
+            let marked = |t: &&Takes| !matches!(t, Takes::Nothing | Takes::Text);
+            c.options.values().filter(marked).count()
+        };
+        assert_eq!(l.commands.iter().map(special).sum::<usize>(), 27);
+        assert_eq!(l.commands.iter().filter(|c| c.waits.is_some()).count(), 3);
+        assert_eq!(l.pages.iter().filter(|p| !p.sign_off).count(), 14);
+    }
+
     /// `serve`, a store by its path, and what only the user does.
     #[test]
     fn what_was_left_off_is_not_there() {
@@ -425,7 +572,7 @@ mod tests {
         }
         for (bad, at) in [
             (json!({ "db": "x" }), "db"),
-            (json!({ "body": { "x": 1 } }), "body.x"),
+            (json!({ "body": { "x": 1 } }), "body"),
             (json!({ "answer": { "kind": "maybe" } }), "answer.kind"),
             (json!({ "answer": { "kind": 1 } }), "answer.kind"),
             (json!({ "answer.kind": "yes" }), "answer.kind"),
@@ -434,7 +581,16 @@ mod tests {
                 json!({ "flow": [[{ "note": "x", "path": "x" }]] }),
                 "flow[][].path",
             ),
-            (json!({ "flow": [{ "note": "x" }] }), "flow[].note"),
+            // Something else than what belongs there. A tool could read a list by position.
+            (json!({ "flow": [{ "note": "x" }] }), "flow[]"),
+            (json!({ "flow": [["x"]] }), "flow[][]"),
+            (json!({ "answer": ["maybe"] }), "answer"),
+            (json!({ "answer": "x" }), "answer"),
+            (json!({ "answer": { "kind": ["maybe"] } }), "answer.kind"),
+            (json!({ "answer": { "kind": { "yes": 1 } } }), "answer.kind"),
+            (json!({ "parts": "c" }), "parts"),
+            (json!({ "parts": [["c"]] }), "parts[]"),
+            (json!({ "body": ["x"] }), "body"),
         ] {
             assert_eq!(
                 ask(bad.clone()),
@@ -451,8 +607,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_list_of_texts_is_one_and_nothing_deeper() {
+        let ask = |name, with: Value| Lists::built_in().agent_tool(tool_of(name), name, &with);
+        assert_eq!(
+            ask("floor_change", json!({ "affects": ["a", "b"] })),
+            Ok(())
+        );
+        for bad in [json!("a"), json!([["a"]]), json!([{ "a": 1 }])] {
+            assert!(
+                ask("floor_change", json!({ "affects": bad })).is_err(),
+                "{bad}"
+            );
+        }
+        let rows = |rows: Value| {
+            let brief = json!({ "support_table": { "rows": rows } });
+            ask("review_brief", json!({ "brief": brief }))
+        };
+        assert_eq!(rows(json!([["a", "b"], []])), Ok(()));
+        assert!(rows(json!(["a"])).is_err());
+        assert!(rows(json!([[["a"]]])).is_err());
+        for l in LISTS {
+            let (name, at) = l.split_once(' ').unwrap();
+            let listed = &Lists::built_in().agent_tools[name];
+            assert!(listed.contains_key(at.trim_end_matches("[]")), "{l}");
+        }
+    }
+
+    fn tool_of(name: &str) -> &'static str {
+        TOOLS.iter().find(|t| name.starts_with(t.1)).unwrap().0
+    }
+
     /// The folder is from scripts/real-tools.sh. Made-up homes, and no store of the user's.
     fn real(tool: &str, home: &Path, caller: Option<&str>, args: &[&str]) -> Output {
+        real_command(tool, home, caller, args).output().unwrap()
+    }
+
+    fn real_command(
+        tool: &str,
+        home: &Path,
+        caller: Option<&str>,
+        args: &[&str],
+    ) -> std::process::Command {
         let from = PathBuf::from(std::env::var_os("MILLRYTE_TEST_REAL").expect("the folder"));
         let mut c = std::process::Command::new(from.join("old").join(tool));
         c.args(args).env_clear().env("HOME", home).current_dir(home);
@@ -463,10 +659,21 @@ mod tests {
         if let Some(caller) = caller {
             c.env("MILLRYTE_CALLER", caller);
         }
-        c.stdin(Stdio::null()).output().unwrap()
+        c.stdin(Stdio::null());
+        c
     }
 
-    /// Every command of a tool, with its arguments written as in the list, but without the marks for files.
+    /// Whether the name of a value says that it is a path: `<PATH>`, `<BODY_FILE>`, but not `<OWNER/REPO>`.
+    fn is_path(value: &str) -> bool {
+        let name = value.trim_matches(['<', '>', '[', ']', '.']);
+        let last = name.rsplit('_').next().unwrap_or(name);
+        [
+            "PATH", "PATHS", "DIR", "FILE", "FILES", "FOLDER", "PNG", "REPO",
+        ]
+        .contains(&last)
+    }
+
+    /// Every command of a tool, with its arguments written as in the list. One that takes a file has `=<`, whichever mark that is there.
     fn help(tool: &str, home: &Path, words: &str, all: &mut BTreeMap<String, BTreeSet<String>>) {
         let mut args: Vec<&str> = words.split_whitespace().collect();
         args.push("--help");
@@ -501,9 +708,10 @@ mod tests {
                     } else {
                         of_line.next()
                     };
-                    let value = of_line.next().is_some_and(|v| v.starts_with('<'));
+                    let value = of_line.next().filter(|v| v.starts_with('<'));
                     if let Some(name) = name.filter(|n| n.starts_with("--")) {
-                        has.insert(format!("{name}{}", if value { "=" } else { "" }));
+                        let mark = value.map_or("", |v| if is_path(v) { "=<" } else { "=" });
+                        has.insert(format!("{name}{mark}"));
                     }
                 }
                 _ => {}
@@ -530,10 +738,12 @@ mod tests {
             ("review-desk", "db version"),
         ];
         let arguments_left_off = [
-            ("review-desk", "harvest", "--from="),
+            ("review-desk", "harvest", "--from=<"),
             ("drafting-desk", "linear refresh", "--out="),
             ("drafting-desk", "linear refresh", "--workspace="),
         ];
+        // Its value is called like a path, and is a name: a text that Drafting Desk keeps and shows.
+        let names = [("drafting-desk", "decision add", "--repo")];
         let home = tempfile::tempdir().unwrap();
         let mut wrong = vec![];
         for (tool, ..) in TOOLS {
@@ -556,7 +766,13 @@ mod tests {
                 }
                 args.retain(|a| a.starts_with("--"));
                 let listed = c.options.iter().map(|(name, takes)| {
-                    format!("{name}{}", if *takes == Takes::Nothing { "" } else { "=" })
+                    let mark = match takes {
+                        Takes::Nothing => "",
+                        Takes::Text if names.contains(&(tool, &words, name)) => "=<",
+                        Takes::Text => "=",
+                        _ => "=<",
+                    };
+                    format!("{name}{mark}")
                 });
                 let listed: BTreeSet<String> = listed.collect();
                 for a in args.symmetric_difference(&listed) {
@@ -569,6 +785,94 @@ mod tests {
                 }
             }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// An argument that is an object, a list or a plain value for the tool has to be the same for the check.
+    #[test]
+    #[ignore = "needs the real tools, see docs/app.md"]
+    fn real_tools_say_the_same_of_what_an_argument_is() {
+        /// Each argument, and all that it may be.
+        fn shapes(s: &Value, root: &Value, at: &str, all: &mut BTreeMap<String, Vec<Shape>>) {
+            if let Some(to) = s["$ref"].as_str() {
+                let to = root.pointer(to.trim_start_matches('#')).unwrap();
+                return shapes(to, root, at, all);
+            }
+            for s in ["anyOf", "oneOf", "allOf"]
+                .iter()
+                .flat_map(|k| s[k].as_array())
+                .flatten()
+            {
+                shapes(s, root, at, all);
+            }
+            let types = match &s["type"] {
+                Value::Array(several) => several.clone(),
+                one => vec![one.clone()],
+            };
+            for t in types
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|t| *t != "null")
+            {
+                let shape = match t {
+                    "object" => Shape::Object,
+                    "array" => Shape::List,
+                    _ => Shape::Plain,
+                };
+                let of = all.entry(at.into()).or_default();
+                if !of.contains(&shape) {
+                    of.push(shape);
+                }
+            }
+            for (name, s) in s["properties"].as_object().into_iter().flatten() {
+                let dot = if at.is_empty() { "" } else { "." };
+                shapes(s, root, &format!("{at}{dot}{name}"), all);
+            }
+            if s["items"].is_object() {
+                shapes(&s["items"], root, &format!("{at}[]"), all);
+            }
+        }
+        let l = Lists::built_in();
+        let (mut wrong, mut seen) = (vec![], 0);
+        for (tool, begins, _) in TOOLS {
+            if !l.agent_tools.keys().any(|n| n.starts_with(begins)) {
+                continue;
+            }
+            let home = tempfile::tempdir().unwrap();
+            let me = json!({ "name": "test", "version": "1" });
+            let hello =
+                json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": me });
+            let ask = [
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": hello }),
+                json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+                json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            ];
+            let input = home.path().join("input");
+            std::fs::write(&input, ask.map(|l| format!("{l}\n")).concat()).unwrap();
+            let mut c = real_command(tool, home.path(), None, &["mcp"]);
+            let said = c
+                .stdin(std::fs::File::open(input).unwrap())
+                .output()
+                .unwrap();
+            let said = String::from_utf8(said.stdout).unwrap();
+            let mut lines = said
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap());
+            let list = lines.find(|m| m["id"] == 2).expect(tool);
+            for t in list["result"]["tools"].as_array().unwrap() {
+                let name = t["name"].as_str().unwrap();
+                let mut has = BTreeMap::new();
+                shapes(&t["inputSchema"], &t["inputSchema"], "", &mut has);
+                for (at, has) in has {
+                    seen += 1;
+                    let ours = shape(name, &l.agent_tools[name], &at);
+                    if has != [ours] {
+                        wrong.push(format!("{name} {at}: {has:?} there, {ours:?} here"));
+                    }
+                }
+            }
+        }
+        assert!(seen > 200, "{seen}");
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
