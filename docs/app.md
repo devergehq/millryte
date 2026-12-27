@@ -560,3 +560,5 @@ The tests in `together::` are about `millryte mcp`, which a launcher up to 0.13.
 ## Not built yet
 
 Putting the commands on PATH.
+
+Using the tools of another Mac, as [mac-agreement.md](mac-agreement.md) describes it.
