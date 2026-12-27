@@ -946,6 +946,8 @@ The 45 seconds for an agent tool are not among them. They come from [the MCP pro
 - **What was read on a joined Mac stays there** after it is removed: pages in the browser, outputs in a session, exported files.
 - **A tool that is older than this agreement and started by its full path** does not look at `mac.json`. On a joined Mac it would make a new, empty store. The tools in the app do look.
 - **A call whose end is not known** has to be looked up by the agent. Only a tool could undo it.
+- **A question in Drafting Desk whose reference has a `/` or a `\` in it, or is `.` or `..`,** can be answered on the page of the Mac with the records only. Drafting Desk takes any text as a reference, and [the rule for a path](#what-a-page-request-may-say)
+  refuses these from another Mac.
 - **If the Mac with the records is off, nothing works** on the joined ones. That is chosen (R-15).
 - Results of commands and agent tools are on the disk of the Mac with the records for 24 hours, readable by its user only. Those of pages are never there.
 - **A copy of `calls.db` that is less than five minutes old** counts as whole when it is put back. A call made after the copy can then be answered with `never` although it ran.
