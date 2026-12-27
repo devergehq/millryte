@@ -1,0 +1,599 @@
+//! The fixed lists of part 7: which commands, arguments and agent tools may come from another Mac.
+//!
+//! **One line that cannot be read, and there is no list.** A reader that skipped it could take a mark such as "a file" for nothing, and
+//! let the argument through as text.
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+const COMMANDS: &str = include_str!("../../resources/mac-commands.txt");
+const AGENT_TOOLS: &str = include_str!("../../resources/agent-tools.txt");
+
+/// Each tool, how the names of its agent tools begin, and whether all its commands take `--json`.
+const TOOLS: [(&str, &str, bool); 4] = [
+    ("drafting-desk", "drafting_", false),
+    ("review-desk", "review_", true),
+    ("floor", "floor_", true),
+    ("rulebook", "rulebook_", true),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    Read,
+    Write,
+    /// On the joined Mac itself. It is never sent.
+    Here,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Takes {
+    Nothing,
+    Text,
+    /// A file to send.
+    File {
+        /// Or `-`, for standard input.
+        stdin: bool,
+        /// The command is allowed only with it.
+        needed: bool,
+    },
+    /// A folder to send files from: which ones.
+    Folder(String),
+    /// A folder to write to: which one may come out.
+    Out(String),
+}
+
+/// A command that may be run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Command {
+    pub how: How,
+    pub tool: &'static str,
+    pub words: String,
+    /// How many values without a name it needs, and how many it takes.
+    pub values: (usize, usize),
+    pub options: BTreeMap<String, Takes>,
+    /// With this argument it waits.
+    pub waits: Option<String>,
+}
+
+/// A change on a page. Only read here, not yet used: DEV-1998.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    pub sign_off: bool,
+    pub tool: &'static str,
+    pub method: String,
+    pub path: String,
+    /// `sign-off` if the body has this field and it is not `false`.
+    pub unless: Option<String>,
+}
+
+/// Each argument of an agent tool, with the only values it takes, if there are such.
+type Arguments = BTreeMap<String, Option<Vec<String>>>;
+
+#[derive(Debug)]
+pub struct Lists {
+    pub commands: Vec<Command>,
+    pub pages: Vec<Page>,
+    agent_tools: BTreeMap<String, Arguments>,
+}
+
+impl Lists {
+    /// Those that this app was built with.
+    pub fn built_in() -> &'static Lists {
+        static LISTS: OnceLock<Lists> = OnceLock::new();
+        LISTS.get_or_init(|| Lists::read(COMMANDS, AGENT_TOOLS).expect("a test reads them"))
+    }
+
+    pub fn read(commands: &str, agent_tools: &str) -> Result<Lists, String> {
+        let mut all = Lists {
+            commands: vec![],
+            pages: vec![],
+            agent_tools: BTreeMap::new(),
+        };
+        for (line, parts) in lines(commands) {
+            all.add(&parts)
+                .map_err(|why| format!("line {line} of the commands: {why}"))?;
+        }
+        for (line, parts) in lines(agent_tools) {
+            let name = parts[0];
+            let known = TOOLS.iter().any(|(_, begins, _)| name.starts_with(begins));
+            let mut arguments = Arguments::new();
+            let mut twice = false;
+            for part in &parts[1..] {
+                let (path, only) = match part.split_once('=') {
+                    Some((path, only)) => (path, Some(only.split('|').map(Into::into).collect())),
+                    None => (*part, None),
+                };
+                twice |= arguments.insert(path.into(), only).is_some();
+            }
+            if !known || twice || all.agent_tools.insert(name.into(), arguments).is_some() {
+                return Err(format!(
+                    "line {line} of the agent tools: no tool's, or something twice"
+                ));
+            }
+        }
+        Ok(all)
+    }
+
+    fn add(&mut self, parts: &[&str]) -> Result<(), String> {
+        let [first, tool, rest @ ..] = parts else {
+            return Err("too short".into());
+        };
+        let tool = tool_named(tool).ok_or("no such tool")?;
+        let how = match *first {
+            "read" => How::Read,
+            "write" => How::Write,
+            "here" => How::Here,
+            "free" | "sign-off" => {
+                let page = page(*first == "sign-off", tool, rest)?;
+                let same =
+                    |p: &Page| (p.tool, &p.method, &p.path) == (tool, &page.method, &page.path);
+                if self.pages.iter().any(same) {
+                    return Err("it is there twice".into());
+                }
+                self.pages.push(page);
+                return Ok(());
+            }
+            other => return Err(format!("it begins with {other}")),
+        };
+        let command = command(how, tool, rest)?;
+        if self.command(tool, &command.words).is_some() {
+            return Err("it is there twice".into());
+        }
+        self.commands.push(command);
+        Ok(())
+    }
+
+    pub fn command(&self, tool: &str, words: &str) -> Option<&Command> {
+        self.commands
+            .iter()
+            .find(|c| c.tool == tool && c.words == words)
+    }
+
+    /// Whether an agent tool may be called with this. An error is the argument that is not on the list.
+    pub fn agent_tool(&self, tool: &str, name: &str, with: &Value) -> Result<(), Unlisted> {
+        let begins = TOOLS.iter().find(|t| t.0 == tool).map(|t| t.1);
+        let listed = self
+            .agent_tools
+            .get(name)
+            .filter(|_| begins.is_some_and(|b| name.starts_with(b)))
+            .ok_or(Unlisted::Tool)?;
+        inside(listed, "", with).map_err(Unlisted::Argument)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unlisted {
+    Tool,
+    Argument(String),
+}
+
+/// Every name at every depth has to be there, and a value that is one of a few has to be one of them.
+fn inside(listed: &Arguments, at: &str, v: &Value) -> Result<(), String> {
+    match v {
+        Value::Object(fields) => {
+            for (name, v) in fields {
+                let path = if at.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{at}.{name}")
+                };
+                // A name such as "brief.headline" would look like a listed argument inside another one.
+                let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                if !plain || !listed.contains_key(&path) {
+                    return Err(path);
+                }
+                inside(listed, &path, v)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            let each = format!("{at}[]");
+            items.iter().try_for_each(|v| inside(listed, &each, v))
+        }
+        // As if it was left out.
+        Value::Null => Ok(()),
+        _ => match listed.get(at) {
+            Some(Some(only)) if !v.as_str().is_some_and(|v| only.iter().any(|o| o == v)) => {
+                Err(at.into())
+            }
+            _ => Ok(()),
+        },
+    }
+}
+
+/// Without notes and empty ones, each with its number.
+fn lines(text: &str) -> impl Iterator<Item = (usize, Vec<&str>)> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| !l.starts_with('#'))
+        .map(|(i, l)| (i + 1, l.split_whitespace().collect::<Vec<_>>()))
+        .filter(|(_, parts)| !parts.is_empty())
+}
+
+pub fn tool_named(name: &str) -> Option<&'static str> {
+    TOOLS.iter().find(|t| t.0 == name).map(|t| t.0)
+}
+
+/// `floor serve`, or `review` of `review-desk review open`.
+fn is_word(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_lowercase())
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+}
+
+fn is_option(s: &str) -> bool {
+    s.strip_prefix("--").is_some_and(is_word)
+}
+
+fn command(how: How, tool: &'static str, parts: &[&str]) -> Result<Command, String> {
+    let n = parts.iter().take_while(|p| is_word(p)).count();
+    let mut c = Command {
+        how,
+        tool,
+        words: parts[..n].join(" "),
+        values: (0, 0),
+        options: BTreeMap::new(),
+        waits: None,
+    };
+    if n == 0 {
+        return Err("no command".into());
+    }
+    let is_name = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_uppercase());
+    let between = |s: &str, a, b| {
+        let name = s.strip_prefix(a).and_then(|s| s.strip_suffix(b));
+        name.is_some_and(is_name)
+    };
+    for part in &parts[n..] {
+        if between(part, '<', '>') {
+            if c.values.0 != c.values.1 {
+                return Err(format!("{part} after one that is not needed"));
+            }
+            c.values = (c.values.0 + 1, c.values.1 + 1);
+        } else if between(part, '[', ']') {
+            c.values.1 += 1;
+        } else if let Some(option) = part.strip_prefix("waits:") {
+            if c.waits.replace(option.into()).is_some() {
+                return Err("two times waits:".into());
+            }
+        } else {
+            let (name, mark) = match part.split_once('=') {
+                Some((name, mark)) => (name, Some(mark)),
+                None => (*part, None),
+            };
+            let takes = mark
+                .map_or(Some(Takes::Nothing), marked)
+                .filter(|_| is_option(name))
+                .ok_or(format!("{part} means nothing"))?;
+            if c.options.insert(name.into(), takes).is_some() {
+                return Err(format!("{name} is there twice"));
+            }
+        }
+    }
+    if let Some(w) = c.waits.as_ref().filter(|w| !c.options.contains_key(*w)) {
+        return Err(format!("it waits with {w}, which it does not take"));
+    }
+    if TOOLS.iter().any(|t| t.0 == tool && t.2) {
+        c.options.insert("--json".into(), Takes::Nothing);
+    }
+    Ok(c)
+}
+
+/// What stands after the `=` of an argument.
+fn marked(mark: &str) -> Option<Takes> {
+    let file = |stdin, needed| Some(Takes::File { stdin, needed });
+    match mark {
+        "" => Some(Takes::Text),
+        "<" => file(false, false),
+        "<-" => file(true, false),
+        "<!" => file(false, true),
+        _ => match (mark.strip_prefix('<'), mark.strip_prefix('>')) {
+            (Some(which), _) if which.starts_with(['*', '@']) => Some(Takes::Folder(which.into())),
+            (_, Some(which)) if which.ends_with("/*") => Some(Takes::Out(which.into())),
+            _ => None,
+        },
+    }
+}
+
+fn page(sign_off: bool, tool: &'static str, parts: &[&str]) -> Result<Page, String> {
+    let (method, path, unless) = match parts {
+        [method, path] => (method, path, None),
+        [method, path, last] => {
+            let field = last.strip_prefix("unless:").filter(|_| !sign_off);
+            (
+                method,
+                path,
+                Some(field.ok_or("the end means nothing")?.into()),
+            )
+        }
+        _ => return Err("not a method and a path".into()),
+    };
+    if !["POST", "PUT", "PATCH", "DELETE"].contains(method) || !path.starts_with('/') {
+        return Err("not a method and a path".into());
+    }
+    Ok(Page {
+        sign_off,
+        tool,
+        method: (*method).into(),
+        path: (*path).into(),
+        unless,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+    use std::process::{Output, Stdio};
+
+    #[test]
+    fn the_lists_of_this_app_can_be_read() {
+        let l = Lists::built_in();
+        assert_eq!(l.commands.len(), 126);
+        assert_eq!(l.pages.len(), 48);
+        assert_eq!(l.agent_tools.len(), 36);
+        let refresh = l.command("drafting-desk", "linear refresh").unwrap();
+        let needed = Takes::File {
+            stdin: false,
+            needed: true,
+        };
+        assert_eq!(refresh.options["--file"], needed);
+        let export = l.command("drafting-desk", "export").unwrap();
+        assert_eq!(export.options["--repo"], Takes::Out("docs/desk/*".into()));
+        assert!(!export.options.contains_key("--json"));
+        let inbox = l.command("floor", "inbox").unwrap();
+        assert_eq!(inbox.waits.as_deref(), Some("--wait"));
+        assert!(inbox.options.contains_key("--json"));
+        assert_eq!(l.command("drafting-desk", "say").unwrap().values, (0, 1));
+        let stands = l.pages.iter().filter(|p| p.unless.is_some());
+        assert_eq!(stands.count(), 1);
+    }
+
+    /// `serve`, a store by its path, and what only the user does.
+    #[test]
+    fn what_was_left_off_is_not_there() {
+        let l = Lists::built_in();
+        for (tool, words) in [
+            ("drafting-desk", "serve"),
+            ("review-desk", "serve"),
+            ("floor", "serve"),
+            ("rulebook", "serve"),
+            ("floor", "mcp"),
+            ("rulebook", "mcp"),
+            ("review-desk", "mcp"),
+            ("review-desk", "db path"),
+            ("review-desk", "db version"),
+        ] {
+            assert_eq!(l.command(tool, words), None, "{tool} {words}");
+        }
+        for c in &l.commands {
+            for never in ["--db", "--help", "--out", "--workspace"] {
+                assert!(!c.options.contains_key(never), "{} {never}", c.words);
+            }
+        }
+        let harvest = l.command("review-desk", "harvest").unwrap();
+        assert!(!harvest.options.contains_key("--from"));
+    }
+
+    #[test]
+    fn one_line_that_cannot_be_read_and_there_is_no_list() {
+        let good = "read floor who --project=\n";
+        assert!(Lists::read(good, "").is_ok());
+        for bad in [
+            "floor who",
+            "maybe floor who",
+            "read shop who",
+            "read floor",
+            "read floor --project=",
+            "read floor topic <name>",
+            "read floor topic [ONE] <TWO>",
+            "read floor topic --file=?",
+            "read floor topic --file=<x",
+            "read floor topic --repo=>docs",
+            "read floor topic --File=",
+            "read floor topic -f",
+            "read floor topic --in= --in=",
+            "read floor topic waits:--wait",
+            "read floor who",
+            "free floor GET /wall",
+            "free floor POST wall",
+            "free floor POST /a b",
+            "sign-off floor POST /a unless:stands",
+            "free floor POST /a\nsign-off floor POST /a",
+        ] {
+            let said = Lists::read(&format!("{good}{bad}\n"), "");
+            assert!(said.is_err(), "{bad}");
+        }
+        for bad in ["shop_add", "floor_say a a", "floor_say\nfloor_say"] {
+            assert!(Lists::read(good, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_agent_tool_is_checked_down_to_its_last_argument() {
+        let listed =
+            "floor_say body answer answer.kind=yes|no parts parts[]=a|b flow flow[][].note";
+        let l = Lists::read("", listed).unwrap();
+        let ask = |with: Value| l.agent_tool("floor", "floor_say", &with);
+        for good in [
+            json!({}),
+            json!({ "body": "x", "answer": { "kind": "yes" }, "parts": ["a", "b"], "flow": [[{ "note": "x" }]] }),
+            json!({ "answer": null, "parts": null }),
+        ] {
+            assert_eq!(ask(good.clone()), Ok(()), "{good}");
+        }
+        for (bad, at) in [
+            (json!({ "db": "x" }), "db"),
+            (json!({ "body": { "x": 1 } }), "body.x"),
+            (json!({ "answer": { "kind": "maybe" } }), "answer.kind"),
+            (json!({ "answer": { "kind": 1 } }), "answer.kind"),
+            (json!({ "answer.kind": "yes" }), "answer.kind"),
+            (json!({ "parts": ["a", "c"] }), "parts[]"),
+            (
+                json!({ "flow": [[{ "note": "x", "path": "x" }]] }),
+                "flow[][].path",
+            ),
+            (json!({ "flow": [{ "note": "x" }] }), "flow[].note"),
+        ] {
+            assert_eq!(
+                ask(bad.clone()),
+                Err(Unlisted::Argument(at.into())),
+                "{bad}"
+            );
+        }
+        for (tool, name) in [
+            ("rulebook", "floor_say"),
+            ("floor", "floor_close"),
+            ("shop", "floor_say"),
+        ] {
+            assert_eq!(l.agent_tool(tool, name, &json!({})), Err(Unlisted::Tool));
+        }
+    }
+
+    /// The folder is from scripts/real-tools.sh. Made-up homes, and no store of the user's.
+    fn real(tool: &str, home: &Path, caller: Option<&str>, args: &[&str]) -> Output {
+        let from = PathBuf::from(std::env::var_os("MILLRYTE_TEST_REAL").expect("the folder"));
+        let mut c = std::process::Command::new(from.join("old").join(tool));
+        c.args(args).env_clear().env("HOME", home).current_dir(home);
+        c.env("MILLRYTE_SAFE_MODE", "1").env("COLUMNS", "400");
+        for t in ["FLOOR", "RULEBOOK", "DRAFTING_DESK", "REVIEW_DESK"] {
+            c.env(format!("{t}_DB"), home.join(format!("{t}.db")));
+        }
+        if let Some(caller) = caller {
+            c.env("MILLRYTE_CALLER", caller);
+        }
+        c.stdin(Stdio::null()).output().unwrap()
+    }
+
+    /// Every command of a tool, with its arguments written as in the list, but without the marks for files.
+    fn help(tool: &str, home: &Path, words: &str, all: &mut BTreeMap<String, BTreeSet<String>>) {
+        let mut args: Vec<&str> = words.split_whitespace().collect();
+        args.push("--help");
+        let text = String::from_utf8(real(tool, home, None, &args).stdout).unwrap();
+        let mut part = "";
+        let mut has = BTreeSet::new();
+        let mut leaf = true;
+        for l in text.lines() {
+            if !l.starts_with(' ') && l.ends_with(':') {
+                part = l;
+                continue;
+            }
+            let mut of_line = l.split_whitespace();
+            // What begins further in goes on with the explanation of the line before.
+            let deep = l.len() - l.trim_start().len();
+            let Some(first) = of_line.next() else {
+                continue;
+            };
+            match part {
+                "Commands:" if deep == 2 => {
+                    leaf = false;
+                    if first != "help" {
+                        help(tool, home, format!("{words} {first}").trim(), all);
+                    }
+                }
+                "Arguments:" if deep == 2 => {
+                    has.insert(if first.starts_with('[') { "[]" } else { "<>" }.to_owned() + first);
+                }
+                "Options:" if deep <= 6 => {
+                    let name = if first.starts_with("--") {
+                        Some(first)
+                    } else {
+                        of_line.next()
+                    };
+                    let value = of_line.next().is_some_and(|v| v.starts_with('<'));
+                    if let Some(name) = name.filter(|n| n.starts_with("--")) {
+                        has.insert(format!("{name}{}", if value { "=" } else { "" }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if leaf {
+            assert!(!text.is_empty(), "{tool} {words}: no help");
+            all.insert(words.into(), has);
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the real tools, see docs/app.md"]
+    fn real_tools_have_the_commands_on_the_list_and_no_others() {
+        let left_off = [
+            ("drafting-desk", "serve"),
+            ("review-desk", "serve"),
+            ("floor", "serve"),
+            ("rulebook", "serve"),
+            ("floor", "mcp"),
+            ("rulebook", "mcp"),
+            ("review-desk", "mcp"),
+            ("review-desk", "db path"),
+            ("review-desk", "db version"),
+        ];
+        let arguments_left_off = [
+            ("review-desk", "harvest", "--from="),
+            ("drafting-desk", "linear refresh", "--out="),
+            ("drafting-desk", "linear refresh", "--workspace="),
+        ];
+        let home = tempfile::tempdir().unwrap();
+        let mut wrong = vec![];
+        for (tool, ..) in TOOLS {
+            let mut has = BTreeMap::new();
+            help(tool, home.path(), "", &mut has);
+            for (words, mut args) in has.clone() {
+                let Some(c) = Lists::built_in().command(tool, &words) else {
+                    if !left_off.contains(&(tool, &words)) {
+                        wrong.push(format!("{tool} {words}: not on the list"));
+                    }
+                    continue;
+                };
+                // `--version` is an option of the program, and on the list only where it takes a value.
+                args.retain(|a| !["--help", "--db=", "--version"].contains(&a.as_str()));
+                args.retain(|a| !arguments_left_off.contains(&(tool, &words, a)));
+                let values = args.iter().filter(|a| !a.starts_with("--"));
+                let needed = values.clone().filter(|a| a.starts_with("<>")).count();
+                if c.values != (needed, values.count()) {
+                    wrong.push(format!("{tool} {words}: values without a name {args:?}"));
+                }
+                args.retain(|a| a.starts_with("--"));
+                let listed = c.options.iter().map(|(name, takes)| {
+                    format!("{name}{}", if *takes == Takes::Nothing { "" } else { "=" })
+                });
+                let listed: BTreeSet<String> = listed.collect();
+                for a in args.symmetric_difference(&listed) {
+                    wrong.push(format!("{tool} {words}: {a} is only in one of the two"));
+                }
+            }
+            for c in Lists::built_in().commands.iter().filter(|c| c.tool == tool) {
+                if !has.contains_key(&c.words) {
+                    wrong.push(format!("{tool} {}: the tool does not have it", c.words));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// An older tool would take the folder of the call for the agent's. So none is given out with this list before it follows part 2.
+    #[test]
+    #[ignore = "needs the real tools, see docs/app.md"]
+    fn real_tools_refuse_a_caller_that_cannot_be_read() {
+        let mut wrong = vec![];
+        for (tool, args) in [
+            ("drafting-desk", ["session", "list"].as_slice()),
+            ("review-desk", &["work", "list"]),
+            ("floor", &["brief"]),
+            ("rulebook", &["list"]),
+        ] {
+            for caller in ["", "{", r#"{"format":1}"#, r#"{"format":999,"mac":"x"}"#] {
+                let home = tempfile::tempdir().unwrap();
+                let code = real(tool, home.path(), Some(caller), args).status.code();
+                let left = std::fs::read_dir(home.path()).unwrap().count();
+                if (code, left) != (Some(78), 0) {
+                    wrong.push(format!(
+                        "{tool} with {caller:?}: {code:?}, {left} new files"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+}
