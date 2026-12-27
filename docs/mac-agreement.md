@@ -84,7 +84,7 @@ The first stream after connecting says [hello](#4-versions). After that, the kin
 | `{"call":{...}}` | Joined Mac | Something to run: a command, an agent tool or a change on a page. Always with a number |
 | `{"ask":{...}}` | Joined Mac | What became of a number ([part 5](#5-call-numbers)) |
 | `{"stop":{...}}` | Joined Mac | Nobody waits for this call any more ([part 8](#8-commands-that-wait)) |
-| `{"got":{...}}` | Joined Mac | The agent has the answer to this call ([part 8](#what-was-read-and-never-arrived)) |
+| `{"got":{...}}` | Joined Mac | The agent was given the answer to this call ([part 8](#what-was-read-and-never-arrived)) |
 | `{"list":{}}` | Joined Mac | The [fixed lists](#7-the-fixed-lists) and the agent tools with their descriptions |
 | `{"page":{...}}` | Joined Mac | A page or a part of one, to read. No number |
 | `{"sign_in":{"tool":"floor"}}` | Joined Mac | A sign-in link, for a click in its menu |
@@ -113,7 +113,7 @@ after one at most 64 MB together. A call that is larger is refused. [An answer t
 - For `tool`, `command` is the tool's name, such as `floor_say`, and `arguments` takes the place of `args`: the object that the session sent.
 - For `page`, `method`, `path` and `headers` take the place of `command` and `args`, and the body is file 0.
 - **Words are taken apart on the joined Mac, by the fixed list** of the Mac with the records: `--name value` and `--name=value` are the
-  same, and after `--` everything is a value. A separate word that begins with `-` is no value, unless it is `-` alone. The tools read their
+  same, and after `--` everything is a value. `--json` may also stand before the words of the command, as in `floor --json who`, and is sent like any other argument. A separate word that begins with `-` is no value, unless it is `-` alone. The tools read their
   arguments in the same way.
 - **The Mac with the records builds the tool's words anew**, and never passes on a line of words that it got: every named one as
   `--name=value`, then `--`, then the ones without a name. So the check and the tool cannot read the same words differently.
@@ -138,7 +138,7 @@ command that ran, with 75 and 78 as in the other agreement:
 |---|---|---|
 | 64 | Words that the fixed list cannot read, such as an option without its value. **The one difference in exit codes:** on the Mac with the records the tool itself says so, with 2, or 1 for Review Desk | No |
 | 69 | The Mac with the records cannot be reached, or Millryte does not run on this Mac | No |
-| 74 | It ran, but its output is too large to send, or its files could not be written here. Then `millryte call <number>` gets them again | Yes |
+| 74 | It ran, but its files could not be written here, and `millryte call <number>` gets them again. Or its output is too large to send, and then nothing gets it | Yes |
 | 75 | Not now: an update, a move of the records, a call that never arrived, or a waiting command that was ended | No |
 | 76 | **The end is not known** | Perhaps. The message says how to look |
 | 77 | Not allowed from another Mac, or this Mac is no longer approved | No |
@@ -164,12 +164,13 @@ An unknown `code` is shown with its text and ends with 77. **Refused always mean
 
 The launcher and the MCP process give their calls to the Millryte on their own Mac, at `~/.millryte/calls.sock`, mode 0600. It is a socket of its own, because `app.sock` takes one short line. **What is said
 there is the same as between the Macs:** a connection stands for a stream, and begins with a [`hello`](#4-versions) each way, so that a launcher or an MCP process that is a release older or newer is judged by the same rule. Then
-comes one exchange, `call`, `ask`, `stop` or `list`, with its bytes. The app passes it on and changes nothing in it.
+comes one exchange, `call`, `ask`, `stop`, `got` or `list`, with its bytes. The app passes it on and changes nothing in it.
 
 1. The launcher reads `mac.json`, then the journal under the shared lock, as [today](tool-agreement.md#the-launcher). While commands must wait on this Mac, it waits, for up to 60 seconds, and ends with 75. **It lets the lock
    go before it sends the call**: no store is opened here, and an update of this Mac must not wait for the other one.
 2. It connects. If the app is not there, it tries again for 10 seconds, because the app may just be restarting, and then ends with 69. Nothing was done.
 3. If the connection to the app breaks after the call was sent, it connects again and [asks](#after-a-break), as over the link.
+4. If the launcher or the MCP process is gone before the call has ended, the app notices that the connection was closed, and sends `stop`.
 
 If the versions do not fit here, the text says to open a new session, because the older one is a program that is still running.
 
@@ -191,14 +192,16 @@ is left out, and is then as [there](tool-agreement.md#one-connection-for-all-fou
 
 ### Pages
 
+What a page exchange may say is in [part 3](#what-a-page-request-may-say). What is kept of a change on a page is in [part 5](#5-call-numbers), and it is less than for a command.
+
 On a joined Mac, Millryte holds the tools' usual ports, on that Mac only, and passes each request on.
 
 - **It checks `Host` and `Origin` itself**, by [the table](tool-agreement.md#1-ports-and-names) and with its own names. On the other side
   `Host` becomes the tool's `address`, and `Origin`, if there was one, too. In answers, that address becomes the one the browser asked.
   So a [custom name](custom-hosts.md) needs to be known on its own Mac only.
 - **`GET` and `HEAD` are `page` exchanges.** They have no number, and their answer has no limit in size or time, so live parts of a page stay open.
-- **Everything else is a call**, with a number, of kind `page`. If its end is not known, the page gets `502` with a text that says so.
-  The browser is never asked to send it again.
+- **Everything else is a call**, with a number, of kind `page`. If the answer got lost, the joined Mac [asks](#after-a-break), and the page gets `502` with a text: "This was done. Load the page again", or "It is not known whether this was done. Load the page again and look".
+  A sign-in whose answer got lost has to be done again, because the cookie is kept nowhere. The browser is never asked to send anything again.
 - While the link is down, every request gets `503` and a page that names the Mac and tries again by itself.
 
 ```json
@@ -210,7 +213,7 @@ On a joined Mac, Millryte holds the tools' usual ports, on that Mac only, and pa
 Mac's app puts it behind its own address and opens it. It never shows it, logs it or gives it to a command. For the rulebook without a
 passphrase, a Mac that may not sign off gets no `setup` link, and the plain page opens.
 
-*Test.* One command of each tool on both sides: same output, same exit code. Send a line of each kind that is too long, cut, unknown or
+*Test.* One command of each tool on both sides: same output, same exit code. The same with `--json` before the words, for the three tools that have it. Send a line of each kind that is too long, cut, unknown or
 not JSON: a refusal, and nothing changed. A value such as `--db=x` for `--title` arrives as a title.
 
 ## 2. Who made it
@@ -231,7 +234,7 @@ says it, in one JSON object**, the same for all four tools:
 | `project`, `workspace` | Of the Allele session: the two folder names after `.allele/sessions/` in the agent's folder | The call's `from` |
 | `session` | `ALLELE_SESSION_ID`, or else `CLAUDE_CODE_SESSION_ID` | The call's `from` |
 | `agent` | `FLOOR_AGENT` as `floor`, and `RULEBOOK_AGENT` as `rulebook`. Each tool reads its own, also when the rulebook hands the object on to the Floor | The call's `from` |
-| `lost` | Numbers of earlier calls of this agent whose answer it never got ([part 8](#what-was-read-and-never-arrived)) | Millryte |
+| `lost` | For a call that asks for an inbox: the numbers of earlier calls whose messages never reached this agent ([part 8](#what-was-read-and-never-arrived)). Otherwise empty | Millryte |
 | `call` | The call's number, or `null` for one made here | The call |
 
 A command gets it in the variable `MILLRYTE_CALLER`, and so does the server that is started for an agent tool. A page request has it in
@@ -281,13 +284,32 @@ with what it returns: the finished words and the finished caller object.
 In this order, and each only if the one before passed:
 
 1. The key is on the approved list.
-2. The line can be read, and what it asks for is on [the fixed list](#7-the-fixed-lists), every argument included.
+2. The line can be read, and what it asks for is on [the fixed list](#7-the-fixed-lists), every argument included. For a page, the request is [one that may be said](#what-a-page-request-may-say).
 3. A change on a page that is marked `sign-off` needs a Mac that may sign off.
 4. The files are all there and within the limits.
 5. **It throws away** any `MILLRYTE_CALLER` or `Millryte-Caller` that came with the call, in any spelling, and builds its own.
 6. **In one step, it looks at the key again and notes the number.** The files took their time to arrive, and the Mac may have been removed meanwhile. So its call is either noted or refused.
 
 The joined Mac may refuse earlier, to save a trip and to give a better message. That check does not count.
+
+### What a page request may say
+
+`method`, `path` and `headers` are text from the other Mac. Written into a request as they come, a line break in one of them would begin a second request, which nobody checked and which has no `Millryte-Caller`. So before anything is compared or passed on:
+
+| Part | What is allowed. Anything else is refused as `malformed` |
+|---|---|
+| `method` | `GET` and `HEAD` in a `page`. `POST`, `PUT`, `PATCH` and `DELETE` in a `call`. In capitals, and no other |
+| `path` | One `/` at the start and not two, then only visible ASCII characters: no space, no control character, no line break, no `\` and no `#` |
+| A part of the path, between two `/` and before any `?` | Not empty, except after the last `/`. Not `.` or `..`. No encoded `/`, `\`, `.` or control character, in either case of the letters |
+| The name of a header | Letters, digits and `-`, at least one |
+| The value of a header | Visible ASCII characters, spaces and tabs |
+| A body | Only in a `call`. A `page` that announces one is refused |
+
+- **These headers are thrown away and set anew by Millryte**, in any spelling: `Host`, `Origin`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `Expect`, `TE`, `Trailer`, every one that begins with `Proxy-`, and
+  `Millryte-Caller`. `Content-Length` is the size of the body that really came.
+- **Every request has a connection of its own** to the tool, with `Connection: close`. Millryte reads one answer from it and closes it.
+- **A `{…}` in the list stands for exactly one part of the path**, compared before anything is decoded. What stands after `?` is not compared, and is passed on.
+- The joined Mac holds the headers of an answer to the same two rules before it gives them to the browser.
 
 **The object can only take rights away.** A tool must hold to this:
 
@@ -312,7 +334,8 @@ decisions is the sign-in and the passphrase. Over the link it is different: ther
 
 *Example.* A changed Millryte on the laptop sends `floor serve`, which is not on the list. The answer is `not_allowed`, and no tool was started.
 
-*Test.* With a joined side that checks nothing: each command that is left off, an unlisted argument, a page change that is not listed, one marked
+*Test.* With a joined side that checks nothing: a line break and a second request in `method`, in `path`, and in the name and the value of a header, each refused before a byte reaches the tool. An encoded `/` where the list has `{id}`. A `GET` with a body.
+Then each command that is left off, an unlisted argument, a page change that is not listed, one marked
 `sign-off`, and a header in odd spelling. Switch the right off while a page is open: the next click is refused.
 
 ## 4. Versions
@@ -375,7 +398,12 @@ the number together**, so one Mac cannot ask for another's calls.
 | The update lock is held, just before the tool starts | `started` |
 | The tool has ended | `ended`, with exit code, both outputs and files |
 
-- **A number that is known never runs again.** Whatever arrives under it gets the answer that an `ask` would get. If its arguments have another SHA-256, it is refused as `malformed`, because it is another call.
+**Of a change on a page only this is noted:** Mac, number, tool, the line of the list, time, state, and the `status` of the answer. **No headers, no body, and no SHA-256 of them, in neither direction.** They hold the sign-in cookie, the rulebook's
+token and the passphrase, which the tools keep in memory only. On the disk every agent on that Mac could read them, as the same user, and sign off with them. The hash of a short passphrase can be guessed. So the body goes from the link to the tool in
+memory, on both Macs, and nothing of it is written to a file, a log or an error message.
+
+
+- **A number that is known never runs again.** Whatever arrives under it gets the answer that an `ask` would get. If its arguments have another SHA-256, which only a command and an agent tool have, it is refused as `malformed`, because it is another call.
 - **Results are kept for 24 hours, numbers for 30 days.** An `ask` for an older one is answered `too_old`.
 - **A number that is not known counts as never arrived only if the numbers are whole since it was made.** `calls.db` says from when on it is whole, and the app writes the time into it once a minute while it runs. When the app opens it and
   that time is missing, in the future or more than five minutes ago, it is whole only from now on. That is so for a new one, for one that was put back from a copy, and after a longer pause. An `ask` whose `age` reaches
@@ -398,12 +426,13 @@ The connection can break at any moment. **The joined Mac never sends the call ag
 {"ask":{"number":"7f3a9c0e5b1d4e2f8a6b0c9d1e2f3a4b","age":12,"wait":true}}
 ```
 
-`age` is how many seconds ago the number was made, so that the clocks of the two Macs do not matter. With `wait`, the answer to a call that still
+`age` is how many seconds ago the number was made, so that the clocks of the two Macs do not matter. **It counts the time that a Mac sleeps**, so it is taken from `mach_continuous_time`. The usual clock of a
+program, Rust's `Instant` too, stands still during sleep, and an `age` that is too small would turn `unknown` into `never`. Who does not know the age sends `null`, and then a number that is not known is `unknown`. With `wait`, the answer to a call that still
 runs comes when it has ended. The answer has the form of every other, with one of these states:
 
 | `state` | What happened | What the agent gets |
 |---|---|---|
-| `ended` | **It ran** | Its output and exit code, as if nothing had happened, or that [the output is too large](#the-answer). After 24 hours only that it ran, and its exit code |
+| `ended` | **It ran** | For a page: only that it was done, and the `status`. Otherwise its output and exit code, as if nothing had happened, or that [the output is too large](#the-answer). After 24 hours only that it ran, and its exit code |
 | `never` | **It never arrived.** The number is now noted, so that a late arrival is not run either | 75: "The link to Tower broke before the call arrived. Nothing was done. You can run it again." |
 | `unknown` | **It started, and its end is not known**, or [the numbers are not whole](#5-call-numbers) since it was made | 76: "… It may have been done. Look before you repeat it", and for a tool with a search, which one |
 | `stopped` | It waited, and Millryte ended it ([part 8](#8-commands-that-wait)), with the reason as a text | 75, and that text |
@@ -430,10 +459,11 @@ stateDiagram-v2
 76 and "The link to Tower broke. The call may have been done. When the link is back, `millryte call 7f3a…` says what became of it." If
 **no byte of the call had left**, it is 69, and nothing was done.
 
-**`millryte call <number>`** asks without `wait` and gives the answer again, output, files and exit code. It works for this Mac's own calls.
+**`millryte call <number>`** asks without `wait`, with `age` as `null`, and gives the answer again, output, files and exit code. It works for this Mac's own calls.
 
 *Test.* Cut the link before the line, inside the files, after `arrived`, while the tool runs, and inside the answer. Kill either app at each of these
-places. Then the tool ran once or not at all, and the agent was told which. Deliver a call late, after its `ask`: it does not run. Let a call run, put an older `calls.db` in place, and ask: `unknown`, not `never`.
+places. Then the tool ran once or not at all, and the agent was told which. Sign in, choose a passphrase and unlock the rulebook over the link, also with a break in each, then search `~/.millryte` and the logs of both Macs for the cookie, the token and the passphrase: not there.
+Deliver a call late, after its `ask`: it does not run. Let a call run, put an older `calls.db` in place, and ask: `unknown`, not `never`.
 
 ## 6. Files
 
@@ -445,7 +475,7 @@ If the JSON that names them cannot be read, only that file is sent, and the tool
 - It opens them all and checks the sizes before it sends anything. One that is missing, is no plain file, cannot be read, or makes the call too
   large is refused with 64, and the message has its path as the agent wrote it. Nothing was recorded.
 - `-` means standard input, where the list allows it, and for one argument only. A command that does not take it gets an empty one.
-- The Mac with the records writes them into a folder made for this call, with random letters in its name and mode 0700, and puts those paths
+- For a command, the Mac with the records writes them into a folder made for this call, with random letters in its name and mode 0700, and puts those paths
   into the tool's words. **A `name` is one or more plain parts with `/` between.** One that is empty, begins with `/`, or has a part
   `.` or `..` or a control character is refused. **Each file has a folder of its own**, and the files of one folder
   argument share one, so two files with the same name do not meet. Two names in one folder that differ only in capitals are refused. The time of the last change is set as sent, because
@@ -504,7 +534,7 @@ Each line has how it is run, the tool, the words of the command, and then every 
 | `--repo=>docs/desk/*` | A folder to write to. What may come out is one folder of this name in it |
 | `waits:--in` | With this argument it is a [command that waits](#8-commands-that-wait) |
 
-`--json` is allowed for every command of the Floor, the rulebook and Review Desk. `--db`, `--help`, `-h`, `-V` and the word `help` are never sent, and
+`--json` is allowed for every command of the Floor, the rulebook and Review Desk, before the words or after them. `--db`, `--help`, `-h`, `-V` and the word `help` are never sent, and
 `--version` only where a line has it. **No command
 needs the right to sign off, because no command signs off.**
 
@@ -716,6 +746,7 @@ sign-off  drafting-desk POST /api/sessions/{slug}/points/{reference}/heard/{id}
 sign-off  drafting-desk POST /api/sessions/{slug}/points/{reference}/withdrawal/{id}
 sign-off  drafting-desk POST /api/sessions/{slug}/decisions/{reference}/not-why
 
+free      review-desk POST /use
 free      review-desk POST /api/v1/developer/sign-in
 free      review-desk POST /api/v1/reviews
 free      review-desk POST /api/v1/reviews/{id}/messages
@@ -791,17 +822,28 @@ The answer is `{"stopped":true}`, or `false` when the call goes on.
 
 ### What was read and never arrived
 
-Reading an inbox marks the messages as read, and then the answer can be lost for good: the laptop sleeps, or the agent's command was stopped. This is not only so for commands that wait. So the tool can give such messages out again:
+Reading an inbox marks the messages as read, and then the answer can be lost for good: the laptop sleeps, or the agent's command was stopped. This is not only so for commands that wait. So the tool can give such messages out again.
 
-1. When the joined Mac has given an answer to the agent, it sends `{"got":{"number":"…"}}`. The answer is `{"got":true}`.
-2. **`lost` in the caller object** has the numbers of all calls of the same agent, by `mac` and `workspace`, to the same tool, that are `ended`, `stopped` or `unknown` without a `got`, and that nobody waits for any more: `stop` was sent, or the joined Mac was away for two minutes.
-3. A tool notes the call's number with whatever that call marked as read. **When it is asked for an inbox, by any command or agent tool, it first takes back the marks of the calls in `lost`**, and so gives those messages again.
-4. A number leaves `lost` when a later call that had it in its object was got, or after 24 hours.
+| | Which |
+|---|---|
+| **They mark messages as read** | `floor inbox`, `floor read`, `drafting-desk inbox`, and the agent tools `floor_inbox` and `floor_read` |
+| **They ask for an inbox** | The same without the two that read one thread |
+
+1. Whoever gave the answer to the agent says so: the launcher when it has written the whole output without an error, the MCP process when it has written the reply. Not if the output was too large to send. It sends `{"got":{"number":"…"}}` over `calls.sock`, for the calls in the first row only, and the app
+   passes it on. The answer is `{"got":true}`. A `got` that cannot be sent is dropped, and those messages come twice.
+2. **A call of the first row is lost** if it is `ended`, `stopped` or `unknown`, has no `got`, and `stop` was sent for it or two minutes have gone by since.
+3. **Only a call that asks for an inbox carries `lost`**: all lost calls of the same agent to the same tool. The same agent is `mac` and `workspace`, or `mac` and `session` outside Allele, by [the one rule](#2-who-made-it). Without either there is no `lost`.
+4. A tool notes the call's number with whatever that call marked as read. When it is asked for an inbox it **first takes back the marks of all calls in `lost`**, also those from another drafting session, and then answers as usual. A number that it does not
+   know, or whose marks it has taken back already, changes nothing.
+5. **A number leaves `lost` only when a call that carried it was itself got and ended with 0**, or after 24 hours. Until then every inbox call carries it. No other call, such as `floor say`, touches it.
+
+`floor brief` is not among them: it stops notices for what it showed, but leaves the messages in the inbox. In Review Desk a message is marked by its number, after the agent has it, so the same command can simply be given again.
 
 So a message is given out **again rather than never**. The agent can see one twice only if its first answer arrived and the `got` for it did not. The number of a message is the same both times.
 
 *Test.* Break the link for 20 seconds while `drafting-desk inbox --wait` waits, and write on the page in that time: the agent gets the message once. Break it for three
-minutes: the page stops showing "listening", and the command ends with 75. A message written in those three minutes comes with the next plain `drafting-desk inbox`, also after `/clear`. The same with `floor inbox --wait` and the agent tool `floor_inbox`. Kill the command on the joined Mac: the process on the other one is gone within five seconds.
+minutes: the page stops showing "listening", and the command ends with 75. A message written in those three minutes comes with the next plain `drafting-desk inbox`, also after `/clear`. The same with `floor inbox --wait` and the agent tool `floor_inbox`. Lose the answer to a `floor inbox`, run `floor say`, then `floor inbox`: the messages come. Lose that answer too: they come with the next one. Two agents outside Allele on one Mac: neither gets
+the other's. Kill the command on the joined Mac: the process on the other one is gone within five seconds.
 
 ## 9. Notices and session states
 
@@ -905,7 +947,8 @@ The 45 seconds for an agent tool are not among them. They come from [the MCP pro
 - **A tool that is older than this agreement and started by its full path** does not look at `mac.json`. On a joined Mac it would make a new, empty store. The tools in the app do look.
 - **A call whose end is not known** has to be looked up by the agent. Only a tool could undo it.
 - **If the Mac with the records is off, nothing works** on the joined ones. That is chosen (R-15).
-- Results are on the disk of the Mac with the records for 24 hours, readable by its user only.
+- Results of commands and agent tools are on the disk of the Mac with the records for 24 hours, readable by its user only. Those of pages are never there.
+- **A copy of `calls.db` that is less than five minutes old** counts as whole when it is put back. A call made after the copy can then be answered with `never` although it ran.
 
 ## Changing this agreement
 
