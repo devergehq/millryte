@@ -635,9 +635,15 @@ note that the agent was there.
 
 ### Changes on pages
 
-`GET` and `HEAD` are allowed for every address of the four tools. Any other request must be here. **`free` is a change that decides nothing**: signing
-in, saying that a page is in use, and writing a message. **Everything else is `sign-off`**, which is wider than the three acts that D-2 names,
-because an agent beside a signed-in page could otherwise choose, dismiss or answer in the user's name.
+`GET` and `HEAD` are allowed for every address of the four tools. Any other request must be here, and **one that is not here is refused**, whatever the
+Mac may do.
+
+> **A change is a decision, and needs the right to sign off, if afterwards the record says that the user confirmed, chose, answered, added, changed, dismissed,
+> closed, reopened, removed or allowed something in the work, or if it sets or enters the passphrase for that.**
+
+Everything else is `free`: signing in to a page, saying that a page is in use, and asking somebody for something or telling them something, which includes asking for a review. If in doubt, it is a decision. This is wider than the three
+acts that D-2 names, because an agent beside a signed-in page could otherwise choose, dismiss or answer in the user's name. Closing and reopening a thread on the Floor
+is `free`, because agents may do the same with a command, and it decides nothing about the work.
 
 ```text
 free      drafting-desk POST /use
@@ -694,8 +700,9 @@ sign-off  rulebook POST /decide
 
 With taking a review comes `sign-off review-desk POST /api/v1/reviews/{id}/release`, the user's own release.
 
-**A message is free, and it is no decision.** An agent that reads one from a Mac that may not sign off must not take it for an approval. So the tool
-shows the Mac with each message, and gives `sign_off` of that moment with it to the agent.
+**A message is free, and it is no approval.** A tool stores the `mac` and the `sign_off` of that moment with each message from a page. If `sign_off` was false, it says so in both
+places: on the page, "from Laptop, no approval", and to the agent, `"mac_name":"Laptop","approval":false` beside the text. An agent must not take
+such a message for a yes, whatever its words are.
 
 *Test.* One that compares the lists with the tools in the bundle, before each release: every command and argument in their `--help`, every agent
 tool, and every page route that is not `GET`. Something new in a tool fails it until it is put on a list or left off by name.
@@ -767,7 +774,8 @@ and the answer is Allele's own, unchanged, or an error of the same form with one
 | **`not_known`**: the link broke after the notice was sent | As before | Ask again with the same `notice` |
 
 - **A notice waits in the tool's own store**, on the Mac with the records, until the answer says delivered or ended (D-15). There it survives every restart. Millryte
-  keeps no queue. So after two days away a session gets one notice with what is new then, and not fifty old ones.
+  keeps no queue. **So a move of the records takes the waiting notices along** with the stores (DEV-2006), and the new Mac sends them. Their ids stay the same, and each Mac keeps its own list
+  of the ids that it delivered, so none is typed twice because of a move. So after two days away a session gets one notice with what is new then, and not fifty old ones.
 - **`notice` is what makes it once.** The Mac with the session notes it in `~/.millryte/notices.db`, on the disk, before it asks Allele, and Allele's answer after. If an
   id comes again that was delivered, it gives the same answer and types nothing. If it was noted and has no answer, because Millryte ended in between, that is
   `prompt_delivery_unconfirmed`. Any other answer means that nothing was typed, and the same id may be tried again. Ids are kept for 30 days.
@@ -799,6 +807,22 @@ kill during it, at most once.
 the header appear only on Macs that were joined, for which all tools come in the same bundle and know them. The link has its own number, also 1.
 
 *Test.* All tests of the last release pass unchanged. Compare the environment, the start line and the files in `~/.millryte` before and after, on a Mac that never joined.
+
+## Chosen, not measured
+
+These numbers are a first choice. Nobody has measured them between two real Macs. The ticket named here does, and changes them here if they are wrong.
+
+| What | Now | Measured in |
+|---|---|---|
+| Connecting again after a break | 60 seconds, and two minutes for a command that waits | DEV-1995 |
+| Until a waiting command is ended, because its Mac is away | Two minutes | DEV-1995 |
+| How long results and numbers are kept | 24 hours, 30 days | DEV-1995 |
+| Running calls when the app quits | 30 seconds | DEV-1995 |
+| The line of an exchange | 1 MB | DEV-1995 |
+| The files of one call, or of one answer | 64 MB together | DEV-1996 |
+| The answer to a notice, and the first new try | 60 seconds, 5 seconds | DEV-1997 |
+
+The 45 seconds for an agent tool are not among them. They come from [the MCP process](tool-agreement.md#the-mcp-process).
 
 ## Limits
 
