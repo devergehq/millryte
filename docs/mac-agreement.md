@@ -45,7 +45,7 @@ sequenceDiagram
 The launcher and the app read it.
 
 ```json
-{"format":1,"role":"joined","id":"3b6a…64 characters…","name":"Laptop","records":{"id":"c01d…64 characters…","name":"Studio"},"macs":[]}
+{"format":1,"role":"joined","id":"3b6a…64 characters…","name":"Laptop","records":{"id":"c01d…64 characters…","name":"Tower"},"macs":[]}
 ```
 
 | What is there | What it means |
@@ -63,6 +63,14 @@ name can change, and two Macs can have the same one.
 store variable that names a copy. A store variable without safe mode is refused with 78, because a joined Mac's own old
 records would be the likeliest thing it names.
 
+**The tools refuse it too, and not only the launcher.** Whenever a tool is about to open a store outside safe mode, it looks at `mac.json` in
+Millryte's folder. If the Mac is `joined`, or the file cannot be read, it refuses with 78, or with `isError`, and creates nothing. That also reaches the programs that were already
+running when the Mac was joined: an agent's MCP process can be many releases old and knows nothing of this file, but it starts the tool that is in the app now.
+
+**`mac.json` is read again for each command, each request of an agent and each page request**, never kept. **The role changes in one step**, with the update lock held alone, as when a
+store changes version: commands wait, the four tools stop, the file is written, `swaps` in the journal goes up by one, and the lock is let go. So no command is halfway through a
+store at that moment, and a waiting command ends at its next look with "updated, start me again". This holds for joining, for leaving, and for both Macs in a move.
+
 ## 1. A call and its answer
 
 Two Macs keep one encrypted connection. How they join and connect is not part of this text. **Every exchange has a two-way
@@ -76,18 +84,19 @@ The first stream after connecting says [hello](#4-versions). After that, the kin
 | `{"call":{...}}` | Joined Mac | Something to run: a command, an agent tool or a change on a page. Always with a number |
 | `{"ask":{...}}` | Joined Mac | What became of a number ([part 5](#5-call-numbers)) |
 | `{"stop":{...}}` | Joined Mac | Nobody waits for this call any more ([part 8](#8-commands-that-wait)) |
+| `{"got":{...}}` | Joined Mac | The agent has the answer to this call ([part 8](#what-was-read-and-never-arrived)) |
 | `{"list":{}}` | Joined Mac | The [fixed lists](#7-the-fixed-lists) and the agent tools with their descriptions |
 | `{"page":{...}}` | Joined Mac | A page or a part of one, to read. No number |
 | `{"sign_in":{"tool":"floor"}}` | Joined Mac | A sign-in link, for a click in its menu |
 | `{"sessions":{...}}` | Mac with the records | A question or a notice to the other Mac's Allele ([part 9](#9-notices-and-session-states)) |
 
 An unknown kind is answered with `{"refused":{"code":"unknown_kind","text":"…"}}`. A line is at most 1 MB, and everything announced
-after one at most 64 MB together. More than that is refused, in both directions.
+after one at most 64 MB together. A call that is larger is refused. [An answer that is larger](#the-answer) says so.
 
 ### The call
 
 ```json
-{"call":{"number":"7f3a9c0e5b1d4e2f8a6b0c9d1e2f3a4b","kind":"command","tool":"review-desk","command":"evidence put","args":[["--review","7"],["--file",{"file":0}],["--dir",{"files":[1]}]],"stdin":null,"from":{"project":"bakery","workspace":"9f2c1a7b","session":"5f0e1d2c-0000-4000-8000-000000000001","agent":null},"files":[{"name":"evidence.json","size":5120,"modified":1798416000},{"name":"shots/login.png","size":88211,"modified":1798416000}]}}
+{"call":{"number":"7f3a9c0e5b1d4e2f8a6b0c9d1e2f3a4b","kind":"command","tool":"review-desk","command":"evidence put","args":[["--review","7"],["--file",{"file":0}],["--dir",{"files":[1]}]],"stdin":null,"start_within":41,"from":{"project":"bakery","workspace":"9f2c1a7b","session":"5f0e1d2c-0000-4000-8000-000000000001","agent":{"floor":null,"rulebook":null}},"files":[{"name":"evidence.json","size":5120,"modified":1798416000},{"name":"shots/login.png","size":88211,"modified":1798416000}]}}
 ```
 
 | Field | Meaning |
@@ -97,6 +106,7 @@ after one at most 64 MB together. More than that is refused, in both directions.
 | `tool`, `command` | One of the four, and the words of a line of the fixed list |
 | `args` | In the order given. `["--name","value"]`, `["--flag"]`, or `["","value"]` for one without a name |
 | `stdin` | The number of a file in `files` when an argument is `-`, otherwise `null` |
+| `start_within` | How many seconds the call may still wait before its tool starts, counted from when the line arrives: what is left of the 45 for an agent tool, of 60 for a command or a change on a page. After that it is refused with `updating` and never runs. So a call cannot start after the agent has given up on it |
 | `from` | What the agent's folder and environment say. **A claim**, and there is no field for the Mac |
 | `files` | What follows the line, in this order: name, size in bytes, and when it was last changed, in Unix seconds |
 
@@ -114,8 +124,11 @@ after one at most 64 MB together. More than that is refused, in both directions.
 {"answer":{"number":"7f3a9c0e5b1d4e2f8a6b0c9d1e2f3a4b","state":"ended","exit":0,"stdout":412,"stderr":0,"files":[]}}
 ```
 
-Then come the bytes: standard output, standard error, the files. `state` is one of [five words](#after-a-break). For a tool, standard
+Then come the bytes: standard output, standard error, the files. `state` is one of [six words](#after-a-break). For a tool, standard
 output is its reply. For a page there are `status` and `headers`, and standard output is the body.
+
+**An answer that is too large** is no refusal, because the call ran: it is `ended`, with the exit code, the sizes and `"too_large":true`, and no bytes follow. The joined Mac ends with 74 and says that it
+ran, with which exit code, and how large the output is.
 
 **The joined Mac prints both outputs as they are and ends with the same exit code.** What it says itself goes to standard error, in one
 line, and with `--json` also to standard output as `{"error":"…"}`. It uses these codes, which none of the four tools uses for a
@@ -123,10 +136,10 @@ command that ran, with 75 and 78 as in the other agreement:
 
 | Code | When | Was anything done? |
 |---|---|---|
-| 64 | Words that the fixed list cannot read, such as an option without its value | No |
+| 64 | Words that the fixed list cannot read, such as an option without its value. **The one difference in exit codes:** on the Mac with the records the tool itself says so, with 2, or 1 for Review Desk | No |
 | 69 | The Mac with the records cannot be reached, or Millryte does not run on this Mac | No |
-| 74 | It ran, but its files could not be written here. `millryte call <number>` gets them again | Yes |
-| 75 | Not now: an update, a move of the records, or a call that never arrived | No |
+| 74 | It ran, but its output is too large to send, or its files could not be written here. Then `millryte call <number>` gets them again | Yes |
+| 75 | Not now: an update, a move of the records, a call that never arrived, or a waiting command that was ended | No |
 | 76 | **The end is not known** | Perhaps. The message says how to look |
 | 77 | Not allowed from another Mac, or this Mac is no longer approved | No |
 | 78 | The versions don't fit, or `mac.json` cannot be read | No |
@@ -143,17 +156,37 @@ unchanged:
 | `not_allowed`, `not_approved`, `sign_off` | 77 |
 | `updating`, `moving` | 75 |
 | `file`, `too_large`, `unknown_kind`, `malformed` | 64 |
-| `unavailable`: the tool cannot be started there | 69 |
+| `unavailable`: the tool cannot be started there, or the call cannot be noted | 69 |
 
 An unknown `code` is shown with its text and ends with 77. **Refused always means that nothing was done.**
 
-**An agent's connection** (`millryte mcp`, `floor mcp`, `rulebook mcp`) works on a joined Mac as in
-[the MCP process](tool-agreement.md#the-mcp-process), with one difference: instead of starting a server for a request, it sends a call,
-and the Mac with the records starts that server, by steps 1 to 4 there. The 45 seconds, the order and "passed on once" hold. What the table
-above says with an exit code, it says as a result with `isError`. `initialize` and `tools/list` are answered from
-`{"list":{}}`, and from the kept list while the link is down, so a session never loses its tools over it.
+### From the agent to the Millryte on its own Mac
 
-**`--help`, and `--version` where the list does not have it**, are answered by the tool on the joined Mac, and so is a command without its second word, such as
+The launcher and the MCP process give their calls to the Millryte on their own Mac, at `~/.millryte/calls.sock`, mode 0600. It is a socket of its own, because `app.sock` takes one short line. **What is said
+there is the same as between the Macs:** a connection stands for a stream, and begins with a [`hello`](#4-versions) each way, so that a launcher or an MCP process that is a release older or newer is judged by the same rule. Then
+comes one exchange, `call`, `ask`, `stop` or `list`, with its bytes. The app passes it on and changes nothing in it.
+
+1. The launcher reads `mac.json`, then the journal under the shared lock, as [today](tool-agreement.md#the-launcher). While commands must wait on this Mac, it waits, for up to 60 seconds, and ends with 75. **It lets the lock
+   go before it sends the call**: no store is opened here, and an update of this Mac must not wait for the other one.
+2. It connects. If the app is not there, it tries again for 10 seconds, because the app may just be restarting, and then ends with 69. Nothing was done.
+3. If the connection to the app breaks after the call was sent, it connects again and [asks](#after-a-break), as over the link.
+
+If the versions do not fit here, the text says to open a new session, because the older one is a program that is still running.
+
+**An agent's connection** (`millryte mcp`, `floor mcp`, `rulebook mcp`) works on a joined Mac as in [the MCP process](tool-agreement.md#the-mcp-process), with one difference: instead of starting a server for a
+request, it sends a call, and the Mac with the records starts that server, by steps 1 to 4 there. The 45 seconds count from when the agent's request arrived, over both Macs together. The order and "passed on once" hold. What
+the table above says with an exit code, it says as a result with `isError`.
+
+**`initialize` and `tools/list` are answered from the list** that the Mac with the records sends, and from the kept one while the link is down, so a session never loses its tools over it:
+
+```json
+{"list":{"commands":"read  floor search <TEXT>\n","pages":"free      floor POST /use\n","agents":{"floor":{"initialize":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"floor","version":"0.8.0"},"instructions":"…"},"tools":[{"name":"floor_search","description":"…","inputSchema":{"type":"object"}}]}}}}
+```
+
+`commands` and `pages` are the text of the two lists. `agents` has, for each tool that has a server, its own answer to `initialize`, and the tools of its `tools/list` that `agent-tools.txt` allows. A tool that gave no answer there
+is left out, and is then as [there](tool-agreement.md#one-connection-for-all-four).
+
+**`--help`, `-h`, `-V`, the word `help`, and `--version` where the list does not have it**, are answered by the tool on the joined Mac, and so is a command without its second word, such as
 `drafting-desk sheet`. They open no store. `review-desk draft show --version 2` is an ordinary argument.
 
 ### Pages
@@ -186,7 +219,7 @@ Today a tool finds out who calls it from its folder and its environment. For a c
 says it, in one JSON object**, the same for all four tools:
 
 ```json
-{"format":1,"mac":"3b6a…64 characters…","mac_name":"Laptop","here":false,"project":"bakery","workspace":"9f2c1a7b","session":"5f0e1d2c-0000-4000-8000-000000000001","agent":null,"sign_off":false,"call":"7f3a9c0e5b1d4e2f8a6b0c9d1e2f3a4b"}
+{"format":1,"mac":"3b6a…64 characters…","mac_name":"Laptop","here":false,"project":"bakery","workspace":"9f2c1a7b","session":"5f0e1d2c-0000-4000-8000-000000000001","agent":{"floor":null,"rulebook":null},"sign_off":false,"call":"7f3a9c0e5b1d4e2f8a6b0c9d1e2f3a4b","lost":[]}
 ```
 
 | Field | Meaning | Where it comes from |
@@ -197,7 +230,8 @@ says it, in one JSON object**, the same for all four tools:
 | `sign_off` | Whether that Mac may sign off (D-2) | The approved list, read again for every call |
 | `project`, `workspace` | Of the Allele session: the two folder names after `.allele/sessions/` in the agent's folder | The call's `from` |
 | `session` | `ALLELE_SESSION_ID`, or else `CLAUDE_CODE_SESSION_ID` | The call's `from` |
-| `agent` | `FLOOR_AGENT` for the Floor, `RULEBOOK_AGENT` for the rulebook | The call's `from` |
+| `agent` | `FLOOR_AGENT` as `floor`, and `RULEBOOK_AGENT` as `rulebook`. Each tool reads its own, also when the rulebook hands the object on to the Floor | The call's `from` |
+| `lost` | Numbers of earlier calls of this agent whose answer it never got ([part 8](#what-was-read-and-never-arrived)) | Millryte |
 | `call` | The call's number, or `null` for one made here | The call |
 
 A command gets it in the variable `MILLRYTE_CALLER`, and so does the server that is started for an agent tool. A page request has it in
@@ -212,20 +246,22 @@ the header `Millryte-Caller`, on one line, with every character outside ASCII wr
 | The variable is there and cannot be read, `format` is unknown, or `mac` is missing | **It refuses**: a command with 78, before it opens the store, an agent tool with `isError`, a page with `400`. It never goes on as today |
 
 - **`null` is an honest answer.** A person in a plain terminal has no project and no session. What needs one refuses and says what is missing, as
-  taking a review does without a session.
-- **The same project and folder on two Macs are two agents.** A tool that knows its callers again puts `mac` in front of what it uses today.
+  taking a review does without a workspace or a session.
+- **An agent in Allele is known by `mac` and `workspace` together, and by nothing else.** The `workspace` is the first eight characters of Allele's own session id, and stays for as long as the session does. All four tools use this one
+  rule: to know a caller again, to find the session in Allele, and to say who has taken a review. The same project and folder on two Macs are two agents.
+- **`session` is for showing it, and for an agent outside Allele**, which has no `workspace` and is known by `mac` and `session`. In Claude Code it is Claude's id, which Allele cannot find, and which changes after `/clear`. An agent
+  outside Allele cannot be woken, and its state is "not in Allele", never "ended".
 - **Show the Mac** wherever a session is shown, by the newest `mac_name` seen for that `mac`.
 - **A session named in an argument is on the caller's Mac.** `review-desk review link --session` stores the caller's `mac` with it.
-- `session` can change while a session goes on, after `/clear`. `project` and `workspace` don't. To find a session again, compare those first.
 
 **Rows from before.** At the first command, tool call or start with an object that has `here:true`, a tool notes that `mac` once, as *the Mac
 that rows without a Mac belong to*. It never changes it, so old rows keep the right Mac when the records move. It must do this at
 every kind of call, not only at one that needs it.
 
 **On the Mac with the records itself**, from the day its `mac.json` exists, the launcher gives each command the same object, with `here:true`, its own `mac` and
-`mac_name`, `sign_off:true` and `call:null`. It fills `project`, `workspace`, `session` and `agent` from the folder and the
+`mac_name`, `sign_off:true`, `call:null` and an empty `lost`. It fills `project`, `workspace`, `session` and `agent` from the folder and the
 environment, by the rules above. A server for pages learns the same from the start line, in a field that
-older tools ignore: `"mac":{"id":"c01d…","name":"Studio"}`. **A page request without the header** was made on that Mac.
+older tools ignore: `"mac":{"id":"c01d…","name":"Tower"}`. **A page request without the header** was made on that Mac.
 
 **A tool that starts another tool**, as `rulebook propose --from-post` starts the Floor, passes the variable on with the lock. The launcher removes
 a `MILLRYTE_CALLER` that it was given, and makes its own, **except when the update lock was handed on**, which it checks by the open file. The app
@@ -244,12 +280,12 @@ with what it returns: the finished words and the finished caller object.
 
 In this order, and each only if the one before passed:
 
-1. The key is on the approved list **now**. This and the noting of the number are one step, so a Mac that is being removed
-   either gets its call noted or is refused.
+1. The key is on the approved list.
 2. The line can be read, and what it asks for is on [the fixed list](#7-the-fixed-lists), every argument included.
 3. A change on a page that is marked `sign-off` needs a Mac that may sign off.
 4. The files are all there and within the limits.
 5. **It throws away** any `MILLRYTE_CALLER` or `Millryte-Caller` that came with the call, in any spelling, and builds its own.
+6. **In one step, it looks at the key again and notes the number.** The files took their time to arrive, and the Mac may have been removed meanwhile. So its call is either noted or refused.
 
 The joined Mac may refuse earlier, to save a trip and to give a better message. That check does not count.
 
@@ -298,7 +334,7 @@ people only, and nothing is decided by them. The Mac with the records may add `h
 
 Both sides work this out by themselves, with the same function, and there is no message about it. A connection that does not fit is closed with the reason `versions`.
 
-"Laptop has an older Millryte that Studio cannot work with. Update Millryte on Laptop. Nothing was done."
+"Laptop has an older Millryte that Tower cannot work with. Update Millryte on Laptop. Nothing was done."
 
 **A Millryte must speak the version before its newest one**, so two that are one release apart always fit.
 
@@ -312,7 +348,8 @@ Both sides work this out by themselves, with the same function, and there is no 
 | A command or argument, only on the joined Mac | Refused as not allowed. If the joined Mac's own list has it, the text says to update the Mac with the records |
 | The rows in a store | Nothing. Only the Mac with the records opens them |
 
-The caller object has a `format` of its own, and tools and app come in one bundle. So a tool never meets a format from another release.
+**The caller object has a `format` of its own.** On the Mac with the records it is made by the launcher and by MCP processes, and one of those can be many releases older than the tool that it starts. So a tool takes **every
+format there ever was**, up to its own, and refuses only one that it does not know. What an older format does not say, it takes as missing.
 
 **What the tests must pair.** The last release and the new version, **each in both roles**, with both built to take the same test settings:
 
@@ -338,13 +375,20 @@ the number together**, so one Mac cannot ask for another's calls.
 | The update lock is held, just before the tool starts | `started` |
 | The tool has ended | `ended`, with exit code, both outputs and files |
 
-- **A number that is known never runs again.** Whatever arrives under it gets the answer that an `ask` would get.
+- **A number that is known never runs again.** Whatever arrives under it gets the answer that an `ask` would get. If its arguments have another SHA-256, it is refused as `malformed`, because it is another call.
 - **Results are kept for 24 hours, numbers for 30 days.** An `ask` for an older one is answered `too_old`.
-- **When the app starts**, whatever is still `started` becomes `unknown`, and `arrived` becomes `never`, because the lock was not held and no tool ran.
-- Before the app quits, it lets running calls end, for up to 30 seconds. It ends [waiting ones](#8-commands-that-wait) at once.
-- An update that needs the lock waits for running calls, as for any command. A call that arrives meanwhile waits up to 45 seconds, then is refused with `updating`.
-- **Numbers and results move together with the records.** A move starts only when no call is `arrived` or `started`. Calls are refused with
-  `moving` from then until the new Mac has taken over (D-14).
+- **A number that is not known counts as never arrived only if the numbers are whole since it was made.** `calls.db` says from when on it is whole, and the app writes the time into it once a minute while it runs. When the app opens it and
+  that time is missing, in the future or more than five minutes ago, it is whole only from now on. That is so for a new one, for one that was put back from a copy, and after a longer pause. An `ask` whose `age` reaches
+  back before that gets `unknown`, never `never`, and the number is noted, so that a late arrival is not run.
+- **If `calls.db` cannot be opened or written, every call is refused** with `unavailable`, before a tool starts. It is not replaced by an empty one without the user.
+- **When the app starts**, whatever is still `started` becomes `unknown`, and `arrived` becomes `never`, because no tool had started. It deletes the folders of calls that nobody can ask for any more, and those without a number.
+- Before the app quits, it [ends the waiting calls](#8-commands-that-wait) at once and gives the others five seconds, because macOS kills it 15 seconds after asking, and stopping the tools can take seven. One that has not ended by then is `unknown` at the next start.
+- An update that needs the lock waits for running calls, as for any command. A call that arrives meanwhile waits as long as its `start_within` allows, then is refused with `updating`.
+- **Numbers and results move together with the records** (D-14), and the new Mac notes at once from when on they are whole. A move starts in this order:
+  1. New calls are refused with `moving`.
+  2. Calls that wait are ended, as [in part 8](#8-commands-that-wait), and the agent gets 75: "The records are being moved. Start this again in a few minutes."
+  3. The others run to their end. If one still runs after five minutes, the move is given up, calls are taken again, and the menu names that command and its Mac.
+  4. Only now, with no call `arrived` or `started`, the move begins.
 
 ### After a break
 
@@ -359,33 +403,37 @@ runs comes when it has ended. The answer has the form of every other, with one o
 
 | `state` | What happened | What the agent gets |
 |---|---|---|
-| `ended` | **It ran** | Its output and exit code, as if nothing had happened. After 24 hours only that it ran, and its exit code |
-| `never` | **It never arrived.** The number is now noted, so that a late arrival is not run either | 75: "The link to Studio broke before the call arrived. Nothing was done. You can run it again." |
-| `unknown` | **It started, and its end is not known** | 76: "… It may have been done. Look before you repeat it", and for a tool with a search, which one |
+| `ended` | **It ran** | Its output and exit code, as if nothing had happened, or that [the output is too large](#the-answer). After 24 hours only that it ran, and its exit code |
+| `never` | **It never arrived.** The number is now noted, so that a late arrival is not run either | 75: "The link to Tower broke before the call arrived. Nothing was done. You can run it again." |
+| `unknown` | **It started, and its end is not known**, or [the numbers are not whole](#5-call-numbers) since it was made | 76: "… It may have been done. Look before you repeat it", and for a tool with a search, which one |
+| `stopped` | It waited, and Millryte ended it ([part 8](#8-commands-that-wait)), with the reason as a text | 75, and that text |
 | `running` | It runs. Only without `wait` | |
 | `too_old` | Nothing is known | 76 |
 
 ```mermaid
 stateDiagram-v2
   [*] --> arrived: the check passed
-  [*] --> never: asked for, and not known
+  [*] --> never: asked for, not known, numbers whole
+  [*] --> unknown: asked for, not known, numbers not whole
   arrived --> started: lock held
   arrived --> never: the app ended
   started --> ended: the tool ended
   started --> unknown: the app ended first
+  started --> stopped: it waited, and Millryte ended it
   never --> [*]
   ended --> [*]
+  stopped --> [*]
   unknown --> [*]
 ```
 
 **If it cannot connect again** within 60 seconds, or within what is left of an agent tool's 45, the joined Mac does not know either. It ends with
-76 and "The link to Studio broke. The call may have been done. When the link is back, `millryte call 7f3a…` says what became of it." If
+76 and "The link to Tower broke. The call may have been done. When the link is back, `millryte call 7f3a…` says what became of it." If
 **no byte of the call had left**, it is 69, and nothing was done.
 
 **`millryte call <number>`** asks without `wait` and gives the answer again, output, files and exit code. It works for this Mac's own calls.
 
 *Test.* Cut the link before the line, inside the files, after `arrived`, while the tool runs, and inside the answer. Kill either app at each of these
-places. Then the tool ran once or not at all, and the agent was told which. Deliver a call late, after its `ask`: it does not run.
+places. Then the tool ran once or not at all, and the agent was told which. Deliver a call late, after its `ask`: it does not run. Let a call run, put an older `calls.db` in place, and ask: `unknown`, not `never`.
 
 ## 6. Files
 
@@ -399,7 +447,8 @@ If the JSON that names them cannot be read, only that file is sent, and the tool
 - `-` means standard input, where the list allows it, and for one argument only. A command that does not take it gets an empty one.
 - The Mac with the records writes them into a folder made for this call, with random letters in its name and mode 0700, and puts those paths
   into the tool's words. **A `name` is one or more plain parts with `/` between.** One that is empty, begins with `/`, or has a part
-  `.` or `..` or a control character is refused. The time of the last change is set as sent, because
+  `.` or `..` or a control character is refused. **Each file has a folder of its own**, and the files of one folder
+  argument share one, so two files with the same name do not meet. Two names in one folder that differ only in capitals are refused. The time of the last change is set as sent, because
   `drafting-desk linear refresh` takes it for the time of fetching.
 - The folder is the tool's working folder too, and is empty except for these. **No tool may use its working folder for anything else** when `here` is `false`.
 - **When the tool has ended, what came in is deleted.** A tool that needs a file later makes a copy beside its store, so that it moves with the records. Review Desk does this for
@@ -455,7 +504,7 @@ Each line has how it is run, the tool, the words of the command, and then every 
 | `--repo=>docs/desk/*` | A folder to write to. What may come out is one folder of this name in it |
 | `waits:--in` | With this argument it is a [command that waits](#8-commands-that-wait) |
 
-`--json` is allowed for every command of the Floor, the rulebook and Review Desk. `--db` and `--help` are never sent, and
+`--json` is allowed for every command of the Floor, the rulebook and Review Desk. `--db`, `--help`, `-h`, `-V` and the word `help` are never sent, and
 `--version` only where a line has it. **No command
 needs the right to sign off, because no command signs off.**
 
@@ -598,9 +647,11 @@ write review-desk review take --review= --repo= --pr= --head= --title= --ticket=
 write review-desk review release --review=
 ```
 
-`take` ends with 0 if this session has the review now or had it already, and with 1 if another one has it, with that Mac's name. From
-another Mac the session is always the one of the caller. `release` compares the `mac` only, so any session of the Mac that took a
-review can release it.
+- **What is taken is one round of a pull request:** repository, number and head commit, or the review's id, which stands for the same. A new round can be taken again.
+- **`take` ends with 0 only if this agent holds it now**, whether by this call or an earlier one. If it took it once, and it was released since, and another agent holds it, that is 1, with the name of that agent's Mac. If it was released and is free,
+  the call takes it again.
+- The agent is compared by [the one rule](#2-who-made-it): `mac` and `workspace`, or `mac` and `session` outside Allele. `release` compares the `mac` only, so any session of the Mac that took a review can release it.
+- **In normal mode** there is no object and no Mac to name. Both work by the folder and the session that the tool finds itself, all on this one Mac, and say "another session on this Mac".
 
 **What is left off, and why:**
 
@@ -645,12 +696,15 @@ Everything else is `free`: signing in to a page, saying that a page is in use, a
 acts that D-2 names, because an agent beside a signed-in page could otherwise choose, dismiss or answer in the user's name. Closing and reopening a thread on the Floor
 is `free`, because agents may do the same with a command, and it decides nothing about the work.
 
+**`unless:stands`** means that the change is `sign-off` if the JSON in its body has a field `stands` that is not `false`. On Drafting Desk such a message is an answer that stands. The check reads the body for this one word only, and refuses
+one that is no JSON object or has the field twice. The reply to a message there is a verdict, accept, change or not now, and so a decision.
+
 ```text
 free      drafting-desk POST /use
 free      drafting-desk POST /api/auth
 free      drafting-desk POST /api/projects/{slug}/questions
-free      drafting-desk POST /api/sessions/{slug}/messages
-free      drafting-desk POST /api/sessions/{slug}/messages/{id}/reply
+free      drafting-desk POST /api/sessions/{slug}/messages unless:stands
+sign-off  drafting-desk POST /api/sessions/{slug}/messages/{id}/reply
 sign-off  drafting-desk POST /api/projects/{slug}/questions/{reference}/answer
 sign-off  drafting-desk POST /api/sessions/{slug}/confirm
 sign-off  drafting-desk POST /api/sessions/{slug}/changes
@@ -715,18 +769,18 @@ calls. The command runs and waits on the Mac with the records, so nothing is ask
 - **They hold up no update.** They let go of the lock and the store between two looks, as [there](tool-agreement.md#what-a-tool-must-do). "updated, start me again"
   arrives as any other output does.
 - **A short break ends nothing.** The joined Mac connects again and asks for the number with `wait`. For these it tries for two minutes and not one.
-  What the command found meanwhile was marked as read, and is kept with the number, so it is given out then and not lost.
+  What the command found meanwhile is kept with the number, and is given out then.
 - **When nobody listens any more, the command must end**, because Drafting Desk shows "listening" for as long as it runs. The Mac with the records ends it with SIGTERM
 
   | When | What the agent gets |
   |---|---|
   | The agent's command was stopped, and the joined Mac sent `stop` | Nothing. It is gone |
-  | The joined Mac has not been connected for two minutes | 75, from the joined Mac itself: "Studio could not be reached for two minutes. Start this again when it is back" |
-  | The app quits, or that Mac is removed | 75, or 77 |
+  | The joined Mac has not been connected for two minutes | 75, from the joined Mac itself: "Tower could not be reached for two minutes. Start this again when it is back" |
+  | The app quits, or the records are being moved | 75, and which of the two |
+  | That Mac is removed | 77 |
 
+- **A call that was ended like this is `stopped`**, and not `ended`, so a laptop that wakes up hours later and asks gets 75 and not the code of a signal.
 - **Only commands with a `waits:` mark are ever ended.** For any other call `stop` only means that the answer is not wanted now. It runs to its end, and its result is kept.
-- **A result that nobody got** within these two minutes stays for 24 hours. The next waiting command of the same Mac and session with the same words gets it first, before a
-  new one is started, and only one does. So a message that was marked as read during a break still reaches the agent, once.
 - They can wait on without a limit of time. An agent tool never waits: `floor_inbox` has no `wait`.
 
 ```json
@@ -735,24 +789,36 @@ calls. The command runs and waits on the Mac with the records, so nothing is ask
 
 The answer is `{"stopped":true}`, or `false` when the call goes on.
 
+### What was read and never arrived
+
+Reading an inbox marks the messages as read, and then the answer can be lost for good: the laptop sleeps, or the agent's command was stopped. This is not only so for commands that wait. So the tool can give such messages out again:
+
+1. When the joined Mac has given an answer to the agent, it sends `{"got":{"number":"…"}}`. The answer is `{"got":true}`.
+2. **`lost` in the caller object** has the numbers of all calls of the same agent, by `mac` and `workspace`, to the same tool, that are `ended`, `stopped` or `unknown` without a `got`, and that nobody waits for any more: `stop` was sent, or the joined Mac was away for two minutes.
+3. A tool notes the call's number with whatever that call marked as read. **When it is asked for an inbox, by any command or agent tool, it first takes back the marks of the calls in `lost`**, and so gives those messages again.
+4. A number leaves `lost` when a later call that had it in its object was got, or after 24 hours.
+
+So a message is given out **again rather than never**. The agent can see one twice only if its first answer arrived and the `got` for it did not. The number of a message is the same both times.
+
 *Test.* Break the link for 20 seconds while `drafting-desk inbox --wait` waits, and write on the page in that time: the agent gets the message once. Break it for three
-minutes: the page stops showing "listening", and the command ends with 75. Kill the command on the joined Mac: the process on the other one is gone within five seconds.
+minutes: the page stops showing "listening", and the command ends with 75. A message written in those three minutes comes with the next plain `drafting-desk inbox`, also after `/clear`. The same with `floor inbox --wait` and the agent tool `floor_inbox`. Kill the command on the joined Mac: the process on the other one is gone within five seconds.
 
 ## 9. Notices and session states
 
 A tool wakes a session, or asks how it is, through the Allele on its own Mac. For sessions on other Macs it asks Millryte, **in the same words**.
 
-**Millryte's socket** is `~/.millryte/sessions.sock`, mode 0600, on the Mac with the records. It speaks `allele.ext/1`, one line of JSON each way, and
+**Millryte's socket** is `~/.millryte/sessions.sock`, on the Mac with the records. **`~` is the home folder that macOS has for the user, not `HOME`**, and a tool uses it only if it belongs to the user and has mode 0600. Otherwise the
+one who asks could choose who answers. It speaks `allele.ext/1`, one line of JSON each way, and
 covers the sessions of **all** Macs, its own too. A tool uses it when it has a caller object or `mac` in its start line, and Allele's own
 socket otherwise, as today.
 
 | Request | What is added to Allele's own |
 |---|---|
-| `hello` | Nothing. Millryte answers it itself |
+| `hello` | Nothing. Millryte answers it itself, with `"granted":["observe","prompt"]` and `"prompt_guards":["unsent_text"]`, because it makes sure of that guard on each Mac before it passes a notice on |
 | `sessions_list` | Each session has `mac` and `mac_name`. Beside `sessions` stands `"macs":[{"id","name","reached":true}]`, with every approved Mac |
 | `sessions_status` | The request names `mac` |
 | `sessions_prompt` | The request names `mac` and `notice`, the notice's own id |
-| `prompts_verify` | The request names `mac`. Today's Allele does not know it, and Review Desk then records the weaker basis, as today |
+| `prompts_verify` | The request names `mac`. Today's Allele does not know it, and Review Desk then records the weaker basis, as today. **A yes from a Mac that may not sign off counts as the weaker basis too**: what is typed there is no go-ahead of the user |
 
 **These four and nothing else** pass from one Mac to the other. Nothing here starts, interrupts or discards a session. On the way over, the line is:
 
@@ -760,7 +826,7 @@ socket otherwise, as today.
 {"sessions":{"op":"sessions_prompt","session_id":"9f2c1a7b-0000-4000-8000-000000000002","notice":"floor:1684:9f2c1a7b","prompt":"[From the Floor, ...] ..."}}
 ```
 
-and the answer is Allele's own, unchanged, or an error of the same form with one of two new codes. A tool that does not know a code tries again later.
+and the answer is Allele's own, unchanged, or an error of the same form with one of three new codes. A tool that does not know a code tries again later.
 
 | Answer | State to show | What to do with a notice |
 |---|---|---|
@@ -768,8 +834,10 @@ and the answer is Allele's own, unchanged, or an error of the same form with one
 | `prompt_delivery_unconfirmed` | | **Counts as delivered.** It may have been typed, so it is never typed again |
 | `session_busy` | Working | Try again, from 5 seconds on |
 | `session_awaiting_person` | Waiting for the user | Try again when the state has changed |
+| `session_not_found` for an id that did not come from Allele | As before | Look in the list again. It proves nothing |
+| `not_approved`: that Mac was removed | "Laptop is not joined any more" | Drop it. The post or message stays |
 | `session_not_live`, `state` is `suspended` | Suspended | Keep it, and try again when the session runs |
-| `session_not_found`, or `state` is `archived` or `done` | Ended | **Drop the notice.** The post or message stays |
+| **That Mac was reached and its list does not have the session**, or its `state` is `archived` or `done` | Ended | **Drop the notice.** The post or message stays |
 | **`cannot_reach`**: that Mac is away, or no Allele runs on it | **"Cannot reach Laptop"**, never "gone" | Keep it. Nothing was typed |
 | **`not_known`**: the link broke after the notice was sent | As before | Ask again with the same `notice` |
 
@@ -786,8 +854,8 @@ and the answer is Allele's own, unchanged, or an error of the same form with one
 - `prompt` follows Allele's own rules: up to 4,000 characters, and a first line that says who writes, and that it is not the user.
 - **An answer is waited for** up to 60 seconds, because Allele waits until it has seen the session start. Each Mac is asked by itself, so one that is away does not slow
   down the others. For one that is not connected the answer is `cannot_reach` at once.
-- The Mac of a session is the `mac` that was stored with it. The first eight characters of Allele's session id are the `workspace`, and that together with the Mac and the
-  project finds the agent again.
+- **To find a session**, take the `mac` and `workspace` stored with it, and look in `sessions_list` for the session of that Mac whose `session_id` begins with the `workspace`. Its `session_id` is what the other requests take. A stored id that
+  came from Allele itself, as with `review link --session`, is used as it is.
 
 *Example.* A question is asked on the page of review 7, whose agent is on the laptop. The laptop sleeps, and the page says "Cannot reach Laptop. The question waits." An
 hour later the laptop is back, and the agent gets the question between two turns.
@@ -800,6 +868,7 @@ kill during it, at most once.
 **On a Mac without `mac.json` nothing changes**, and a test must show it:
 
 - The launcher looks for the file once, and otherwise does what it does today. It gives no tool a `MILLRYTE_CALLER`, and always removes one that it was given.
+- A tool looks for the file too, before it opens a store, and goes on when there is none.
 - The start line has no `mac`. No socket `sessions.sock`, no `calls.db`, no listener on the network.
 - Every output, exit code and row in a store is the same as before. A tool without Millryte behaves as today too.
 
@@ -817,7 +886,10 @@ These numbers are a first choice. Nobody has measured them between two real Macs
 | Connecting again after a break | 60 seconds, and two minutes for a command that waits | DEV-1995 |
 | Until a waiting command is ended, because its Mac is away | Two minutes | DEV-1995 |
 | How long results and numbers are kept | 24 hours, 30 days | DEV-1995 |
-| Running calls when the app quits | 30 seconds | DEV-1995 |
+| Running calls when the app quits | 5 seconds. Bound by the 15 of macOS | DEV-1995 |
+| Until the numbers count as not whole | 5 minutes without the app | DEV-1995 |
+| Until the launcher gives up on the app on its own Mac | 10 seconds | DEV-1995 |
+| Running calls before a move | 5 minutes | DEV-2006 |
 | The line of an exchange | 1 MB | DEV-1995 |
 | The files of one call, or of one answer | 64 MB together | DEV-1996 |
 | The answer to a notice, and the first new try | 60 seconds, 5 seconds | DEV-1997 |
@@ -830,6 +902,7 @@ The 45 seconds for an agent tool are not among them. They come from [the MCP pro
   say a wrong project or session, as today. It cannot say a wrong Mac.
 - **A joined Mac that is lost or taken over** can use the lists until it is removed. Removing it holds from the next call on. A call that was already noted runs to its end.
 - **What was read on a joined Mac stays there** after it is removed: pages in the browser, outputs in a session, exported files.
+- **A tool that is older than this agreement and started by its full path** does not look at `mac.json`. On a joined Mac it would make a new, empty store. The tools in the app do look.
 - **A call whose end is not known** has to be looked up by the agent. Only a tool could undo it.
 - **If the Mac with the records is off, nothing works** on the joined ones. That is chosen (R-15).
 - Results are on the disk of the Mac with the records for 24 hours, readable by its user only.

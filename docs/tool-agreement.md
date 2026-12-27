@@ -322,7 +322,8 @@ with `SuccessfulExit` set to false: **after exit code 0 it stays down**, and aft
 | A command, through the launcher | Shared | While it runs |
 | A waiting command (`inbox --wait`, `report --in`) | Shared | Only while it looks |
 | An MCP server, started for one request | Shared | From its start until it has ended |
-| A tool the app started | Not at all | The app stops all four before it asks for the lock |
+| A command that the app runs for [another Mac](mac-agreement.md) | Shared | From its start until it has ended, and a waiting one as above |
+| A tool the app started, as a server for its page | Not at all | The app stops all four before it asks for the lock |
 | The app, then the helper | Alone | From `holding` to Done, only when a store changes version |
 
 **When a store changes version**, the app:
