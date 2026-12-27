@@ -29,7 +29,9 @@ const PAUSE: i64 = 5 * MINUTE;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ended {
     pub exit: i32,
-    /// Standard output and standard error. `None` once they are too old to be kept, or if they were too large.
+    /// How long standard output and standard error were, also when they are not there any more.
+    pub sizes: (i64, i64),
+    /// Both. `None` once they are too old to be kept, or if they were too large.
     pub said: Option<(Vec<u8>, Vec<u8>)>,
     pub too_large: bool,
 }
@@ -86,7 +88,7 @@ fn file(home: &Path) -> PathBuf {
 }
 
 /// Goes on while the Mac sleeps, which `Instant` does not.
-fn steady() -> i64 {
+pub(super) fn steady() -> i64 {
     let mut t: libc::timespec = unsafe { std::mem::zeroed() };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
     t.tv_sec * SECOND + t.tv_nsec / 1_000_000
@@ -221,13 +223,23 @@ impl Calls {
             let end = |said: Option<&(Vec<u8>, Vec<u8>)>| {
                 let (out, err) = said.map(|(out, err)| (out, err)).unzip();
                 db.execute(
-                    "UPDATE calls SET state = 'ended', ended = ?3, exit = ?4, large = ?5, out = ?6, err = ?7
+                    "UPDATE calls SET state = 'ended', ended = ?3, exit = ?4, large = ?5, out = ?6, err = ?7, out_size = ?8, err_size = ?9
                      WHERE mac = ?1 AND number = ?2 AND state = 'started'",
-                    params![key.0, key.1, now, e.exit, e.too_large, out, err],
+                    params![key.0, key.1, now, e.exit, e.too_large, out, err, e.sizes.0, e.sizes.1],
                 )
             };
             // Without room for what it said, that it has ended is still worth something.
             end(e.said.as_ref()).or_else(|_| end(None))
+        });
+    }
+
+    /// It was started, and nobody can say what came of it.
+    pub fn lost_sight(&self, call: &Allowed) {
+        self.end(call, |db, key, now| {
+            db.execute(
+                "UPDATE calls SET state = 'unknown', ended = ?3 WHERE mac = ?1 AND number = ?2 AND state = 'started'",
+                params![key.0, key.1, now],
+            )
         });
     }
 
@@ -294,7 +306,7 @@ fn open(at: &Path, now: i64) -> Result<(Connection, i64), Box<dyn std::error::Er
                 sum TEXT,               -- SHA-256 of what is run. Never the arguments themselves
                 at INTEGER NOT NULL, ended INTEGER,
                 state TEXT NOT NULL CHECK (state IN ('arrived', 'started', 'ended', 'never', 'unknown', 'stopped')),
-                why TEXT, exit INTEGER, large INTEGER, out BLOB, err BLOB,
+                why TEXT, exit INTEGER, out_size INTEGER, err_size INTEGER, large INTEGER, out BLOB, err BLOB,
                 PRIMARY KEY (mac, number));
              CREATE TABLE whole (since INTEGER NOT NULL, alive INTEGER NOT NULL);
              PRAGMA user_version = 1;",
@@ -341,7 +353,7 @@ impl Inner {
         }
         self.db
             .query_row(
-                "SELECT state, exit, large, out, err, why FROM calls WHERE mac = ?1 AND number = ?2",
+                "SELECT state, exit, large, out, err, why, out_size, err_size FROM calls WHERE mac = ?1 AND number = ?2",
                 (mac, number),
                 |r| {
                     Ok(match r.get::<_, String>(0)?.as_str() {
@@ -352,6 +364,7 @@ impl Inner {
                             exit: r.get(1)?,
                             too_large: r.get(2)?,
                             said: r.get::<_, Option<Vec<u8>>>(3)?.zip(r.get(4)?),
+                            sizes: (r.get(6)?, r.get(7)?),
                         }),
                         _ => Became::Unknown,
                     })
@@ -463,6 +476,7 @@ mod tests {
     fn end(said: &str) -> Ended {
         Ended {
             exit: 3,
+            sizes: (said.len() as i64, 1),
             said: Some((said.into(), b"!".to_vec())),
             too_large: false,
         }
@@ -595,7 +609,7 @@ mod tests {
         p.run(&c, MINUTE);
         let without = Ended {
             said: None,
-            ..end("")
+            ..end("done")
         };
         assert_eq!(ask(&c, 1, 0), Became::Ended(without.clone()));
         p.run(&c, NUMBER - RESULT - MINUTE);
