@@ -1,9 +1,9 @@
 {
   "tools": [
-    { "name": "drafting-desk", "version": "0.17.0", "commit": "d8c2e55fb14e936eb0feb608c5b695f241908f7a",
+    { "name": "drafting-desk", "version": "0.23.2", "commit": "6e436c330e90206ffcacaaf556557b607f350485",
       "repository": "https://github.com/devergehq/drafting-desk.git",
       "web": { "node": "24.22.3", "pnpm": "10.17.1" } },
-    { "name": "review-desk", "version": "0.4.9", "commit": "36557416cf3507bd4ef1f503919a0035d5b310ff",
+    { "name": "review-desk", "version": "0.4.10", "commit": "291ed5486cb332a354fdc5fb5a9664bf21293548",
       "repository": "https://github.com/devergehq/review-desk.git",
       "web": { "node": "24.22.3", "pnpm": "11.9.0" } },
     { "name": "floor", "version": "0.6.1", "commit": "d351cdcadd499bf2b400638f27f162386627cb51",
