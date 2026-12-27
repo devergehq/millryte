@@ -6,7 +6,7 @@
     { "name": "review-desk", "version": "0.4.9", "commit": "36557416cf3507bd4ef1f503919a0035d5b310ff",
       "repository": "https://github.com/devergehq/review-desk.git",
       "web": { "node": "24.22.3", "pnpm": "11.9.0" } },
-    { "name": "floor", "version": "0.6.0", "commit": "906bb399714bd7730a329579b3b213c667d8664e",
+    { "name": "floor", "version": "0.6.1", "commit": "d351cdcadd499bf2b400638f27f162386627cb51",
       "repository": "https://github.com/devergehq/floor.git" },
     { "name": "rulebook", "version": "0.2.6", "commit": "5aac1e268935c1eb3a2b63fb2f4d4e031e4c4f47",
       "repository": "https://github.com/devergehq/rulebook.git" }
