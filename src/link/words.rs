@@ -88,7 +88,7 @@ pub fn asking(a: &Asking) -> (String, String) {
     let label = if a.waits_for_other {
         format!("Waiting for {}", a.name)
     } else {
-        format!("{} wants to join", a.name)
+        format!("“{}” wants to join", a.name)
     };
     (label, below)
 }

@@ -248,6 +248,8 @@ struct Window {
 
 struct Ask {
     shown: Asking,
+    /// All of it, for the list. Not on the screen before the number was compared.
+    name: String,
     id: String,
     until: Duration,
     /// The user's answer, for the connection that waits for it.

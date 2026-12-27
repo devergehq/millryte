@@ -155,6 +155,26 @@ pub fn clean(name: &str) -> String {
     }
 }
 
+/// A name for beside the number, while nobody has compared that yet. Somebody in the middle knows the number of one screen before they
+/// say what they are called to the other one. So it has letters and spaces only, and is short: no number, and no sentence around ours.
+pub fn letters(name: &str) -> String {
+    let letters = name.chars().map(|c| {
+        if c.is_alphabetic() && !c.is_numeric() {
+            c
+        } else {
+            ' '
+        }
+    });
+    let words = letters.collect::<String>();
+    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = words.chars().take(24).collect();
+    if short.is_empty() {
+        "Another Mac".into()
+    } else {
+        short.trim_end().into()
+    }
+}
+
 /// The connection has ended, or what came was not a line as agreed. Why is in the connection.
 #[derive(Debug)]
 pub struct Cut;

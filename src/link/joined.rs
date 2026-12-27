@@ -236,7 +236,7 @@ async fn with(
         Ok(Ok(c)) => c,
         _ => return Err(NotJoined::Cut),
     };
-    let said = steps(i, no, &conn, id, key.public(), &mut same).await;
+    let said = steps(i, no, &conn, &there.host, id, key.public(), &mut same).await;
     let name = said.map_err(|e| match (e, closed(&conn)) {
         // What the other one says about it is better than that the line was cut.
         (NotJoined::Cut, Some(why::NOT_JOINING)) => NotJoined::NotLetting,
@@ -304,6 +304,7 @@ async fn steps(
     i: &Arc<Inner>,
     no: u64,
     conn: &Connection,
+    host: &str,
     records: EndpointId,
     me: EndpointId,
     same: &mut watch::Receiver<Option<bool>>,
@@ -342,7 +343,8 @@ async fn steps(
     let name = wire::clean(&name);
     let number = number::number(&me, &records, &mine, &theirs);
     let ask = Joining::Compare {
-        name: name.clone(),
+        // What the user typed, and not what the other end calls itself: see `wire::letters`.
+        name: host.into(),
         number,
     };
     if !i.joining(no, ask) {

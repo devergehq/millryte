@@ -241,6 +241,7 @@ network and writes no file for this**, and `millryte status` says nothing about 
 - **Somebody in the middle has one guess in a million for each attempt, and there are ten.** An attempt counts before this Mac sends
   its value. Otherwise somebody could begin again until the number suits, and hang up before anything is on the screen. At the eleventh,
   the Mac stops letting others join, and says so.
+- What the other Mac calls itself is shown in letters only until it is approved, and the joining Mac shows the name that its user typed.
 - Whoever was refused cannot ask again until the user lets Macs join anew. At most three can ask at once, each with a number of its
   own, and a click answers the one question that it was made for.
 - **Outside those minutes an unknown key gets nothing**, not even a question on the screen.

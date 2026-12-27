@@ -236,15 +236,20 @@ impl Inner {
             return None;
         }
         s.asking.retain(|a| a.id != id);
+        // Here again, and as one step with adding it: several could have been let in by `attempt` before the first one got here.
+        if s.asking.len() >= AT_ONCE {
+            return None;
+        }
         s.tickets += 1;
         let ticket = s.tickets;
         let macs = s.book().map_or(&[][..], |b| &b.macs);
         let same_name = macs.iter().any(|m| m.name == name && m.id != id);
         let (answer, rx) = watch::channel(None);
         s.asking.push(Ask {
+            name: name.into(),
             shown: Asking {
                 ticket,
-                name: name.into(),
+                name: wire::letters(name),
                 number,
                 waits_for_other: false,
                 same_name,
@@ -264,7 +269,7 @@ impl Inner {
         let a = s.asking.remove(n.ok_or(why::REFUSED)?);
         let mac = Mac {
             id: a.id.clone(),
-            name: a.shown.name,
+            name: a.name,
             // Also for one that was here before (D-2).
             sign_off: false,
             more: serde_json::Map::new(),

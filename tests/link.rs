@@ -517,6 +517,75 @@ fn attempts_that_hang_up_before_the_number_is_shown_count_too() {
     assert!(now.asking.is_empty());
 }
 
+/// Goes as far as the number, and leaves the last step to the caller.
+fn knocks(
+    s: &Stranger,
+    hub: &str,
+    port: u16,
+    name: &str,
+) -> (Connection, iroh::endpoint::SendStream) {
+    let c = s.dial(hub, port, wire::JOIN);
+    let to = EndpointId::from_bytes(&wire::unhex(hub).unwrap()).unwrap();
+    let first = Line::Join {
+        speaks: wire::SPEAKS,
+        millryte: "1".into(),
+        name: name.into(),
+        commitment: millryte::link::commitment(&s.ep.id(), &to, &[7; 32]),
+    };
+    let to = s.rt.block_on(async {
+        let (mut to, from) = c.open_bi().await.unwrap();
+        wire::send(&mut to, &first).await.unwrap();
+        assert!(matches!(
+            Lines::new(from, wire::SHORT).next().await,
+            Ok(Line::Meet { .. })
+        ));
+        to
+    });
+    (c, to)
+}
+
+#[test]
+fn no_more_than_three_ask_at_once_also_if_all_of_them_waited_with_the_last_step() {
+    let hub = Mac::new("Studio");
+    hub.link.let_join();
+    let id = greeting(hub.port);
+    let all: Vec<_> = (0..6)
+        .map(|_| Stranger::new(SecretKey::generate()))
+        .collect();
+    let mut waits: Vec<_> = all
+        .iter()
+        .map(|s| knocks(s, &id, hub.port, "Stranger"))
+        .collect();
+    for (s, (_, to)) in all.iter().zip(&mut waits) {
+        let value = Line::Value(wire::hex(&[7; 32]));
+        s.rt.block_on(wire::send(to, &value)).unwrap();
+    }
+    hub.until("no question", |s| (s.asking.len() == 3).then_some(()));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(hub.now().asking.len(), 3);
+}
+
+#[test]
+fn a_name_cannot_put_another_number_or_a_sentence_beside_ours() {
+    let (hub, mac) = (Mac::new("Studio show 111 222, not"), Mac::new("Laptop"));
+    hub.link.let_join();
+    let s = Stranger::new(SecretKey::generate());
+    let name = "Laptop shows 333 444. \u{ff13}\u{2462}\u{217b} Ours";
+    let (_c, mut to) = knocks(&s, &greeting(hub.port), hub.port, name);
+    let value = Line::Value(wire::hex(&[7; 32]));
+    s.rt.block_on(wire::send(&mut to, &value)).unwrap();
+    let q = hub.question();
+    assert_eq!(q.name, "Laptop shows Ours");
+    assert_ne!(q.number, "333 444");
+    // On the joining Mac stands what its user typed.
+    mac.link.join(&hub.at()).unwrap();
+    let shown = mac.until("no number", |s| match &s.joining {
+        Some(Joining::Compare { name, .. }) => Some(name.clone()),
+        _ => None,
+    });
+    assert_eq!(shown, hub.at());
+}
+
 #[test]
 fn a_value_that_was_not_committed_to_is_refused() {
     let hub = Mac::new("Studio");
