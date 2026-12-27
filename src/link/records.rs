@@ -1,0 +1,468 @@
+//! The Mac with the records: listening, letting a Mac in, and removing it.
+
+use super::keep::{Mac, Role};
+use super::wire::{self, code, hex, why, Cut, Fit, Greeting, Line, Lines, SHORT};
+use super::{find, keep, now, number, words, Ask, Asking, Inner, Link, Mode, Open, Update, Window};
+use super::{ATTEMPTS, AT_ONCE};
+use iroh::endpoint::{Connection, ConnectionError, Incoming, IncomingAddr};
+use std::collections::BTreeSet;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{watch, Notify, Semaphore};
+use tokio::time::{sleep, timeout};
+
+/// Connections that nobody has approved yet, at the same time.
+const STRANGERS: usize = 64;
+
+impl Link {
+    /// The user lets another Mac join, for some minutes.
+    pub fn let_join(&self) {
+        let i = &self.0;
+        let mut s = i.lock();
+        let s = &mut *s;
+        if s.role() != Role::Records || s.joining.is_some() {
+            return;
+        }
+        s.wrong = None;
+        if matches!(s.mode, Mode::Normal) {
+            match keep::begin(&i.with.home, &(i.with.name)()) {
+                Ok((b, k)) => s.mode = Mode::Known(Box::new(b), k),
+                Err(e) => s.wrong = Some(words::not_begun(&e.to_string())),
+            }
+        }
+        if !matches!(s.mode, Mode::Known(..)) {
+            return;
+        }
+        s.lettings += 1;
+        s.window = Some(Window {
+            until: now() + i.with.pace.window,
+            attempts: ATTEMPTS,
+            refused: BTreeSet::new(),
+        });
+        i.settle(s);
+    }
+
+    /// No more of it, and whoever is asking goes away.
+    pub fn stop_letting(&self) {
+        let mut s = self.0.lock();
+        let s = &mut *s;
+        s.lettings += 1;
+        s.window = None;
+        s.asking.clear();
+        self.0.settle(s);
+    }
+
+    /// The user's answer to one question. The ticket is from the question that was on the screen, so a click that comes late answers
+    /// no other one.
+    pub fn answer(&self, ticket: u64, yes: bool) {
+        let mut s = self.0.lock();
+        let s = &mut *s;
+        let Some(n) = s.asking.iter().position(|a| a.shown.ticket == ticket) else {
+            return;
+        };
+        let _ = s.asking[n].answer.send(Some(yes));
+        if yes {
+            s.asking[n].shown.waits_for_other = true;
+        } else {
+            let a = s.asking.remove(n);
+            if let Some(w) = &mut s.window {
+                w.refused.insert(a.id);
+            }
+            self.0.settle(s);
+        }
+    }
+
+    /// Takes a Mac off the list and ends its connection, as one step. It is cut off also if that cannot be saved: then the app goes on
+    /// trying to, and says so.
+    pub fn remove(&self, id: &str) {
+        let i = &self.0;
+        let mut s = i.lock();
+        let s = &mut *s;
+        let Mode::Known(b, _) = &mut s.mode else {
+            return;
+        };
+        let Some(n) = b.macs.iter().position(|m| m.id == id) else {
+            return;
+        };
+        let gone = b.macs.remove(n);
+        if let Some(o) = s.open.remove(id) {
+            o.conn.close(code(why::REMOVED), b"removed");
+        }
+        s.asking.retain(|a| a.id != id);
+        if let Err(e) = keep::save(&i.with.home, b) {
+            crate::tell!("millryte: removing a Mac was not saved: {e}");
+            s.unsaved = true;
+            s.wrong = Some(words::removed_not_saved(&gone.name));
+        }
+        i.settle(s);
+    }
+}
+
+/// Until `stop`. A port that is taken is tried again.
+pub(super) async fn listen(i: Arc<Inner>, stop: Arc<Notify>) {
+    let mut tries = 0;
+    let ep = loop {
+        let key = match &i.lock().mode {
+            Mode::Known(_, k) => k.clone(),
+            _ => return,
+        };
+        let both = vec![wire::JOIN.to_vec(), wire::LINK.to_vec()];
+        match i.endpoint(key, i.with.port, both).await {
+            Ok(ep) => break ep,
+            Err(e) => {
+                tries += 1;
+                // One that has just been closed may need a moment.
+                if tries == 5 {
+                    crate::tell!("millryte: no link to other Macs, port {}: {e}", i.with.port);
+                    i.lock().port_wrong = Some(words::port_taken(i.with.port));
+                }
+            }
+        }
+        let wait = Duration::from_millis(if tries < 5 { 200 } else { 5000 });
+        tokio::select! {
+            () = stop.notified() => return,
+            () = sleep(wait) => {}
+        }
+    };
+    i.lock().port_wrong = None;
+    let strangers = Arc::new(Semaphore::new(STRANGERS));
+    loop {
+        tokio::select! {
+            () = stop.notified() => break,
+            c = ep.accept() => match c {
+                Some(c) => take(&i, &strangers, c),
+                None => break,
+            }
+        }
+    }
+    // Says goodbye to those that are still there.
+    ep.close().await;
+}
+
+fn take(i: &Arc<Inner>, strangers: &Arc<Semaphore>, c: Incoming) {
+    let home =
+        matches!(c.remote_addr(), IncomingAddr::Ip(SocketAddr::V4(a)) if find::at_home(*a.ip()));
+    let Ok(place) = strangers.clone().try_acquire_owned() else {
+        return c.refuse();
+    };
+    if !home {
+        return c.ignore();
+    }
+    // With many of them, each has to show first that it is where it says. A made-up address cannot take a place then.
+    if strangers.available_permits() < STRANGERS / 2 && !c.remote_addr_validated() {
+        let _ = c.retry();
+        return;
+    }
+    let i = i.clone();
+    tokio::spawn(async move {
+        let Ok(c) = c.accept() else { return };
+        let Ok(Ok(conn)) = timeout(i.with.pace.line, c).await else {
+            return;
+        };
+        if conn.alpn() == wire::LINK {
+            link(&i, conn, place).await;
+        } else {
+            let n = match asked(&i, &conn).await {
+                Ok(()) => why::DONE,
+                Err(n) => n,
+            };
+            conn.close(code(n), b"");
+        }
+    });
+}
+
+/// Gives this Mac's key to whoever asks, while it lets one join: see `Greeting`. Reads nothing.
+pub(super) async fn greet(i: Arc<Inner>, stop: Arc<Notify>) {
+    let id = match &i.lock().mode {
+        Mode::Known(b, _) => b.id.clone(),
+        _ => return,
+    };
+    let text = serde_json::to_string(&Greeting { millryte: id }).unwrap_or_default() + "\n";
+    let greeting = async {
+        let l = loop {
+            match tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, i.with.port)).await {
+                Ok(l) => break l,
+                Err(_) => sleep(Duration::from_millis(500)).await,
+            }
+        };
+        loop {
+            match l.accept().await {
+                Ok((mut c, SocketAddr::V4(a))) if find::at_home(*a.ip()) => {
+                    // One after the other. It fits into the buffer of the socket, so nobody can make this wait.
+                    let _ = timeout(Duration::from_secs(1), c.write_all(text.as_bytes())).await;
+                }
+                Ok(_) => {}
+                // Out of files, for example. Do not spin.
+                Err(_) => sleep(Duration::from_millis(200)).await,
+            }
+        }
+    };
+    tokio::select! {
+        () = stop.notified() => {}
+        () = greeting => {}
+    }
+}
+
+impl Inner {
+    /// One more attempt, counted before this Mac says anything from which the other end could work out the number. Gives which letting
+    /// it belongs to.
+    fn attempt(&self, id: &str) -> Result<u64, u32> {
+        let mut s = self.lock();
+        let s = &mut *s;
+        let others = s.asking.iter().filter(|a| a.id != id).count();
+        let w = s.window.as_mut().filter(|w| !w.refused.contains(id));
+        let w = w.filter(|_| others < AT_ONCE).ok_or(why::NOT_JOINING)?;
+        if w.attempts == 0 {
+            s.window = None;
+            s.wrong = Some(words::TOO_MANY.into());
+            return Err(why::NOT_JOINING);
+        }
+        w.attempts -= 1;
+        Ok(s.lettings)
+    }
+
+    /// Put the question on the screen. A second one from the same Mac takes the place of its first.
+    fn question(
+        &self,
+        letting: u64,
+        id: &str,
+        name: &str,
+        number: String,
+    ) -> Option<(u64, watch::Receiver<Option<bool>>)> {
+        let mut s = self.lock();
+        if s.lettings != letting {
+            return None;
+        }
+        s.asking.retain(|a| a.id != id);
+        s.tickets += 1;
+        let ticket = s.tickets;
+        let macs = s.book().map_or(&[][..], |b| &b.macs);
+        let same_name = macs.iter().any(|m| m.name == name && m.id != id);
+        let (answer, rx) = watch::channel(None);
+        s.asking.push(Ask {
+            shown: Asking {
+                ticket,
+                name: name.into(),
+                number,
+                waits_for_other: false,
+                same_name,
+            },
+            id: id.into(),
+            until: now() + self.with.pace.people,
+            answer,
+        });
+        Some((ticket, rx))
+    }
+
+    /// Both users have said yes.
+    fn approve(self: &Arc<Self>, ticket: u64) -> Result<(), u32> {
+        let mut s = self.lock();
+        let s = &mut *s;
+        let n = s.asking.iter().position(|a| a.shown.ticket == ticket);
+        let a = s.asking.remove(n.ok_or(why::REFUSED)?);
+        let mac = Mac {
+            id: a.id.clone(),
+            name: a.shown.name,
+            // Also for one that was here before (D-2).
+            sign_off: false,
+            more: serde_json::Map::new(),
+        };
+        let saved = s.keep(&self.with.home, |b| {
+            b.macs.retain(|m| m.id != mac.id);
+            b.macs.push(mac);
+        });
+        // One click lets one Mac join. Those that are on the screen already stay there.
+        s.window = None;
+        if let Err(e) = &saved {
+            s.wrong = Some(words::not_begun(&e.to_string()));
+        }
+        self.settle(s);
+        saved.map_err(|_| why::NOT_SAVED)
+    }
+
+    fn drop_question(self: &Arc<Self>, ticket: u64) {
+        let mut s = self.lock();
+        let s = &mut *s;
+        s.asking.retain(|a| a.shown.ticket != ticket);
+        self.settle(s);
+    }
+}
+
+/// A Mac that nobody knows wants to join. An error is why the connection is closed.
+async fn asked(i: &Arc<Inner>, conn: &Connection) -> Result<(), u32> {
+    let cut = |_: Cut| why::WRONG;
+    let line = i.with.pace.line;
+    if i.lock().window.is_none() {
+        return Err(why::NOT_JOINING);
+    }
+    let (mine, theirs) = match &i.lock().mode {
+        Mode::Known(_, k) => (k.public(), conn.remote_id()),
+        _ => return Err(why::NOT_JOINING),
+    };
+    let id = hex(theirs.as_bytes());
+    let late = |_| why::WRONG;
+    let (mut to, from) = timeout(line, conn.accept_bi())
+        .await
+        .map_err(late)?
+        .map_err(|_| why::WRONG)?;
+    let mut lines = Lines::new(from, SHORT);
+    let first = timeout(line, lines.next()).await.map_err(late)?;
+    let Line::Join {
+        speaks,
+        name,
+        commitment,
+        ..
+    } = first.map_err(cut)?
+    else {
+        return Err(why::WRONG);
+    };
+    let fits = matches!(wire::fits(i.speaks(), speaks), Fit::Fits(_));
+    // One that does not fit gets a value that leads to nothing. It costs no attempt, because no number comes of it.
+    let letting = if fits { i.attempt(&id)? } else { 0 };
+    let value = number::random();
+    let meet = Line::Meet {
+        speaks: i.speaks(),
+        millryte: crate::version(),
+        name: (i.with.name)(),
+        value: hex(&value),
+    };
+    wire::send(&mut to, &meet).await.map_err(cut)?;
+    if !fits {
+        let _ = timeout(line, conn.closed()).await;
+        return Err(why::VERSIONS);
+    }
+    let second = timeout(line, lines.next()).await.map_err(late)?;
+    let Line::Value(theirs_is) = second.map_err(cut)? else {
+        return Err(why::WRONG);
+    };
+    let of_joining = wire::unhex(&theirs_is).ok_or(why::WRONG)?;
+    if hex(&number::commitment(&theirs, &mine, &of_joining)) != commitment {
+        return Err(why::WRONG);
+    }
+    let shown = number::number(&theirs, &mine, &of_joining, &value);
+    let name = wire::clean(&name);
+    let question = i.question(letting, &id, &name, shown);
+    let (ticket, mut answer) = question.ok_or(why::NOT_JOINING)?;
+    let (mut here, mut there) = (false, false);
+    let question = answer.clone();
+    while !(here && there) {
+        let end = tokio::select! {
+            // Without a sender the question is gone: too late, or the user has stopped it.
+            a = answer.changed(), if !here => match a.map(|()| *answer.borrow()) {
+                Ok(Some(true)) => { here = true; None }
+                Ok(Some(false)) => Some(why::REFUSED),
+                Ok(None) => None,
+                Err(_) => Some(why::REFUSED),
+            },
+            l = lines.next(), if !there => match l {
+                Ok(Line::Same) => { there = true; None }
+                _ => Some(why::WRONG),
+            },
+            _ = conn.closed() => Some(why::DONE),
+            // For when the user has said yes, and the question has gone since.
+            () = gone(&question), if here => Some(why::REFUSED),
+        };
+        if let Some(n) = end {
+            i.drop_question(ticket);
+            return Err(n);
+        }
+    }
+    i.approve(ticket)?;
+    wire::send(&mut to, &Line::Approved).await.map_err(cut)?;
+    let _ = to.finish();
+    // The other end closes it, once it has saved that.
+    let _ = timeout(line, conn.closed()).await;
+    if left(conn) {
+        // Its user gave up in the last moment.
+        Link(i.clone()).remove(&id);
+    }
+    Ok(())
+}
+
+/// It says so itself, with its own key.
+fn left(conn: &Connection) -> bool {
+    matches!(conn.close_reason(), Some(ConnectionError::ApplicationClosed(c)) if c.error_code == code(why::LEFT))
+}
+
+async fn gone(a: &watch::Receiver<Option<bool>>) {
+    let mut a = a.clone();
+    while a.changed().await.is_ok() {}
+}
+
+/// A Mac that says it is approved.
+async fn link(i: &Arc<Inner>, conn: Connection, stranger: tokio::sync::OwnedSemaphorePermit) {
+    let id = hex(conn.remote_id().as_bytes());
+    {
+        // Looked up and noted as one step, so a Mac that is removed now is either not let in, or closed by `remove`.
+        let mut s = i.lock();
+        if !s.approved(&id) {
+            conn.close(code(why::NOT_APPROVED), b"not approved");
+            return;
+        }
+        let open = Open {
+            conn: conn.clone(),
+            fits: None,
+            said_hello: false,
+        };
+        if let Some(old) = s.open.insert(id.clone(), open) {
+            old.conn.close(code(why::REPLACED), b"");
+        }
+    }
+    drop(stranger);
+    let said = timeout(i.with.pace.line, hello(i, &conn)).await;
+    let fit = match said {
+        Ok(Ok(f)) => f,
+        _ => {
+            conn.close(code(why::WRONG), b"");
+            return forget(i, &id, &conn);
+        }
+    };
+    let update = Update::of(fit);
+    if let Some(o) = i.lock().open.get_mut(&id) {
+        if o.conn.stable_id() == conn.stable_id() {
+            o.said_hello = true;
+            o.fits = update;
+        }
+    }
+    if update.is_some() {
+        // The other one works it out from the same lines. What does not fit stays on the screen until it is tried again.
+        let _ = timeout(i.with.pace.line, conn.closed()).await;
+        return conn.close(code(why::VERSIONS), b"");
+    }
+    // Nothing is taken from it yet: calls come with DEV-1995.
+    conn.closed().await;
+    if left(&conn) {
+        let still = i
+            .lock()
+            .open
+            .get(&id)
+            .is_some_and(|o| o.conn.stable_id() == conn.stable_id());
+        if still {
+            return Link(i.clone()).remove(&id);
+        }
+    }
+    forget(i, &id, &conn);
+}
+
+/// Only this connection: the same Mac may have a newer one.
+fn forget(i: &Inner, id: &str, conn: &Connection) {
+    let mut s = i.lock();
+    if s.open
+        .get(id)
+        .is_some_and(|o| o.conn.stable_id() == conn.stable_id())
+    {
+        s.open.remove(id);
+    }
+}
+
+async fn hello(i: &Inner, conn: &Connection) -> Result<Fit, Cut> {
+    let (mut to, from) = conn.accept_bi().await.map_err(|_| Cut)?;
+    let Line::Hello(h) = Lines::new(from, wire::HELLO).next().await? else {
+        return Err(Cut);
+    };
+    wire::send(&mut to, &Line::Hello(i.hello(find::my_host()))).await?;
+    let _ = to.finish();
+    Ok(wire::fits(i.speaks(), h.speaks))
+}

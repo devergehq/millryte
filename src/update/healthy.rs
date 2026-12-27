@@ -33,7 +33,7 @@ impl Time {
         }
     }
 
-    fn slept_since(self, t: Time) -> bool {
+    pub(crate) fn slept_since(self, t: Time) -> bool {
         let all = self.all.saturating_sub(t.all);
         let awake = self.awake.saturating_sub(t.awake);
         // The two are read one after the other.

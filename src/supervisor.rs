@@ -2,6 +2,7 @@
 
 use crate::config::{Config, Timing, ToolConfig};
 use crate::hosts::{self, Hosts, Saved};
+use crate::link::Link;
 use crate::status::{Notice, State, Status, ToolStatus};
 use crate::tool::{Msg, Runner, Shared};
 use crate::update;
@@ -60,6 +61,8 @@ pub struct Supervisor {
     news: Mutex<Option<News>>,
     /// What macOS did not show, or not yet.
     not_shown: Mutex<Option<News>>,
+    /// To other Macs. Not there while the app only waits for an update.
+    link: OnceLock<Link>,
 }
 
 impl Supervisor {
@@ -88,6 +91,7 @@ impl Supervisor {
             look: Mutex::default(),
             news: Mutex::default(),
             not_shown: Mutex::default(),
+            link: OnceLock::new(),
         }
     }
 
@@ -182,6 +186,7 @@ impl Supervisor {
             look: Mutex::default(),
             news: Mutex::default(),
             not_shown: Mutex::default(),
+            link: OnceLock::new(),
         })
     }
 
@@ -217,6 +222,7 @@ impl Supervisor {
             notifications_off: off,
             offer: self.offer.lock().unwrap().clone(),
             look: self.look.lock().unwrap().clone(),
+            link: self.link.get().and_then(Link::status),
             tools,
         }
     }
@@ -299,6 +305,15 @@ impl Supervisor {
     pub fn file(&self, name: &str) -> std::result::Result<String, String> {
         let f = self.file.get();
         f.map_or_else(|| Err(words::NO_UPDATES.into()), |f| f(name))
+    }
+
+    /// For the menu, which alone may change anything about it.
+    pub fn link(&self) -> Option<&Link> {
+        self.link.get()
+    }
+
+    pub(crate) fn on_link(&self, l: Link) {
+        let _ = self.link.set(l);
     }
 
     /// What the menu calls a tool.
@@ -401,6 +416,10 @@ impl Supervisor {
     /// most 7 seconds and a little. The process must end after this: an update's own thread stands still from here.
     pub fn quit(&self) {
         update::quitting(&self.home);
+        // The other Macs hear at once that this one is gone.
+        if let Some(l) = self.link.get() {
+            l.shut_down();
+        }
         for t in &self.tools {
             let _ = t.tx.send(Msg::Quit);
         }

@@ -509,6 +509,7 @@ mod tests {
             update: None,
             notifications_off: false,
             look: None,
+            link: None,
             offer: None,
             tools: vec![tool],
         }
