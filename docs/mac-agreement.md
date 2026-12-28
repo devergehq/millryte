@@ -505,15 +505,15 @@ asks for them with `{"list":{}}` after each hello, and keeps them. They change o
 
 | List | Where it is |
 |---|---|
-| Commands and their arguments | Below, until the app has it as a file: `Contents/Resources/mac-commands.txt`, in this same form. From then on the file is the only list, and this page points to it |
+| Commands and their arguments | `Contents/Resources/mac-commands.txt`, which is [`resources/mac-commands.txt`](../resources/mac-commands.txt) here |
 | Agent tools and their arguments | `agent-tools.txt`, [as it is](tool-agreement.md#one-connection-for-all-four), all of it |
-| Changes on pages | Below, and then in the same file |
+| Changes on pages | `mac-commands.txt`, below the commands |
 
 The lists are files of their own. **`resources/millryte.json` gets no new field:** the app of the last release refuses a table with a
 field that it does not know, and could then not install the update.
 
-**A tool is in the first and third list only once its version follows [part 2](#2-who-made-it).** An older one would take the folder of the
-call for the agent's. The build checks it: each bundled tool that has a line here must refuse a `MILLRYTE_CALLER` that cannot be read.
+**No Millryte is given out with a tool that has lines in the first or third list and does not follow [part 2](#2-who-made-it).** An older one would take the
+folder of the call for the agent's. [The test with the real tools](app.md#the-real-tools-in-an-update), before each release, checks it: each of them must refuse a `MILLRYTE_CALLER` that cannot be read.
 
 ### Commands
 
@@ -538,139 +538,14 @@ Each line has how it is run, the tool, the words of the command, and then every 
 `--version` only where a line has it. **No command
 needs the right to sign off, because no command signs off.**
 
+**The lines are in [`resources/mac-commands.txt`](../resources/mac-commands.txt)**, and nowhere else. One line that cannot be read makes the whole list count as missing, and then everything is refused.
+
 ```text
-read  floor guide
-write floor join --project= --area= --follow=
-write floor brief
 read  floor who --project=
-write floor topics --project= --all
-write floor topic <NAME> --about=
-write floor follow <TOPIC>
-write floor unfollow <TOPIC>
-write floor threads <TOPIC>
-read  floor search <TEXT>
-write floor say <BODY> --topic= --evidence= --lesson
-write floor reply <ID> <BODY> --lesson
-write floor lesson <ID>
-write floor read <ID>
-write floor useful <ID> --why=
-write floor inbox --wait --timeout= waits:--wait
-write floor ask <BODY> --to=
-write floor depend <ITEM>
-write floor change <ITEM> <BODY> --supersedes= --affects= --evidence=
-write floor ack <ID> --did= --no-effect=
-write floor close <ID> --why= --by=
-write floor reopen <ID>
-read  floor report --since= --after= --in= waits:--in
-read  floor session <ID> --since= --limit=
-write floor notices [TURN]
-write floor freeze --project=
-write floor thaw --project=
-
-read  rulebook guide
-read  rulebook for <PROJECT> <STAGE> --proposed
-read  rulebook list --state= --project=
-read  rulebook show <RULE>
-write rulebook propose --statement= --prevents= --stages= --scope= --why= --evidence= --from-post=
-write rulebook reword <RULE> --statement= --prevents= --stages= --scope=
-write rulebook evidence <RULE> <TEXT>
-write rulebook argue <RULE> <TEXT>
-write rulebook applied <RULE> --on= --note=
-write rulebook hindered <RULE> --on= --note=
-write rulebook name <NAME> <PROJECT>
-
-write review-desk review open --repo= --pr= --head= --title= --ticket= --ticket-url= --changed-lines= --not-checked= --ledger= --session= --diff-unchanged
-write review-desk review link --review= --session= --ledger= --github-review=
-read  review-desk review find --repo= --pr=
-write review-desk review requested --repo= --pr= --requested-at= --withdrawn
-write review-desk review nit-ticket --review= --ticket=
-write review-desk review fresh-session --review= --declined=
-write review-desk review out-of-play --repo= --pr= --reason=
-write review-desk review in-play --repo= --pr=
-read  review-desk review show --review=
-write review-desk brief put --review= --file=<-
-read  review-desk brief problem-statement --review=
-write review-desk layer set --review= --layer= --state= --detail= --fact= --clear-facts
-write review-desk draft put --review= --file=<- --sections=<- --lint=<- --drafting --after-edit=
-read  review-desk draft show --review= --version=
-read  review-desk draft versions --review=
-read  review-desk draft handover --review=
-write review-desk draft posted --review= --github-review=
-write review-desk repo pr-assets --repo= --folder=
 write review-desk evidence put --review= --file=<- --artifact= --dir=<@--file:evidence[].file,evidence[].thumb
-read  review-desk evidence show --review= --run=
-write review-desk finding add --review= --file=<- --evidence=
-write review-desk finding edit --review= --finding= --evidence= --clear-evidence
-write review-desk finding link --review= --finding= --github-comment=
-write review-desk finding carry --review= --from= --finding= --status= --by= --checked= --commit=
-write review-desk finding became --review= --finding= --status= --by= --checked= --commit=
-write review-desk finding set --review= --finding= --disposition= --reason=
-write review-desk outcome add --review= --finding= --kind= --by= --detail= --at=
-write review-desk provenance sources --review= --file=<-
-write review-desk provenance criteria --review= --file=<-
-write review-desk provenance changes --review= --file=<-
-write review-desk provenance lint --review= --file=<-
-read  review-desk provenance show --review=
-write review-desk round commits --review= --base=
-read  review-desk round list --repo= --pr=
-read  review-desk rules list --repo=
-write review-desk rules propose --statement= --prevents= --stages= --scope= --why= --finding=
-write review-desk post <REVIEW> --session= --go-ahead-at= --go-ahead-file=<-
-write review-desk harvest --repo= --review=
-write review-desk message list --review= --unread
-write review-desk message read --review= --seq= --session=
-write review-desk message reply --review= --step= --body= --answer=<- --to=
-read  review-desk work list --review= --repo=
-
-write drafting-desk session new --title= --ticket= --source-file=<- --source-text= --tier= --project= --area= --hold=
-read  drafting-desk session list
-read  drafting-desk session show <SLUG>
-read  drafting-desk session desk <SLUG>
-write drafting-desk session set --session= --pr=
-write drafting-desk session suggest-close --session= --outcome= --reason=
-write drafting-desk req add --session= --kind= --origin= --quote= --text= --key= --spec-kind= --spec-text= --held
-write drafting-desk req amend <TARGET> --session= --text= --reason= --ruling= --cause=
-write drafting-desk req intent <TARGET> <TEXT> --session=
-write drafting-desk sheet add --session= --kind= --title= --body-file=<- --mermaid-file=<- --author= --supersedes= --section= --alias= --depends= --req= --illustrates=
-write drafting-desk sheet place <TARGET> --session= --section=
-write drafting-desk sheet revise <TARGET> --session= --body-file=<- --mermaid-file=<-
-write drafting-desk decision add --session= --title= --context= --chosen= --rejected= --supersedes= --resolves= --kind= --alias= --repo= --depends= --req= --illustrates=
-write drafting-desk section set <KEY> --session= --template= --heading= --intro= --summary= --hide --show
-read  drafting-desk section list --session=
-write drafting-desk point add --session= --section= --label= --scope --title= --question= --context= --option= --options-file=<- --req=
-write drafting-desk point heard <POINT> --session= --option= --said=
-read  drafting-desk point list --session=
-write drafting-desk entry add --session= --section= --kind= --text= --detail= --tag= --point=
-write drafting-desk entry set <TARGET> --session= --text= --detail= --tag=
-write drafting-desk figure add --session= --section= --png=< --title= --caption= --tag= --point=
-write drafting-desk figure set <TARGET> --session= --caption= --tag= --point=
-write drafting-desk ref add <AT> --session= --section= --note= --point= --to= --role=
-write drafting-desk project new <SLUG> --title= --spec= --scope=
-read  drafting-desk project list
-read  drafting-desk project show <SLUG>
-read  drafting-desk project check <SLUG> --strict
-read  drafting-desk project export <SLUG> --repo=>docs/solution/* --accept-findings=
-write drafting-desk ruling add <REFERENCE> --project= --who= --date= --quote= --url= --key= --source=
-read  drafting-desk ruling list --project=
-write drafting-desk question add <REFERENCE> --project= --question= --owner= --state= --url= --key=
-write drafting-desk question set <REFERENCE> --project= --question= --owner= --state= --answer= --answered-by= --answered-on= --ruling= --url= --key=
-read  drafting-desk question list --project=
-write drafting-desk rule add --session= --alias= --statement= --layer= --mechanism= --prevents= --context= --rejected= --depends= --supersedes= --req= --illustrates=
-write drafting-desk linear import --project= --dir=<*/linear-links.jsonl --area= --file=<-
-write drafting-desk linear refresh --project= --file=<!
-read  drafting-desk linear show --project= --area=
-write drafting-desk import --session= --file=<-
-write drafting-desk say [BODY] --session= --section= --ref= --proposal= --touches= --label= --body-file=<-
-write drafting-desk activity [TEXT] --session= --section= --item= --clear
-write drafting-desk inbox --session= --wait --timeout= waits:--wait
-write drafting-desk link <TARGET> --session= --req= --illustrates
-write drafting-desk withdraw <TARGET> --session= --reason=
-read  drafting-desk coverage --session= --strict
-write drafting-desk export --session= --repo=>docs/desk/* --with-source --accept-findings=
-here  drafting-desk verify <DIR>
 ```
 
-Review Desk gets two more with taking a review. Repeating either changes nothing, so both can be called again after a call whose end is not known:
+Review Desk gets two more with taking a review. They go into the file together with the version of Review Desk that has them. Repeating either changes nothing, so both can be called again after a call whose end is not known:
 
 ```text
 write review-desk review take --review= --repo= --pr= --head= --title= --ticket= --ledger= --session=
@@ -694,7 +569,7 @@ write review-desk review release --review=
 | `drafting-desk --db` | It names a store by its path |
 | `drafting-desk linear refresh` without `--file`, with `--out` and `--workspace` | It makes a folder on the other Mac and prints commands with that Mac's paths. From a joined Mac: `linear show --area` names the tickets. Get them, and record them with `linear refresh --file` |
 
-**Drafting Desk has no agent tools** at 0.23.9, and the commands above are all there is.
+**Drafting Desk has no agent tools** at 0.23.9, and its commands are all there is.
 
 **What runs with the other Mac's means.** `review-desk post` and `harvest` use `gh` and `git` there, with the login of that Mac. The rulebook starts the
 Floor there, and Review Desk the rulebook. `floor freeze`, `thaw`, `notices`, `close` and `reopen` are for the user or on the user's word. They are
@@ -729,58 +604,11 @@ is `free`, because agents may do the same with a command, and it decides nothing
 **`unless:stands`** means that the change is `sign-off` if the JSON in its body has a field `stands` that is not `false`. On Drafting Desk such a message is an answer that stands. The check reads the body for this one word only, and refuses
 one that is no JSON object or has the field twice. The reply to a message there is a verdict, accept, change or not now, and so a decision.
 
+The lines are in [the same file](../resources/mac-commands.txt), below the commands. `{…}` stands for one part of the path:
+
 ```text
-free      drafting-desk POST /use
-free      drafting-desk POST /api/auth
-free      drafting-desk POST /api/projects/{slug}/questions
-free      drafting-desk POST /api/sessions/{slug}/messages unless:stands
-sign-off  drafting-desk POST /api/sessions/{slug}/messages/{id}/reply
-sign-off  drafting-desk POST /api/projects/{slug}/questions/{reference}/answer
-sign-off  drafting-desk POST /api/sessions/{slug}/confirm
-sign-off  drafting-desk POST /api/sessions/{slug}/changes
-sign-off  drafting-desk POST /api/sessions/{slug}/changes/{id}
-sign-off  drafting-desk POST /api/sessions/{slug}/close
-sign-off  drafting-desk POST /api/sessions/{slug}/reopen
-sign-off  drafting-desk POST /api/sessions/{slug}/points/{reference}/choose
-sign-off  drafting-desk POST /api/sessions/{slug}/points/{reference}/heard/{id}
-sign-off  drafting-desk POST /api/sessions/{slug}/points/{reference}/withdrawal/{id}
-sign-off  drafting-desk POST /api/sessions/{slug}/decisions/{reference}/not-why
-
-free      review-desk POST /use
-free      review-desk POST /api/v1/developer/sign-in
-free      review-desk POST /api/v1/reviews
-free      review-desk POST /api/v1/reviews/{id}/messages
-free      review-desk POST /api/v1/reviews/{id}/fresh-session
-sign-off  review-desk DELETE /api/v1/reviews/{id}
-sign-off  review-desk POST /api/v1/reviews/{id}/dismiss
-sign-off  review-desk POST /api/v1/reviews/{id}/fold
-sign-off  review-desk POST /api/v1/reviews/{id}/restore
-sign-off  review-desk POST /api/v1/reviews/{id}/brief/confirm
-sign-off  review-desk POST /api/v1/reviews/{id}/messages/{seq}/suggestions/{suggestion}/dismiss
-sign-off  review-desk POST /api/v1/reviews/{id}/findings
-sign-off  review-desk PATCH /api/v1/reviews/{id}/findings/{seq}
-sign-off  review-desk POST /api/v1/reviews/{id}/findings/{seq}/decide
-sign-off  review-desk PUT /api/v1/reviews/{id}/draft
-sign-off  review-desk POST /api/v1/reviews/{id}/draft/approve
-sign-off  review-desk POST /api/v1/reviews/{id}/draft/send-back
-sign-off  review-desk POST /api/v1/reviews/{id}/draft/versions/{version}/bring-back
-sign-off  review-desk POST /api/v1/reviews/{id}/draft/ticket-and-approve
-sign-off  review-desk POST /api/v1/reviews/{id}/held-back/ticket
-sign-off  review-desk POST /api/v1/rules/{id}/promote
-sign-off  review-desk POST /api/v1/rules/{id}/dismiss
-sign-off  review-desk POST /api/v1/rules/{id}/retire
-sign-off  review-desk POST /api/v1/rules/{id}/defer
-
-free      floor POST /sign-in
-free      floor POST /use
 free      floor POST /close
-free      floor POST /reopen
-
-free      rulebook POST /use
-sign-off  rulebook POST /setup
-sign-off  rulebook POST /choose
-sign-off  rulebook POST /unlock
-sign-off  rulebook POST /decide
+sign-off  review-desk POST /api/v1/reviews/{id}/draft/approve
 ```
 
 With taking a review comes `sign-off review-desk POST /api/v1/reviews/{id}/release`, the user's own release.
