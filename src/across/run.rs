@@ -613,7 +613,7 @@ fn cannot_start(call: &Allowed, e: std::io::Error) -> Refused {
 /// What one output says, on its way to the store. A piece goes there when it is full, and only the last one is here.
 struct Says {
     /// `None` for what belongs to no call. Then up to [`LIST`] is here.
-    to: Option<(Arc<Calls>, Key, usize)>,
+    to: Option<(Arc<Calls>, Key, i64)>,
     /// Pieces that are full.
     n: i64,
     last: Vec<u8>,
@@ -631,7 +631,7 @@ impl Says {
     }
 
     /// `out` as in [`Calls::says`].
-    fn of(calls: &Arc<Calls>, key: &Key, out: usize) -> Says {
+    fn of(calls: &Arc<Calls>, key: &Key, out: i64) -> Says {
         Says {
             to: Some((calls.clone(), key.clone(), out)),
             ..Says::here()
@@ -1838,7 +1838,7 @@ pub(super) mod tests {
     #[test]
     fn a_program_that_is_left_behind_adds_nothing_to_the_answer() {
         let p = Place::new();
-        let c = p.say(1, "echo a; (while kill -0 $PPID; do [ -e go ] && head -c 100000 /dev/zero && echo x >> later; sleep 0.05; done) 3>&- & exit 0");
+        let c = p.say(1, "echo a; (until [ -e go ]; do kill -0 $PPID || exit; sleep 0.05; done; for i in 1 2 3 4 5 6; do head -c 100000 /dev/zero; echo x >> later; done) 3>&- & exit 0");
         p.r.run(&c, steady()).unwrap();
         p.write("go", "");
         // It is read on, or it would stand still.

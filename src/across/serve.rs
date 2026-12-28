@@ -232,7 +232,7 @@ impl<A: Approved + Sync> Records<A> {
         for (out, mut bytes) in [sizes.0, sizes.1].into_iter().enumerate() {
             let mut n = 0;
             while bytes > 0 {
-                let piece = self.runner.calls.piece(mac, number, out, n);
+                let piece = self.runner.calls.piece(mac, number, out as i64, n);
                 let piece = piece.map_err(std::io::Error::other)?;
                 // This Mac can join another one meanwhile.
                 let piece = piece.filter(|_| self.runner.gives_answers());

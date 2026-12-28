@@ -308,7 +308,7 @@ impl Calls {
 
     /// The next full piece of what a call says while it runs: `out` is 0 for standard output and 1 for standard error, and each counts its
     /// own from 0. If it cannot be kept, all that the call has said is let go, and it runs on.
-    pub(super) fn says(&self, (mac, number): (&str, &str), out: usize, n: i64, piece: &[u8]) {
+    pub(super) fn says(&self, (mac, number): (&str, &str), out: i64, n: i64, piece: &[u8]) {
         let key = (mac.to_string(), number.to_string());
         let mut all = self.lock();
         let Err(why) = all.take(&key, out, n, piece) else {
@@ -388,7 +388,7 @@ impl Calls {
                     for (out, (size, last)) in [sizes.0, sizes.1].into_iter().zip(last).enumerate() {
                         if !last.is_empty() {
                             t.prepare_cached("INSERT INTO said VALUES (?1, ?2, ?3, ?4)")?
-                                .execute(params![id, out, size / PIECE as i64, last])?;
+                                .execute(params![id, out as i64, size / PIECE as i64, last])?;
                         }
                     }
                 }
@@ -421,7 +421,7 @@ impl Calls {
         &self,
         mac: &str,
         number: &str,
-        out: usize,
+        out: i64,
         n: i64,
     ) -> rusqlite::Result<Option<Vec<u8>>> {
         self.lock()
@@ -504,7 +504,7 @@ impl Calls {
     ) {
         let key = (call.mac().to_string(), call.number().to_string());
         let mut all = self.lock();
-        let written = write(&all, (&key.0, &key.1), (self.clock)());
+        let written = write(&all, (call.mac(), call.number()), (self.clock)());
         let ok = written == Ok(1);
         if ok {
             all.says.remove(&key);
@@ -772,7 +772,7 @@ impl Inner {
     fn take(
         &mut self,
         key: &(String, String),
-        out: usize,
+        out: i64,
         n: i64,
         piece: &[u8],
     ) -> Result<(), Output> {
@@ -1032,7 +1032,7 @@ mod tests {
         let last = [out, err].map(|said| said.chunks_exact(PIECE).remainder());
         for (o, said) in [out, err].into_iter().enumerate() {
             for (n, piece) in said.chunks_exact(PIECE).enumerate() {
-                c.says((a.mac(), a.number()), o, n as i64, piece);
+                c.says((a.mac(), a.number()), o as i64, n as i64, piece);
             }
         }
         c.ended(a, exit, (out.len() as i64, err.len() as i64), last);

@@ -144,11 +144,10 @@ impl Reader {
             matches!(self.next, Next::Value | Next::ValueOrEnd),
             matches!(self.next, Next::Name | Next::NameOrEnd),
         );
-        let ends = match self.next {
-            Next::ValueOrEnd | Next::NameOrEnd => true,
-            Next::MoreOrEnd => true,
-            _ => false,
-        };
+        let ends = matches!(
+            self.next,
+            Next::ValueOrEnd | Next::NameOrEnd | Next::MoreOrEnd
+        );
         let object = self.is_object(self.depth);
         match b {
             b'"' if value || name => self.begin(b, Within::Text),
@@ -275,10 +274,13 @@ impl Reader {
                 Field::Result => self.reply.is_error = false,
                 Field::Other => {}
             }
-        } else if self.depth == 2 && self.is_object(1) && self.is_object(2) {
-            if self.field == Field::Result && self.flag {
-                self.reply.is_error = matches!(is, Is::Scalar(Value::Bool(true)));
-            }
+        } else if self.depth == 2
+            && self.is_object(1)
+            && self.is_object(2)
+            && self.field == Field::Result
+            && self.flag
+        {
+            self.reply.is_error = matches!(is, Is::Scalar(Value::Bool(true)));
         }
     }
 }
