@@ -146,6 +146,10 @@ impl Runner {
                 return Some(unavailable(why));
             }
         }
+        if self.calls.full(call.mac()).unwrap_or(true) {
+            let why = "Too many answers for this Mac are kept there that nobody has fetched. The oldest goes 24 hours after it came";
+            return Some(unavailable(why));
+        }
         let (of_one, of_all) = if waits { self.waiting } else { self.others };
         let all = || now.all.iter().filter(|(_, r)| r.waits == waits);
         let its = all().filter(|((mac, _), _)| mac == call.mac()).count();
@@ -1190,6 +1194,21 @@ pub(super) mod tests {
         let first = p.r.now().all.keys().next().unwrap().clone();
         p.r.now().all.remove(&first);
         assert_eq!(note(DESK, 2, inbox(true)), "ok");
+    }
+
+    #[test]
+    fn a_full_store_takes_only_what_it_knows() {
+        let p = Place::new();
+        p.r.run(&p.say(1, "echo a"), steady()).unwrap();
+        p.r.calls.keep_at_most(1);
+        for call in [say("echo b"), inbox(true)] {
+            let no = p.note(2, call).unwrap_err();
+            assert!(matches!(no, No::Refused(r) if r.code == Code::Unavailable));
+        }
+        let again = p.note(1, say("echo a")).unwrap_err();
+        assert!(matches!(again, No::Known(_, Became::Ended(_))));
+        p.r.calls.got(LAPTOP, &number(1)).unwrap();
+        assert!(p.note(2, say("echo b")).is_ok());
     }
 
     #[test]

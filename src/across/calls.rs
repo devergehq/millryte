@@ -29,7 +29,9 @@ const GOT: i64 = 2 * MINUTE;
 /// So many numbers that never had a call are noted for one Mac. More would only come from a fault there, and could fill the disk.
 const NOTED: i64 = 10_000;
 
-/// How many bytes of answers are kept, for one Mac and for all. Beyond that the oldest go, of the Mac that has the most.
+/// How many bytes of answers are kept, for one Mac and for all. Beyond that those that were got go, the oldest first. One that nobody has got
+/// stays for its [`RESULT`], and if there are too many of them, no more calls are taken. In a week of real use all answers of one Mac
+/// together were 18 MB, and the largest one 1.6 MB.
 const KEPT: (i64, i64) = (512 << 20, 2 << 30);
 
 /// What marks messages as read, and whether it asks for an inbox: part 8. Commands and agent tools.
@@ -264,27 +266,40 @@ impl Calls {
         self.make_room();
     }
 
-    /// Takes out the oldest answers when there are too many.
+    /// Whether this Mac has so many answers that nobody has got that no more can be kept for it. If it is the sum of all Macs that is too
+    /// large, that is so only for those with more than their share.
+    pub fn full(&self, mac: &str) -> rusqlite::Result<bool> {
+        let all = self.lock();
+        let (of_one, of_all) = all.kept;
+        let mut q = all.db.prepare_cached(
+                "WITH s AS (SELECT mac, sum(out_size + err_size) AS n FROM calls WHERE out IS NOT NULL AND NOT got GROUP BY mac)
+                 SELECT EXISTS (SELECT 1 FROM s WHERE mac = ?1 AND (n >= ?2
+                   OR (SELECT sum(n) FROM s) >= ?3 AND n >= ?3 / (SELECT count(*) FROM s)))",
+            )?;
+        q.query_row((mac, of_one, of_all), |r| r.get(0))
+    }
+
+    /// Takes out the oldest answers that were got when there are too many.
     fn make_room(&self) {
         let mut all = self.lock();
-        let (of_one, of_all) = all.kept;
+        let kept = all.kept;
         let one = |db: &mut Connection| -> rusqlite::Result<bool> {
-            let sums = "SELECT mac, sum(out_size + err_size) AS n FROM calls WHERE out IS NOT NULL GROUP BY mac";
-            let most: Option<(String, i64, i64)> = db
-                .prepare_cached(&format!(
-                    "SELECT mac, n, (SELECT sum(n) FROM ({sums})) FROM ({sums}) ORDER BY n DESC LIMIT 1"
-                ))?
-                .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            let mac: Option<String> = db
+                .prepare_cached(
+                    "WITH s AS (SELECT mac, sum(out_size + err_size) AS n, max(got) AS g FROM calls WHERE out IS NOT NULL GROUP BY mac)
+                     SELECT mac FROM s WHERE g AND (n > ?1 OR (SELECT sum(n) FROM s) > ?2) ORDER BY n DESC LIMIT 1",
+                )?
+                .query_row(kept, |r| r.get(0))
                 .optional()?;
-            let Some((mac, _, _)) = most.filter(|(_, n, sum)| *n > of_one || *sum > of_all) else {
+            let Some(mac) = mac else {
                 return Ok(false);
             };
-            db.execute(
+            let gone = db.execute(
                 "UPDATE calls SET out = NULL, err = NULL WHERE rowid =
-                 (SELECT rowid FROM calls WHERE mac = ?1 AND out IS NOT NULL ORDER BY ended, rowid LIMIT 1)",
+                 (SELECT rowid FROM calls WHERE mac = ?1 AND got AND out IS NOT NULL ORDER BY ended, rowid LIMIT 1)",
                 [mac],
             )?;
-            Ok(true)
+            Ok(gone > 0)
         };
         let mut some = false;
         loop {
@@ -415,6 +430,9 @@ impl Calls {
 #[cfg(test)]
 impl Calls {
     /// As if the app had been running for so long.
+    pub(super) fn keep_at_most(&self, bytes: i64) {
+        self.lock().kept = (bytes, bytes);
+    }
     pub(super) fn whole_for_an_hour(&self) {
         self.lock().whole -= 60 * MINUTE;
     }
@@ -488,7 +506,7 @@ fn open(at: &Path, now: i64) -> Result<(Connection, i64), Box<dyn std::error::Er
                 unwanted INTEGER NOT NULL DEFAULT 0, got INTEGER NOT NULL DEFAULT 0, exit INTEGER, out_size INTEGER, err_size INTEGER, large INTEGER, out BLOB, err BLOB,
                 PRIMARY KEY (mac, number));
              CREATE INDEX lost ON calls (mac, agent, tool) WHERE reads AND NOT got;
-             CREATE INDEX kept ON calls (mac, ended, out_size, err_size) WHERE out IS NOT NULL;
+             CREATE INDEX kept ON calls (mac, got, ended, out_size, err_size) WHERE out IS NOT NULL;
              CREATE INDEX tools ON calls (pid) WHERE pid IS NOT NULL;
              CREATE INDEX noted ON calls (mac) WHERE tool IS NULL;
              -- Which lost calls a call for an inbox was given.
@@ -920,41 +938,70 @@ mod tests {
         assert!(!has(&on_the_disk(&p), b"Kuchen"));
     }
 
+    /// 40 bytes for this Mac, and later than the one before.
+    fn answered(p: &Place, c: &Calls, mac: &str, n: u32, got: bool) {
+        let a = send(c, mac, n, "a").unwrap();
+        c.started(&a, &no_tool()).unwrap();
+        let said = Ended {
+            sizes: (40, 0),
+            ..end(&"x".repeat(40))
+        };
+        c.ended(&a, &said);
+        if got {
+            c.got(mac, &number(n)).unwrap();
+        }
+        p.pass(1);
+    }
+
+    fn kept<const N: usize>(c: &Calls, mac: &str, all: [u32; N]) -> [bool; N] {
+        all.map(|n| match c.became(mac, &number(n), None, NONE) {
+            Became::Ended(e) => e.said.is_some(),
+            other => panic!("{other:?}"),
+        })
+    }
+
     #[test]
-    fn the_oldest_answers_of_the_mac_with_the_most_go_first() {
+    fn of_too_many_answers_the_oldest_go_that_were_got() {
         let p = Place::new();
         let c = p.open();
         c.lock().kept = (100, 150);
-        let run = |mac: &str, n: u32| {
-            let a = send(&c, mac, n, "a").unwrap();
-            c.started(&a, &no_tool()).unwrap();
-            let e = Ended {
-                sizes: (40, 0),
-                ..end(&"x".repeat(40))
-            };
-            c.ended(&a, &e);
-            p.pass(1);
-        };
-        let kept = |mac: &str, n| match c.became(mac, &number(n), None, NONE) {
-            Became::Ended(e) => e.said.is_some(),
-            other => panic!("{other:?}"),
-        };
-        // Too much for one Mac.
-        for n in [1, 2, 3] {
-            run(LAPTOP, n);
+        // Too much for one Mac. Its oldest was not got.
+        for (n, got) in [(1, false), (2, true), (3, true), (4, false)] {
+            answered(&p, &c, LAPTOP, n, got);
         }
-        assert_eq!([1, 2, 3].map(|n| kept(LAPTOP, n)), [false, true, true]);
-        run(DESK, 1);
-        // Too much for all, and both have as much. Only one goes.
-        run(DESK, 2);
-        let all = [
-            kept(LAPTOP, 2),
-            kept(LAPTOP, 3),
-            kept(DESK, 1),
-            kept(DESK, 2),
-        ];
-        assert_eq!(all.iter().filter(|k| **k).count(), 3);
-        assert!(kept(DESK, 2) && kept(LAPTOP, 3));
+        assert_eq!(kept(&c, LAPTOP, [1, 2, 3, 4]), [true, false, false, true]);
+        // Too much for all. The Mac with the most has none that was got, and keeps them.
+        answered(&p, &c, DESK, 1, true);
+        answered(&p, &c, DESK, 2, false);
+        assert_eq!(kept(&c, DESK, [1, 2]), [false, true]);
+        assert_eq!(kept(&c, LAPTOP, [1, 4]), [true, true]);
+    }
+
+    #[test]
+    fn with_too_many_answers_that_nobody_got_no_more_calls_are_taken() {
+        let p = Place::new();
+        let c = p.open();
+        c.lock().kept = (100, 150);
+        let full = || [LAPTOP, DESK].map(|m| c.full(m).unwrap());
+        for n in [1, 2] {
+            answered(&p, &c, LAPTOP, n, false);
+        }
+        assert_eq!(full(), [false, false]);
+        answered(&p, &c, LAPTOP, 3, false);
+        assert_eq!(full(), [true, false]);
+        // None went, not even the oldest.
+        assert_eq!(kept(&c, LAPTOP, [1, 2, 3]), [true; 3]);
+        // All together have too much now, and this one has less than its share.
+        answered(&p, &c, DESK, 1, false);
+        assert_eq!(full(), [true, false]);
+        c.got(LAPTOP, &number(1)).unwrap();
+        assert_eq!(full(), [false, false]);
+        // Two halves of what all may have.
+        answered(&p, &c, DESK, 2, false);
+        assert_eq!(full(), [true, true]);
+        // After a day there is room again.
+        p.run(&c, RESULT);
+        assert_eq!(full(), [false, false]);
     }
 
     #[test]
