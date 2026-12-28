@@ -488,7 +488,8 @@ fn an_answer_that_is_cut_anywhere_is_asked_for_again_and_the_command_runs_once()
 #[test]
 fn a_break_while_a_command_runs_ends_nothing() {
     let t = Two::new();
-    let does = "touch began; while [ ! -e go ]; do sleep 0.02; done; echo done";
+    let does =
+        "touch began; while [ ! -e go ]; do kill -0 $PPID || exit 1; sleep 0.02; done; echo done";
     let c = t.begins(&["say", does]);
     t.until("began");
     t.link.breaks();
@@ -501,7 +502,7 @@ fn a_break_while_a_command_runs_ends_nothing() {
 #[test]
 fn if_the_link_stays_away_nobody_knows_and_later_the_number_tells() {
     let t = Two::new();
-    let does = "touch began; while [ ! -e go ]; do sleep 0.02; done; echo done; exit 5";
+    let does = "touch began; while [ ! -e go ]; do kill -0 $PPID || exit 1; sleep 0.02; done; echo done; exit 5";
     let c = t.begins(&["say", does]);
     t.until("began");
     t.link.cut();
@@ -862,7 +863,7 @@ fn an_agent_tool_is_never_run_twice_and_the_agent_hears_what_became_of_it() {
     let t = Two::new();
     t.writes(
         "call",
-        "touch began; while [ ! -e go ]; do sleep 0.02; done; TEXT=done; echo x >> ran",
+        "touch began; while [ ! -e go ]; do kill -0 $PPID || exit 1; sleep 0.02; done; TEXT=done; echo x >> ran",
     );
     let mut s = Session::new(&t, "floor");
     s.open();
@@ -900,7 +901,7 @@ fn an_agent_that_gives_up_on_a_call_has_not_got_its_answer() {
     let t = Two::new();
     t.writes(
         "call",
-        "touch began; while [ ! -e go ]; do sleep 0.02; done; TEXT=done",
+        "touch began; while [ ! -e go ]; do kill -0 $PPID || exit 1; sleep 0.02; done; TEXT=done",
     );
     let mut s = Session::new(&t, "floor");
     s.open();
