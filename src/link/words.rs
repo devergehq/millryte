@@ -3,6 +3,10 @@
 use super::wire;
 use super::{Approved, Asking, Joined, Joining, LinkState, LinkStatus, NotJoined, Update};
 
+/// Follows "It could not be saved: ".
+pub const NOT_READY: &str =
+    "calls of other Macs on this one did not end in time. Try again in a minute";
+
 pub const TOO_MANY: &str =
     "Another device asked to join too many times, so Millryte has stopped letting Macs join. Compare the numbers with care if you try again.";
 
@@ -93,6 +97,26 @@ pub fn joined(j: &Joined) -> (String, String) {
         ),
     };
     (a, b)
+}
+
+/// Why a call does not get to the other Mac. Without the last full stop, because more follows.
+pub fn no_call(j: &Joined) -> String {
+    let (what, more) = match j.state {
+        LinkState::Connecting | LinkState::Connected => (
+            format!("This Mac is still connecting to {}", j.name),
+            "Try again in a moment".into(),
+        ),
+        _ => joined(j),
+    };
+    format!("{what}. {}", more.trim_end_matches('.'))
+}
+
+pub fn just_lost(name: &str) -> String {
+    format!("The connection to {name} was just lost. Millryte connects again by itself")
+}
+
+pub fn too_many_calls(name: &str) -> String {
+    format!("Too many calls from this Mac to {name} are open. Try again in a moment")
 }
 
 fn versions(u: Update, other: &str) -> String {

@@ -4,12 +4,14 @@ use super::keep::{Records, Role};
 use super::net::{closed, last_words, Endpoint, Id, Key, Not};
 use super::wire::{self, code, hex, why, Cut, Greeting, Line, Lines, SHORT};
 use super::{
-    find, keep, number, Answered, Inner, Joining, Link, LinkState, Mode, NotJoined, State, Update,
+    find, keep, number, words, Answered, Inner, Joining, Link, LinkState, Mode, NotJoined, State,
+    Update,
 };
 use quinn::Connection;
 use std::net::{SocketAddr, SocketAddrV4};
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{watch, Notify};
 use tokio::time::{sleep, timeout};
@@ -69,7 +71,7 @@ impl Inner {
 }
 
 impl State {
-    fn stop_joining(&mut self) {
+    pub(super) fn stop_joining(&mut self) {
         self.joining = None;
         // The task that waits for it closes the connection.
         self.same = None;
@@ -102,7 +104,7 @@ impl Link {
             }
             Mode::Broken(_) => false,
         };
-        if busy || !may {
+        if busy || !may || i.quits.load(SeqCst) {
             return Err("This Mac cannot join another one now".into());
         }
         let key = match &s.mode {
@@ -295,6 +297,35 @@ async fn with(
         removed: false,
         more: serde_json::Map::new(),
     };
+    // Before the lock and before anything is written: it can take a while. The other Mac has this one on its list by now and does not wait
+    // for ever, so what comes too late counts as a no.
+    let by = Instant::now() + i.with.pace.ready();
+    let ready = match timeout(i.with.pace.ready(), i.before_joining()).await {
+        Ok(Ok(ready)) => ready,
+        Ok(Err(why)) => {
+            conn.close(goodbye(&i.lock(), &records.id), b"");
+            return Err(NotJoined::NotSaved(why));
+        }
+        Err(_) => {
+            conn.close(goodbye(&i.lock(), &records.id), b"");
+            return Err(NotJoined::NotSaved(words::NOT_READY.into()));
+        }
+    };
+    let done = joined(i, (no, by), &conn, records, key);
+    if let (Ok(()), Some(r)) = (&done, ready) {
+        r.joined();
+    }
+    done
+}
+
+/// Both users have said yes: this Mac takes the other one's records for its own, unless the user has given up meanwhile. Not after `by`.
+pub(super) fn joined(
+    i: &Arc<Inner>,
+    (no, by): (u64, Instant),
+    conn: &Connection,
+    records: Records,
+    key: Key,
+) -> Result<(), NotJoined> {
     {
         let mut s = i.lock();
         let s = &mut *s;
@@ -302,6 +333,10 @@ async fn with(
             // Given up in the last moment. The other one takes it off its list again.
             conn.close(goodbye(s, &records.id), b"");
             return Err(NotJoined::Refused);
+        }
+        if Instant::now() > by {
+            conn.close(goodbye(s, &records.id), b"");
+            return Err(NotJoined::NotSaved(words::NOT_READY.into()));
         }
         let with = records.id.clone();
         // Also said here, or the other Mac would keep this one on its list.
@@ -576,7 +611,7 @@ fn reached(conn: &Connection) -> Option<SocketAddr> {
 
 /// **Only the other Mac's own word that this one is not on its list leads to "removed"**, on a connection where its key was checked. After
 /// that, two users would have to join the Macs again. With any other end this one stays joined and tries again.
-fn after(said: Option<u32>) -> LinkState {
+pub(super) fn after(said: Option<u32>) -> LinkState {
     match said {
         Some(why::NOT_APPROVED | why::REMOVED) => LinkState::Removed,
         _ => LinkState::CannotReach,

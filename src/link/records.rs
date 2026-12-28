@@ -2,16 +2,18 @@
 
 use super::keep::{Mac, Role};
 use super::net::Lets;
+use super::places::{Place, Places};
 use super::wire::{self, code, hex, why, Cut, Fit, Greeting, Line, Lines, SHORT};
 use super::{
-    aside, find, keep, net, now, number, words, Answered, Ask, Asking, Inner, Link, Mode, Open,
-    Update, Window,
+    aside, find, keep, net, now, number, streams, words, Answered, Ask, Asking, Inner, Link, Mode,
+    Open, State, Update, Window,
 };
 use super::{ATTEMPTS, AT_ONCE};
 use quinn::{Connection, Incoming};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{watch, Notify};
@@ -22,43 +24,20 @@ const STRANGERS: usize = 64;
 /// And of them from one address, so that one device cannot take the places of all others.
 const FROM_ONE: usize = 16;
 
-/// Who has a place of those.
-#[derive(Default)]
-struct Places(Mutex<BTreeMap<Ipv4Addr, usize>>);
-
-/// Given back when it is dropped.
-struct Place(Arc<Places>, Ipv4Addr);
-
-impl Places {
-    fn place(self: &Arc<Self>, from: Ipv4Addr) -> Option<Place> {
-        let mut all = self.0.lock().unwrap();
-        if all.values().sum::<usize>() >= STRANGERS
-            || all.get(&from).is_some_and(|n| *n >= FROM_ONE)
-        {
-            return None;
-        }
-        *all.entry(from).or_default() += 1;
-        Some(Place(self.clone(), from))
-    }
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        let mut all = self.0 .0.lock().unwrap();
-        if let Some(n) = all.get_mut(&self.1) {
-            *n -= 1;
-            if *n == 0 {
-                all.remove(&self.1);
-            }
-        }
-    }
-}
-
 /// What the first approval may take: see `Patience`. The question does not run out before that.
 const FIRST: Duration = Duration::from_secs(60);
 
 /// How often it tries to listen before that counts as a problem. Together less than the other Mac waits for an answer.
 const QUICK: u32 = 20;
+
+impl State {
+    /// No more of it, and whoever is asking goes away.
+    pub(super) fn stop_letting(&mut self) {
+        self.lettings += 1;
+        self.window = None;
+        self.asking.clear();
+    }
+}
 
 impl Link {
     /// The user lets another Mac join, for some minutes.
@@ -66,7 +45,7 @@ impl Link {
         let i = &self.0;
         let mut s = i.lock();
         let s = &mut *s;
-        if s.role() != Role::Records || s.joining.is_some() {
+        if s.role() != Role::Records || s.joining.is_some() || i.quits.load(SeqCst) {
             return;
         }
         s.put_away();
@@ -89,14 +68,10 @@ impl Link {
         i.settle(s);
     }
 
-    /// No more of it, and whoever is asking goes away.
     pub fn stop_letting(&self) {
         let mut s = self.0.lock();
-        let s = &mut *s;
-        s.lettings += 1;
-        s.window = None;
-        s.asking.clear();
-        self.0.settle(s);
+        s.stop_letting();
+        self.0.settle(&mut s);
     }
 
     /// The user's answer to one question. The ticket is from the question that was on the screen, so a click that comes late answers
@@ -130,6 +105,8 @@ impl Link {
     /// trying to, and says so.
     pub fn remove(&self, id: &str) {
         let i = &self.0;
+        // A call that is being noted comes before this, and `Answers::removed` finds it there.
+        let _noting = aside(|| i.noting.write().unwrap());
         let mut s = i.lock();
         let s = &mut *s;
         let Mode::Known(b, _) = &mut s.mode else {
@@ -150,6 +127,7 @@ impl Link {
             s.unsaved = true;
             s.wrong = Some(words::removed_not_saved(&gone.name));
         }
+        i.news(streams::News::Removed(gone.id));
         i.settle(s);
     }
 }
@@ -190,7 +168,7 @@ pub(super) async fn listen(i: Arc<Inner>, stop: Arc<Notify>) {
             s.hears.send_replace(true);
         }
     }
-    let strangers = Arc::new(Places::default());
+    let strangers = Places::new(STRANGERS, FROM_ONE);
     loop {
         tokio::select! {
             () = stop.notified() => break,
@@ -204,7 +182,7 @@ pub(super) async fn listen(i: Arc<Inner>, stop: Arc<Notify>) {
     ep.close().await;
 }
 
-fn take(i: &Arc<Inner>, strangers: &Arc<Places>, c: Incoming) {
+fn take(i: &Arc<Inner>, strangers: &Arc<Places<Ipv4Addr>>, c: Incoming) {
     let from = match c.remote_address() {
         SocketAddr::V4(a) if (i.with.near)(*a.ip()) => Some(*a.ip()),
         _ => None,
@@ -551,7 +529,7 @@ async fn gone(a: &watch::Receiver<Option<bool>>) {
 }
 
 /// A Mac that says it is approved.
-async fn link(i: &Arc<Inner>, conn: Connection, stranger: Place) {
+async fn link(i: &Arc<Inner>, conn: Connection, stranger: Place<Ipv4Addr>) {
     let Some(id) = net::id(&conn).map(|id| hex(id.as_bytes())) else {
         return;
     };
@@ -593,7 +571,9 @@ async fn link(i: &Arc<Inner>, conn: Connection, stranger: Place) {
         let _ = timeout(i.with.pace.line, conn.closed()).await;
         return conn.close(code(why::VERSIONS), b"");
     }
-    // Nothing is taken from it yet: calls come with DEV-1995.
+    if i.with.calls.is_some() {
+        streams::take(i, &id, &conn);
+    }
     conn.closed().await;
     if left(&conn) {
         let still = i
@@ -624,30 +604,12 @@ async fn hello(i: &Inner, conn: &Connection) -> Result<Fit, Cut> {
     let Line::Hello(h) = Lines::new(from, wire::HELLO).next().await? else {
         return Err(Cut);
     };
+    let fit = wire::fits(i.speaks(), h.speaks);
+    if matches!(fit, Fit::Fits(_)) && i.with.calls.is_some() {
+        // Before the answer, or the first call of the other Mac could come too early for it.
+        conn.set_max_concurrent_bi_streams((streams::OF_ONE as u32).into());
+    }
     wire::send(&mut to, &Line::Hello(i.hello(find::my_host()))).await?;
     let _ = to.finish();
-    Ok(wire::fits(i.speaks(), h.speaks))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn one_address_cannot_take_the_places_of_all() {
-        let all = Arc::new(Places::default());
-        let from = |n| Ipv4Addr::new(192, 168, 1, n);
-        let mut has: Vec<_> = (0..FROM_ONE).map(|_| all.place(from(1)).unwrap()).collect();
-        assert!(all.place(from(1)).is_none());
-        has.push(all.place(from(2)).unwrap());
-        // Given back, and free again.
-        drop(has.remove(0));
-        has.push(all.place(from(1)).unwrap());
-        assert!(all.place(from(1)).is_none());
-        let more = (3..100).flat_map(|n| [n; FROM_ONE]);
-        has.extend(more.map_while(|n| all.place(from(n))));
-        assert_eq!(has.len(), STRANGERS);
-        drop(has);
-        assert!(all.0.lock().unwrap().is_empty());
-    }
+    Ok(fit)
 }

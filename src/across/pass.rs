@@ -132,6 +132,8 @@ fn one(c: UnixStream, hello: &Hello, road: &dyn Road) -> Option<()> {
         let _ = pass(&mut far, |b| {
             (&c).write_all(b).inspect_err(|_| there = false)
         });
+        // What it holds unread counts for all streams of this Mac, and telling the other one below can take minutes.
+        drop(far);
         done.store(there && !is_gone(&c, 0), SeqCst);
         // This wakes the thread above, too. Not `Both`, which macOS refuses once the program has closed its direction.
         let _ = c.shutdown(Shutdown::Write);
@@ -497,6 +499,63 @@ mod tests {
         )
         .unwrap();
         (home, heard)
+    }
+
+    /// The other Mac takes a stop and never answers it. Only then the call says more than fits in between.
+    struct Deaf {
+        says: Mutex<std::sync::mpsc::Sender<String>>,
+        stops: Arc<Mutex<Vec<UnixStream>>>,
+    }
+
+    impl Road for Deaf {
+        fn open(&self) -> std::result::Result<Box<dyn Stream>, Refused> {
+            use ErrorKind::{BrokenPipe, NotConnected, WouldBlock};
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let (says, stops) = (self.says.lock().unwrap().clone(), self.stops.clone());
+            std::thread::spawn(move || {
+                let mut line = vec![];
+                let _ = BufReader::new(&theirs).read_until(b'\n', &mut line);
+                if line.starts_with(b"{\"stop\"") {
+                    stops.lock().unwrap().push(theirs);
+                    return;
+                }
+                says.send("came".to_owned()).unwrap();
+                let start = Instant::now();
+                while stops.lock().unwrap().is_empty() && start.elapsed() < SAYS {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let limit = Some(Duration::from_secs(5));
+                theirs.set_write_timeout(limit).unwrap();
+                let all = &mut std::io::repeat(b'a').take(8 << 20);
+                let _ = says.send(match std::io::copy(all, &mut &theirs) {
+                    // The second one if it is closed in the middle of a write.
+                    Err(e) if matches!(e.kind(), BrokenPipe | NotConnected) => "given back".into(),
+                    Err(e) if e.kind() == WouldBlock => "kept, and nobody reads".into(),
+                    Ok(n) => format!("kept, and {n} bytes went through"),
+                    Err(e) => format!("not known: {:?}, {e}", e.kind()),
+                });
+            });
+            Ok(Box::new(Socket(ours)))
+        }
+    }
+
+    #[test]
+    fn a_stream_that_nobody_reads_is_given_back_before_the_stop_has_arrived() {
+        let (says, heard) = std::sync::mpsc::channel();
+        let stops = Arc::new(Mutex::new(vec![]));
+        let home = tempfile::tempdir().unwrap();
+        let road = Deaf {
+            says: Mutex::new(says),
+            stops: stops.clone(),
+        };
+        serve(home.path(), Arc::new(hello), Arc::new(road)).unwrap();
+        let next = || heard.recv_timeout(2 * SAYS).unwrap();
+        let c = send(&home, &format!("fits\n{}\n", say(1, "a")));
+        assert_eq!(next(), "came");
+        drop(c);
+        let became = next();
+        assert_eq!(stops.lock().unwrap().drain(..).count(), 1);
+        assert_eq!(became, "given back");
     }
 
     /// Only the first time, or the way of the stop would count as well.
