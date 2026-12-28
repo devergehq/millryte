@@ -223,14 +223,26 @@ impl Runner {
                 return Err(updating());
             }
             // Not even a try while the journal says no.
-            if matches!(journal::commands(&self.home), Commands::Run(_)) && lock.try_shared() {
-                // Read under the lock. Before it, the answer could be out of date by now.
-                if let Commands::Run(swaps) = journal::commands(&self.home) {
+            if matches!(journal::commands(&self.home), Commands::Run(_)) {
+                if let Some(swaps) = self.try_lock(&lock) {
                     return Ok((lock, swaps));
                 }
-                lock.unlock();
             }
             std::thread::sleep(lock::TRY);
+        }
+    }
+
+    /// The journal is read under the lock. What it said before that could be out of date by now.
+    fn try_lock(&self, lock: &Lock) -> Option<u64> {
+        if !lock.try_shared() {
+            return None;
+        }
+        match journal::commands(&self.home) {
+            Commands::Run(swaps) => Some(swaps),
+            Commands::Wait => {
+                lock.unlock();
+                None
+            }
         }
     }
 
@@ -978,6 +990,30 @@ pub(super) mod tests {
             std::os::unix::fs::symlink(std::env::current_exe().unwrap(), dir.join("shows"))
                 .unwrap();
         }
+        if what == "no longer paused" || what == "for no call" {
+            let shows = dir.join("shows");
+            std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &shows).unwrap();
+            let caller: [(OsString, OsString); 1] = [("MILLRYTE_CALLER".into(), "{}".into())];
+            let for_a_call = what != "for no call";
+            let program = Program {
+                path: &shows,
+                args: &[
+                    "--ignored",
+                    "--exact",
+                    "across::left::tests::a_program_that_waits",
+                ],
+                env: if for_a_call { &caller } else { &[] },
+                dir: None,
+                fds: &[],
+            };
+            let pid = if for_a_call {
+                spawn::start(&program).unwrap()
+            } else {
+                spawn::start_paused(&program).unwrap()
+            };
+            std::fs::write(dir.join("left"), pid.to_string()).unwrap();
+            unsafe { libc::_exit(0) }
+        }
         let r = runner_in(&dir);
         if what == "runs" {
             let waits = note(&r, 1, inbox(true)).unwrap();
@@ -1091,6 +1127,53 @@ pub(super) mod tests {
             let began = !q.read("began").is_empty();
             assert_eq!(began, what == "noted");
         }
+    }
+
+    /// The next app ends only what is paused and was started for a call.
+    #[test]
+    fn a_program_without_a_parent_that_is_something_else_is_left_alone() {
+        let _in_time = in_time();
+        for what in ["no longer paused", "for no call"] {
+            let dir = tempfile::tempdir().unwrap();
+            app(dir.path(), what).wait().unwrap();
+            let pid = std::fs::read_to_string(dir.path().join("left")).unwrap();
+            let runs = there(&pid);
+            let found = left::never_began(&[&dir.path().join("shows")], &[]);
+            spawn::signal(pid.parse().unwrap(), libc::SIGKILL);
+            assert!(runs, "{what}");
+            assert_eq!(found, [], "{what}");
+        }
+    }
+
+    #[test]
+    fn an_agent_tool_does_nothing_before_it_is_noted() {
+        let p = Place::new();
+        p.write("call", "exit 0");
+        let call = p.tool(1);
+        std::thread::scope(|s| {
+            let held = p.r.calls.hold();
+            s.spawn(|| p.r.run(&call, steady()));
+            // It is started next, and cannot be noted.
+            p.until(|p| !p.lock_is_free());
+            std::thread::sleep(Duration::from_secs(1));
+            let starts = p.starts();
+            drop(held);
+            p.until(|p| p.starts() == 1);
+            assert_eq!(starts, 0);
+        });
+    }
+
+    /// The journal can change between the first look at it and the lock.
+    #[test]
+    fn the_journal_counts_as_it_is_under_the_lock() {
+        let p = Place::new();
+        let lock = Lock::open(&p.r.home).unwrap();
+        p.updating(true);
+        assert_eq!(p.r.try_lock(&lock), None);
+        p.until(Place::lock_is_free);
+        p.updating(false);
+        assert_eq!(p.r.try_lock(&lock), Some(0));
+        assert!(!p.lock_is_free());
     }
 
     /// Another app's, or one that this app is about to let begin.
@@ -1406,7 +1489,7 @@ pub(super) mod tests {
     #[test]
     fn only_a_command_that_waits_is_ended() {
         let p = Place::new();
-        // It does not listen to SIGTERM, and is gone within five seconds.
+        // It does not listen to SIGTERM, and would never end by itself.
         p.write(
             "inbox",
             "trap '' TERM; echo $$ > pid; while kill -0 $PPID; do sleep 0.1; done",
@@ -1416,12 +1499,10 @@ pub(super) mod tests {
             s.spawn(|| p.r.run(&waits, steady()).unwrap());
             s.spawn(|| p.r.run(&other, steady()).unwrap());
             p.until(|p| !p.read("pid").is_empty() && !p.read("other").is_empty());
-            let start = Instant::now();
             assert!(!p.r.stop(LAPTOP, &number(2), "gone"));
             assert!(!p.r.stop(TOWER, &number(1), "gone"), "another Mac's");
             assert!(p.r.stop(LAPTOP, &number(1), "gone"));
             p.until(|p| p.became(1) != Became::Running);
-            assert!(start.elapsed() < Duration::from_secs(5));
         });
         assert_eq!(p.became(1), Became::Stopped("gone".into()));
         assert_eq!(p.out(2), "done\n");

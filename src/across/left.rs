@@ -14,7 +14,8 @@ pub struct Process {
     pub pid: i32,
     /// Microseconds since 1970.
     pub began: i64,
-    /// The name of its file. The folder can have another name after an update.
+    /// The name of its file, or nothing if macOS does not say: it knows no path of one whose file was deleted. The folder can have another
+    /// name after an update.
     pub program: String,
 }
 
@@ -25,12 +26,19 @@ impl Process {
         Some(Process {
             pid,
             began: (i.pbi_start_tvsec * 1_000_000 + i.pbi_start_tvusec) as i64,
-            program: program(pid)?,
+            program: program(pid).unwrap_or_default(),
         })
     }
 
+    /// Gone is only what has another start time or another name, or is not there. One without a name still runs.
     pub fn runs(&self) -> bool {
-        Process::of(self.pid).as_ref() == Some(self)
+        Process::of(self.pid).is_some_and(|p| p.is(self))
+    }
+
+    fn is(&self, p: &Process) -> bool {
+        let names = [&self.program, &p.program];
+        let same = names[0] == names[1] || names.iter().any(|n| n.is_empty());
+        self.pid == p.pid && self.began == p.began && same
     }
 }
 
@@ -67,7 +75,7 @@ pub fn never_began(tools: &[&Path], noted: &[Process]) -> Vec<Process> {
     // The number of programs, not of bytes.
     let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), room) };
     pids.truncate(n.max(0) as usize);
-    let ours = |p: &Process| !noted.contains(p) && for_a_call(p.pid, tools);
+    let ours = |p: &Process| !noted.iter().any(|n| n.is(p)) && for_a_call(p.pid, tools);
     let paused = pids
         .into_iter()
         .filter(|pid| about(*pid).is_some_and(|i| i.pbi_ppid == 1 && i.pbi_status == libc::SSTOP));
@@ -91,4 +99,61 @@ fn for_a_call(pid: i32, tools: &[&Path]) -> bool {
     let mut words = all.split(|b| *b == 0);
     let tool = |w: &[u8]| tools.iter().any(|t| t.as_os_str().as_bytes() == w);
     words.clone().any(tool) && words.any(|w| w.starts_with(b"MILLRYTE_CALLER="))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    #[test]
+    #[ignore = "a program for other tests"]
+    fn a_program_that_waits() {
+        println!("it runs");
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    /// As when an app that has crashed is replaced by hand. macOS then knows the program, and not where its file was. It has to be one that
+    /// runs: a paused one is often ended by macOS itself when its file goes.
+    #[test]
+    fn a_program_whose_file_is_gone_still_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old");
+        std::fs::create_dir(&old).unwrap();
+        let file = old.join("floor");
+        std::fs::copy(std::env::current_exe().unwrap(), &file).unwrap();
+        let mut child = Command::new(&file)
+            .args(["--ignored", "--nocapture", "--exact"])
+            .arg("across::left::tests::a_program_that_waits")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(said.any(|l| l.unwrap().contains("it runs")));
+        let pid = child.id() as i32;
+        let noted = Process::of(pid).unwrap();
+        let moved = dir.path().join("moved");
+        std::fs::rename(&old, &moved).unwrap();
+        std::fs::remove_dir_all(&moved).unwrap();
+
+        let now = Process::of(pid);
+        let runs = noted.runs();
+        let other = |began, program: &str| Process {
+            pid,
+            began,
+            program: program.into(),
+        };
+        let others = [other(noted.began + 1, "floor"), other(noted.began + 1, "")];
+        let another = others.iter().any(Process::runs);
+        let left = end(vec![noted.clone()], Duration::ZERO);
+        let ended = child.wait().unwrap();
+        assert_eq!(noted.program, "floor");
+        let nameless = Some(other(noted.began, ""));
+        assert_eq!(now, nameless, "or this tests nothing");
+        assert!(runs);
+        assert!(!another);
+        assert_eq!(left, []);
+        assert!(!ended.success());
+    }
 }

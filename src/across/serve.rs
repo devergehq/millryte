@@ -33,7 +33,7 @@ pub struct Records<A> {
 #[derive(Default)]
 struct Listeners {
     connections: BTreeSet<u64>,
-    /// The calls that run.
+    /// The calls that run, and those that somebody asks for.
     calls: BTreeMap<(String, String), Heard>,
 }
 
@@ -43,19 +43,32 @@ struct Heard {
     by: BTreeSet<u64>,
     /// Since when there is none, by [`steady`].
     alone: Option<i64>,
+    /// The call itself is here, and takes this out at its end.
+    runs: bool,
 }
 
 impl Listeners {
     fn listens(&mut self, call: &(String, String), connection: u64) {
         let there = self.connections.contains(&connection);
-        let Some(heard) = self.calls.get_mut(call) else {
-            return;
-        };
+        // Also before the call itself is here: an `ask` can come between its number and that.
+        let heard = self.calls.entry(call.clone()).or_default();
         if there {
             heard.by.insert(connection);
             heard.alone = None;
         } else if heard.by.is_empty() {
             heard.alone.get_or_insert_with(steady);
+        }
+    }
+
+    fn runs(&mut self, call: &(String, String), connection: u64) {
+        self.listens(call, connection);
+        self.calls.entry(call.clone()).or_default().runs = true;
+    }
+
+    /// An `ask` has its answer, and the call is not running.
+    fn asked(&mut self, call: &(String, String)) {
+        if self.calls.get(call).is_some_and(|heard| !heard.runs) {
+            self.calls.remove(call);
         }
     }
 
@@ -159,11 +172,7 @@ impl<A: Approved + Sync> Records<A> {
             Err(No::Known(number, became)) => return send(answer(&number, became)),
         };
         let key = (mac.to_string(), call.number().to_string());
-        {
-            let mut all = self.listeners();
-            all.calls.insert(key.clone(), Heard::default());
-            all.listens(&key, connection);
-        }
+        self.listeners().runs(&key, connection);
         std::thread::scope(|s| {
             let run = || self.runner.run(&call, came);
             let Ok(runs) = std::thread::Builder::new().spawn_scoped(s, run) else {
@@ -205,11 +214,14 @@ impl<A: Approved + Sync> Records<A> {
                 let ask: Ask = read(with)?;
                 number(&ask.number)?;
                 let wait = if ask.wait { TO_THE_END } else { Duration::ZERO };
+                let call = (mac.into(), ask.number.clone());
                 if ask.wait {
-                    let call = (mac.into(), ask.number.clone());
                     self.listeners().listens(&call, connection);
                 }
                 let became = calls.became(mac, &ask.number, ask.age, wait);
+                if ask.wait && became != Became::Running {
+                    self.listeners().asked(&call);
+                }
                 return Ok(answer(&ask.number, became));
             }
             "stop" => {
@@ -643,6 +655,26 @@ pub(super) mod tests {
         // It says nothing about the number of another Mac.
         p.ask_as(DESK, stop(3, json!(1)));
         assert_eq!(p.ask(call(3)).1, "a\n");
+    }
+
+    #[test]
+    fn an_ask_is_heard_before_the_call_itself_is_here() {
+        let mut all = Listeners::default();
+        let call = (LAPTOP.to_string(), number_of(1));
+        // The connection of the call has broken since its number was noted, and this is the next one.
+        all.connections.insert(2);
+        all.listens(&call, 2);
+        all.runs(&call, 1);
+        assert_eq!(all.calls[&call].alone, None);
+        // An answer to an earlier `ask` does not take out a call that runs.
+        all.asked(&call);
+        assert!(all.calls.contains_key(&call));
+        all.broke(2);
+        assert!(all.calls[&call].alone.is_some());
+
+        let p = Place::new();
+        p.ask(json!({ "ask": { "number": number_of(1), "age": 1, "wait": true } }));
+        assert!(p.records.listeners().calls.is_empty());
     }
 
     #[test]

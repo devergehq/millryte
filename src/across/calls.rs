@@ -9,7 +9,7 @@
 use super::check::{Allowed, Code, Refused};
 use super::left::Process;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -282,35 +282,53 @@ impl Calls {
     /// Takes out the oldest answers that were got when there are too many.
     fn make_room(&self) {
         let mut all = self.lock();
-        let kept = all.kept;
-        let one = |db: &mut Connection| -> rusqlite::Result<bool> {
-            let mac: Option<String> = db
-                .prepare_cached(
-                    "WITH s AS (SELECT mac, sum(out_size + err_size) AS n, max(got) AS g FROM calls WHERE out IS NOT NULL GROUP BY mac)
-                     SELECT mac FROM s WHERE g AND (n > ?1 OR (SELECT sum(n) FROM s) > ?2) ORDER BY n DESC LIMIT 1",
-                )?
-                .query_row(kept, |r| r.get(0))
-                .optional()?;
-            let Some(mac) = mac else {
-                return Ok(false);
+        let (of_one, of_all) = all.kept;
+        let make = |db: &mut Connection| -> rusqlite::Result<()> {
+            let sums = "SELECT mac, sum(out_size + err_size) FROM calls WHERE out IS NOT NULL GROUP BY mac";
+            let mut of: BTreeMap<String, i64> = db
+                .prepare_cached(sums)?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            let too_many = |of: &BTreeMap<String, i64>, n: i64| {
+                n > of_one || of.values().sum::<i64>() > of_all
             };
-            let gone = db.execute(
-                "UPDATE calls SET out = NULL, err = NULL WHERE rowid =
-                 (SELECT rowid FROM calls WHERE mac = ?1 AND got AND out IS NOT NULL ORDER BY ended, rowid LIMIT 1)",
-                [mac],
-            )?;
-            Ok(gone > 0)
-        };
-        let mut some = false;
-        loop {
-            match one(&mut all.db) {
-                Ok(true) => some = true,
-                Ok(false) => break,
-                Err(e) => return crate::tell!("Old answers of calls cannot be taken out: {e}"),
+            if !of.values().any(|n| too_many(&of, *n)) {
+                return Ok(());
             }
-        }
-        if some {
-            let _ = forget(&all.db);
+            // Those that may go, for each Mac. The last is the oldest.
+            let mut got: BTreeMap<String, Vec<(i64, i64)>> = BTreeMap::new();
+            let mut q = db.prepare(
+                "SELECT mac, rowid, out_size + err_size FROM calls WHERE got AND out IS NOT NULL ORDER BY ended DESC, rowid DESC",
+            )?;
+            let mut rows = q.query([])?;
+            while let Some(r) = rows.next()? {
+                got.entry(r.get(0)?)
+                    .or_default()
+                    .push((r.get(1)?, r.get(2)?));
+            }
+            drop(rows);
+            drop(q);
+            // In one step. One for each answer would hold up every other Mac for a minute, if there are thousands.
+            let t = db.transaction()?;
+            loop {
+                let can = of.iter().filter(|(mac, n)| {
+                    got.get(*mac).is_some_and(|g| !g.is_empty()) && too_many(&of, **n)
+                });
+                let Some(mac) = can.max_by_key(|(_, n)| **n).map(|(mac, _)| mac.clone()) else {
+                    break;
+                };
+                let Some((row, size)) = got.get_mut(&mac).and_then(Vec::pop) else {
+                    break;
+                };
+                t.prepare_cached("UPDATE calls SET out = NULL, err = NULL WHERE rowid = ?1")?
+                    .execute([row])?;
+                of.entry(mac).and_modify(|n| *n -= size);
+            }
+            t.commit()?;
+            forget(db)
+        };
+        if let Err(e) = make(&mut all.db) {
+            crate::tell!("Old answers of calls cannot be taken out: {e}");
         }
     }
 
@@ -429,10 +447,14 @@ impl Calls {
 
 #[cfg(test)]
 impl Calls {
-    /// As if the app had been running for so long.
+    /// Nothing is written down while this is held.
+    pub(super) fn hold(&self) -> impl Sized + '_ {
+        self.lock()
+    }
     pub(super) fn keep_at_most(&self, bytes: i64) {
         self.lock().kept = (bytes, bytes);
     }
+    /// As if the app had been running for so long.
     pub(super) fn whole_for_an_hour(&self) {
         self.lock().whole -= 60 * MINUTE;
     }
@@ -456,12 +478,13 @@ fn sum_of(db: &Connection, key: (&str, &str)) -> rusqlite::Result<Option<Option<
 /// Takes out what is too old.
 fn clean(db: &mut Connection, now: i64) -> rusqlite::Result<()> {
     let t = db.transaction()?;
-    let answers = t.execute(
+    t.execute(
         "UPDATE calls SET out = NULL, err = NULL WHERE out IS NOT NULL AND ended <= ?1",
         [now - RESULT],
     )?;
     t.execute(
-        "DELETE FROM calls WHERE at <= ?1 AND state NOT IN ('arrived', 'started')",
+        // Not one whose tool may still run: see `left`.
+        "DELETE FROM calls WHERE at <= ?1 AND state NOT IN ('arrived', 'started') AND pid IS NULL",
         [now - NUMBER],
     )?;
     t.execute(
@@ -469,10 +492,8 @@ fn clean(db: &mut Connection, now: i64) -> rusqlite::Result<()> {
         [],
     )?;
     t.commit()?;
-    if answers > 0 {
-        forget(db)?;
-    }
-    Ok(())
+    // Every time: the last app can have been killed just before this, or it did not work then.
+    forget(db)
 }
 
 /// What was taken out is overwritten in the store, by `secure_delete`. The log beside it still has it, until it is emptied.
@@ -559,7 +580,6 @@ fn lost(
 }
 
 impl Inner {
-    /// A number that is there. If it cannot be read, nobody knows.
     /// The answer to a call whose number was there before.
     fn known_call(&self, call: &Allowed, sum: Option<String>) -> No {
         if sum.is_some_and(|s| s != call.sum()) {
@@ -569,6 +589,7 @@ impl Inner {
         No::Known(call.number().into(), self.became(call.mac(), call.number()))
     }
 
+    /// A number that is there. If it cannot be read, nobody knows.
     fn became(&self, mac: &str, number: &str) -> Became {
         self.known(mac, number)
             .ok()
@@ -1179,6 +1200,67 @@ mod tests {
     }
 
     /// Eight connections bring the same call at the same moment, and eight others ask for it.
+    #[test]
+    fn a_tool_that_may_still_run_is_known_for_longer_than_its_number() {
+        let p = Place::new();
+        let c = p.open();
+        let a = send(&c, LAPTOP, 1, "a").unwrap();
+        c.started(&a, &no_tool()).unwrap();
+        drop(c);
+        p.pass(NUMBER + MINUTE);
+        let c = p.open();
+        assert_eq!(c.left().unwrap(), [(no_tool(), false)]);
+        c.gone(&no_tool()).unwrap();
+        c.tick().unwrap();
+        let n = "SELECT count(*) FROM calls";
+        assert_eq!(c.lock().db.query_row(n, [], |r| r.get::<_, i64>(0)), Ok(0));
+    }
+
+    /// The app was killed after the answer was taken out, and before the log was emptied.
+    #[test]
+    fn a_log_that_was_not_emptied_is_at_the_next_start() {
+        let p = Place::new();
+        let c = p.open();
+        let a = send(&c, LAPTOP, 1, "a").unwrap();
+        c.started(&a, &no_tool()).unwrap();
+        c.ended(&a, &end("Kuchen"));
+        c.lock()
+            .db
+            .execute("UPDATE calls SET out = NULL, err = NULL", [])
+            .unwrap();
+        let q = Place {
+            now: p.now.clone(),
+            ..Place::new()
+        };
+        for f in ["calls.db", "calls.db-wal"] {
+            std::fs::copy(p.home.path().join(f), q.home.path().join(f)).unwrap();
+        }
+        assert!(has(&on_the_disk(&q), b"Kuchen"));
+        let _c = q.open();
+        assert!(!has(&on_the_disk(&q), b"Kuchen"));
+    }
+
+    /// One step for each would hold up every other Mac for a minute, if there are thousands.
+    #[test]
+    fn old_answers_go_all_in_one_step() {
+        let p = Place::new();
+        let c = p.open();
+        for n in 1..=4 {
+            answered(&p, &c, LAPTOP, n, true);
+        }
+        let third = format!(
+            "CREATE TEMP TRIGGER t BEFORE UPDATE ON calls WHEN old.number = '{}' AND new.out IS NULL BEGIN SELECT RAISE(ABORT, 'no'); END",
+            number(3)
+        );
+        c.lock().db.execute_batch(&third).unwrap();
+        c.lock().kept = (40, 40);
+        c.make_room();
+        assert_eq!(kept(&c, LAPTOP, [1, 2, 3, 4]), [true; 4]);
+        c.lock().db.execute_batch("DROP TRIGGER t").unwrap();
+        c.make_room();
+        assert_eq!(kept(&c, LAPTOP, [1, 2, 3, 4]), [false, false, false, true]);
+    }
+
     #[test]
     fn the_same_call_from_many_sides_is_run_once() {
         let _in_time = crate::across::run::tests::in_time();
