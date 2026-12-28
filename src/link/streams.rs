@@ -400,7 +400,10 @@ pub(super) fn take(i: &Arc<Inner>, mac: &str, conn: &Connection) {
                 }
             }
         }
-        c.close(wire::code(why::DONE), b"");
+        // Not a second time: that would take the place of why it has ended, and nobody would hear any more that the other Mac has left.
+        if c.close_reason().is_none() {
+            c.close(wire::code(why::DONE), b"");
+        }
         if let Ok(a) = answers {
             a.broke(n);
         }
@@ -561,6 +564,18 @@ mod tests {
             let served = broke(&notes).contains(&"serve");
             assert_eq!(served, !ended);
         }
+    }
+
+    /// It is how this Mac hears that the other one has left.
+    #[test]
+    fn why_the_other_mac_has_ended_it_stays_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, notes) = link(dir.path());
+        let c = connected();
+        take(&link.0, "laptop", &c.there);
+        c.here.close(wire::code(why::LEFT), b"");
+        broke(&notes);
+        assert_eq!(net::closed(&c.there), Some(why::LEFT));
     }
 
     #[test]
