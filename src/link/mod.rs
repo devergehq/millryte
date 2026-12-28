@@ -68,6 +68,11 @@ pub struct Pace {
     pub people: Duration,
     /// How long the other end may take for a line.
     pub line: Duration,
+    /// How long macOS may take to find a name on the network.
+    pub look: Duration,
+    /// How long a Mac that joins looks again and again. While macOS asks the user about the local network, it finds nothing and does not
+    /// say why.
+    pub look_on: Duration,
     /// Without a sign of life for so long, the other Mac cannot be reached.
     pub silence: Duration,
     /// Between two tries. It doubles, up to the second one.
@@ -82,6 +87,8 @@ impl Default for Pace {
             window: s(600),
             people: s(300),
             line: s(10),
+            look: s(5),
+            look_on: s(120),
             silence: s(15),
             again: s(1),
             again_at_most: s(30),
@@ -228,7 +235,12 @@ impl Update {
 #[serde(rename_all = "snake_case", tag = "step")]
 pub enum Joining {
     /// Looking for it, and connecting.
-    Looking { host: String },
+    Looking {
+        host: String,
+        /// Not found at the first look. The name may be wrong, or macOS is still asking the user about the local network.
+        #[serde(default)]
+        still: bool,
+    },
     /// Does the other Mac show this number?
     Compare { name: String, number: String },
     /// Yes. Now the user has to approve it there.
@@ -240,7 +252,7 @@ pub enum Joining {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotJoined {
-    /// No Mac answers to this name.
+    /// No Mac has answered to this name. **It can also be that macOS did not let Millryte look**, and has not said so.
     Nobody,
     /// macOS does not let Millryte onto the local network.
     NotAllowed,

@@ -24,6 +24,8 @@ const PACE: Pace = Pace {
     window: Duration::from_secs(60),
     people: Duration::from_secs(30),
     line: Duration::from_secs(5),
+    look: Duration::from_secs(5),
+    look_on: Duration::from_secs(20),
     silence: Duration::from_secs(15),
     again: Duration::from_millis(100),
     again_at_most: Duration::from_millis(400),
@@ -1096,6 +1098,47 @@ fn a_name_that_leads_nowhere_and_a_mac_that_lets_nobody_join_are_told_apart() {
     assert!(mac.link.join("example.com").is_err());
     mac.link.seen();
     assert_eq!(mac.link.status(), None);
+}
+
+/// How often this Mac has looked, and whether it finds the other one.
+static LOOKS: AtomicUsize = AtomicUsize::new(0);
+static FOUND: AtomicBool = AtomicBool::new(false);
+
+#[test]
+fn a_long_search_that_is_given_up_ends_and_the_next_join_is_the_only_one() {
+    let pace = Pace {
+        look: Duration::from_millis(100),
+        ..PACE
+    };
+    let (hub, mut mac) = (Mac::new("Studio"), Mac::with("Laptop", pace));
+    mac.link.shut_down();
+    mac.link = start_near(mac.dir.path(), mac.port, "Laptop", pace, |_| {
+        LOOKS.fetch_add(1, SeqCst);
+        FOUND.load(SeqCst)
+    });
+    hub.link.let_join();
+    let looks_on = || {
+        mac.link.join(&hub.at()).unwrap();
+        mac.until("it does not look on", |s| {
+            matches!(s.joining, Some(Joining::Looking { still: true, .. })).then_some(())
+        });
+    };
+    looks_on();
+    mac.link.stop_joining();
+    assert_eq!(mac.link.status().and_then(|s| s.joining), None);
+    // One that had begun may still end.
+    std::thread::sleep(Duration::from_millis(300));
+    let looks = LOOKS.load(SeqCst);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(LOOKS.load(SeqCst), looks, "it still looks");
+    assert_eq!(mac.link.status().and_then(|s| s.joining), None);
+    // Given up again, and at once the next one, which finds it.
+    looks_on();
+    mac.link.stop_joining();
+    FOUND.store(true, SeqCst);
+    mac.joins(&hub);
+    let now = hub.now();
+    assert_eq!((now.macs.len(), now.asking.len()), (1, 0), "{now:#?}");
 }
 
 /// What a listening Mac lets in, seen from this Mac, which is not near then.

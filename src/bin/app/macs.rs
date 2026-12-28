@@ -1,7 +1,7 @@
 //! What the menu holds about other Macs, as plain data. The texts about their states are in src/link/words.rs.
 
 use crate::layout::{entry, line, rows, short, Action, Entry, Mark, Question};
-use millryte::link::{words, Approved, Asking, Joined, Joining, LinkState, LinkStatus};
+use millryte::link::{words, Approved, Asking, Joined, Joining, LinkState, LinkStatus, NotJoined};
 
 /// What a click does. Whatever lets a Mac in or takes one away asks first, in a window that stays as it is. The rows of an open menu can
 /// change under the pointer, and a click could then be meant for another Mac.
@@ -105,7 +105,9 @@ fn asking(a: &Asking) -> Entry {
 
 fn joining(j: &Joining) -> Entry {
     let stop = || click("Stop Joining", Click::StopJoining);
+    let allow = || click("Open System Settings", Click::AllowNetwork);
     let (mark, can) = match j {
+        Joining::Looking { still: true, .. } => (Mark::Busy, vec![allow(), stop()]),
         Joining::Looking { .. } | Joining::Waiting { .. } => (Mark::Busy, vec![stop()]),
         Joining::Compare { name, number } => {
             let q = to_compare(name, number);
@@ -115,18 +117,21 @@ fn joining(j: &Joining) -> Entry {
             ];
             (Mark::Bad, can)
         }
-        Joining::Failed { host, .. } => {
-            let can = vec![
+        Joining::Failed { host, why } => {
+            let mut can = vec![
                 click("Try Again…", Click::Join(host.clone())),
                 click("Hide This", Click::Seen),
             ];
+            if matches!(why, NotJoined::Nobody | NotJoined::NotAllowed) {
+                can.insert(1, allow());
+            }
             (Mark::Bad, can)
         }
     };
     let (label, below) = words::joining(j);
     match j {
-        // The reason can be long, and it is the whole point.
-        Joining::Failed { .. } => {
+        // The reason can be long, and it is the whole point. So is what to do while it looks on.
+        Joining::Failed { .. } | Joining::Looking { still: true, .. } => {
             let mut all = rows(&below);
             all.push(line());
             all.extend(can);
@@ -346,7 +351,27 @@ pub fn examples() -> Vec<(&'static str, Option<LinkStatus>)> {
                 ..s()
             }),
         ),
-        ("looking", joining(Joining::Looking { host: host() })),
+        (
+            "looking",
+            joining(Joining::Looking {
+                host: host(),
+                still: false,
+            }),
+        ),
+        (
+            "still-looking",
+            joining(Joining::Looking {
+                host: host(),
+                still: true,
+            }),
+        ),
+        (
+            "nobody",
+            joining(Joining::Failed {
+                host: host(),
+                why: NotJoined::Nobody,
+            }),
+        ),
         (
             "compare",
             joining(Joining::Compare {
@@ -494,7 +519,19 @@ mod tests {
         assert_eq!(may("removed"), (false, true, true));
         assert_eq!(may("compare"), (false, false, false));
         assert_eq!(may("not-joined"), (false, true, false));
-        assert!(clicks(of("not-allowed").as_ref()).contains(&Click::AllowNetwork));
+        // Wherever the local network may be the reason, the way to that setting is there.
+        for name in ["not-allowed", "still-looking", "nobody"] {
+            assert!(
+                clicks(of(name).as_ref()).contains(&Click::AllowNetwork),
+                "{name}"
+            );
+        }
+        for name in ["looking", "still-looking"] {
+            assert!(
+                clicks(of(name).as_ref()).contains(&Click::StopJoining),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -571,6 +608,8 @@ mod tests {
                 "not-allowed" => "Privacy & Security, Local Network",
                 "compare" => "Does Studio show 338 963?",
                 "looking" => "Looking for studio.local",
+                "still-looking" => "Still looking for studio.local",
+                "nobody" => "macOS may not let Millryte use the local network yet",
                 "another-mac" => "is not Studio",
                 "join-again" => "has to join Studio again",
                 "not-joined" => "Could not join",

@@ -647,7 +647,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (link, _notes) = link(dir.path());
         let host = "Studio.local".to_owned();
-        link.0.lock().joining = Some(Joining::Looking { host: host.clone() });
+        link.0.lock().joining = Some(Joining::Looking {
+            host: host.clone(),
+            still: false,
+        });
         let records = keep::Records {
             id: "aa".into(),
             name: "Studio".into(),

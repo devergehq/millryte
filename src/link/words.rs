@@ -165,7 +165,11 @@ pub fn asking(a: &Asking) -> (String, String) {
 
 pub fn joining(j: &Joining) -> (String, String) {
     match j {
-        Joining::Looking { host } => (format!("Looking for {host}…"), String::new()),
+        Joining::Looking { host, still: false } => (format!("Looking for {host}…"), String::new()),
+        Joining::Looking { host, still: true } => (
+            format!("Still looking for {host}…"),
+            "If macOS asks about the local network, allow it. Otherwise check the name.".into(),
+        ),
         Joining::Compare { name, number } => (
             format!("Does {name} show {number}?"),
             "Choose Same Number only if both are the same.".into(),
@@ -180,10 +184,10 @@ pub fn joining(j: &Joining) -> (String, String) {
 
 fn not_joined(why: &NotJoined, host: &str) -> String {
     match why {
-        NotJoined::Nobody => {
-            "No Mac answers to this name. Check the name, and that both are in the same network."
-                .into()
-        }
+        // Both, because macOS does not always say that it is the reason.
+        NotJoined::Nobody => format!(
+            "No Mac has answered to this name. Check the name, and that both are in the same network. Or macOS may not let Millryte use the local network yet. {ALLOW}"
+        ),
         NotJoined::NotAllowed => {
             format!("macOS does not let Millryte use the local network. {ALLOW}")
         }
