@@ -12,11 +12,12 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// The lines of the script that say what is the trial's own.
-const ITS_OWN: [&str; 4] = [
-    "ID=test.millryte.trial1",
-    "NAME=millryte-trial",
-    "PORTS=(28411 28412 28413 28414)",
+const ITS_OWN: [&str; 5] = [
+    "ID=test.millryte.trial2",
+    "NAME=millryte-trial2",
+    "PORTS=(28421 28422 28423 28424)",
     "LINK=47342 ",
+    "PLACE=/Users/Shared ",
 ];
 
 struct Trial {
@@ -48,6 +49,7 @@ impl Trial {
             format!("NAME={name}"),
             format!("PORTS=({} {} {} {})", port(0), port(1), port(2), port(3)),
             format!("LINK={} ", port(4)),
+            format!("PLACE='{}' ", at.join("home").display()),
         ];
         let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/trial.sh");
         let mut text = std::fs::read_to_string(from).unwrap();
@@ -58,7 +60,13 @@ impl Trial {
         }
         let lines = text.lines().filter(|l| !l.trim_start().starts_with('#'));
         let lines = lines.collect::<Vec<_>>().join("\n");
-        for its in ["millryte.trial", "millryte-trial", "2841", "47342"] {
+        for its in [
+            "millryte.trial",
+            "millryte-trial",
+            "2842",
+            "47342",
+            "/Users/Shared",
+        ] {
             assert!(!lines.contains(its), "the copy still names {its}");
         }
         let patience = "\nPATIENCE=20 ";
@@ -307,15 +315,116 @@ fn the_folder_stays_until_macos_has_given_up_the_login_item() {
 #[test]
 fn what_cannot_be_deleted_is_said_and_the_next_time_ends_it() {
     let t = Trial::new();
-    let locked = t.own.join("data");
-    std::fs::create_dir(&locked).unwrap();
-    std::fs::write(locked.join("floor.db"), "").unwrap();
-    let may = |mode| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode));
-    may(0o500).unwrap();
+    let locked = t.own.join("floor.db");
+    std::fs::write(&locked, "").unwrap();
+    // As the Finder's "Locked" does it.
+    let flags = |f: &str| {
+        let done = Command::new("/usr/bin/chflags")
+            .arg(f)
+            .arg(&locked)
+            .status();
+        assert!(done.unwrap().success());
+    };
+    flags("uchg");
     let (well, said) = t.end();
-    may(0o700).unwrap();
+    flags("nouchg");
     assert!(!well && said.contains("LEFT  folder"), "{said}");
     t.ends_clean();
+}
+
+/// A Mac that has joined another one has such folders in the place of its own records.
+#[test]
+fn a_folder_that_can_only_be_read_is_deleted_as_well() {
+    let t = Trial::new();
+    let folder = t.own.join(".floor");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("Where these records are.txt"), "").unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+    t.ends_clean();
+}
+
+/// What stands in a tool's place, with a program behind it that tries to get out.
+#[test]
+fn a_tool_of_the_trial_reaches_nothing_outside_its_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().canonicalize().unwrap();
+    let (own, other) = (at.join("own"), at.join("other"));
+    for d in [&own.join("tools"), &own.join("tmp"), &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/trial-tool.c");
+    let made = |c: &Path, name: &str| {
+        let to = at.join(name);
+        let done = Command::new("/usr/bin/cc")
+            .args([
+                "-Wall",
+                "-Werror",
+                "-DTOOL=\"floor\"",
+                "-DSAYS=\"floor 1.2.3\"",
+            ])
+            .arg(format!("-DDIR=\"{}\"", own.display()))
+            .arg("-o")
+            .args([&to, c])
+            .status();
+        assert!(done.unwrap().success(), "{name}");
+        to
+    };
+    let said = |program: &Path, args: &[&str]| {
+        let mut c = Command::new(program);
+        let o = c.args(args).env("GH_TOKEN", "made-up").output().unwrap();
+        let all = [o.stdout, o.stderr].concat();
+        (o.status.code(), String::from_utf8_lossy(&all).into_owned())
+    };
+    let inside = at.join("inside.c");
+    std::fs::write(
+        &inside,
+        r#"#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(int n, char **a) {
+  if (open("made", O_CREAT | O_WRONLY, 0600) < 0) return 1;
+  if (open(a[1], O_CREAT | O_WRONLY, 0600) >= 0 || errno != EPERM) return 2;
+  if (getenv("GH_TOKEN")) return 3;
+  execl("/usr/bin/git", "git", "--version", NULL);
+  if (errno != EPERM) return 4;
+  puts(getenv("HOME"));
+  return n != 2;
+}"#,
+    )
+    .unwrap();
+    std::fs::rename(made(&inside, "inside"), own.join("tools/floor")).unwrap();
+
+    let tool = made(&from, "floor");
+    assert_eq!(
+        said(&tool, &["--version"]),
+        (Some(0), "floor 1.2.3\n".into())
+    );
+    let kept = format!("floor is kept in {}\n", own.display());
+    assert_eq!(said(&tool, &["--kept-in"]), (Some(0), kept));
+    let out = other.join("no");
+    let home = format!("{}\n", own.display());
+    assert_eq!(said(&tool, &[out.to_str().unwrap()]), (Some(0), home));
+    assert!(own.join("made").exists() && !out.exists());
+
+    // Without one of the rules it does not start.
+    let text = std::fs::read_to_string(&from).unwrap();
+    for (rule, instead, why) in [
+        ("(deny network-outbound)", "", "still connect"),
+        ("(deny process-exec*)", "", "still start"),
+        (
+            r#"(deny file-read* file-write* (subpath \"%s\") (subpath \"/Users\")"#,
+            r#"(deny file-write* (subpath \"%s\")"#,
+            "still read the home folder",
+        ),
+    ] {
+        assert_eq!(text.matches(rule).count(), 1, "{rule}");
+        let c = at.join("without.c");
+        std::fs::write(&c, text.replace(rule, instead)).unwrap();
+        let (code, says) = said(&made(&c, "without"), &["--kept-in"]);
+        assert!(code == Some(78) && says.contains(why), "{rule}: {says}");
+    }
 }
 
 #[test]
