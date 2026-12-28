@@ -937,7 +937,9 @@ esac
         let ask = r#"{"jsonrpc":"2.0","id":7,"method":"sampling/createMessage"}"#;
         p.write(
             "call",
-            &format!("echo '{ask}'; read -r no; echo \"$no\" > no; echo '{reply}'"),
+            &format!(
+                r#"echo '{ask}'; read -r no; echo "$no" > no; echo '{{"id":"old","result":{{}}}}'; echo '{reply}'"#
+            ),
         );
         p.r.run(&p.tool(1), steady()).unwrap();
         assert_eq!(p.out(1), reply);

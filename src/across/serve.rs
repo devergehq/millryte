@@ -189,13 +189,14 @@ impl<A: Approved + Sync> Records<A> {
         self.look_at(steady());
     }
 
+    fn gone(&self, now: i64) -> Vec<String> {
+        let away = self.away.lock().unwrap();
+        let long = away.iter().filter(|(_, since)| now - **since >= AWAY);
+        long.map(|(mac, _)| mac.clone()).collect()
+    }
+
     fn look_at(&self, now: i64) {
-        let gone: Vec<String> = {
-            let away = self.away.lock().unwrap();
-            let long = away.iter().filter(|(_, since)| now - **since >= AWAY);
-            long.map(|(mac, _)| mac.clone()).collect()
-        };
-        for mac in gone {
+        for mac in self.gone(now) {
             let why = "This Mac was not connected for two minutes, so the command was ended. Start it again";
             self.runner.stop_all_of(&mac, why);
         }
@@ -471,16 +472,8 @@ pub(super) mod tests {
         assert_eq!(became(1)["answer"]["state"], "stopped");
         assert_eq!(stop(1), json!({ "stopped": false }));
 
-        // Its Mac is away: not after a short break, and not when it is back.
+        // Its Mac is away.
         let _second = wait(2);
-        p.records.connected(LAPTOP, false);
-        p.records.look_at(steady() + AWAY - 1000);
-        p.records.connected(LAPTOP, true);
-        p.records.look_at(steady() + AWAY * 2);
-        let ask = json!({ "ask": { "number": number_of(2), "age": 1 } });
-        assert_eq!(p.ask(ask).0["answer"]["state"], "running");
-        p.records.connected(LAPTOP, false);
-        // Said twice, it counts from the first time.
         p.records.connected(LAPTOP, false);
         p.records.look_at(steady() + AWAY);
         let said = became(2);
@@ -509,6 +502,22 @@ pub(super) mod tests {
             (&said["answer"]["state"], p.starts()),
             (&json!("unknown"), 0)
         );
+    }
+
+    #[test]
+    fn a_mac_is_gone_after_two_minutes_and_not_after_a_short_break() {
+        let p = Place::new();
+        let r = &p.records;
+        let start = steady();
+        r.connected(LAPTOP, false);
+        assert_eq!(r.gone(start + AWAY - 1), [""; 0]);
+        std::thread::sleep(Duration::from_millis(20));
+        // Said twice, it counts from the first time.
+        let first = steady();
+        r.connected(LAPTOP, false);
+        assert_eq!(r.gone(first + AWAY - 1), [LAPTOP]);
+        r.connected(LAPTOP, true);
+        assert_eq!(r.gone(first + AWAY * 2), [""; 0]);
     }
 
     /// An answer that nobody got, and the messages in it.

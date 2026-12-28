@@ -409,10 +409,12 @@ fn read(line: &[u8]) -> Result<Call, Refused> {
 /// Part 3. These names are shown in terminals and on pages, and Allele's session is found by how its id begins. So each has to look like
 /// one. What is refused is said without the name itself, which could do in a terminal what it is refused for.
 fn look_like_names(from: &From) -> Result<(), Refused> {
-    // Also those that turn the direction of the text round, or end a line.
+    // Also those that turn the direction of the text round, end a line, or are not seen at all, so that two names look the same. The two that
+    // join or part letters, U+200C and U+200D, are allowed: Persian names and many emoji have them.
     let hidden = |c: char| {
         c.is_control()
-            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
     };
     for (what, name) in [
         ("project", &from.project),
@@ -865,6 +867,43 @@ mod tests {
             "sign_off": false, "call": NUMBER, "lost": [] });
         assert_eq!(caller, want);
         assert_eq!((allowed.mac(), allowed.number()), (LAPTOP, NUMBER));
+    }
+
+    #[test]
+    fn a_name_has_nothing_in_it_that_cannot_be_seen() {
+        let of = |name: String| {
+            let mut call = command("floor", "who", json!([]));
+            call["from"]["project"] = json!(name);
+            ask(call)
+        };
+        for c in [
+            '\u{ad}',
+            '\u{61c}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{206f}',
+            '\u{feff}',
+            '\u{fff9}',
+            '\u{e0041}',
+            '\u{7f}',
+            '\u{9b}',
+        ] {
+            assert!(of(format!("ba{c}kery")).is_err(), "{c:?}");
+        }
+        for name in [
+            "نامه\u{200c}ها",
+            "👩\u{200d}🍳 ❤\u{fe0f}",
+            "Bäckerei – 2 (neu)",
+            "パン屋",
+        ] {
+            assert!(of(name.into()).is_ok(), "{name}");
+        }
     }
 
     #[test]
