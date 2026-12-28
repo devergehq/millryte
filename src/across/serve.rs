@@ -938,6 +938,9 @@ pub(super) mod tests {
                 self.1.lock().unwrap().push(limit.unwrap());
                 Ok(())
             }
+            fn gone(&mut self) -> bool {
+                false
+            }
         }
         let limits = Arc::default();
         let mut from: Reader = BufReader::new(Box::new(Limits(b"four", Arc::clone(&limits))));

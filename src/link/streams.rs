@@ -11,7 +11,7 @@ use crate::across::link::{Answers, Road, Stream};
 use quinn::{Connection, RecvStream, SendStream};
 use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
-use std::pin::pin;
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Weak};
 use std::task::{Context, Poll, Wake, Waker};
@@ -81,6 +81,9 @@ struct Quic {
     finished: bool,
     /// A write has failed, so something is missing. No later one may hide that.
     lacks: bool,
+    /// Ends when the other side stops reading, or with the connection.
+    stops: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    gone: bool,
 }
 
 impl Quic {
@@ -91,6 +94,8 @@ impl Quic {
             limit: Some(LIMIT),
             finished: false,
             lacks: false,
+            stops: None,
+            gone: false,
         }
     }
 
@@ -142,6 +147,21 @@ impl Stream for Quic {
     fn limit(&mut self, limit: Option<Duration>) -> std::io::Result<()> {
         self.limit = limit;
         Ok(())
+    }
+
+    fn gone(&mut self) -> bool {
+        let stops = self.stops.get_or_insert_with(|| {
+            let stopped = self.to.stopped();
+            Box::pin(async move { drop(stopped.await) })
+        });
+        let wakes = Waker::from(Arc::new(Wakes(thread::current())));
+        // One that has ended may not be asked again.
+        self.gone = self.gone
+            || stops
+                .as_mut()
+                .poll(&mut Context::from_waker(&wakes))
+                .is_ready();
+        self.gone
     }
 }
 

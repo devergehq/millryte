@@ -79,7 +79,7 @@ impl<A: Approved + Sync> Records<A> {
                     return;
                 }
                 let said = json!({ "number": number, "state": "ended" });
-                match page.pass_on(said, &mut **stream.get_mut()) {
+                match page.pass_on(said, &mut **stream.get_mut(), false) {
                     Ok(()) => return,
                     // It was made, so this is no refusal.
                     Err(_) => known(&number, Became::Answered(status)),
@@ -888,6 +888,36 @@ mod tests {
             assert_eq!(p.asks(n)["status"], 200);
         }
         drop(go);
+    }
+
+    /// It can still be at work on the change.
+    #[test]
+    fn a_tool_finishes_its_answer_to_a_change_although_the_browser_has_left() {
+        let (left, wait) = channel::<()>();
+        let (tell, finished) = channel();
+        let (port, _made) = tool(move |c| {
+            let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe");
+            let _ = wait.recv_timeout(LONG);
+            // Closed, this would end at once. For a page that is only read, it is within a second.
+            c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let open = c
+                .read(&mut [0])
+                .is_err_and(|e| e.kind() == ErrorKind::WouldBlock);
+            let _ = tell.send(open && c.write_all(b"llo").is_ok());
+        });
+        let p = Place::new(port);
+        let mut s = p.open();
+        write!(s, "{}\n{CLOSE}", close(1)).unwrap();
+        let mut some = vec![];
+        while !some.ends_with(b"\nhe") {
+            let mut one = [0];
+            s.read_exact(&mut one).unwrap();
+            some.push(one[0]);
+        }
+        drop(s);
+        left.send(()).unwrap();
+        assert!(finished.recv_timeout(LONG).unwrap(), "it was closed");
+        assert_eq!(p.asks(1)["status"], 200);
     }
 
     #[test]

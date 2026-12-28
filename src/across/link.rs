@@ -18,6 +18,11 @@ pub trait Stream: Read + Write + Send {
     /// How long one read or write may take. `None` is without end. It may fail once the other side has ended, and what that side said can
     /// still be read then, also after a write or `finish` that failed.
     fn limit(&mut self, limit: Option<Duration>) -> Result<()>;
+    /// The other side does not read any more, so nothing that is still written would arrive. Asked before `finish`. That it has said
+    /// everything itself is no such end. If it still reads, the link unparks this thread once it stops. **A socket does not**, so whoever
+    /// waits for it looks again now and then. If the other Mac sleeps or the link breaks without a word, it is gone once the connection has
+    /// ended: after `Pace::silence`.
+    fn gone(&mut self) -> bool;
 }
 
 /// The way from a joined Mac to the one with the records.
@@ -67,6 +72,9 @@ impl Stream for Socket<UnixStream> {
     fn limit(&mut self, limit: Option<Duration>) -> Result<()> {
         self.0.set_read_timeout(limit)?;
         self.0.set_write_timeout(limit)
+    }
+    fn gone(&mut self) -> bool {
+        super::pass::is_gone(&self.0, 0)
     }
 }
 
