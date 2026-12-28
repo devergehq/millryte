@@ -16,36 +16,55 @@ concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
+env:
+  # Only what a backtrace needs. The rest of it costs eight seconds in each build.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
   lint:
     name: format and lint
-    # A Mac for the lint too: the app does not build anywhere else.
-    runs-on: macos-15
+    # On Linux, because the Macs are few. Clippy looks at the code as it is for a Mac, and makes no program of it.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      TARGET: aarch64-apple-darwin
+      # SQLite brings C code, which only a Mac can build and Clippy does not read. A compiler that does nothing takes its place.
+      CC_aarch64_apple_darwin: /bin/true
+      AR_aarch64_apple_darwin: /bin/true
+      SDKROOT: /
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
       # Installs what rust-toolchain.toml names.
-      - run: rustup show
+      - run: rustup show && rustup target add "$TARGET"
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --target "$TARGET" -- -D warnings
+      - run: scripts/test-part.sh --check
 
+  # Four Macs for one run, and no more: all our repositories share the few that GitHub gives us, and a fifth would wait for one.
+  # No cache: the libraries take 20 seconds to build, and fetching them would take about half of that.
   test:
-    name: test
+    name: test (${{ matrix.part }})
     runs-on: macos-15
     timeout-minutes: 20
+    strategy:
+      # Every part, also after one that fails: a second fault would otherwise cost a second run.
+      fail-fast: false
+      matrix:
+        # What is in each: scripts/test-part.sh. A new test is in "rest" by itself.
+        part: [update, helper, rest]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
       - run: rustup show
-      # Every test file, also after one that fails: a second fault would otherwise cost a second run.
-      - run: cargo test --locked --no-fail-fast
+      - run: scripts/test-part.sh ${{ matrix.part }}
       # The bundle without the company's certificate, so that its script cannot break unnoticed.
       # scripts/check-launchd.sh needs the certificate and a person's login, so it runs on a developer's Mac.
       # The stand-in plays the four tools, which are not in this repository.
-      - run: |
+      - if: matrix.part == 'helper' && !cancelled()
+        run: |
           mkdir target/tools
           for t in drafting-desk review-desk floor rulebook; do cp target/debug/stand-in "target/tools/$t"; done
           SIGN_ID=- scripts/bundle-mac.sh --real target/tools target
@@ -80,7 +99,13 @@ jobs:
           persist-credentials: false
       - run: rustup show
       # With made-up tools: building the real ones takes much longer. The packing needs the certificate, so it is checked on a Mac of ours.
+      # Both halves at once: they mostly start one small program after the other.
       - run: |
           corepack prepare pnpm@10.17.1
-          PNPM=10.17.1 scripts/check-release.sh
+          export PNPM=10.17.1
+          scripts/check-release.sh tools > "$RUNNER_TEMP/tools.txt" 2>&1 & TOOLS=$!
+          BAD=0; scripts/check-release.sh app || BAD=1
+          wait "$TOOLS" || BAD=1
+          cat "$RUNNER_TEMP/tools.txt"; exit "$BAD"
+      # On a Mac: before a merge, a person runs waits.pl on one, with macOS's own Perl.
       - run: scripts/check-waits.sh
