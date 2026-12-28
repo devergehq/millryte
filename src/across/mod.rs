@@ -12,8 +12,8 @@
 //! | `pass.rs` | On a joined Mac, passes on what its agents say at `calls.sock`, part 1 |
 //! | `run.rs` | Starts the tool for a call that has passed the check, and ends it, parts 5 and 8 |
 //!
-//! **The app does not start any of this yet.** The launcher and an agent's connection already ask at `calls.sock` on a joined Mac, but no Mac can
-//! send a call before the link has streams.
+//! **The app does not start any of this yet.** The launcher and an agent's connection already ask at `calls.sock` on a joined Mac, and the
+//! link carries streams (`src/link/streams.rs`), but nothing yet joins the two: `With::calls` is empty in `Link::of`.
 
 pub mod calls;
 pub mod check;
