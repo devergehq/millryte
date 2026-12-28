@@ -188,8 +188,9 @@ impl Page {
         })
     }
 
-    /// Passes it on while it comes. `said` is what else the line of the answer has. After an error nothing was written.
-    pub(super) fn pass_on(self, mut said: Value, to: &mut dyn Stream) -> Io<()> {
+    /// Passes it on while it comes. `said` is what else the line of the answer has. After an error nothing was written. `reads`: it was only
+    /// asked for to be read, so the tool is let go of as soon as nobody waits for it. A change is the tool's to finish.
+    pub(super) fn pass_on(self, mut said: Value, to: &mut dyn Stream, reads: bool) -> Io<()> {
         said["status"] = json!(self.status);
         said["headers"] = json!(self.headers);
         said["stdout"] = json!(self.body.size());
@@ -199,7 +200,7 @@ impl Page {
         let head = format!("{}\n", json!({ "answer": said }));
         // Wakes whoever reads from it, wherever that waits.
         let wake = || drop(self.tool.shutdown(Shutdown::Both));
-        pass_on(self.from, self.body, &head, to, wake)
+        pass_on(self.from, self.body, &head, (to, reads), wake)
     }
 }
 
@@ -265,7 +266,7 @@ impl<A: Approved + Sync> Records<A> {
         })?;
         let page =
             page.map_err(|_| unavailable(&format!("The answer of {name} cannot be read there")))?;
-        page.pass_on(json!({}), to).map_err(no_thread)
+        page.pass_on(json!({}), to, true).map_err(no_thread)
     }
 }
 
@@ -308,12 +309,13 @@ fn hears<T>(hear: &Receiver<T>, to: &mut dyn Stream) -> Io<T> {
 }
 
 /// Reads ahead on a thread of its own, so that a slow link does not hold up the tool. An error only if there is no such thread, and then
-/// nothing was written. If something is missing at the end, `to` is not finished, and the other Mac sees that.
+/// nothing was written. If something is missing at the end, `to` is not finished, and the other Mac sees that. Only for one that `reads` it is
+/// looked whether the other Mac still wants it.
 fn pass_on(
     mut from: impl BufRead + Send,
     body: Body,
     head: &str,
-    to: &mut dyn Stream,
+    (to, reads): (&mut dyn Stream, bool),
     wake: impl Fn(),
 ) -> Io<()> {
     let (say, hear) = says::<Option<Vec<u8>>>(AHEAD);
@@ -328,7 +330,11 @@ fn pass_on(
         thread::Builder::new().spawn_scoped(s, reads)?;
         let mut write = || -> Io<()> {
             to.write_all(head.as_bytes())?;
-            while let Some(piece) = hears(&hear, to)? {
+            let next = |to: &mut dyn Stream| match reads {
+                true => hears(&hear, to),
+                false => hear.recv().map_err(|_| ErrorKind::UnexpectedEof.into()),
+            };
+            while let Some(piece) = next(to)? {
                 to.write_all(&piece)?;
             }
             to.finish()
@@ -874,7 +880,15 @@ mod tests {
         let (go, wait) = channel();
         let from = BufReader::with_capacity(PIECE, Tool(read.clone()));
         std::thread::scope(|s| {
-            s.spawn(|| pass_on(from, Body::Of(64 << 20), "head\n", &mut Stuck(wait), || {}));
+            s.spawn(|| {
+                pass_on(
+                    from,
+                    Body::Of(64 << 20),
+                    "head\n",
+                    (&mut Stuck(wait), true),
+                    || {},
+                )
+            });
             let start = Instant::now();
             while *read.lock().unwrap() < 1 << 20 {
                 assert!(start.elapsed() < LONG, "{}", read.lock().unwrap());

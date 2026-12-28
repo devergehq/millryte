@@ -283,9 +283,10 @@ one never takes a page that was cut off for a whole one. A refusal comes in plac
 A Millryte from before this field never sends it, and one that does not know it ignores it. `link` stays 1.
 
 **A page that is given up is let go of at once.** When the browser gives up a page, the joined Mac stops reading the stream. The Mac with the records hears that, also while the tool says nothing, closes its connection to the tool and has room for the next page.
+**This is only for reading.** With a change, it does not look whether the browser has left: the tool may still be at work on it.
 A Mac that falls asleep, or a link that breaks without a word, says no such thing. **After 15 seconds without a sign of life the connection ends**, and all its pages with it.
 
-*Test.* Open as many pages of a silent tool as one Mac may, and give them up: the next page is answered. A tool that says nothing more after half of a page. A Mac that vanishes without a word. `HEAD` with a length, without one and with 0.
+*Test.* Open as many pages of a silent tool as one Mac may, and give them up: the next page is answered. Leave in the middle of the answer to a change: the tool can finish it. A tool that says nothing more after half of a page. A Mac that vanishes without a word. `HEAD` with a length, without one and with 0.
 
 #### A change on a page
 
