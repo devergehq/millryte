@@ -551,6 +551,10 @@ mod tests {
             near: |_| false,
             name: Box::new(|| "Mac".into()),
             tools: Box::new(Default::default),
+            still: Box::new(|write| {
+                write();
+                Ok(())
+            }),
             calls: Some(Box::new(Desk(notes.clone()))),
         });
         (link, notes)

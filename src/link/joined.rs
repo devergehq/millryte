@@ -369,8 +369,8 @@ pub(super) fn joined(
 /// For a join that ends after the other Mac has approved this one. It takes it off its list again, unless this Mac was joined to it before
 /// and still is.
 fn goodbye(s: &State, id: &str) -> quinn::VarInt {
-    let before = s.book().and_then(|b| b.records.as_ref());
-    let still = before.is_some_and(|r| r.id == id && !r.removed);
+    // Also while the app ends: the next start finds the old entry.
+    let still = s.joined_to() == Some(id);
     code(if still { why::DONE } else { why::LEFT })
 }
 

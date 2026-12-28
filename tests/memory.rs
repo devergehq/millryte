@@ -76,10 +76,21 @@ impl Place {
         ours
     }
 
-    fn until(&self, what: &str, f: impl Fn(&Path) -> bool) {
-        let end = Instant::now() + Duration::from_secs(60);
-        while !f(self.dir.path()) {
-            assert!(Instant::now() < end, "{what}");
+    /// Until each of these calls has written its line. If not, it says what they were answered instead.
+    fn all_run(&self, file: &str, calls: &[UnixStream]) {
+        let end = Instant::now() + Duration::from_secs(20);
+        let there = || lines(&self.dir.path().join(file));
+        while there() != calls.len() {
+            if Instant::now() > end {
+                let said = calls.iter().map(|s| {
+                    s.set_nonblocking(true).unwrap();
+                    let (mut s, mut some) = (s, [0; 300]);
+                    let n = s.read(&mut some).unwrap_or_default();
+                    String::from_utf8_lossy(&some[..n]).into_owned()
+                });
+                let said: Vec<_> = said.collect();
+                panic!("{} of {} run: {said:?}", there(), calls.len());
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -122,7 +133,7 @@ fn one_mac_can_only_take_so_much_memory() {
     drop(of);
     let before = in_use();
     let waits: Vec<_> = all.iter().map(|l| p.says(l)).collect();
-    p.until("they do not run", |d| lines(&d.join("held")) == 8);
+    p.all_run("held", &waits);
     let unknown = in_use().saturating_sub(before);
     std::fs::write(p.dir.path().join("go"), "").unwrap();
     waits
@@ -144,7 +155,7 @@ fn one_mac_can_only_take_so_much_memory() {
     let all: Vec<String> = (10..18).map(of).collect();
     let before = in_use();
     let waits: Vec<_> = all.iter().map(|l| p.says(l)).collect();
-    p.until("they do not run", |d| lines(&d.join("called")) == 8);
+    p.all_run("called", &waits);
     let known = in_use().saturating_sub(before);
     std::fs::write(p.dir.path().join("go"), "").unwrap();
     waits.iter().for_each(|s| assert!(!line(s).is_empty()));

@@ -3,6 +3,7 @@
 mod budget;
 
 use budget::Budget;
+use millryte::link::keep;
 use serde_json::Value;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 use std::process::{Child, Command, Stdio};
@@ -28,21 +29,27 @@ struct Mac {
 
 impl Mac {
     fn new() -> Mac {
+        Mac::with(&["floor"], &[])
+    }
+
+    fn with(tools: &[&str], env: &[(&str, &str)]) -> Mac {
         let dir = tempfile::tempdir_in(budget::short()).unwrap();
-        let (tool, link) = (free(), free());
-        let table = serde_json::json!({ "identifier": "test", "home": dir.path().join("home"), "tools": [
-            { "name": "floor", "title": "Floor", "port": tool, "program": env!("CARGO_BIN_EXE_stand-in") }] });
+        let link = free();
+        let ports: Vec<u16> = tools.iter().map(|_| free()).collect();
+        let tool = ports[0];
+        let all = tools.iter().zip(&ports).map(|(name, port)| {
+            serde_json::json!({ "name": name, "title": name, "port": port, "program": env!("CARGO_BIN_EXE_stand-in") })
+        });
+        let table = serde_json::json!({ "identifier": "test", "home": dir.path().join("home"), "tools": all.collect::<Vec<_>>() });
         std::fs::write(dir.path().join("table.json"), table.to_string()).unwrap();
-        let child = run(dir.path(), link);
+        let child = run_with(dir.path(), link, env);
         let m = Mac {
             dir,
             child,
             link,
             tool,
         };
-        m.until("the tool does not run", |s| {
-            s["tools"][0]["state"] == "running"
-        });
+        m.all_run();
         m
     }
 
@@ -79,6 +86,28 @@ impl Mac {
         }
     }
 
+    fn all_run(&self) {
+        self.until("a tool does not run", |s| {
+            let all = s["tools"].as_array();
+            all.is_some_and(|a| a.iter().all(|t| t["state"] == "running"))
+        });
+    }
+
+    fn file(&self, name: &str) -> Value {
+        let text = std::fs::read(self.dir.path().join("home").join(name)).unwrap_or_default();
+        serde_json::from_slice(&text).unwrap_or_default()
+    }
+
+    /// The id in each start line that a tool was given, the oldest first.
+    fn ids(&self, tool: &str) -> Vec<Value> {
+        let log = format!("home/logs/{tool}.out.log");
+        let text = std::fs::read_to_string(self.dir.path().join(log)).unwrap_or_default();
+        let lines = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok());
+        lines.map(|l| l["mac"]["id"].clone()).collect()
+    }
+
     fn state(&self, want: &str) {
         self.until(want, |s| s["link"]["joined"]["state"] == want);
     }
@@ -95,6 +124,12 @@ impl Mac {
     }
 
     fn joins(&self, hub: &Mac) {
+        self.says_yes(hub);
+        self.state("connected");
+    }
+
+    /// Both users do.
+    fn says_yes(&self, hub: &Mac) {
         hub.click("let");
         hub.until("does not let", |s| s["link"]["letting"].is_array());
         std::thread::sleep(Duration::from_millis(500));
@@ -105,7 +140,6 @@ impl Mac {
         assert_eq!(q["link"]["asking"][0]["number"], *number);
         hub.click(&format!("approve {number}"));
         self.click("yes");
-        self.state("connected");
     }
 
     /// The app's own sockets, without those of its tools: `UDP *:1234`.
@@ -133,9 +167,14 @@ impl Mac {
 }
 
 fn run(dir: &std::path::Path, link: u16) -> Child {
+    run_with(dir, link, &[])
+}
+
+fn run_with(dir: &std::path::Path, link: u16, env: &[(&str, &str)]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_headless"))
         .arg(dir.join("table.json"))
         .env("MILLRYTE_LINK_PORT", link.to_string())
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -218,4 +257,128 @@ fn after_the_mac_with_the_records_was_killed_the_link_comes_back() {
     mac.state("cannot_reach");
     hub.child = run(hub.dir.path(), hub.link);
     mac.state("connected");
+}
+
+const TOOLS: [&str; 4] = ["drafting-desk", "review-desk", "floor", "rulebook"];
+
+#[test]
+fn the_first_approval_starts_all_four_tools_again_with_this_macs_id_and_the_next_one_none() {
+    let _budget = Budget::take(9);
+    let (hub, mac) = (Mac::with(&TOOLS, &[]), Mac::new());
+    for t in TOOLS {
+        assert_eq!(hub.ids(t), [Value::Null], "normal mode has no id");
+    }
+    mac.joins(&hub);
+    hub.all_run();
+    let id = hub.file("mac.json")["id"].clone();
+    assert!(id.is_string());
+    for t in TOOLS {
+        assert_eq!(hub.ids(t), [Value::Null, id.clone()], "{t}");
+    }
+    // Again: the tools know it already.
+    mac.click("leave");
+    hub.until("still on the list", |s| s.get("link").is_none());
+    mac.joins(&hub);
+    hub.all_run();
+    for t in TOOLS {
+        assert_eq!(hub.ids(t).len(), 2, "{t}");
+    }
+}
+
+#[test]
+fn killed_at_any_step_of_the_first_approval_the_tools_run_with_what_the_file_says() {
+    let _budget = Budget::take(9);
+    let mut mac = Mac::new();
+    for (step, written) in [
+        ("holding", false),
+        ("tools stopped", false),
+        ("locked", false),
+        ("written", true),
+        ("cleared", true),
+    ] {
+        let marks = tempfile::tempdir().unwrap();
+        let mark = marks.path().join("killed");
+        let kill = format!("role:{step}");
+        let env = [
+            ("MILLRYTE_TEST_KILL", kill.as_str()),
+            ("MILLRYTE_TEST_KILLED", mark.to_str().unwrap()),
+        ];
+        let mut hub = Mac::with(&TOOLS, &env);
+        mac.says_yes(&hub);
+        let end = Instant::now() + Duration::from_secs(45);
+        while hub.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "{step}: it was not killed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(mark.exists(), "{step}");
+        assert_eq!(!hub.file("mac.json").is_null(), written, "{step}");
+        // Quicker than waiting until it notices.
+        mac.signal(libc::SIGTERM);
+        let _ = mac.child.wait();
+        mac.child = run(mac.dir.path(), mac.link);
+        mac.until("it is back", |s| s["tools"][0]["state"] == "running");
+        hub.child = run(hub.dir.path(), hub.link);
+        hub.all_run();
+        assert_eq!(hub.file("journal.json")["state"], "none", "{step}");
+        let id = hub.file("mac.json")["id"].clone();
+        for t in TOOLS {
+            let ids = hub.ids(t);
+            assert_eq!(ids[0], Value::Null, "{step}: {t}");
+            assert!(
+                ids.len() > 1 && ids[1..].iter().all(|i| *i == id),
+                "{step}: {t}: {ids:?}"
+            );
+            // The last step comes after the tools were let go, so one of them can have started just before.
+            assert!(ids.len() == 2 || step == "cleared", "{step}: {t}: {ids:?}");
+        }
+        let macs = hub.now()["link"]["macs"].as_array().map_or(0, Vec::len);
+        assert_eq!(macs, usize::from(written), "{step}");
+        // And it can be done again.
+        mac.joins(&hub);
+        mac.click("leave");
+        mac.until("still joined", |s| s.get("link").is_none());
+    }
+}
+
+/// As after moving to a new Mac whose disk is full. A row that is written with the other Mac's id keeps it for ever.
+#[test]
+fn while_a_copied_list_cannot_get_a_new_id_no_tool_starts_and_the_menu_says_why() {
+    let _budget = Budget::take(5);
+    // Before the new key is made, and after it.
+    for stuck in ["mac.json.from-another-mac.new", "mac.json.new"] {
+        let mut m = Mac::with(&TOOLS, &[]);
+        m.signal(libc::SIGTERM);
+        let _ = m.child.wait();
+        let home = m.dir.path().join("home");
+        let (b, _) = keep::begin(&home, "Old").unwrap();
+        keep::save(&home, &b).unwrap();
+        let mut key = m.file("mac.key");
+        key["hardware"] = "00".repeat(16).into();
+        std::fs::write(home.join("mac.key"), key.to_string()).unwrap();
+        // Nothing can be written there.
+        std::fs::create_dir(home.join(stuck)).unwrap();
+        m.child = run(m.dir.path(), m.link);
+        let now = m.until("a tool is not refused", |s| {
+            let all = s["tools"].as_array();
+            all.is_some_and(|a| a.len() == 4 && a.iter().all(|t| t["state"] == "refused"))
+        });
+        for t in now["tools"].as_array().unwrap() {
+            let why = t["reason"].as_str().unwrap();
+            assert!(why.contains("mac.json: it is from another Mac"), "{why}");
+        }
+        assert_eq!(now["link"]["broken"], true, "{now:#}");
+        for t in TOOLS {
+            assert_eq!(m.ids(t), [Value::Null], "{stuck}: {t} has started");
+        }
+        m.signal(libc::SIGTERM);
+        let _ = m.child.wait();
+        std::fs::remove_dir(home.join(stuck)).unwrap();
+        m.child = run(m.dir.path(), m.link);
+        m.all_run();
+        let id = m.file("mac.json")["id"].clone();
+        assert!(id.is_string() && id != *b.id);
+        for t in TOOLS {
+            assert_eq!(m.ids(t), [Value::Null, id.clone()], "{stuck}: {t}");
+        }
+    }
 }

@@ -311,8 +311,31 @@ nothing listens any more. So "Cannot reach" names both reasons, and the user can
 
 ### Changing the role
 
-Only `take_role` in `src/link/mod.rs` changes it, for joining and for leaving. **It does not stop the tools yet.** That comes with DEV-1994, and
-joining must not be released before it.
+**A tool learns from its start line which Mac it is on.** The app reads `mac.json` anew just before each start, and keeps no id from earlier. If
+the file is wrong, or its id does not belong to this Mac's key, no tool starts, and the menu says why. An error that can pass, such as too many
+open files, is tried again like any start that failed. In normal mode the start line says nothing about it.
+
+`role::change` in `src/role.rs` holds everything still while the file is written:
+
+| Step | What is on the disk | If the app is killed here |
+|---|---|---|
+| Commands wait, and `swaps` goes up | The journal says `holding`, without the id of an update | The next start clears the journal. `mac.json` is as before |
+| All four tools stop, and the lock is held alone | The same | The same |
+| `mac.json` is written | The new one | The next start clears the journal, and the tools start with the new one |
+| The tools are let go. Then the journal is cleared, and commands go on | Nothing is left | Nothing to do |
+
+- **An update and a change of the role never happen at once.** Whichever is first in the journal goes on, and the other one is refused. An update that is only being tried counts.
+- **The tools are let go before the journal is clear**, here and when an update is called off. After it, whoever comes next can hold them, and would lose them again.
+- Whoever has to try again to clear the journal clears only what it has begun itself.
+- If a tool does not stop in 15 seconds, or a command runs for 30 seconds more, nothing is changed and the menu says why.
+- The link goes on meanwhile. Until the file is written, both users can still say no.
+
+**The first Mac that is approved** is such a change, because `mac.json` begins to be there with it. The next ones are only added to the list,
+and no tool stops. **A list that was copied from another Mac** gets its new id before the first tool starts. If that fails, as on a full
+disk, no tool starts: a row with another Mac's id would keep it for ever.
+
+`take_role` in `src/link/mod.rs` changes the role for joining and for leaving. **It does not use `role::change` yet.** That comes with the next
+part of DEV-1994, and joining must not be released before it.
 
 **"Removed" comes only from the other Mac's own word**, on a connection where its key was checked, and only a Mac that knows its list says it.
 After quitting, a crash, a lost connection or an unknown reason, the joined Mac stays joined and tries again.
@@ -327,7 +350,7 @@ Both in `~/.millryte`, for this user only (0600):
 
 | File | What |
 |---|---|
-| `mac.json` | The role of this Mac, its id and name, the approved Macs, or the one it has joined. An id is always 64 lower-case hexadecimal digits. The name follows the one in System Settings, at each start and each time a Mac may join. It is never deleted. One that cannot be read means that nothing listens and nothing connects |
+| `mac.json` | The role of this Mac, its id and name, the approved Macs, or the one it has joined. An id is always 64 lower-case hexadecimal digits. The name follows the one in System Settings, at each start and each time a Mac may join. It is first written when a Mac is approved or this one joins another, and never deleted. One that cannot be read means that nothing listens and nothing connects |
 | `mac.key` | This Mac's key, with the id of its hardware |
 
 If the hardware is another, such as after moving to a new Mac, the key is not used: the new Mac gets its own, and approves nobody. **This is

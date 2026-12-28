@@ -34,9 +34,10 @@ impl Held<'_> {
 }
 
 fn let_go(pen: &Pen, lock: Option<Alone>, tools: &Supervisor) {
-    let cleared = pen.clear();
-    drop(lock.map(Alone::unlock));
+    // First. With the journal clear, a change of the role could hold them, and this would let them go in the middle of it.
     tools.release();
+    let cleared = pen.clear_mine();
+    drop(lock.map(Alone::unlock));
     if let Err(e) = cleared {
         // A full disk, most likely. The tools are of use meanwhile; the commands wait.
         crate::tell!("millryte: the journal could not be cleared, trying again: {e}");
@@ -84,7 +85,7 @@ pub fn hold<'a>(
         }
     };
     step("holding");
-    if !tools.hold(patience.stop) {
+    if !tools.hold(patience.stop, "Stopped for an update") {
         let_go(&pen, None, tools);
         return Err(CalledOff::Later("A tool could not be stopped".into()));
     }
@@ -124,25 +125,30 @@ pub fn hold<'a>(
     }
 }
 
+/// `None`: a command runs on.
+pub(crate) fn alone(mut lock: Lock, until: Instant) -> Option<Alone> {
+    loop {
+        match lock.try_alone() {
+            Ok(a) => return Some(a),
+            Err(l) => lock = l,
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(lock::TRY);
+    }
+}
+
 /// The error: the lock, if there was one, and who has a store open. `None`: a command runs on.
 fn still(
-    mut lock: Lock,
+    lock: Lock,
     stores: &[PathBuf],
     looker: &Looker,
     until: Instant,
     step: Step,
 ) -> Result<Alone, (Option<Alone>, Option<NotQuiet>)> {
     let left = || until.saturating_duration_since(Instant::now());
-    let alone = loop {
-        match lock.try_alone() {
-            Ok(a) => break a,
-            Err(l) => lock = l,
-        }
-        if left().is_zero() {
-            return Err((None, None));
-        }
-        std::thread::sleep(lock::TRY);
-    };
+    let alone = alone(lock, until).ok_or((None, None))?;
     step("locked");
     // The last answer to a look that had its full time.
     let mut last = None;

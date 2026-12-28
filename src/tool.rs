@@ -5,6 +5,7 @@
 
 use crate::config::{Timing, ToolConfig};
 use crate::health::{self, Health};
+use crate::link::keep;
 use crate::ports::{self, Listeners, Placeholder};
 use crate::spawn::{self, Exit, Program};
 use crate::status::{State, ToolStatus};
@@ -28,9 +29,9 @@ const LOG_LIMIT: u64 = 5 * 1024 * 1024;
 pub enum Msg {
     /// The sender hears back once the tool's state shows it.
     Act(Act, Sender<()>),
-    /// Stop the tool and start it no more until `Release`: an update needs its store closed. The sender hears back once
-    /// there is no process.
-    Hold(Sender<()>),
+    /// Stop the tool and start it no more until `Release`: an update needs its store closed, or this Mac's role changes. With what to
+    /// show meanwhile. The sender hears back once there is no process.
+    Hold(&'static str, Sender<()>),
     Release,
     /// Whether the tool accepts changes, from now on and after every start.
     Changes(bool),
@@ -175,7 +176,8 @@ struct Machine {
     answer_due: bool,
     /// Counts processes, so that news of an earlier one is not taken for news of this one.
     run: u64,
-    held: bool,
+    /// Why no tool may start now, if so.
+    held: Option<&'static str>,
     /// The custom host name for the next start.
     hostname: Option<String>,
     /// Who waits for the process to be gone, during a hold.
@@ -215,8 +217,8 @@ impl Runner {
                     let _ = heard.send(());
                     false
                 }
-                Some(Msg::Hold(still)) => {
-                    m.hold(still);
+                Some(Msg::Hold(why, still)) => {
+                    m.hold(why, still);
                     false
                 }
                 Some(Msg::Release) => {
@@ -279,7 +281,7 @@ impl Machine {
             asking: Arc::default(),
             answer_due: false,
             run: 0,
-            held: false,
+            held: None,
             hostname,
             still: None,
             put_off: false,
@@ -356,8 +358,8 @@ impl Machine {
 
     // ------------------------------------------------------------ holding still for an update
 
-    fn hold(&mut self, still: Sender<()>) {
-        self.held = true;
+    fn hold(&mut self, why: &'static str, still: Sender<()>) {
+        self.held = Some(why);
         self.still = Some(still);
         match self.phase {
             Phase::Up(_) => self.stop(Then::Start),
@@ -378,7 +380,7 @@ impl Machine {
 
     /// Only a tool whose start was put off starts now: not one that the user stopped, or that would not run.
     fn release(&mut self) {
-        self.held = false;
+        self.held = None;
         self.still = None;
         if std::mem::take(&mut self.put_off) && self.wanted && matches!(self.phase, Phase::Down) {
             self.launch();
@@ -490,10 +492,10 @@ impl Machine {
     // ------------------------------------------------------------ the process
 
     fn launch(&mut self) {
-        if self.held {
+        if let Some(why) = self.held {
             self.put_off = true;
             self.phase = Phase::Down;
-            return self.set(State::Stopped, "Stopped for an update", None);
+            return self.set(State::Stopped, why, None);
         }
         if self.ports.is_none() {
             let now = Instant::now();
@@ -517,9 +519,19 @@ impl Machine {
     }
 
     fn launch_with(&mut self, path: &str) {
+        // Read just before each start, and never kept: a tool that gets an old id ends with 78, and is not tried again.
+        let mac = match keep::this_mac(&self.r.home) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                self.phase = Phase::Down;
+                return self.set(State::Refused, "Will not start", Some(e.to_string()));
+            }
+            // Too many open files, for example. That passes, and it is tried again as after any other start that failed.
+            Err(e) => return self.crashed(format!("it could not be started: {e}")),
+        };
         self.placeholder = None;
         self.run += 1;
-        match self.start(path) {
+        match self.start(path, mac) {
             Ok(child) => {
                 self.set_and(State::Starting, "Starting", None, |s| {
                     s.status.pid = Some(child.pid);
@@ -534,7 +546,7 @@ impl Machine {
         }
     }
 
-    fn start(&self, path: &str) -> Result<Child> {
+    fn start(&self, path: &str, mac: Option<(String, String)>) -> Result<Child> {
         let (t, Some(ports)) = (&self.r.tool, &self.ports) else {
             return Err(std::io::ErrorKind::NotConnected.into());
         };
@@ -560,10 +572,14 @@ impl Machine {
         update::started::add(&self.r.home, pid);
         drop(read);
         // Updates change `end_sign_ins` later (DEV-1647).
-        let line = serde_json::json!({
+        let mut line = serde_json::json!({
             "agreement": AGREEMENT, "ports": [3, 4], "address": t.address(),
             "hostname": self.hostname, "changes": self.r.changes, "end_sign_ins": false,
         });
+        // Not there at all in normal mode.
+        if let Some((id, name)) = mac {
+            line["mac"] = serde_json::json!({ "id": id, "name": name });
+        }
         // If it has ended already this fails, and the news of its end says why.
         let _ = write.write_all(format!("{line}\n").as_bytes());
         // For `tell`. The tool's end keeps its own mode.
@@ -908,7 +924,7 @@ mod tests {
             });
             m.phase = phase;
             let (tell, still) = std::sync::mpsc::channel();
-            m.hold(tell);
+            m.hold("Stopped for an update", tell);
             m.say_still();
             still.try_recv().unwrap();
             // Its PATH, when it comes, finds nobody waiting for it, and there is no next try.
@@ -990,7 +1006,7 @@ mod tests {
         let line = serde_json::json!({ "open": "0".repeat(32) });
         assert!(!m.tell(&line), "it does not run");
         m.ports = Some(ports::tests::hold_again(port));
-        let child = m.start("/usr/bin:/bin").unwrap();
+        let child = m.start("/usr/bin:/bin", None).unwrap();
         let pid = child.pid;
         m.phase = Phase::Up(child);
         let (done, all) = std::sync::mpsc::channel();

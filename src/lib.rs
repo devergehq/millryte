@@ -16,6 +16,7 @@ pub mod offer;
 pub mod place;
 pub mod ports;
 pub mod refuse;
+pub mod role;
 mod say;
 pub mod seal;
 pub mod signals;

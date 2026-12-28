@@ -502,7 +502,9 @@ fn while_the_app_ends_calls_are_answered_and_nothing_else_begins() {
     desk.until("removed");
     assert!(quits.iter().all(|q| !q.is_finished()));
     goes_on.send(()).unwrap();
-    quits.map(|q| q.join().unwrap());
+    for q in quits {
+        q.join().unwrap();
+    }
     assert_eq!(desk.count("ending"), 1);
 }
 
