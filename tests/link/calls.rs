@@ -318,7 +318,10 @@ fn a_call_that_cannot_be_sent_says_at_once_why() {
     // Too many at once, and room again after that.
     let mut all = vec![];
     let r = loop {
-        match mac.link.handle().open() {
+        let t = Instant::now();
+        let one = mac.link.handle().open();
+        assert!(t.elapsed() < Duration::from_secs(1), "it has waited");
+        match one {
             Ok(s) => all.push(s),
             Err(r) => break r,
         }
