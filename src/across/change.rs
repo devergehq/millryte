@@ -169,6 +169,7 @@ fn say(tool: Arc<TcpStream>, method: &str, head: &[u8], body: &[u8]) -> Io<Page>
 
 #[cfg(test)]
 mod tests {
+    use super::super::calls::steady;
     use super::super::check::Mac;
     use super::super::link::{Socket, Stream};
     use super::super::pages::{At, Site};
@@ -589,6 +590,8 @@ mod tests {
         // Switched off while the page is open: the next click.
         p.records.macs.0.store(false, SeqCst);
         assert_eq!(p.refused(&confirm(7), "{}"), "sign_off");
+        // Before its body is here.
+        assert_eq!(p.refused(&confirm(8), ""), "sign_off");
         assert!(made.try_recv().is_err());
     }
 
@@ -603,19 +606,18 @@ mod tests {
         assert_eq!(p.refused(&short, CLOSE), "updating");
 
         let waits = p.open();
-        let all = p.records.clone();
         std::thread::scope(|s| {
             let answer = s.spawn(|| answer_on(waits, &close(2), CLOSE));
             let start = Instant::now();
             let ask = json!({ "ask": { "number": number_of(2), "age": null } });
             // Asked for too early, its number would be noted, and it would never be made.
-            while all.runner.stop(LAPTOP, &number_of(2), "") || {
+            let noted = || {
                 let db = rusqlite::Connection::open(p.dir.path().join("home/calls.db")).unwrap();
                 let one = "SELECT count(*) FROM calls WHERE number = ?1";
-                db.query_row(one, [number_of(2)], |r| r.get::<_, i64>(0))
-                    .unwrap()
-                    == 0
-            } {
+                let get = |r: &rusqlite::Row| r.get::<_, i64>(0);
+                db.query_row(one, [number_of(2)], get).unwrap() == 1
+            };
+            while !noted() {
                 assert!(start.elapsed() < LONG);
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -628,6 +630,28 @@ mod tests {
         drop(alone);
         assert!(made.try_recv().is_err());
         assert_eq!(p.say(&close(3), CLOSE).1, "hello");
+    }
+
+    #[test]
+    fn a_stop_just_before_the_first_byte_is_heard() {
+        let p = Place::new(0);
+        let all = &p.records;
+        let check = Check {
+            lists: Lists::built_in(),
+            me: TOWER,
+            macs: &all.macs,
+        };
+        let change = check
+            .change(LAPTOP, close(1).to_string().as_bytes())
+            .unwrap();
+        let noted = check.changed(LAPTOP, change, CLOSE.into(), |a| all.runner.note(a));
+        let call = noted.unwrap_or_else(|_: No| panic!("it was not noted"));
+        let begun = all.runner.change(&call, steady(), |begins| {
+            all.runner.stop(LAPTOP, call.number(), "");
+            begins()
+        });
+        assert_eq!(begun.unwrap_err().code, Code::Unavailable);
+        assert_eq!(p.asks(1)["state"], "never");
     }
 
     #[test]

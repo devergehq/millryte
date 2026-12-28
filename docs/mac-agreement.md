@@ -270,7 +270,7 @@ If the answer got lost, the `status` says what became of it:
 | `status` | What the page is told |
 |---|---|
 | 200 to 299 | It was done |
-| 401, 403, 413, 415 | It was refused, and nothing was done. **A tool may give these only before it touches the record** |
+| 401, 403, 413, 415 | It was refused, and nothing was done. **A tool may give these only before it touches the record.** It may have noted the name of the calling Mac by then, which is no change that anybody asked for |
 | Any other, `400` and `409` too | It is not known whether this was done |
 
 *Test.* Kill the app at each step, and count how often the tool has made the change: once at most, and not again after the same number was sent again. A tool that writes and then answers `400`. Look for a word from the request and from the answer in every file.
