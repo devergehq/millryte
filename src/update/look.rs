@@ -95,7 +95,7 @@ pub struct Quiet<'a> {
 }
 
 impl Quiet<'_> {
-    pub(super) fn covers(&self, store: &Path) -> Result<()> {
+    pub(crate) fn covers(&self, store: &Path) -> Result<()> {
         if self.stores.iter().any(|s| s == store) {
             return Ok(());
         }

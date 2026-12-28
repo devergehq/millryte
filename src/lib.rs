@@ -13,6 +13,7 @@ pub mod http;
 pub mod link;
 pub mod links;
 pub mod offer;
+pub mod old_records;
 pub mod place;
 pub mod ports;
 pub mod refuse;

@@ -4,6 +4,7 @@
 use super::look::Quiet;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
+use std::collections::BTreeMap;
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io::ErrorKind;
 use std::io::Read;
@@ -146,7 +147,7 @@ pub fn room(folder: &Path, bytes: u64) -> Result<()> {
 }
 
 /// A folder that only the user can open, also when it was there already.
-pub(super) fn folder(at: &Path) -> std::io::Result<()> {
+pub(crate) fn folder(at: &Path) -> std::io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(at)?;
     std::fs::set_permissions(at, Permissions::from_mode(0o700))
 }
@@ -295,6 +296,25 @@ fn recover(store: &Path) -> Result<()> {
         }
         other => other.map(|_| ()),
     }
+}
+
+/// How many rows each table has. **Only for a copy that nobody uses:** SQLite finishes or undoes here what was cut off.
+/// What a module of SQLite makes up is left out. The tables in which it keeps its rows are counted.
+pub(crate) fn rows_of_copy(copy: &Path) -> Result<BTreeMap<String, u64>> {
+    let c = open(copy, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    check(&c)?;
+    let mut names = c.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%'",
+    )?;
+    let names = names.query_map([], |r| r.get::<_, String>(0))?;
+    let mut all = BTreeMap::new();
+    for name in names {
+        let name = name?;
+        let ask = format!("SELECT count(*) FROM \"{}\"", name.replace('"', "\"\""));
+        let n: i64 = c.query_row(&ask, [], |r| r.get(0))?;
+        all.insert(name, n.max(0) as u64);
+    }
+    Ok(all)
 }
 
 /// The version of a copy that nobody uses any more. A tool that had to be killed can leave it in need of recovery.
@@ -555,7 +575,8 @@ fn write_all(from: &Connection, store: &Path) -> Result<()> {
 }
 
 /// The time in a form that sorts, such as `20261223T101500.123Z`.
-fn now() -> String {
+/// The time in UTC, for the name of a folder. Names sort by it.
+pub(crate) fn now() -> String {
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
