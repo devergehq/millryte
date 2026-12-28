@@ -163,35 +163,47 @@ impl<A: Approved + Sync> Records<A> {
         let (status, headers, body) = answer(&mut from, reading.asked().method())
             .map_err(|_| unavailable(&format!("The answer of {name} cannot be read there")))?;
 
-        let (say, hear) = sync_channel::<Option<Vec<u8>>>(AHEAD);
-        std::thread::scope(|s| {
-            // `None` once all of it is there. Cut off, it just ends.
-            let reads = move || {
-                let gone = |_| Error::from(ErrorKind::BrokenPipe);
-                let whole = body.pass(&mut from, |b| say.send(Some(b.to_vec())).map_err(gone));
-                if whole.is_ok() {
-                    let _ = say.send(None);
-                }
-            };
-            std::thread::Builder::new()
-                .spawn_scoped(s, reads)
-                .map_err(|_| unavailable("Millryte has no thread for this page there"))?;
-            let head = json!({ "answer": { "status": status, "headers": headers, "stdout": body.size() } });
-            let mut write = || -> Io<()> {
-                to.write_all(format!("{head}\n").as_bytes())?;
-                while let Some(piece) = hear.recv().map_err(|_| ErrorKind::UnexpectedEof)? {
-                    to.write_all(&piece)?;
-                }
-                to.finish()
-            };
-            // The other Mac sees that something is missing.
-            let _ = write();
-            // Wakes the thread above, wherever it waits.
-            let _ = tool.shutdown(Shutdown::Both);
-            drop(hear);
-            Ok(())
-        })
+        let head =
+            json!({ "answer": { "status": status, "headers": headers, "stdout": body.size() } });
+        // Wakes whoever reads from it, wherever that waits.
+        let wake = || drop(tool.shutdown(Shutdown::Both));
+        pass_on(from, body, &format!("{head}\n"), to, wake)
+            .map_err(|_| unavailable("Millryte has no thread for this page there"))
     }
+}
+
+/// Reads ahead on a thread of its own, so that a slow link does not hold up the tool. An error only if there is no such thread, and then
+/// nothing was written. If something is missing at the end, `to` is not finished, and the other Mac sees that.
+fn pass_on(
+    mut from: impl BufRead + Send,
+    body: Body,
+    head: &str,
+    to: &mut dyn Stream,
+    wake: impl Fn(),
+) -> Io<()> {
+    let (say, hear) = sync_channel::<Option<Vec<u8>>>(AHEAD);
+    std::thread::scope(|s| {
+        // `None` once all of it is there. Cut off, it just ends.
+        let reads = move || {
+            let gone = |_| Error::from(ErrorKind::BrokenPipe);
+            let whole = body.pass(&mut from, |b| say.send(Some(b.to_vec())).map_err(gone));
+            if whole.is_ok() {
+                let _ = say.send(None);
+            }
+        };
+        std::thread::Builder::new().spawn_scoped(s, reads)?;
+        let mut write = || -> Io<()> {
+            to.write_all(head.as_bytes())?;
+            while let Some(piece) = hear.recv().map_err(|_| ErrorKind::UnexpectedEof)? {
+                to.write_all(&piece)?;
+            }
+            to.finish()
+        };
+        let _ = write();
+        wake();
+        drop(hear);
+        Ok(())
+    })
 }
 
 /// Says it to the tool, on a connection that is only for this.
@@ -605,27 +617,57 @@ mod tests {
         assert!(closed.recv_timeout(LONG).unwrap(), "it is still held");
     }
 
-    /// The rulebook answers one after the other, writes all at once and gives up after two seconds.
+    /// The rulebook answers one after the other, writes all at once and gives up after two seconds. Without a socket, because macOS holds
+    /// back some of it by itself, and each time another amount.
     #[test]
     fn a_slow_reader_does_not_hold_up_a_tool() {
-        const SIZE: usize = 1_500_000;
-        let (tell, wrote) = channel();
-        let (floor, _asked) = tool(move |c| {
-            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n");
-            c.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
-            let all = head + &"a".repeat(SIZE);
-            let _ = tell.send(c.write_all(all.as_bytes()).is_ok());
+        struct Tool(Arc<Mutex<usize>>);
+        impl Read for Tool {
+            fn read(&mut self, to: &mut [u8]) -> Io<usize> {
+                *self.0.lock().unwrap() += to.len();
+                to.fill(b'a');
+                Ok(to.len())
+            }
+        }
+        /// Takes nothing until it is told to.
+        struct Stuck(Receiver<()>);
+        impl Read for Stuck {
+            fn read(&mut self, _: &mut [u8]) -> Io<usize> {
+                Ok(0)
+            }
+        }
+        impl Write for Stuck {
+            fn write(&mut self, _: &[u8]) -> Io<usize> {
+                let _ = self.0.recv_timeout(LONG * 2);
+                Err(ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> Io<()> {
+                Ok(())
+            }
+        }
+        impl Stream for Stuck {
+            fn finish(&mut self) -> Io<()> {
+                Ok(())
+            }
+            fn limit(&mut self, _: Option<Duration>) -> Io<()> {
+                Ok(())
+            }
+        }
+        let read = Arc::new(Mutex::new(0));
+        let (go, wait) = channel();
+        let from = BufReader::with_capacity(PIECE, Tool(read.clone()));
+        std::thread::scope(|s| {
+            s.spawn(|| pass_on(from, Body::Of(64 << 20), "head\n", &mut Stuck(wait), || {}));
+            let start = Instant::now();
+            while *read.lock().unwrap() < 1 << 20 {
+                assert!(start.elapsed() < LONG, "{}", read.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // And not without an end.
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(*read.lock().unwrap() < 2 << 20);
+            go.send(()).unwrap();
         });
-        let p = Place::showing(floor);
-        let mut s = p.open(LAPTOP);
-        s.set_read_timeout(Some(LONG)).unwrap();
-        writeln!(s, "{}", get("GET", "/")).unwrap();
-        // Nothing is read before the tool is done.
-        assert!(wrote.recv_timeout(LONG).unwrap(), "it was held up");
-        let mut all = vec![];
-        let _ = super::super::socket::Socket(s).read_to_end(&mut all);
-        let head = all.iter().position(|b| *b == b'\n').unwrap() + 1;
-        assert_eq!(all.len() - head, SIZE);
     }
 
     #[test]
