@@ -173,7 +173,7 @@ pub fn try_again(home: &Path, version: &str) -> std::io::Result<()> {
 
 /// Clear the journal, however long that takes: while it says `holding`, commands wait.
 pub(crate) fn clear(pen: &Pen) {
-    while let Err(e) = pen.clear() {
+    while let Err(e) = pen.clear_mine() {
         // It belongs to the helper now, or cannot be read. Then it is not ours to clear.
         if matches!(
             e.kind(),

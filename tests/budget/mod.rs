@@ -91,3 +91,31 @@ impl Drop for Budget {
         }
     }
 }
+
+/// From here on whoever writes the journal waits, until a `GoesOn` is dropped. For a look at what is so just before that: opening a pipe
+/// to write waits until somebody reads it.
+#[allow(dead_code)]
+pub fn the_journal_waits(home: &std::path::Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let at = home.join("journal.new");
+    let at = std::ffi::CString::new(at.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(at.as_ptr(), 0o600) }, 0);
+}
+
+#[allow(dead_code)]
+pub struct GoesOn<'a>(pub &'a std::path::Path);
+
+impl Drop for GoesOn<'_> {
+    /// Also when a test fails, or that thread would wait for ever. The write that has waited fails, and the next one works.
+    fn drop(&mut self) {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Away first: a pipe must never take the journal's place.
+        let away = self.0.join("journal.pipe");
+        if std::fs::rename(self.0.join("journal.new"), &away).is_ok() {
+            let mut read = std::fs::File::options();
+            let pipe = read.read(true).custom_flags(libc::O_NONBLOCK).open(&away);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(pipe);
+        }
+    }
+}

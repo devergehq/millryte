@@ -47,13 +47,8 @@ pub fn change(
     let names = tools.status().tools.into_iter().map(|t| of(t.name));
     // Before the lock is asked for, or new commands would keep it out.
     if let Err(e) = pen.begin_role(&names.collect::<Vec<_>>()) {
-        // Refused, because somebody else has it. What is there is theirs, also if that is another change of the role.
-        let theirs = matches!(
-            e.kind(),
-            ErrorKind::ResourceBusy | ErrorKind::PermissionDenied | ErrorKind::InvalidData
-        );
-        // After any other error it can have been written all the same.
-        if !theirs && pen.clear_role().is_err() {
+        // It can have been written all the same. If it was refused, what is there is somebody else's, and stays.
+        if pen.clear_mine().is_err() {
             later(pen);
         }
         return Err(text(&e));
@@ -71,10 +66,11 @@ pub fn change(
         write();
         step("written");
     }
-    let cleared = pen.clear();
+    // Before the journal is clear. From then on an update can hold them, and this would let them go in the middle of it.
+    tools.release();
+    let cleared = pen.clear_mine();
     step("cleared");
     let done = held.map(|lock| drop(lock.unlock()));
-    tools.release();
     if let Err(e) = cleared {
         crate::tell!("millryte: the journal could not be cleared, trying again: {e}");
         later(pen);

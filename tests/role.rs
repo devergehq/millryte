@@ -302,6 +302,36 @@ fn a_file_that_cannot_be_opened_at_the_moment_is_tried_again() {
     assert_eq!(w.macs("floor"), ["none".into(), mac(&b)]);
 }
 
+/// With the journal clear, an update can hold the tools at once. A word to let them go that comes after that would end its hold.
+#[test]
+fn the_tools_are_let_go_before_anybody_else_can_hold_them() {
+    let w = World::new("");
+    let home = w.home();
+    let (b, _) = keep::begin(home, "Studio").unwrap();
+    std::thread::scope(|s| {
+        let goes_on = budget::GoesOn(home);
+        let changes = s.spawn(|| {
+            role::change(home, &w.tools, &quick(), || {
+                keep::save(home, &b).unwrap();
+                budget::the_journal_waits(home);
+            })
+        });
+        soon("they start while it is being cleared", || {
+            TOOLS.iter().all(|t| w.macs(t).len() == 2)
+        });
+        assert_eq!(journal::commands(home), Commands::Wait);
+        assert!(!changes.is_finished());
+        drop(goes_on);
+        changes.join().unwrap().unwrap();
+    });
+    // The first try has failed, and it goes on in the background.
+    soon("the journal is clear", || {
+        journal::read(home).unwrap().state == journal::State::None
+    });
+    w.is_clean();
+    w.all_run();
+}
+
 /// The list and the key came from another Mac, as after moving to a new one.
 #[test]
 fn a_copied_list_has_its_new_id_before_any_tool_starts() {

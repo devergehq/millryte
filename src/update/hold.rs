@@ -34,9 +34,10 @@ impl Held<'_> {
 }
 
 fn let_go(pen: &Pen, lock: Option<Alone>, tools: &Supervisor) {
-    let cleared = pen.clear();
-    drop(lock.map(Alone::unlock));
+    // First. With the journal clear, a change of the role could hold them, and this would let them go in the middle of it.
     tools.release();
+    let cleared = pen.clear_mine();
+    drop(lock.map(Alone::unlock));
     if let Err(e) = cleared {
         // A full disk, most likely. The tools are of use meanwhile; the commands wait.
         crate::tell!("millryte: the journal could not be cleared, trying again: {e}");

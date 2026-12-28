@@ -322,7 +322,14 @@ fn killed_at_any_step_of_the_first_approval_the_tools_run_with_what_the_file_say
         assert_eq!(hub.file("journal.json")["state"], "none", "{step}");
         let id = hub.file("mac.json")["id"].clone();
         for t in TOOLS {
-            assert_eq!(hub.ids(t), [Value::Null, id.clone()], "{step}: {t}");
+            let ids = hub.ids(t);
+            assert_eq!(ids[0], Value::Null, "{step}: {t}");
+            assert!(
+                ids.len() > 1 && ids[1..].iter().all(|i| *i == id),
+                "{step}: {t}: {ids:?}"
+            );
+            // The last step comes after the tools were let go, so one of them can have started just before.
+            assert!(ids.len() == 2 || step == "cleared", "{step}: {t}: {ids:?}");
         }
         let macs = hub.now()["link"]["macs"].as_array().map_or(0, Vec::len);
         assert_eq!(macs, usize::from(written), "{step}");

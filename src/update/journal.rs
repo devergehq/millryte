@@ -193,6 +193,8 @@ fn new_id() -> String {
 pub struct Pen {
     home: PathBuf,
     owner: Owner,
+    /// What this one has begun: the id of the update, or none for a change of the role, and the number of swaps then.
+    mine: Mutex<Option<(Option<String>, u64)>>,
 }
 
 impl Pen {
@@ -201,6 +203,7 @@ impl Pen {
         let pen = Pen {
             home: home.into(),
             owner: me,
+            mine: Mutex::new(None),
         };
         pen.read()?;
         Ok(pen)
@@ -258,6 +261,7 @@ impl Pen {
             j.update = Some(id.clone());
             (j.from, j.to) = (Some(from.into()), Some(to.into()));
             j.stores = vec![];
+            self.begins(j);
             Ok(())
         })?;
         Ok(id)
@@ -276,8 +280,14 @@ impl Pen {
             j.state = State::Holding;
             j.stores = stores.to_vec();
             j.swaps += 1;
+            self.begins(j);
             Ok(())
         })
+    }
+
+    /// Before it is written: an error does not mean that it was not.
+    fn begins(&self, j: &Journal) {
+        *self.mine.lock().unwrap() = Some((j.update.clone(), j.swaps));
     }
 
     /// From here on commands wait, if a store changes. Written before the lock is asked for, or new commands would keep
@@ -330,12 +340,20 @@ impl Pen {
         self.change(|j| *j = Journal::none(j.swaps))
     }
 
-    /// After an error of `begin_role`, which can have been written all the same. That of an update stays.
-    pub fn clear_role(&self) -> Result<()> {
-        self.change(|j| {
-            if j.is_role() {
-                *j = Journal::none(j.swaps);
+    /// Clear what this pen has begun, and nothing else. After an error the file can say `none` already, and by the next try somebody else
+    /// can have begun something.
+    pub fn clear_mine(&self) -> Result<()> {
+        let Some((update, swaps)) = self.mine.lock().unwrap().clone() else {
+            return Ok(());
+        };
+        before_the_end(&self.home, || {
+            let j = self.read()?;
+            // An update has an id of its own. A change of the role has none, and raises `swaps`.
+            let mine = j.update == update && (update.is_some() || j.swaps == swaps);
+            if j.state == State::None || !mine {
+                return Ok(());
             }
+            write(&self.home, &Journal::none(j.swaps))
         })
     }
 
@@ -421,6 +439,46 @@ mod tests {
         std::fs::create_dir(d.path().join("journal.new")).unwrap();
         assert!(app.sign_over().is_err());
         assert_eq!(read(d.path()).unwrap().owner, Owner::App);
+    }
+
+    #[test]
+    fn a_late_clear_leaves_what_somebody_else_has_begun() {
+        let d = tempfile::tempdir().unwrap();
+        let pen = || Pen::take(d.path(), Owner::App).unwrap();
+        let now = || read(d.path()).unwrap();
+        let begin: [fn(&Pen); 2] = [
+            |p| drop(p.begin("1", "2").unwrap()),
+            |p| p.begin_role(&one()).unwrap(),
+        ];
+        for first in begin {
+            for second in begin {
+                let (a, b) = (pen(), pen());
+                first(&a);
+                // It is cleared, and the disk says that it is not.
+                FAILS.set(1);
+                assert!(a.clear_mine().is_err());
+                assert_eq!(now().state, State::None);
+                second(&b);
+                let theirs = now();
+                a.clear_mine().unwrap();
+                assert_eq!(now(), theirs);
+                b.clear_mine().unwrap();
+                assert_eq!(now().state, State::None);
+            }
+        }
+        // Refused: it has begun nothing, so nothing of it is there to clear.
+        let (a, b) = (pen(), pen());
+        a.begin_role(&one()).unwrap();
+        assert!(b.begin_role(&one()).is_err() && b.begin("1", "2").is_err());
+        b.clear_mine().unwrap();
+        assert!(now().is_role());
+        a.clear_mine().unwrap();
+        // Written, although it ended with an error.
+        FAILS.set(1);
+        assert!(a.begin_role(&one()).is_err());
+        assert!(now().is_role());
+        a.clear_mine().unwrap();
+        assert_eq!(now().state, State::None);
     }
 
     #[test]
