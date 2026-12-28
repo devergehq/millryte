@@ -1,6 +1,7 @@
 //! A command on a joined Mac: it runs on the Mac with the records, and here it looks as if it had run on this one.
 
 use super::far::{self, Call, End, Far, Said, Tries};
+use super::files::Files;
 use super::list::Lists;
 use super::mac::{self, Mac};
 use super::mcp::write_whole;
@@ -24,10 +25,13 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
     let far = Far::new(home, &there.name);
     let mut text = kept(home, there);
     let mut fresh = false;
+    // Standard input can be read only once, and the list can have to be fetched after that.
+    let mut input = None;
     loop {
         // What this app was built with is nearly always the same, and the other Mac looks at everything itself.
         let theirs = text.as_deref().and_then(|t| Lists::read(t, "").ok());
         let lists = theirs.as_ref().unwrap_or_else(|| Lists::built_in());
+        let mut last = older as fn(&str, &[String], &Mac, Said) -> Said;
         let (said, unread) = match apart(lists, name, &args) {
             Ok(Words::Here) => {
                 let held = held.take().unwrap_or_else(|| {
@@ -38,10 +42,19 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
                 std::env::remove_var(CALLER);
                 become_it(name, home, Some(held))
             }
-            Ok(Words::There(sent)) => {
+            Ok(Words::There(mut sent)) => {
                 drop(held.take());
                 let marks_read = sent.marks_read;
-                let call = call(name, sent, start);
+                let files = Files::of(&mut sent, &there.name, &mut input)
+                    .unwrap_or_else(|why| fail(name, &args, &far::wrong_words(why)));
+                // Whoever writes to standard input can take as long as they like.
+                let start = if files.contents.is_empty() {
+                    start
+                } else {
+                    Instant::now()
+                };
+                let places = files.places.clone();
+                let call = call(name, sent, files, start);
                 let stopped = (!call.waits).then(|| Stopped::says(name, there, &call.number));
                 let end = far.call(&call);
                 // The answer is there. While it is written, nothing may be said about it.
@@ -52,7 +65,10 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
                         out,
                         err,
                         confirm,
+                        folder,
                     } => {
+                        let folder = folder.unwrap_or_default();
+                        let [out, err] = [out, err].map(|o| places.put_back(&folder, o));
                         let all = give(name, exit, &out, &err);
                         // Messages that nobody has read come again. Of anything else, whoever stopped reading wants no more.
                         let confirm = if marks_read { all } else { confirm };
@@ -74,11 +90,16 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
                 }
             }
             Err(Not::Wrong(why)) => (far::wrong_words(format!("{why}. Nothing was done.")), true),
+            Err(Not::Unknown(why)) => {
+                // This Mac is the older one, or the other list is not to be trusted. Neither is to be updated over there.
+                last = |_, _, _, said| said;
+                (far::not_listed(format!("{why}. Nothing was done.")), true)
+            }
             Err(Not::Listed(why)) => (far::not_listed(format!("{why}. Nothing was done.")), true),
         };
         // Nothing was done so far. Perhaps the other Mac has another list by now.
         if fresh {
-            fail(name, &args, &older(name, &args, there, said))
+            fail(name, &args, &last(name, &args, there, said))
         }
         fresh = true;
         drop(held.take());
@@ -89,7 +110,7 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
                 text = Some(new);
             }
             // The same, or none that can be read.
-            Ok(_) => fail(name, &args, &older(name, &args, there, said)),
+            Ok(_) => fail(name, &args, &last(name, &args, there, said)),
             // Whoever cannot reach the other Mac hears that, and not what an old list says.
             Err(e) => fail(name, &args, if unread { &e } else { &said }),
         }
@@ -128,7 +149,7 @@ fn arguments(name: &str) -> Vec<String> {
     })
 }
 
-fn call(tool: &str, sent: Sent, start: Instant) -> Call {
+fn call(tool: &str, sent: Sent, files: Files, start: Instant) -> Call {
     let look = if sent.only_reads {
         "It changes nothing, so it can be run again."
     } else {
@@ -147,10 +168,11 @@ fn call(tool: &str, sent: Sent, start: Instant) -> Call {
             "tool": tool,
             "command": sent.command,
             "args": sent.args,
-            "stdin": null,
+            "stdin": files.stdin,
             "from": mac::from(),
-            "files": [],
+            "files": files.list,
         }),
+        files: files.contents,
         start_by: start + START,
         // Its Mac ends one that waits after two minutes without a listener.
         tries: Tries::Each(patience(if sent.waits { 120 } else { 60 })),
