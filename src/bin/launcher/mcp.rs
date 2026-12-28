@@ -24,6 +24,7 @@ use super::journal::{self, Commands};
 use super::list::READS;
 use super::lock::{self, Lock};
 use super::mac::{self, Mac, Role};
+use super::theirs;
 use super::{
     app, cannot_be_started, lock_cannot_be_opened, never_opened, patience, waited, CALLER, OURS,
 };
@@ -362,6 +363,16 @@ fn tell_all(r: &Request, parts: &BTreeMap<&'static str, Value>) {
     tell(json!({ "jsonrpc": "2.0", "id": r.id, "result": result }));
 }
 
+/// Of the file with what a tool said. One from another Mac has a number of its own, because a version from before the link would take it for
+/// what the tool of this Mac said.
+fn kept_format(mac: Option<&str>) -> u32 {
+    if mac.is_some() {
+        2
+    } else {
+        1
+    }
+}
+
 /// Can be shown to a client.
 fn sound(list: &Value) -> bool {
     let tool = |t: &Value| t["name"].is_string() && t["inputSchema"].is_object();
@@ -387,6 +398,8 @@ struct Answer {
 
 struct There {
     far: Far,
+    /// The id of that Mac.
+    mac: String,
     /// The number of the call, if that Mac has to hear that its answer has arrived.
     got: Option<String>,
 }
@@ -504,7 +517,10 @@ impl Mcp {
 
     /// Once the session has it. What it marked as read is given out again otherwise, and a large one takes up room there.
     fn tell_that_it_arrived(&mut self, a: &Answer) {
-        let Some(There { far, got: Some(n) }) = &a.there else {
+        let Some(There {
+            far, got: Some(n), ..
+        }) = &a.there
+        else {
             return;
         };
         let (far, n) = (far.clone(), n.clone());
@@ -696,23 +712,23 @@ impl Mcp {
     fn ask_there(&self, r: &Request, mac: &Mac, swaps: u64) -> Result<Answer, No> {
         let far = Far::new(&self.home, &mac.name);
         let there = |got| {
-            let far = far.clone();
-            Some(There { far, got })
+            let (far, mac) = (far.clone(), mac.id.clone());
+            Some(There { far, mac, got })
         };
         let asked: Value = serde_json::from_slice(&r.line).unwrap_or_default();
         if r.opens() {
             let list = far.list(r.until()).map_err(|s| No::Because(s.text))?;
             let mine = &list["agents"][self.name];
-            let mut hello = mine["initialize"].clone();
-            if !hello.is_object() {
+            let said = theirs::hello(&mine["initialize"]).zip(theirs::tools(&mine["tools"]));
+            let Some((mut hello, tools)) = said else {
                 let why = format!("{} on {} gave no list", self.title(), mac.name);
                 return Err(No::Because(why));
-            }
+            };
             let result = if r.method == "initialize" {
                 hello["protocolVersion"] = asked["params"]["protocolVersion"].clone();
                 hello.clone()
             } else {
-                json!({ "tools": mine["tools"] })
+                tools
             };
             let line = json!({ "jsonrpc": "2.0", "id": r.id, "result": result });
             return Ok(Answer {
@@ -810,21 +826,24 @@ impl Mcp {
             End::Said(s) => return Err(No::Because(s.text)),
         };
         // A whole answer of the server there, with the number of the call in place of the session's id.
-        match serde_json::from_slice::<Value>(&out) {
-            Ok(mut line) if line.is_object() => {
-                if let Some(folder) = folder {
-                    places.put_back_in(&folder, &mut line["result"]);
+        let mut said: Option<Value> = serde_json::from_slice(&out).ok();
+        // First, so that only what is named there gets on, whatever this makes of it. An error can name a file, too.
+        if let (Some(said), Some(folder)) = (&mut said, folder) {
+            for what in ["result", "error"] {
+                if let Some(v) = said.get_mut(what) {
+                    places.put_back_in(&folder, v);
                 }
-                line["id"] = r.id.clone();
-                Ok(Answer {
-                    line: line.to_string().into(),
-                    hello: None,
-                    result: None,
-                    swaps,
-                    there: there(got),
-                })
             }
-            _ => Err(No::Because(format!(
+        }
+        match said.and_then(|a| theirs::answer(&r.id, &a)) {
+            Some(line) => Ok(Answer {
+                line: line.to_string().into(),
+                hello: None,
+                result: None,
+                swaps,
+                there: there(got),
+            }),
+            None => Err(No::Because(format!(
                 "The answer from {} cannot be read. It may have been done. {}",
                 mac.name,
                 self.look()
@@ -1065,11 +1084,22 @@ impl Mcp {
         self.home.join("mcp").join(format!("{}.json", self.name))
     }
 
-    /// What the last version answered to `initialize` and to `tools/list`. A damaged file counts as none.
+    /// What the last version answered to `initialize` and to `tools/list`, on the Mac that has the records now. A damaged file counts as
+    /// none, and so does one from any other Mac.
     fn kept(&self) -> Option<(Value, Value)> {
+        // Not asked for this tool: a variable that names its store says nothing about whose words these are.
+        match mac::role(&self.home, OURS).ok()? {
+            Role::Joined(there) => self.kept_from(Some(&there.id)),
+            Role::Normal | Role::Records(_) => self.kept_from(None),
+        }
+    }
+
+    /// `None`: from the tool of this Mac.
+    fn kept_from(&self, mac: Option<&str>) -> Option<(Value, Value)> {
         let mut v: Value = serde_json::from_slice(&std::fs::read(self.file()).ok()?).ok()?;
         let (hello, list) = (v["initialize"].take(), v["tools/list"].take());
-        let good = v["format"] == 1
+        let good = v["format"] == kept_format(mac)
+            && v["mac"] == json!(mac)
             && hello["serverInfo"]["name"].is_string()
             && hello["capabilities"]["tools"].is_object()
             && sound(&list);
@@ -1105,8 +1135,13 @@ impl Mcp {
         }
         // The next session may speak another one.
         hello.as_object_mut().map(|h| h.remove("protocolVersion"));
-        if self.kept().as_ref() != Some(&(hello.clone(), list.clone())) {
-            let all = json!({ "format": 1, "initialize": hello, "tools/list": list });
+        let mac = a.there.as_ref().map(|t| t.mac.as_str());
+        if self.kept_from(mac).as_ref() != Some(&(hello.clone(), list.clone())) {
+            let mut all =
+                json!({ "format": kept_format(mac), "initialize": hello, "tools/list": list });
+            if let Some(mac) = mac {
+                all["mac"] = json!(mac);
+            }
             // In a sandbox it cannot be written, and nothing is lost but this.
             let _ = write_whole(&self.file(), all.to_string().as_bytes());
         }

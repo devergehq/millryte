@@ -532,6 +532,7 @@ after that is done twice.
 **A session that opens during an update.** An error to `initialize`, or none for 30 seconds, loses the tool for as long as
 that session lives. So whenever a server answers `tools/list`, the process keeps that answer and the one to `initialize` in
 `~/.millryte/mcp/<tool>.json`: `{"format":1,"initialize":{...},"tools/list":{...}}`, mode 0600, whole or not at all.
+On a Mac that has joined another one it is [the other Mac's](mac-agreement.md#from-the-agent-to-the-millryte-on-its-own-mac), and says so.
 
 - **While commands must wait,** or when no server can run, it answers both from that file at once.
 - **With no usable file** it answers after 5 seconds, with no tools. Codex gives a start 10 seconds.

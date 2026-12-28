@@ -39,6 +39,8 @@ mod socket;
 #[allow(dead_code)]
 #[path = "../link/speaks.rs"]
 mod speaks;
+#[path = "launcher/theirs.rs"]
+mod theirs;
 #[path = "launcher/words.rs"]
 mod words;
 
