@@ -32,7 +32,7 @@ const GOT: i64 = 2 * MINUTE;
 const NOTED: i64 = 10_000;
 
 /// How many bytes of answers are kept, for one Mac and for all. Beyond that those that were got go, the oldest first. One that nobody has got
-/// stays for its [`RESULT`], and if there are too many of them, no more calls are taken. In a week of real use all answers of one Mac
+/// stays for its [`RESULT`], and if there are too many of them, no more calls are taken: see [`Calls::half_full`]. In a week of real use all answers of one Mac
 /// together were 18 MB, and the largest one 1.6 MB.
 const KEPT: (i64, i64) = (512 << 20, 2 << 30);
 /// An answer is kept, and given out, in pieces of so many bytes. So one that is asked for many times at once is never here as a whole, and
@@ -472,8 +472,19 @@ impl Calls {
     /// Whether this Mac has so many answers that nobody has got that no more can be kept for it. If it is the sum of all Macs that is too
     /// large, that is so only for those with more than their share.
     pub fn full(&self, mac: &str) -> rusqlite::Result<bool> {
+        self.nobody_got(mac, 1)
+    }
+
+    /// The same for half of that room. From then on each answer asks to be confirmed, however small it is. Otherwise a command that is
+    /// repeated all day could fill the room with answers that did arrive.
+    pub fn half_full(&self, mac: &str) -> rusqlite::Result<bool> {
+        self.nobody_got(mac, 2)
+    }
+
+    /// Whether the answers of this Mac that nobody has got take this part of the room: all of it, or half.
+    fn nobody_got(&self, mac: &str, part: i64) -> rusqlite::Result<bool> {
         let all = self.lock();
-        let (of_one, of_all) = all.kept;
+        let (of_one, of_all) = (all.kept.0 / part, all.kept.1 / part);
         let mut q = all.db.prepare_cached(
                 "WITH s AS (SELECT mac, sum(out_size + err_size) AS n FROM calls WHERE kept AND NOT got GROUP BY mac)
                  SELECT EXISTS (SELECT 1 FROM s WHERE mac = ?1 AND (n >= ?2
@@ -1858,6 +1869,25 @@ mod tests {
         // After a day there is room again.
         p.run(&c, RESULT);
         assert_eq!(full(), [false, false]);
+    }
+
+    #[test]
+    fn from_half_of_the_room_on_every_answer_is_to_be_confirmed() {
+        let p = Place::new();
+        let c = p.open();
+        c.lock().kept = (100, 150);
+        let half = || [LAPTOP, DESK].map(|m| c.half_full(m).unwrap());
+        answered(&p, &c, LAPTOP, 1, false);
+        assert_eq!(half(), [false, false]);
+        answered(&p, &c, LAPTOP, 2, false);
+        assert_eq!(half(), [true, false]);
+        // Half of what all may have, and this one has its share of that.
+        answered(&p, &c, DESK, 1, false);
+        assert_eq!(half(), [true, true]);
+        for n in [1, 2] {
+            c.got(LAPTOP, &number(n)).unwrap();
+        }
+        assert_eq!(half(), [false, false]);
     }
 
     #[test]

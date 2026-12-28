@@ -244,6 +244,16 @@ impl<A: Approved + Sync> Records<A> {
         Ok(())
     }
 
+    /// With `confirm` if the other Mac is to say that this one has arrived, however small it is. It always does so for some: part 8.
+    fn answer(&self, mac: &str, number: &str, became: Became) -> Answer {
+        let (mut line, rest) = answer(number, became);
+        // If the store cannot say, one exchange too many does no harm.
+        if rest.is_some() && self.runner.calls.half_full(mac).unwrap_or(true) {
+            line["answer"]["confirm"] = json!(true);
+        }
+        (line, rest)
+    }
+
     fn listeners(&self) -> std::sync::MutexGuard<'_, Listeners> {
         self.listeners.lock().unwrap()
     }
@@ -286,7 +296,7 @@ impl<A: Approved + Sync> Records<A> {
             Ok(call) => call,
             Err(No::Refused(r)) => return send(refused(r)),
             // As if it had asked.
-            Err(No::Known(number, became)) => return send(answer(&number, became)),
+            Err(No::Known(number, became)) => return send(self.answer(mac, &number, became)),
         };
         let key = (mac.to_string(), call.number().to_string());
         self.listeners().runs(&key, connection);
@@ -307,7 +317,7 @@ impl<A: Approved + Sync> Records<A> {
                     return send(refused(r));
                 }
             }
-            send(answer(call.number(), became));
+            send(self.answer(mac, call.number(), became));
         });
     }
 
@@ -344,7 +354,7 @@ impl<A: Approved + Sync> Records<A> {
                 if ask.wait && became != Became::Running {
                     self.listeners().asked(&call);
                 }
-                return Ok(answer(&ask.number, became));
+                return Ok(self.answer(mac, &ask.number, became));
             }
             "stop" => {
                 let of: Ask = read(&line)?;
@@ -1042,6 +1052,39 @@ pub(super) mod tests {
         assert_eq!(lost(2), json!([number_of(1)]));
         assert_eq!(of("got", 2), json!({ "got": true }));
         assert_eq!(lost(3), json!([]));
+    }
+
+    #[test]
+    fn an_answer_asks_to_be_confirmed_once_half_of_the_room_is_taken() {
+        let p = Place::new();
+        p.records.runner.calls.keep_at_most(100);
+        let asks = |line: Value| {
+            let (said, rest) = p.ask(line);
+            assert_eq!(rest.len(), 30, "{said}");
+            said["answer"].get("confirm").cloned()
+        };
+        let thirty = |n| say(n, "printf %030d 0");
+        let again = json!({ "ask": { "number": number_of(1), "age": 1 } });
+        assert_eq!(asks(thirty(1)), None);
+        assert_eq!(asks(again.clone()), None);
+        assert_eq!(asks(thirty(2)), Some(json!(true)));
+        // The same call again, and the question for it.
+        assert_eq!(asks(thirty(1)), Some(json!(true)));
+        assert_eq!(asks(again), Some(json!(true)));
+        // Nothing is asked of an answer without its output.
+        let (said, _) = p.ask(say(3, "head -c 70000 /dev/zero"));
+        assert_eq!(said["answer"]["no_room"], true, "{said}");
+        assert_eq!(said["answer"].get("confirm"), None, "{said}");
+        // Whoever confirms goes on for as long as they like.
+        for n in 4..20 {
+            assert_eq!(asks(thirty(n)), Some(json!(true)));
+            p.ask(json!({ "got": { "number": number_of(n) } }));
+        }
+        // An older launcher does not know the word, and has the whole room, as before.
+        for n in 20..22 {
+            assert_eq!(asks(thirty(n)), Some(json!(true)));
+        }
+        assert_eq!(p.refused(thirty(22)), "unavailable");
     }
 
     #[test]

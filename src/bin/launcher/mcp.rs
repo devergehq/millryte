@@ -501,7 +501,7 @@ impl Mcp {
         }
     }
 
-    /// Once the session has it. What it marked as read is given out again otherwise.
+    /// Once the session has it. What it marked as read is given out again otherwise, and a large one takes up room there.
     fn tell_that_it_arrived(&mut self, a: &Answer) {
         let Some(There { far, got: Some(n) }) = &a.there else {
             return;
@@ -760,7 +760,6 @@ impl Mcp {
             look: self.look(),
         };
         let reads = READS.iter().any(|m| (m.0, m.1) == (self.name, name));
-        let got = reads.then(|| call.number.clone());
         let (number, made) = (call.number.clone(), call.made);
         let (tx, ended) = channel();
         let other = far.clone();
@@ -797,8 +796,8 @@ impl Mcp {
                 Err(RecvTimeoutError::Disconnected) => return Err(nobody_knows()),
             }
         };
-        let out = match end {
-            End::Ran { out, .. } => out,
+        let (out, got) = match end {
+            End::Ran { out, confirm, .. } => (out, (reads || confirm).then_some(number)),
             End::Said(s) => return Err(No::Because(s.text)),
         };
         // A whole answer of the server there, with the number of the call in place of the session's id.

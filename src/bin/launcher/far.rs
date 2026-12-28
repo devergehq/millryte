@@ -25,6 +25,8 @@ const DOES_NOT_FIT: i32 = 78;
 
 /// What follows a line at most, and a line itself. That of the lists has the descriptions of all agent tools in it.
 const BYTES: u64 = 64 << 20;
+/// An answer of so many bytes is confirmed, whatever it was for: part 8. Few are so long, and they are what takes the room there.
+const LARGE: u128 = 64 << 10;
 /// Between two tries.
 const AGAIN: Duration = Duration::from_millis(200);
 /// An `ask` that held for so long waited there for the end. The time to connect again then begins anew.
@@ -45,6 +47,8 @@ pub enum End {
         exit: i32,
         out: Vec<u8>,
         err: Vec<u8>,
+        /// The other Mac has to hear that this has arrived, also if it marked nothing as read. Then it can make room.
+        confirm: bool,
     },
     Said(Said),
 }
@@ -129,6 +133,8 @@ struct Answer {
     gone: bool,
     #[serde(default)]
     no_room: bool,
+    #[serde(default)]
+    confirm: bool,
     text: Option<String>,
 }
 
@@ -297,7 +303,13 @@ impl Far {
                     (all.len() as u64 == size).then_some(all)
                 };
                 let (out, err) = (piece(a.stdout)?, piece(a.stderr)?);
-                Some(End::Ran { exit, out, err })
+                let confirm = a.confirm || large >= LARGE;
+                Some(End::Ran {
+                    exit,
+                    out,
+                    err,
+                    confirm,
+                })
             }
             "never" => say(super::TRY_AGAIN, format!("The link to {there} broke before the call arrived. Nothing was done. You can run it again.")),
             "stopped" => say(super::TRY_AGAIN, text),
@@ -344,7 +356,8 @@ impl Far {
         }
     }
 
-    /// The agent was given the whole answer. If this does not arrive, it gets the same messages once more.
+    /// The agent was given the whole answer. If this does not arrive, it gets the same messages once more, and an answer without any
+    /// takes up room there for a day.
     pub fn got(&self, number: &str) {
         let limit = Some(Duration::from_secs(5));
         let _ = self.exchange("got", json!({ "number": number }), limit);
