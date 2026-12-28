@@ -13,8 +13,8 @@
 //! key is **no protection against an attacker**, who can write another one there. It is for copies made in good faith: after a move to
 //! a new Mac, the copy has to know that it is not the old one.
 
+use super::net::Key;
 use super::wire::{hex, unhex};
-use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs::File;
@@ -82,7 +82,7 @@ pub struct Book {
 pub enum Found {
     /// Never joined, and nobody let in.
     Nothing,
-    Good(Box<Book>, SecretKey),
+    Good(Box<Book>, Key),
     /// Joined, but the key belongs to another Mac, or is gone. This Mac has to join again, and until then it uses nothing.
     JoinAgain(Box<Book>),
 }
@@ -173,25 +173,30 @@ fn write(at: &Path, text: &[u8]) -> Result<()> {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Key {
+struct KeyFile {
     key: String,
     hardware: String,
 }
 
 /// This Mac's key. `None` if there is none, or only one that was copied from another Mac. An error never holds anything of the file.
-fn key(home: &Path) -> Result<Option<SecretKey>> {
+fn key(home: &Path) -> Result<Option<Key>> {
     let Some(text) = read(&key_file(home))? else {
         return Ok(None);
     };
     // serde's own error could quote the file.
-    let k: Key = serde_json::from_slice(&text).map_err(|_| bad("it is damaged"))?;
+    let k: KeyFile = serde_json::from_slice(&text).map_err(|_| bad("it is damaged"))?;
     let secret = unhex(&k.key).ok_or_else(|| bad("it is damaged"))?;
-    Ok((k.hardware == hardware()?).then(|| SecretKey::from_bytes(&secret)))
+    if k.hardware != hardware()? {
+        return Ok(None);
+    }
+    Key::from_bytes(&secret)
+        .map(Some)
+        .ok_or_else(|| bad("it is damaged"))
 }
 
-fn new_key(home: &Path) -> Result<SecretKey> {
-    let secret = SecretKey::generate();
-    let k = Key {
+fn new_key(home: &Path) -> Result<Key> {
+    let secret = Key::generate();
+    let k = KeyFile {
         key: hex(&secret.to_bytes()),
         hardware: hardware()?,
     };
@@ -207,7 +212,7 @@ fn book(home: &Path) -> Result<Option<Book>> {
     if b.format != FORMAT {
         return Err(bad("it is from another version of Millryte"));
     }
-    let id = |s: &str| unhex(s).is_some_and(|b| EndpointId::from_bytes(&b).is_ok());
+    let id = |s: &str| unhex(s).is_some();
     let fits = match b.role {
         Role::Joined => b.records.is_some() && b.macs.is_empty(),
         Role::Records => b.records.is_none(),
@@ -254,7 +259,7 @@ pub fn load(home: &Path, name: &str) -> Result<Found> {
     }
 }
 
-fn fresh(key: &SecretKey, name: &str) -> Book {
+fn fresh(key: &Key, name: &str) -> Book {
     Book {
         format: FORMAT,
         role: Role::Records,
@@ -267,7 +272,7 @@ fn fresh(key: &SecretKey, name: &str) -> Book {
 }
 
 /// For the first time that this Mac lets one in or joins one. `mac.json` is written only when that comes to something.
-pub fn begin(home: &Path, name: &str) -> Result<(Book, SecretKey)> {
+pub fn begin(home: &Path, name: &str) -> Result<(Book, Key)> {
     safe_folder(home)?;
     let k = match key(home).map_err(named(key_file(home)))? {
         Some(k) => k,
@@ -296,7 +301,7 @@ mod tests {
         p.symlink_metadata().unwrap().permissions().mode() & 0o777
     }
 
-    fn good(h: &Path) -> (Book, SecretKey) {
+    fn good(h: &Path) -> (Book, Key) {
         match load(h, "Now").unwrap() {
             Found::Good(b, k) => (*b, k),
             _ => panic!("not good"),
@@ -305,7 +310,7 @@ mod tests {
 
     fn mac() -> Mac {
         Mac {
-            id: hex(SecretKey::generate().public().as_bytes()),
+            id: hex(Key::generate().public().as_bytes()),
             name: "Other".into(),
             sign_off: false,
             more: Map::new(),
@@ -330,7 +335,7 @@ mod tests {
 
     fn from_another_mac(h: &Path) {
         let at = key_file(h);
-        let mut k: Key = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+        let mut k: KeyFile = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
         k.hardware = "00".repeat(16);
         std::fs::write(&at, serde_json::to_vec(&k).unwrap()).unwrap();
     }

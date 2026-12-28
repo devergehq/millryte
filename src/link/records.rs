@@ -2,9 +2,11 @@
 
 use super::keep::{Mac, Role};
 use super::wire::{self, code, hex, why, Cut, Fit, Greeting, Line, Lines, SHORT};
-use super::{find, keep, now, number, words, Ask, Asking, Inner, Link, Mode, Open, Update, Window};
+use super::{
+    find, keep, net, now, number, words, Ask, Asking, Inner, Link, Mode, Open, Update, Window,
+};
 use super::{ATTEMPTS, AT_ONCE};
-use iroh::endpoint::{Connection, ConnectionError, Incoming, IncomingAddr};
+use quinn::{Connection, Incoming};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -49,6 +51,9 @@ impl Drop for Place {
         }
     }
 }
+
+/// How often it tries to listen before that counts as a problem. Together less than the other Mac waits for an answer.
+const QUICK: u32 = 20;
 
 impl Link {
     /// The user lets another Mac join, for some minutes.
@@ -145,19 +150,18 @@ pub(super) async fn listen(i: Arc<Inner>, stop: Arc<Notify>) {
             Mode::Known(_, k) => k.clone(),
             _ => return,
         };
-        let both = vec![wire::JOIN.to_vec(), wire::LINK.to_vec()];
-        match i.endpoint(key, i.with.port, both).await {
+        match i.endpoint(key, Some(i.with.port)) {
             Ok(ep) => break ep,
             Err(e) => {
                 tries += 1;
                 // One that has just been closed may need a moment.
-                if tries == 5 {
+                if tries == QUICK {
                     crate::tell!("millryte: no link to other Macs, port {}: {e}", i.with.port);
                     i.lock().port_wrong = Some(words::port_taken(i.with.port));
                 }
             }
         }
-        let wait = Duration::from_millis(if tries < 5 { 200 } else { 5000 });
+        let wait = Duration::from_millis(if tries < QUICK { 200 } else { 5000 });
         tokio::select! {
             () = stop.notified() => return,
             () = sleep(wait) => {}
@@ -189,15 +193,16 @@ pub(super) async fn listen(i: Arc<Inner>, stop: Arc<Notify>) {
 }
 
 fn take(i: &Arc<Inner>, strangers: &Arc<Places>, c: Incoming) {
-    let from = match c.remote_addr() {
-        IncomingAddr::Ip(SocketAddr::V4(a)) if (i.with.near)(*a.ip()) => Some(*a.ip()),
+    let from = match c.remote_address() {
+        SocketAddr::V4(a) if (i.with.near)(*a.ip()) => Some(*a.ip()),
         _ => None,
     };
     let Some(from) = from else {
         return c.ignore();
     };
-    // Each has to show first that it is where it says. A made-up address takes no place, and none of somebody else's.
-    if !c.remote_addr_validated() {
+    // Each has to show first that it is where it says. Until then it takes no place, none of somebody else's either, and gets no more than
+    // it has sent.
+    if !c.remote_address_validated() {
         let _ = c.retry();
         return;
     }
@@ -210,7 +215,7 @@ fn take(i: &Arc<Inner>, strangers: &Arc<Places>, c: Incoming) {
         let Ok(Ok(conn)) = timeout(i.with.pace.line, c).await else {
             return;
         };
-        if conn.alpn() == wire::LINK {
+        if net::protocol(&conn).as_deref() == Some(wire::LINK) {
             link(&i, conn, place).await;
         } else {
             let n = match asked(&i, &conn).await {
@@ -373,11 +378,11 @@ async fn asked(i: &Arc<Inner>, conn: &Connection) -> Result<(), u32> {
         return Err(why::NOT_JOINING);
     }
     let (mine, theirs) = match &i.lock().mode {
-        Mode::Known(_, k) => (k.public(), conn.remote_id()),
+        Mode::Known(_, k) => (k.public(), net::id(conn).ok_or(why::WRONG)?),
         _ => return Err(why::NOT_JOINING),
     };
     if mine == theirs {
-        // It has a copy of this Mac's key, so it is no other Mac. iroh does not even dial its own key, so no test gets here.
+        // It has a copy of this Mac's key, so it is no other Mac.
         return Err(why::NOT_JOINING);
     }
     let id = hex(theirs.as_bytes());
@@ -462,7 +467,7 @@ async fn asked(i: &Arc<Inner>, conn: &Connection) -> Result<(), u32> {
 
 /// It says so itself, with its own key.
 fn left(conn: &Connection) -> bool {
-    matches!(conn.close_reason(), Some(ConnectionError::ApplicationClosed(c)) if c.error_code == code(why::LEFT))
+    net::closed(conn) == Some(why::LEFT)
 }
 
 async fn gone(a: &watch::Receiver<Option<bool>>) {
@@ -472,7 +477,9 @@ async fn gone(a: &watch::Receiver<Option<bool>>) {
 
 /// A Mac that says it is approved.
 async fn link(i: &Arc<Inner>, conn: Connection, stranger: Place) {
-    let id = hex(conn.remote_id().as_bytes());
+    let Some(id) = net::id(&conn).map(|id| hex(id.as_bytes())) else {
+        return;
+    };
     {
         // Looked up and noted as one step, so a Mac that is removed now is either not let in, or closed by `remove`.
         let mut s = i.lock();

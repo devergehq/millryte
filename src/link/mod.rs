@@ -1,11 +1,12 @@
 //! The encrypted link between two Macs: joining, approving, removing, and staying connected (DEV-1993).
 //!
-//! One Mac keeps the records, and others join it. The link is iroh, without relays and without address lookup, so it goes straight from
-//! Mac to Mac and asks no server for anything. What is said over it once it is there is in docs/mac-agreement.md.
+//! One Mac keeps the records, and others join it. The link is QUIC, straight from Mac to Mac, and no server is asked for
+//! anything. What is said over it once it is there is in docs/mac-agreement.md.
 //!
 //! | File | What |
 //! |---|---|
 //! | `keep.rs` | This Mac's key, its mode, and the Macs that are approved |
+//! | `net.rs` | The encrypted connection, and whose key is at the other end |
 //! | `number.rs` | The number on both screens |
 //! | `wire.rs` | The lines that go over it, and the rule for versions |
 //! | `find.rs` | The other Mac by its name, and what macOS allows |
@@ -22,6 +23,7 @@
 pub mod find;
 mod joined;
 pub mod keep;
+pub mod net;
 mod number;
 mod records;
 pub mod wire;
@@ -30,12 +32,12 @@ pub mod words;
 use crate::config::Config;
 use crate::supervisor::Supervisor;
 use crate::update::healthy::Time;
-use iroh::endpoint::{presets, Connection, QuicTransportConfig};
-use iroh::{Endpoint, RelayMode, SecretKey};
 use keep::{Book, Found, Role};
+use net::{Endpoint, Id, Key};
+use quinn::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
@@ -77,11 +79,7 @@ impl Default for Pace {
 }
 
 /// What a Mac that joins has to send first, for tests that play one.
-pub fn commitment(
-    joining: &iroh::EndpointId,
-    records: &iroh::EndpointId,
-    value: &[u8; 32],
-) -> String {
+pub fn commitment(joining: &Id, records: &Id, value: &[u8; 32]) -> String {
     wire::hex(&number::commitment(joining, records, value))
 }
 
@@ -270,7 +268,7 @@ struct Open {
 enum Mode {
     /// Never joined and nobody let in.
     Normal,
-    Known(Box<Book>, SecretKey),
+    Known(Box<Book>, Key),
     JoinAgain(Box<Book>),
     /// `mac.json` or the key cannot be read, so nobody knows. Nothing is opened.
     Broken(String),
@@ -614,7 +612,7 @@ impl Inner {
 
     /// **The only place where this Mac's role changes**: it has joined another one, or uses its own records again. On the disk first, and
     /// nothing has changed if that fails. DEV-1994 puts around this what the tools need: they are stopped, and the update waits.
-    fn take_role(self: &Arc<Self>, s: &mut State, b: Book, key: SecretKey) -> std::io::Result<()> {
+    fn take_role(self: &Arc<Self>, s: &mut State, b: Book, key: Key) -> std::io::Result<()> {
         self.on_disk(s, || keep::save(&self.with.home, &b))?;
         // Joined to the same Mac again: it has just approved this one, so nobody leaves.
         let same = |r: &keep::Records| b.records.as_ref().is_some_and(|n| n.id == r.id);
@@ -740,36 +738,19 @@ impl Inner {
         wire::SPEAKS
     }
 
-    /// The one place where a socket for the link is made. No relay, no address lookup, IPv4 only.
-    async fn endpoint(
-        &self,
-        key: SecretKey,
-        port: u16,
-        alpns: Vec<Vec<u8>>,
-    ) -> Result<Endpoint, String> {
-        let silence = self.with.pace.silence;
-        let quic = QuicTransportConfig::builder()
-            .max_concurrent_uni_streams(wire::code(0))
-            // One for the hello. A call raises it once the hello has fitted.
-            .max_concurrent_bidi_streams(wire::code(1))
-            .max_idle_timeout(silence.try_into().ok())
-            .keep_alive_interval((silence / 4).min(Duration::from_secs(5)))
-            .default_path_max_idle_timeout(silence)
-            .default_path_keep_alive_interval((silence / 4).min(Duration::from_secs(5)))
-            .build();
-        let at = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
-        Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::Disabled)
-            .clear_address_lookup()
-            .clear_ip_transports()
-            .bind_addr(SocketAddr::V4(at))
-            .map_err(|e| e.to_string())?
-            .secret_key(key)
-            .alpns(alpns)
-            .transport_config(quic)
-            .bind()
-            .await
-            .map_err(|e| e.to_string())
+    /// The one place where a socket for the link is made. With a port it also lets others in: those that are approved, and anybody while
+    /// the user lets a Mac join. Everybody else is refused in the handshake, before anything of theirs is looked at.
+    fn endpoint(self: &Arc<Self>, key: Key, port: Option<u16>) -> Result<Endpoint, String> {
+        let me = Arc::downgrade(self);
+        // The handshake asks this with a lock of its own connection held. Under our lock only connections that are made are touched.
+        let may = move |id: &Id| {
+            me.upgrade().is_some_and(|i| {
+                let s = i.lock();
+                s.window.is_some() || s.approved(&wire::hex(id.as_bytes()))
+            })
+        };
+        let lets = port.map(|_| (&[wire::JOIN, wire::LINK][..], Arc::new(may) as Arc<_>));
+        Endpoint::new(key, port.unwrap_or(0), self.with.pace.silence, lets)
     }
 }
 
@@ -876,6 +857,30 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(5), "it has waited");
         end.send(()).unwrap();
         saves.join().unwrap();
+        link.shut_down();
+    }
+
+    #[test]
+    fn a_new_name_is_known_when_the_next_mac_may_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = Arc::new(Mutex::new("Old"));
+        let its = name.clone();
+        let link = Link::start(With {
+            home: dir.path().into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(move || its.lock().unwrap().to_string()),
+            tools: Box::new(BTreeMap::new),
+        });
+        let named = || link.0.lock().book().map(|b| b.name.clone());
+        link.let_join();
+        assert_eq!(named().as_deref(), Some("Old"));
+        link.stop_letting();
+        *name.lock().unwrap() = "New";
+        link.let_join();
+        assert_eq!(named().as_deref(), Some("New"));
         link.shut_down();
     }
 }

@@ -2,7 +2,7 @@
 name = "millryte"
 version = "0.17.0"
 edition = "2021"
-rust-version = "1.91"
+rust-version = "1.90"
 license = "Apache-2.0"
 publish = false
 default-run = "millryte"
@@ -30,8 +30,9 @@ test = false
 
 [dependencies]
 libc = "0.2.192"
-# The link between two Macs (src/link). Without its defaults, which would measure and ask the router to open a port.
-iroh = { version = "=1.4.1", default-features = false, features = ["tls-ring"] }
+# The link between two Macs (src/link/net.rs). QUIC, with the keys of the Macs and no certificates.
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 sha2 = "0.10"
 # SQLite is built in, as in the four tools, so that a store is read the way they read it.

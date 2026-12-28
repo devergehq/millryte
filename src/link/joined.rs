@@ -1,10 +1,10 @@
 //! The Mac that joins another one, and then stays connected to it.
 
 use super::keep::{Records, Role};
+use super::net::{closed, Endpoint, Id, Key, Not};
 use super::wire::{self, code, hex, why, Cut, Greeting, Line, Lines, SHORT};
 use super::{find, keep, number, Inner, Joining, Link, LinkState, Mode, NotJoined, State, Update};
-use iroh::endpoint::{ConnectError, ConnectingError, Connection, ConnectionError};
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use quinn::Connection;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
@@ -153,16 +153,8 @@ impl Link {
     }
 }
 
-/// Why the other end has closed it, if it has said so.
-fn closed(conn: &Connection) -> Option<u32> {
-    match conn.close_reason() {
-        Some(ConnectionError::ApplicationClosed(c)) => c.error_code.into_inner().try_into().ok(),
-        _ => None,
-    }
-}
-
 /// The other Mac's key, from itself. Not to be trusted before two people have compared the number.
-async fn greeting(at: &[SocketAddr]) -> Result<(EndpointId, SocketAddr), NotJoined> {
+async fn greeting(at: &[SocketAddr]) -> Result<(Id, SocketAddr), NotJoined> {
     let mut why = NotJoined::Nobody;
     for a in at {
         let mut there = false;
@@ -177,7 +169,7 @@ async fn greeting(at: &[SocketAddr]) -> Result<(EndpointId, SocketAddr), NotJoin
             Ok(Ok(text)) if !text.is_empty() => {
                 let g: Option<Greeting> = serde_json::from_slice(&text).ok();
                 let id = g.and_then(|g| wire::unhex(&g.millryte));
-                match id.and_then(|b| EndpointId::from_bytes(&b).ok()) {
+                match id.map(Id::from_bytes) {
                     Some(id) => return Ok((id, *a)),
                     None => why = NotJoined::Wrong,
                 }
@@ -197,7 +189,7 @@ async fn join(
     i: &Arc<Inner>,
     no: u64,
     there: There,
-    key: SecretKey,
+    key: Key,
     same: watch::Receiver<Option<bool>>,
 ) -> Result<(), NotJoined> {
     let at = i.find(&there).await.map_err(|e| match e {
@@ -216,7 +208,7 @@ async fn join(
     if id == key.public() {
         return Err(NotJoined::Itself);
     }
-    let ep = i.endpoint(key.clone(), 0, vec![]).await.map_err(|e| {
+    let ep = i.endpoint(key.clone(), None).map_err(|e| {
         crate::tell!("millryte: no link to other Macs: {e}");
         NotJoined::Cut
     })?;
@@ -229,21 +221,21 @@ async fn with(
     i: &Arc<Inner>,
     no: u64,
     ep: &Endpoint,
-    (id, at): (EndpointId, SocketAddr),
+    (id, at): (Id, SocketAddr),
     there: &There,
-    key: SecretKey,
+    key: Key,
     mut same: watch::Receiver<Option<bool>>,
 ) -> Result<(), NotJoined> {
     let line = i.with.pace.line;
-    let to = EndpointAddr::new(id).with_ip_addr(at);
-    let conn = match timeout(line, ep.connect(to, wire::JOIN)).await {
-        Ok(Ok(c)) => c,
-        _ => return Err(NotJoined::Cut),
-    };
+    let conn = ep.connect(id, &[at], wire::JOIN, line).await;
+    let conn = conn.map_err(|e| match e {
+        Not::NotNow => NotJoined::NotLetting,
+        _ => NotJoined::Cut,
+    })?;
     let said = steps(i, no, &conn, &there.host, id, key.public(), &mut same).await;
     let name = said.map_err(|e| match (e, closed(&conn)) {
         // What the other one says about it is better than that the line was cut.
-        (NotJoined::Cut, Some(why::NOT_JOINING)) => NotJoined::NotLetting,
+        (NotJoined::Cut, Some(why::NOT_JOINING | why::NOT_APPROVED)) => NotJoined::NotLetting,
         (NotJoined::Cut, Some(why::REFUSED)) => NotJoined::Refused,
         (NotJoined::Cut, Some(why::NOT_SAVED)) => {
             NotJoined::NotSaved("the other Mac could not save it".into())
@@ -303,7 +295,7 @@ async fn with(
 
 /// For a join that ends after the other Mac has approved this one. It takes it off its list again, unless this Mac was joined to it before
 /// and still is.
-fn goodbye(s: &State, id: &str) -> iroh::endpoint::VarInt {
+fn goodbye(s: &State, id: &str) -> quinn::VarInt {
     let before = s.book().and_then(|b| b.records.as_ref());
     let still = before.is_some_and(|r| r.id == id && !r.removed);
     code(if still { why::DONE } else { why::LEFT })
@@ -315,8 +307,8 @@ async fn steps(
     no: u64,
     conn: &Connection,
     host: &str,
-    records: EndpointId,
-    me: EndpointId,
+    records: Id,
+    me: Id,
     same: &mut watch::Receiver<Option<bool>>,
 ) -> Result<String, NotJoined> {
     let line = i.with.pace.line;
@@ -392,7 +384,7 @@ pub(super) async fn stay(i: Arc<Inner>, stop: Arc<Notify>) {
         _ => return,
     };
     let ep = loop {
-        match i.endpoint(key.clone(), 0, vec![]).await {
+        match i.endpoint(key.clone(), None) {
             Ok(ep) => break ep,
             Err(e) => {
                 crate::tell!("millryte: no link to other Macs: {e}");
@@ -463,7 +455,7 @@ async fn again_and_again(i: &Arc<Inner>, ep: &Endpoint, stop: &Arc<Notify>) {
             () = sleep(wait) => wait = (wait * 2).min(pace.again_at_most),
             // The network may need a moment, and so it begins with the short waits.
             () = i.woke.notified() => {
-                ep.network_change().await;
+                ep.network_change();
                 wait = pace.again;
             }
         }
@@ -473,7 +465,7 @@ async fn again_and_again(i: &Arc<Inner>, ep: &Endpoint, stop: &Arc<Notify>) {
 /// One connection, from finding the Mac to the end. Says whether it was connected, and what is so now.
 async fn once(i: &Arc<Inner>, ep: &Endpoint, r: &Records, stop: &Arc<Notify>) -> (bool, LinkState) {
     let no = |s| (false, s);
-    let Some(id) = wire::unhex(&r.id).and_then(|b| EndpointId::from_bytes(&b).ok()) else {
+    let Some(id) = wire::unhex(&r.id).map(Id::from_bytes) else {
         return no(LinkState::CannotReach);
     };
     let Ok(there) = i.there(&r.host) else {
@@ -491,13 +483,10 @@ async fn once(i: &Arc<Inner>, ep: &Endpoint, r: &Records, stop: &Arc<Notify>) ->
     if at.is_empty() {
         return no(LinkState::CannotReach);
     }
-    let to = at
-        .into_iter()
-        .fold(EndpointAddr::new(id), EndpointAddr::with_ip_addr);
-    let conn = match timeout(i.with.pace.line, ep.connect(to, wire::LINK)).await {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) if another_key(&e) => return no(LinkState::AnotherMac),
-        _ => return no(LinkState::CannotReach),
+    let conn = match ep.connect(id, &at, wire::LINK, i.with.pace.line).await {
+        Ok(c) => c,
+        Err(Not::AnotherMac) => return no(LinkState::AnotherMac),
+        Err(Not::Nobody | Not::NotNow) => return no(LinkState::CannotReach),
     };
     let hello = match timeout(i.with.pace.line, say_hello(i, &conn)).await {
         Ok(Ok(h)) => h,
@@ -535,7 +524,7 @@ async fn once(i: &Arc<Inner>, ep: &Endpoint, r: &Records, stop: &Arc<Notify>) ->
         () = i.woke.notified() => {
             // The other one has given this connection up meanwhile, and here that would take a while to notice.
             conn.close(code(why::DONE), b"");
-            ep.network_change().await;
+            ep.network_change();
             return (true, LinkState::Connecting);
         }
     }
@@ -547,12 +536,7 @@ fn in_reach(a: &SocketAddr) -> bool {
 }
 
 fn reached(conn: &Connection) -> Option<SocketAddr> {
-    let paths = conn.paths();
-    let at = paths.iter().find(|p| p.is_selected())?;
-    match at.remote_addr() {
-        iroh::TransportAddr::Ip(a) if in_reach(a) => Some(*a),
-        _ => None,
-    }
+    Some(conn.remote_address()).filter(in_reach)
 }
 
 fn after(conn: &Connection) -> LinkState {
@@ -560,20 +544,6 @@ fn after(conn: &Connection) -> LinkState {
         Some(why::NOT_APPROVED | why::REMOVED) => LinkState::Removed,
         _ => LinkState::CannotReach,
     }
-}
-
-/// It answered, and not with the key that was asked for. This Mac finds that out itself, before anything is sent.
-fn another_key(e: &ConnectError) -> bool {
-    let e = match e {
-        ConnectError::Connection { source, .. }
-        | ConnectError::Connecting {
-            source: ConnectingError::ConnectionError { source, .. },
-            ..
-        } => source,
-        _ => return false,
-    };
-    // A TLS alert is 0x100 and its own number. One from the other end would be `ConnectionClosed`.
-    matches!(e, ConnectionError::TransportError(t) if (0x100..0x200).contains(&u64::from(t.code)))
 }
 
 async fn say_hello(i: &Inner, conn: &Connection) -> Result<wire::Hello, Cut> {

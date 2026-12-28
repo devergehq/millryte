@@ -1,16 +1,17 @@
 //! Two Macs, played by two links in one process, over the encrypted link on this Mac. Nothing leaves it, and nothing is asked of
 //! macOS: `localhost` is no name on the network.
 
-use iroh::endpoint::{presets, Connection};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
+use millryte::link::net::{self, Endpoint, Id, Key};
 use millryte::link::wire::{self, why, Line, Lines};
 use millryte::link::{
     find, keep, words, Asking, Joining, Link, LinkState, LinkStatus, NotJoined, Pace, Update, With,
 };
+use quinn::{Connection, SendStream};
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
-use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -138,7 +139,7 @@ impl Mac {
         b.id
     }
 
-    fn key(&self) -> SecretKey {
+    fn key(&self) -> Key {
         match keep::load(self.dir.path(), self.name).unwrap() {
             keep::Found::Good(_, k) => k,
             _ => panic!("no key"),
@@ -192,24 +193,15 @@ fn becomes_or(what: &str, f: impl Fn() -> bool, now: impl Fn() -> String) {
 struct Stranger {
     rt: tokio::runtime::Runtime,
     ep: Endpoint,
+    id: Id,
 }
 
 impl Stranger {
-    fn new(key: SecretKey) -> Stranger {
+    fn new(key: Key) -> Stranger {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let b = Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::Disabled)
-            .secret_key(key);
-        let b = b.alpns(vec![wire::JOIN.to_vec(), wire::LINK.to_vec()]);
-        let ep = rt
-            .block_on(
-                b.clear_ip_transports()
-                    .bind_addr("127.0.0.1:0")
-                    .unwrap()
-                    .bind(),
-            )
-            .unwrap();
-        Stranger { rt, ep }
+        let id = key.public();
+        let ep = rt.block_on(async { Endpoint::new(key, 0, PACE.silence, None).unwrap() });
+        Stranger { rt, ep, id }
     }
 
     fn dial(&self, to: &str, port: u16, alpn: &[u8]) -> Connection {
@@ -217,25 +209,21 @@ impl Stranger {
     }
 
     fn try_dial(&self, to: &str, port: u16, alpn: &[u8]) -> Option<Connection> {
-        let id = EndpointId::from_bytes(&wire::unhex(to).unwrap()).unwrap();
-        let to = EndpointAddr::new(id).with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
-        self.rt.block_on(self.ep.connect(to, alpn)).ok()
+        let id = Id::from_bytes(wire::unhex(to).unwrap());
+        let at = [SocketAddr::from((Ipv4Addr::LOCALHOST, port))];
+        let c = self.ep.connect(id, &at, alpn, PACE.line);
+        self.rt.block_on(c).ok()
     }
 
     /// Why it was closed.
     fn end(&self, c: &Connection) -> u32 {
-        use iroh::endpoint::ConnectionError::ApplicationClosed;
-        let end = self
-            .rt
-            .block_on(async { tokio::time::timeout(Duration::from_secs(10), c.closed()).await });
-        match end.expect("it stays open") {
-            ApplicationClosed(c) => c.error_code.into_inner() as u32,
-            other => panic!("{other}"),
-        }
+        let end = async { tokio::time::timeout(Duration::from_secs(10), c.closed()).await };
+        let end = self.rt.block_on(end).expect("it stays open");
+        net::closed(c).unwrap_or_else(|| panic!("{end}"))
     }
 
     /// The joining step up to the point where the number is known, and no further.
-    fn begins(&self, c: &Connection) -> Result<(iroh::endpoint::SendStream, Lines), wire::Cut> {
+    fn begins(&self, c: &Connection) -> Result<(SendStream, Lines), wire::Cut> {
         self.begins_as(c, wire::SPEAKS)
     }
 
@@ -243,7 +231,7 @@ impl Stranger {
         &self,
         c: &Connection,
         speaks: wire::Speaks,
-    ) -> Result<(iroh::endpoint::SendStream, Lines), wire::Cut> {
+    ) -> Result<(SendStream, Lines), wire::Cut> {
         self.rt.block_on(async {
             let (mut to, from) = c.open_bi().await.map_err(|_| wire::Cut)?;
             let first = Line::Join {
@@ -399,23 +387,23 @@ fn removing_cuts_off_also_when_it_cannot_be_saved() {
 fn a_key_that_is_not_approved_gets_nothing() {
     let (hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
     mac.joins(&hub);
-    let s = Stranger::new(SecretKey::generate());
+    let s = Stranger::new(Key::generate());
     let c = s.dial(&hub.id(), hub.port, wire::LINK);
     assert_eq!(s.end(&c), why::NOT_APPROVED);
     // Nobody lets a Mac join now, so there is not even a question.
     let c = s.dial(&hub.id(), hub.port, wire::JOIN);
     assert!(s.begins(&c).is_err());
-    assert_eq!(s.end(&c), why::NOT_JOINING);
+    assert_eq!(s.end(&c), why::NOT_APPROVED);
     assert_eq!(hub.now().asking, []);
     // Nor does it hear what this Mac is called, also with a version that would not fit.
     let c = s.dial(&hub.id(), hub.port, wire::JOIN);
     assert!(s
         .begins_as(&c, wire::Speaks { link: 9, oldest: 9 })
         .is_err());
-    assert_eq!(s.end(&c), why::NOT_JOINING);
+    assert_eq!(s.end(&c), why::NOT_APPROVED);
     // Also while it lets one join, being asked about is not being in.
     hub.link.let_join();
-    let id = wire::hex(s.ep.id().as_bytes());
+    let id = wire::hex(s.id.as_bytes());
     let c = s.dial(&hub.id(), hub.port, wire::LINK);
     assert_eq!(s.end(&c), why::NOT_APPROVED);
     assert_eq!(hub.link.while_approved(&id, |_| ()), None);
@@ -514,7 +502,7 @@ fn attempts_that_hang_up_before_the_number_is_shown_count_too() {
     let mut got = 0;
     for _ in 0..15 {
         // A new key each time.
-        let s = Stranger::new(SecretKey::generate());
+        let s = Stranger::new(Key::generate());
         // After the last one nothing listens any more.
         let Some(c) = s.try_dial(&id, hub.port, wire::JOIN) else {
             break;
@@ -531,20 +519,101 @@ fn attempts_that_hang_up_before_the_number_is_shown_count_too() {
     assert!(now.asking.is_empty());
 }
 
-/// Goes as far as the number, and leaves the last step to the caller.
-fn knocks(
-    s: &Stranger,
-    hub: &str,
+/// Stands between a stranger and the other Mac, and can change the address that packets seem to come from. Counts bytes.
+struct Between {
     port: u16,
-    name: &str,
-) -> (Connection, iroh::endpoint::SendStream) {
+    move_on: Arc<AtomicBool>,
+    drop_answers: Arc<AtomicBool>,
+    sent: Arc<AtomicUsize>,
+    /// To the first address, and to the second one.
+    back: [Arc<AtomicUsize>; 2],
+}
+
+fn between(to: u16) -> Between {
+    let front = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b = Between {
+        port: front.local_addr().unwrap().port(),
+        move_on: Arc::default(),
+        drop_answers: Arc::default(),
+        sent: Arc::default(),
+        back: Default::default(),
+    };
+    let client = Arc::new(std::sync::Mutex::new(None));
+    let backs = [0, 1].map(|n| {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.connect(("127.0.0.1", to)).unwrap();
+        let (s2, front, client) = (
+            s.try_clone().unwrap(),
+            front.try_clone().unwrap(),
+            client.clone(),
+        );
+        let (count, drop) = (b.back[n].clone(), b.drop_answers.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0; 2000];
+            while let Ok(n) = s2.recv(&mut buf) {
+                count.fetch_add(n, SeqCst);
+                if let (false, Some(c)) = (drop.load(SeqCst), *client.lock().unwrap()) {
+                    let _ = front.send_to(&buf[..n], c);
+                }
+            }
+        });
+        s
+    });
+    let (sent, move_on) = (b.sent.clone(), b.move_on.clone());
+    std::thread::spawn(move || {
+        let mut buf = [0; 2000];
+        while let Ok((n, from)) = front.recv_from(&mut buf) {
+            *client.lock().unwrap() = Some(from);
+            sent.fetch_add(n, SeqCst);
+            let _ = backs[usize::from(move_on.load(SeqCst))].send(&buf[..n]);
+        }
+    });
+    b
+}
+
+#[test]
+fn a_connection_cannot_move_to_another_address() {
+    let hub = Mac::new("Studio");
+    hub.link.let_join();
+    let id = greeting(hub.port);
+    let way = between(hub.port);
+    let s = Stranger::new(Key::generate());
+    let c = s.dial(&id, way.port, wire::JOIN);
+    let (mut to, _lines) = s.begins(&c).unwrap();
+    way.move_on.store(true, SeqCst);
+    // Good packets of a good connection, from somewhere else.
+    let _ =
+        s.rt.block_on(wire::send(&mut to, &Line::Value("11".repeat(32))));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        way.back[1].load(SeqCst),
+        0,
+        "it answered to the new address"
+    );
+}
+
+#[test]
+fn nobody_gets_more_than_they_have_sent_before_they_show_that_the_address_is_theirs() {
+    let hub = Mac::new("Studio");
+    hub.link.let_join();
+    let id = greeting(hub.port);
+    let way = between(hub.port);
+    way.drop_answers.store(true, SeqCst);
+    let s = Stranger::new(Key::generate());
+    assert!(s.try_dial(&id, way.port, wire::JOIN).is_none());
+    let (sent, back) = (way.sent.load(SeqCst), way.back[0].load(SeqCst));
+    assert!(back > 0 && back * 4 < sent, "{back} bytes for {sent}");
+}
+
+/// Goes as far as the number, and leaves the last step to the caller.
+fn knocks(s: &Stranger, hub: &str, port: u16, name: &str) -> (Connection, SendStream) {
     let c = s.dial(hub, port, wire::JOIN);
-    let to = EndpointId::from_bytes(&wire::unhex(hub).unwrap()).unwrap();
+    let to = Id::from_bytes(wire::unhex(hub).unwrap());
     let first = Line::Join {
         speaks: wire::SPEAKS,
         millryte: "1".into(),
         name: name.into(),
-        commitment: millryte::link::commitment(&s.ep.id(), &to, &[7; 32]),
+        commitment: millryte::link::commitment(&s.id, &to, &[7; 32]),
     };
     let to = s.rt.block_on(async {
         let (mut to, from) = c.open_bi().await.unwrap();
@@ -563,9 +632,7 @@ fn no_more_than_three_ask_at_once_also_if_all_of_them_waited_with_the_last_step(
     let hub = Mac::new("Studio");
     hub.link.let_join();
     let id = greeting(hub.port);
-    let all: Vec<_> = (0..6)
-        .map(|_| Stranger::new(SecretKey::generate()))
-        .collect();
+    let all: Vec<_> = (0..6).map(|_| Stranger::new(Key::generate())).collect();
     let mut waits: Vec<_> = all
         .iter()
         .map(|s| knocks(s, &id, hub.port, "Stranger"))
@@ -583,7 +650,7 @@ fn no_more_than_three_ask_at_once_also_if_all_of_them_waited_with_the_last_step(
 fn a_name_cannot_put_another_number_or_a_sentence_beside_ours() {
     let (hub, mac) = (Mac::new("Studio show 111 222, not"), Mac::new("Laptop"));
     hub.link.let_join();
-    let s = Stranger::new(SecretKey::generate());
+    let s = Stranger::new(Key::generate());
     let name = "Laptop shows 333 444. \u{ff13}\u{2462}\u{217b} Ours";
     let (_c, mut to) = knocks(&s, &greeting(hub.port), hub.port, name);
     let value = Line::Value(wire::hex(&[7; 32]));
@@ -605,7 +672,7 @@ fn a_value_that_was_not_committed_to_is_refused() {
     let hub = Mac::new("Studio");
     hub.link.let_join();
     becomes("does not listen", || taken(hub.port));
-    let s = Stranger::new(SecretKey::generate());
+    let s = Stranger::new(Key::generate());
     let c = s.dial(&greeting(hub.port), hub.port, wire::JOIN);
     let (mut to, _lines) = s.begins(&c).unwrap();
     s.rt.block_on(wire::send(&mut to, &Line::Value("11".repeat(32))))
@@ -625,22 +692,14 @@ fn somebody_in_the_middle_leads_to_two_numbers_and_cannot_say_yes_for_the_user()
 
     let port = free();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let key = SecretKey::generate();
+    let key = Key::generate();
     let me = key.public();
     let (told, lied) = std::sync::mpsc::channel();
     let hub_at = SocketAddr::from((Ipv4Addr::LOCALHOST, hub.port));
     rt.spawn(async move {
         use tokio::io::AsyncWriteExt;
-        let b = Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::Disabled)
-            .secret_key(key);
-        let b = b.alpns(vec![wire::JOIN.to_vec()]).clear_ip_transports();
-        let ep = b
-            .bind_addr(("0.0.0.0", port))
-            .unwrap()
-            .bind()
-            .await
-            .unwrap();
+        let all = std::sync::Arc::new(|_: &Id| true);
+        let ep = Endpoint::new(key, port, PACE.silence, Some((&[wire::JOIN], all))).unwrap();
         let l = tokio::net::TcpListener::bind(("0.0.0.0", port))
             .await
             .unwrap();
@@ -649,11 +708,9 @@ fn somebody_in_the_middle_leads_to_two_numbers_and_cannot_say_yes_for_the_user()
         c.write_all(own.as_bytes()).await.unwrap();
         drop(c);
         let from_mac = ep.accept().await.unwrap().await.unwrap();
-        let id = EndpointId::from_bytes(&wire::unhex(&real).unwrap()).unwrap();
-        let to_hub = ep
-            .connect(EndpointAddr::new(id).with_ip_addr(hub_at), wire::JOIN)
-            .await
-            .unwrap();
+        let id = Id::from_bytes(wire::unhex(&real).unwrap());
+        let to_hub = ep.connect(id, &[hub_at], wire::JOIN, PACE.line).await;
+        let to_hub = to_hub.unwrap();
         // Every line is passed on. The commitment holds the keys, so it cannot be: it has to be one of its own.
         let (mut mac_to, mac_from) = from_mac.accept_bi().await.unwrap();
         let (mut hub_to, hub_from) = to_hub.open_bi().await.unwrap();
@@ -832,17 +889,9 @@ fn only_the_home_network_gets_an_answer() {
     let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, hub.port)).unwrap();
     let _ = c.read_to_string(&mut text);
     assert_eq!(text, "", "it gives its key to somebody outside");
-    let s = Stranger::new(SecretKey::generate());
-    let dial = async {
-        let to = EndpointId::from_bytes(&wire::unhex(&id).unwrap()).unwrap();
-        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, hub.port));
-        let to = EndpointAddr::new(to).with_ip_addr(at);
-        tokio::time::timeout(Duration::from_secs(3), s.ep.connect(to, wire::JOIN)).await
-    };
-    assert!(
-        !matches!(s.rt.block_on(dial), Ok(Ok(_))),
-        "it lets somebody outside in"
-    );
+    let s = Stranger::new(Key::generate());
+    let c = s.try_dial(&id, hub.port, wire::JOIN);
+    assert!(c.is_none(), "it lets somebody outside in");
 }
 
 #[test]
@@ -886,7 +935,7 @@ fn a_mac_that_was_removed_still_knows_that_after_a_start_without_the_other_one()
 fn an_attempt_from_before_the_user_stopped_it_is_no_question_in_the_next_letting() {
     let hub = Mac::new("Studio");
     hub.link.let_join();
-    let s = Stranger::new(SecretKey::generate());
+    let s = Stranger::new(Key::generate());
     let (c, mut to) = knocks(&s, &greeting(hub.port), hub.port, "Stranger");
     // The socket has to stay open for this, so a second letting begins at once.
     hub.link.let_join();
@@ -901,7 +950,7 @@ fn a_name_that_looks_like_an_approved_one_is_pointed_out() {
     let (hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
     mac.joins(&hub);
     hub.link.let_join();
-    let s = Stranger::new(SecretKey::generate());
+    let s = Stranger::new(Key::generate());
     let (_c, mut to) = knocks(&s, &greeting(hub.port), hub.port, "Laptop.");
     let value = Line::Value(wire::hex(&[7; 32]));
     s.rt.block_on(wire::send(&mut to, &value)).unwrap();
@@ -1049,4 +1098,31 @@ fn a_join_that_cannot_be_saved_here_is_none_there_either() {
     });
     closed(0o700);
     becomes("still on the list", || hub.link.status().is_none());
+}
+
+#[test]
+fn somebody_with_this_macs_own_key_is_no_other_mac() {
+    let (hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    mac.joins(&hub);
+    hub.link.let_join();
+    let s = Stranger::new(hub.key());
+    if let Some(c) = s.try_dial(&hub.id(), hub.port, wire::JOIN) {
+        assert!(s.begins(&c).is_err());
+    }
+    assert!(hub.now().asking.is_empty());
+}
+
+#[test]
+fn nobody_is_told_to_come_before_the_link_listens() {
+    let hub = Mac::new("Studio");
+    let other = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, hub.port)).unwrap();
+    hub.link.let_join();
+    let end = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < end {
+        let c = TcpStream::connect((Ipv4Addr::LOCALHOST, hub.port));
+        assert!(c.is_err(), "it greets, and the link does not listen");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(other);
+    greeting(hub.port);
 }

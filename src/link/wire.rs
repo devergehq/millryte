@@ -1,6 +1,6 @@
 //! What two Macs say to each other before the first call. One line of JSON at a time.
 
-use iroh::endpoint::{RecvStream, SendStream, VarInt};
+use quinn::{RecvStream, SendStream, VarInt};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

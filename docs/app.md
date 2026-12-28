@@ -224,7 +224,7 @@ network and writes no file for this**, and `millryte status` says nothing about 
 
 | What | How |
 |---|---|
-| The link | QUIC with the library `iroh`: encrypted, and each end proves its key. Its relays, its lookup and its port mapping are off. IPv4, and it lets in only addresses of the home network |
+| The link | QUIC with the library `quinn`: encrypted with TLS 1.3, and each end proves its Ed25519 key. There are no certificates. It goes straight from Mac to Mac, and no server outside is asked for anything. IPv4, and it lets in only addresses of the home network. A connection stays with the address that it was made from |
 | The port | 47341, for UDP. A test copy takes another, from `MILLRYTE_LINK_PORT` |
 | When it listens | While the user lets a Mac join, which ends after 10 minutes, and as long as one is approved. At most 64 connections that nobody has approved can be open, and 16 of them from one address |
 | Finding the other Mac | By its name on the network, such as `studio.local`, through macOS, which asks only the home network and no DNS server, and at the address where it was last. **The key decides, not the name**: another Mac with the same name is not connected to |
