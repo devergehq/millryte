@@ -2,15 +2,15 @@
 
 use super::keep::{Records, Role};
 use super::net::{closed, last_words, Endpoint, Id, Key, Not};
-use super::streams::News;
 use super::wire::{self, code, hex, why, Cut, Greeting, Line, Lines, SHORT};
 use super::{
-    find, keep, number, Answered, Inner, Joining, Link, LinkState, Mode, NotJoined, State, Update,
+    find, keep, number, words, Answered, Inner, Joining, Link, LinkState, Mode, NotJoined, State,
+    Update,
 };
 use quinn::Connection;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{watch, Notify};
 use tokio::time::{sleep, timeout};
@@ -296,25 +296,31 @@ async fn with(
         removed: false,
         more: serde_json::Map::new(),
     };
-    // Before the lock and before anything is written: it can take a while.
-    let told = match i.before_joining().await {
-        Ok(told) => told,
-        Err(why) => {
+    // Before the lock and before anything is written: it can take a while. The other Mac has this one on its list by now and does not wait
+    // for ever, so what comes too late counts as a no.
+    let by = Instant::now() + i.with.pace.ready();
+    let ready = match timeout(i.with.pace.ready(), i.before_joining()).await {
+        Ok(Ok(ready)) => ready,
+        Ok(Err(why)) => {
             conn.close(goodbye(&i.lock(), &records.id), b"");
             return Err(NotJoined::NotSaved(why));
         }
+        Err(_) => {
+            conn.close(goodbye(&i.lock(), &records.id), b"");
+            return Err(NotJoined::NotSaved(words::NOT_READY.into()));
+        }
     };
-    let done = joined(i, no, &conn, records, key);
-    if done.is_err() && told {
-        i.news(News::Role);
+    let done = joined(i, (no, by), &conn, records, key);
+    if let (Ok(()), Some(r)) = (&done, ready) {
+        r.joined();
     }
     done
 }
 
-/// Both users have said yes: this Mac takes the other one's records for its own, unless the user has given up meanwhile.
-fn joined(
+/// Both users have said yes: this Mac takes the other one's records for its own, unless the user has given up meanwhile. Not after `by`.
+pub(super) fn joined(
     i: &Arc<Inner>,
-    no: u64,
+    (no, by): (u64, Instant),
     conn: &Connection,
     records: Records,
     key: Key,
@@ -326,6 +332,10 @@ fn joined(
             // Given up in the last moment. The other one takes it off its list again.
             conn.close(goodbye(s, &records.id), b"");
             return Err(NotJoined::Refused);
+        }
+        if Instant::now() > by {
+            conn.close(goodbye(s, &records.id), b"");
+            return Err(NotJoined::NotSaved(words::NOT_READY.into()));
         }
         let with = records.id.clone();
         // Also said here, or the other Mac would keep this one on its list.

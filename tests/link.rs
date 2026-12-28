@@ -1435,6 +1435,75 @@ fn a_mac_that_is_quitting_or_cannot_read_its_list_says_removed_to_nobody() {
     });
 }
 
+/// The one case in which a Mac that has not joined stays on the list: saving takes longer than the other one waits, and then fails.
+#[test]
+fn a_mac_that_is_still_on_the_list_joins_again_and_is_there_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let quick = Pace {
+        line: Duration::from_secs(2),
+        ..PACE
+    };
+    let hub = Mac::with("Studio", quick);
+    let dir = tempfile::tempdir().unwrap();
+    // Its name is asked for between the last look at the clock and saving.
+    let slow = Arc::new(AtomicBool::new(false));
+    let link = Link::start(With {
+        near: find::at_home,
+        home: dir.path().into(),
+        real: false,
+        port: free(),
+        pace: quick,
+        name: {
+            let slow = slow.clone();
+            Box::new(move || {
+                if slow.load(SeqCst) {
+                    std::thread::sleep(Duration::from_secs(4));
+                }
+                "Laptop".into()
+            })
+        },
+        tools: Box::new(Default::default),
+        calls: None,
+    });
+    let closed = |m| std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(m)).unwrap();
+    let joining = || link.status().and_then(|s| s.joining);
+    let both_say_yes = |fails: bool| {
+        hub.link.let_join();
+        link.join(&hub.at()).unwrap();
+        let q = hub.question();
+        assert!(!q.same_name, "it is taken for another Mac");
+        becomes("no number", || {
+            matches!(joining(), Some(Joining::Compare { .. }))
+        });
+        slow.store(fails, SeqCst);
+        closed(if fails { 0o500 } else { 0o700 });
+        hub.link.answer(q.ticket, true);
+        assert_eq!(link.same_number(&q.number, true), Answered::InTime);
+    };
+    both_say_yes(true);
+    becomes("it did not fail", || {
+        let why = |j| match j {
+            Joining::Failed { why, .. } => Some(why),
+            _ => None,
+        };
+        matches!(joining().and_then(why), Some(NotJoined::NotSaved(_)))
+    });
+    closed(0o700);
+    slow.store(false, SeqCst);
+    let old = hub.now().macs;
+    assert_eq!(old.len(), 1, "the case is not played");
+    assert!(!old[0].connected && !link.handle().joined());
+
+    both_say_yes(false);
+    becomes("not connected", || {
+        hub.now().macs.iter().any(|m| m.connected)
+    });
+    let new = hub.now().macs;
+    assert_eq!((new.len(), &new[0].id), (1, &old[0].id));
+    assert!(link.handle().joined());
+    link.shut_down();
+}
+
 #[test]
 fn a_mac_that_stays_joined_after_a_join_that_failed_stays_on_the_list() {
     use std::os::unix::fs::PermissionsExt;

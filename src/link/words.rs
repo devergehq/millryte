@@ -3,6 +3,10 @@
 use super::wire;
 use super::{Approved, Asking, Joined, Joining, LinkState, LinkStatus, NotJoined, Update};
 
+/// Follows "It could not be saved: ".
+pub const NOT_READY: &str =
+    "calls of other Macs on this one did not end in time. Try again in a minute";
+
 pub const TOO_MANY: &str =
     "Another device asked to join too many times, so Millryte has stopped letting Macs join. Compare the numbers with care if you try again.";
 
