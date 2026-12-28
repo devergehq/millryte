@@ -29,7 +29,7 @@ impl Process {
 }
 
 /// What macOS says about a program, if it still runs and is not another user's.
-pub(super) fn about(pid: i32) -> Option<libc::proc_bsdinfo> {
+pub(crate) fn about(pid: i32) -> Option<libc::proc_bsdinfo> {
     let mut i: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = size_of::<libc::proc_bsdinfo>() as i32;
     let to = (&raw mut i).cast();

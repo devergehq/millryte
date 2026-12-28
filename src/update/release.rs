@@ -216,7 +216,10 @@ extern "C" {
 
 /// By macOS's own library.
 pub fn sha256(file: &Path) -> std::io::Result<String> {
-    let mut f = std::fs::File::open(file)?;
+    sha256_of(std::fs::File::open(file)?)
+}
+
+pub fn sha256_of(mut f: impl Read) -> std::io::Result<String> {
     // CC_SHA256_CTX is 26 numbers of 32 bits. A little more does no harm.
     let mut state = [0u64; 16];
     let state = state.as_mut_ptr().cast::<c_void>();
