@@ -14,7 +14,13 @@ const AGENT_TOOLS: &str = include_str!("../../resources/agent-tools.txt");
 ///
 /// `agent-tools.txt` has only their name, as if they took one value. For one that is missing here, a list is refused. The test with the real
 /// tools compares it with what they say themselves.
-const LISTS: [&str; 17] = [
+const LISTS: [&str; 23] = [
+    "drafting_read items",
+    "drafting_add decisions[].req",
+    "drafting_add points[].req",
+    "drafting_add sheets[].req",
+    "drafting_change changes[].req",
+    "drafting_say touches",
     "floor_join follow",
     "floor_change affects",
     "rulebook_propose evidence",
@@ -91,8 +97,20 @@ pub struct Page {
     pub unless: Option<String>,
 }
 
-/// Each argument of an agent tool, with the only values it takes, if there are such.
-type Arguments = BTreeMap<String, Option<Vec<String>>>;
+/// What an argument of an agent tool may have as its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Holds {
+    Any,
+    /// One of these.
+    Of(Vec<String>),
+    /// The path of a file or a folder that is read. On this Mac it would be another one, so it is refused until files can be sent (DEV-1996).
+    Read,
+    /// The path of a folder to write to. Without it the tool may take the folder that the agent works in, so the whole tool is refused.
+    Written,
+}
+
+/// Each argument of an agent tool.
+type Arguments = BTreeMap<String, Holds>;
 
 #[derive(Debug)]
 pub struct Lists {
@@ -124,11 +142,12 @@ impl Lists {
             let mut arguments = Arguments::new();
             let mut twice = false;
             for part in &parts[1..] {
-                let (path, only) = match part.split_once('=') {
-                    Some((path, only)) => (path, Some(only.split('|').map(Into::into).collect())),
-                    None => (*part, None),
-                };
-                twice |= arguments.insert(path.into(), only).is_some();
+                let (path, value) = part
+                    .split_once('=')
+                    .map_or((*part, Some(Holds::Any)), |(p, v)| (p, value(v)));
+                let value = value
+                    .ok_or_else(|| format!("line {line} of the agent tools: {part} is no value"))?;
+                twice |= arguments.insert(path.into(), value).is_some();
             }
             if !known || twice || all.agent_tools.insert(name.into(), arguments).is_some() {
                 return Err(format!(
@@ -207,14 +226,38 @@ impl Lists {
             .get(name)
             .filter(|_| begins.is_some_and(|b| name.starts_with(b)))
             .ok_or(Unlisted::Tool)?;
-        inside(name, listed, "", with).map_err(Unlisted::Argument)
+        if listed.values().any(|v| *v == Holds::Written) {
+            return Err(Unlisted::File);
+        }
+        inside(name, listed, "", with)
     }
+}
+
+/// `None` if it cannot be read. A mark for a file that was taken for a word would let a path through.
+fn value(s: &str) -> Option<Holds> {
+    if s.starts_with('>') {
+        return Some(Holds::Written);
+    }
+    if s.starts_with('<') {
+        return Some(Holds::Read);
+    }
+    let is_value = |v: &str| {
+        !v.is_empty()
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    let all: Vec<&str> = s.split('|').collect();
+    all.iter()
+        .all(|v| is_value(v))
+        .then(|| Holds::Of(all.iter().map(|v| v.to_string()).collect()))
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unlisted {
     Tool,
     Argument(String),
+    /// It is on the list, and names a file or a folder.
+    File,
 }
 
 /// What an argument has to be.
@@ -244,11 +287,12 @@ fn shape(name: &str, listed: &Arguments, at: &str) -> Shape {
 
 /// Every name at every depth has to be there, with a value of its shape, and one that is one of a few has to be one of them. A tool could
 /// otherwise read a list in an object's place by position, and take what no name was looked at for.
-fn inside(name: &str, listed: &Arguments, at: &str, v: &Value) -> Result<(), String> {
+fn inside(name: &str, listed: &Arguments, at: &str, v: &Value) -> Result<(), Unlisted> {
     let shape = shape(name, listed, at);
     match (v, shape) {
         // As if it was left out.
         (Value::Null, _) => Ok(()),
+        _ if listed.get(at) == Some(&Holds::Read) => Err(Unlisted::File),
         (Value::Object(fields), Shape::Object) => fields.iter().try_for_each(|(field, v)| {
             let path = if at.is_empty() {
                 field.clone()
@@ -260,7 +304,7 @@ fn inside(name: &str, listed: &Arguments, at: &str, v: &Value) -> Result<(), Str
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_');
             if !plain || !listed.contains_key(&path) {
-                return Err(path);
+                return Err(Unlisted::Argument(path));
             }
             inside(name, listed, &path, v)
         }),
@@ -272,13 +316,15 @@ fn inside(name: &str, listed: &Arguments, at: &str, v: &Value) -> Result<(), Str
         }
         (Value::String(_) | Value::Number(_) | Value::Bool(_), Shape::Plain) => {
             match listed.get(at) {
-                Some(Some(only)) if !v.as_str().is_some_and(|v| only.iter().any(|o| o == v)) => {
-                    Err(at.into())
+                Some(Holds::Of(only))
+                    if !v.as_str().is_some_and(|v| only.iter().any(|o| o == v)) =>
+                {
+                    Err(Unlisted::Argument(at.into()))
                 }
                 _ => Ok(()),
             }
         }
-        _ => Err(at.into()),
+        _ => Err(Unlisted::Argument(at.into())),
     }
 }
 
@@ -412,7 +458,7 @@ mod tests {
         let l = Lists::built_in();
         assert_eq!(l.commands.len(), 126);
         assert_eq!(l.pages.len(), 48);
-        assert_eq!(l.agent_tools.len(), 36);
+        assert_eq!(l.agent_tools.len(), 44);
         let refresh = l.command("drafting-desk", "linear refresh").unwrap();
         let needed = Takes::File {
             stdin: false,
@@ -577,9 +623,45 @@ mod tests {
             let said = Lists::read(&format!("{good}{bad}\n"), "");
             assert!(said.is_err(), "{bad}");
         }
-        for bad in ["shop_add", "floor_say a a", "floor_say\nfloor_say"] {
+        for bad in [
+            "shop_add",
+            "floor_say a a",
+            "floor_say\nfloor_say",
+            "floor_say a=",
+            "floor_say a=b||c",
+            "floor_say a=b|<",
+            "floor_say a=!<",
+        ] {
             assert!(Lists::read(good, bad).is_err(), "{bad}");
         }
+    }
+
+    /// By their marks, so a new one is refused too. The marks themselves are held by a test in tests/mcp.rs.
+    #[test]
+    fn an_agent_tool_cannot_name_a_file_from_another_mac() {
+        let listed = "floor_say body shots shots[].png=< dir=<*\nfloor_ask body to=>docs/*";
+        let l = Lists::read("", listed).unwrap();
+        let ask = |name, with: Value| l.agent_tool("floor", name, &with);
+        for path in [
+            json!("/etc/hosts"),
+            json!(""),
+            json!(["x"]),
+            json!({ "x": 1 }),
+        ] {
+            for with in [
+                json!({ "dir": path }),
+                json!({ "shots": [{ "png": path }] }),
+            ] {
+                assert_eq!(ask("floor_say", with), Err(Unlisted::File), "{path}");
+            }
+        }
+        let without = json!({ "body": "x", "dir": null, "shots": [{ "png": null }] });
+        assert_eq!(ask("floor_say", without), Ok(()));
+        // It would write into the folder that it is started in.
+        assert_eq!(
+            ask("floor_ask", json!({ "body": "x" })),
+            Err(Unlisted::File)
+        );
     }
 
     #[test]
@@ -660,6 +742,17 @@ mod tests {
         assert_eq!(rows(json!([["a", "b"], []])), Ok(()));
         assert!(rows(json!(["a"])).is_err());
         assert!(rows(json!([[["a"]]])).is_err());
+        for good in [
+            ("drafting_read", json!({ "items": ["R1"] })),
+            ("drafting_say", json!({ "touches": ["R1"] })),
+            ("drafting_change", json!({ "changes": [{ "req": ["R1"] }] })),
+            (
+                "drafting_add",
+                json!({ "decisions": [{ "req": ["R1"] }], "points": [{ "req": ["R1"] }], "sheets": [{ "req": ["R1"] }] }),
+            ),
+        ] {
+            assert_eq!(ask(good.0, good.1), Ok(()), "{}", good.0);
+        }
         for l in LISTS {
             let (name, at) = l.split_once(' ').unwrap();
             let listed = &Lists::built_in().agent_tools[name];
@@ -767,6 +860,7 @@ mod tests {
             ("floor", "mcp"),
             ("rulebook", "mcp"),
             ("review-desk", "mcp"),
+            ("drafting-desk", "mcp"),
             ("review-desk", "db path"),
             ("review-desk", "db version"),
         ];

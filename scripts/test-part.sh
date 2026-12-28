@@ -1,0 +1,74 @@
+#!/bin/bash
+# Runs one part of the tests, one file after the other, as `cargo test` does. GitHub gives each part a Mac of its own.
+#
+#   scripts/test-part.sh <part>     the parts are named in `takes`, below
+#   scripts/test-part.sh --check    whether .github/workflows/ci.yml runs each part, once
+#
+# "rest" is what no other part names, so a new file and a new test are in it by themselves. All parts together are `cargo test`.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# What a part takes: files, or tests of a file as <file>:<test>. The rest of such a file is in "rest", too.
+PARTS="update helper rest"
+takes() {
+  case "$1" in
+    update) echo program:killed_at_every_step_it_ends_whole update ;;
+    helper) echo helper mcp launcher tools ;;
+    rest) ;;
+    *) return 1 ;;
+  esac
+}
+
+if [[ "${1:-}" == --check ]]; then
+  # The list of parts in the workflow: `part: [a, b]`.
+  THERE="$(sed -n 's/^ *part: \[\(.*\)\]$/\1/p' .github/workflows/ci.yml | tr -d ' ' | tr ',' '\n' | sort)"
+  [[ "$THERE" == "$(tr ' ' '\n' <<< "$PARTS" | sort)" ]] || { echo "ci.yml does not run each part once. The parts are: $PARTS"; exit 1; }
+  exit
+fi
+[[ $# == 1 ]] && MINE="$(takes "$1")" || { sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 64; }
+
+mkdir -p target
+cargo test --locked --no-run 2>&1 | tee target/part-build.txt
+# "<name> <program>": tests/update.rs is "update", and src/bin/helper.rs is "src/bin/helper".
+ALL="$(sed -n 's/^ *Executable \(unittests \)\{0,1\}\([^ ]*\)\.rs (\(.*\))$/\2 \3/p' target/part-build.txt | sed 's|^tests/||')"
+[[ -n "$ALL" ]] || { echo "It names no test programs."; exit 1; }
+# A line that does not fit the pattern above would leave its tests out, and nobody would notice.
+[[ "$(grep -c '^ *Executable' target/part-build.txt)" == "$(wc -l <<< "$ALL" | tr -d ' ')" ]] || {
+  echo "Not every test program of cargo's list is understood:"; grep '^ *Executable' target/part-build.txt; exit 1; }
+
+FAILED=""
+run() { # <name> <program> [<arguments>]
+  echo; echo "== $1 ${*:3}"
+  "$2" "${@:3}" < /dev/null || FAILED+=" $1"
+}
+# A name that is gone would leave its part with nothing to do, and nobody would notice.
+for P in $PARTS; do
+  for T in $(takes "$P"); do
+    F="${T%%:*}"
+    PROGRAM="$(sed -n "s|^$F ||p" <<< "$ALL")"
+    [[ -n "$PROGRAM" ]] || { echo "There is no tests/$F.rs, which the part $P names."; exit 1; }
+    # Not in one pipe: grep stops at the first hit, and the program's broken pipe would then count as "not there".
+    [[ "$T" != *:* ]] || { LIST="$("$PROGRAM" --list 2>/dev/null)" && grep -qxF "${T#*:}: test" <<< "$LIST"; } || { echo "tests/$F.rs has no test ${T#*:}, which the part $P names."; exit 1; }
+  done
+done
+
+if [[ "$1" == rest ]]; then
+  TAKEN=" $(for P in $PARTS; do takes "$P"; done | xargs) "
+  while read -r NAME PROGRAM; do
+    [[ "$TAKEN" != *" $NAME "* ]] || continue
+    SKIP=()
+    for T in $TAKEN; do [[ "$T" != "$NAME:"* ]] || SKIP+=(--skip "${T#*:}"); done
+    # With --exact: --skip would also leave out a test whose name only begins like this one.
+    run "$NAME" "$PROGRAM" ${SKIP[@]+--exact "${SKIP[@]}"}
+  done <<< "$ALL"
+  cargo test --locked --doc || FAILED+=" doc"
+else
+  for F in $(tr ' ' '\n' <<< "$MINE" | sed 's/:.*//' | sort -u); do
+    ONLY=()
+    for T in $MINE; do [[ "$T" != "$F:"* ]] || ONLY+=("${T#*:}"); done
+    run "$F" "$(sed -n "s|^$F ||p" <<< "$ALL")" ${ONLY[@]+--exact "${ONLY[@]}"}
+  done
+fi
+echo
+[[ -z "$FAILED" ]] || { echo "Failed:$FAILED"; exit 1; }
+echo "Every test of the part $1 has passed."
