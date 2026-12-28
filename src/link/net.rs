@@ -543,7 +543,13 @@ mod tests {
     #[tokio::test]
     async fn no_connection_is_taken_up_again() {
         let a = Key::generate();
-        let server = Endpoint::new(a.clone(), 0, SILENCE, Some((&[b"p"], all()))).unwrap();
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counts = checks.clone();
+        let may: May = Arc::new(move |_| {
+            counts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Lets::In
+        });
+        let server = Endpoint::new(a, 0, SILENCE, Some((&[b"p"], may))).unwrap();
         let client = Endpoint::new(Key::generate(), 0, SILENCE, None).unwrap();
         #[allow(deprecated)]
         let with = Arc::new(ring::default_provider());
@@ -574,6 +580,8 @@ mod tests {
             let (s, c) = tokio::join!(take, c);
             let (s, _c) = (s.unwrap(), c.unwrap());
             assert!(id(&s).is_some());
+            let checks = checks.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(checks, n + 1, "it came in without its key");
             // For a ticket to arrive.
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
