@@ -25,6 +25,9 @@ const NUMBER: i64 = 30 * 24 * HOUR;
 /// Until a call counts as lost whose answer nobody said they got.
 const GOT: i64 = 2 * MINUTE;
 
+/// So many numbers that never had a call are noted for one Mac. More would only come from a fault there, and could fill the disk.
+const NOTED: i64 = 10_000;
+
 /// What marks messages as read, and whether it asks for an inbox: part 8. Commands and agent tools.
 const READS: [(&str, &str, bool); 5] = [
     ("floor", "inbox", true),
@@ -348,6 +351,14 @@ impl Calls {
     }
 }
 
+#[cfg(test)]
+impl Calls {
+    /// As if the app had been running for so long.
+    pub(super) fn whole_for_an_hour(&self) {
+        self.lock().whole -= 60 * MINUTE;
+    }
+}
+
 /// The store, and from when on it is whole.
 fn open(at: &Path, now: i64) -> Result<(Connection, i64), Box<dyn std::error::Error>> {
     let mut db = Connection::open(at)?;
@@ -371,6 +382,7 @@ fn open(at: &Path, now: i64) -> Result<(Connection, i64), Box<dyn std::error::Er
                 unwanted INTEGER NOT NULL DEFAULT 0, got INTEGER NOT NULL DEFAULT 0, exit INTEGER, out_size INTEGER, err_size INTEGER, large INTEGER, out BLOB, err BLOB,
                 PRIMARY KEY (mac, number));
              CREATE INDEX lost ON calls (mac, agent, tool) WHERE reads AND NOT got;
+             CREATE INDEX noted ON calls (mac) WHERE tool IS NULL;
              -- Which lost calls a call for an inbox was given.
              CREATE TABLE carried (mac TEXT NOT NULL, number TEXT NOT NULL, lost TEXT NOT NULL,
                 PRIMARY KEY (mac, number, lost)) WITHOUT ROWID;
@@ -470,8 +482,9 @@ impl Inner {
         let state = if never { "never" } else { "unknown" };
         // So that it is not run if it still arrives. If that cannot be made sure of, it is not said that nothing was done.
         let noted = self.db.execute(
-            "INSERT INTO calls (mac, number, at, ended, state) VALUES (?1, ?2, ?3, ?3, ?4)",
-            params![mac, number, now, state],
+            "INSERT INTO calls (mac, number, at, ended, state) SELECT ?1, ?2, ?3, ?3, ?4
+             WHERE (SELECT count(*) FROM calls WHERE mac = ?1 AND tool IS NULL) < ?5",
+            params![mac, number, now, state, NOTED],
         );
         if never && noted == Ok(1) {
             Became::Never
@@ -729,6 +742,29 @@ mod tests {
     }
 
     const NOTHING: [u32; 0] = [];
+
+    #[test]
+    fn a_mac_cannot_fill_the_store_with_numbers_that_had_no_call() {
+        let p = Place::new();
+        let c = p.open();
+        let ask = |mac, n| c.became(mac, &number(n), Some(0), NONE);
+        p.run(&c, MINUTE);
+        c.lock()
+            .db
+            .execute(
+                "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?3)
+                 INSERT INTO calls (mac, number, at, ended, state) SELECT ?1, 'x' || i, ?2, ?2, 'never' FROM n",
+                params![LAPTOP, (c.clock)(), NOTED - 1],
+            )
+            .unwrap();
+        assert_eq!(ask(LAPTOP, 1), Became::Never);
+        // Not noted, so it could still arrive, and that is what it says.
+        assert_eq!(ask(LAPTOP, 2), Became::Unknown);
+        assert_eq!(ask(DESK, 2), Became::Never);
+        inbox(&c, LAPTOP, 3, "floor", "inbox", json!({}));
+        p.run(&c, NUMBER);
+        assert_eq!(ask(LAPTOP, 4), Became::Never);
+    }
 
     fn inbox(
         c: &Calls,

@@ -14,8 +14,8 @@ use std::io::{BufRead, BufReader, Read};
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// So long may a Mac be away before its commands that wait are ended, in milliseconds.
-const AWAY: i64 = 120_000;
+/// A command that waits is ended when nobody has asked for it for so long after a break, in milliseconds.
+const ALONE: i64 = 120_000;
 /// Until the end of a call, whenever that is.
 const TO_THE_END: Duration = Duration::from_secs(365 * 24 * 3600);
 
@@ -24,8 +24,27 @@ pub struct Records<A> {
     pub macs: A,
     /// The id of this Mac, from `mac.json`.
     pub me: String,
-    /// The Macs that are not connected, and since when, by [`steady`].
-    away: Mutex<BTreeMap<String, i64>>,
+    listeners: Mutex<Listeners>,
+}
+
+/// Who still hears the end of a call. A stream does until the connection breaks, and nothing says so to the thread that waits here. So the
+/// breaks are counted, and only a new `ask` counts as somebody listening again: the other Mac can be back without the agent's program.
+#[derive(Default)]
+struct Listeners {
+    /// How often the connection of each Mac has changed.
+    changes: BTreeMap<String, u64>,
+    /// The calls that run, and since when nobody listens, by [`steady`].
+    alone: BTreeMap<(String, String), Option<i64>>,
+}
+
+impl Listeners {
+    fn changes(&self, mac: &str) -> u64 {
+        self.changes.get(mac).copied().unwrap_or(0)
+    }
+    /// For a stream that came after so many changes. It is not listening if there was another one since.
+    fn alone(&self, mac: &str, changes: u64) -> Option<i64> {
+        (self.changes(mac) != changes).then(steady)
+    }
 }
 
 #[derive(Deserialize)]
@@ -50,13 +69,14 @@ impl<A: Approved + Sync> Records<A> {
             runner,
             macs,
             me,
-            away: Mutex::default(),
+            listeners: Mutex::default(),
         }
     }
 
     /// Answers one stream, of which nothing was read yet. **A call runs to its end whatever becomes of the stream.**
     pub fn serve(&self, mac: &str, mut stream: Box<dyn Stream>) {
         let came = steady();
+        let changes = self.listeners().changes(mac);
         let mut line = vec![];
         // One more than it may be, to see that it is longer.
         let most = LINE as u64 + 2;
@@ -87,14 +107,24 @@ impl<A: Approved + Sync> Records<A> {
             .and_then(|mut k| k.pop_first());
         match kind {
             Some((kind, with)) if kind != "call" => {
-                let said = self.other(mac, &kind, with);
+                let said = self.other(mac, &kind, with, changes);
                 send(said.unwrap_or_else(|r| (json!({ "refused": r }), vec![])));
             }
-            _ => self.call(mac, &line, came, send),
+            _ => self.call(mac, &line, (came, changes), send),
         }
     }
 
-    fn call(&self, mac: &str, line: &[u8], came: i64, mut send: impl FnMut(Answer)) {
+    fn listeners(&self) -> std::sync::MutexGuard<'_, Listeners> {
+        self.listeners.lock().unwrap()
+    }
+
+    fn call(
+        &self,
+        mac: &str,
+        line: &[u8],
+        (came, changes): (i64, u64),
+        mut send: impl FnMut(Answer),
+    ) {
         let check = Check {
             lists: Lists::built_in(),
             me: &self.me,
@@ -107,6 +137,12 @@ impl<A: Approved + Sync> Records<A> {
             // As if it had asked.
             Err(No::Known(number, became)) => return send(answer(&number, became)),
         };
+        let key = (mac.to_string(), call.number().to_string());
+        {
+            let mut all = self.listeners();
+            let alone = all.alone(mac, changes);
+            all.alone.insert(key.clone(), alone);
+        }
         std::thread::scope(|s| {
             let runs = s.spawn(|| self.runner.run(&call, came));
             // An agent tool has answered before its server has ended.
@@ -117,11 +153,12 @@ impl<A: Approved + Sync> Records<A> {
                     return send(refused(r));
                 }
             }
+            self.listeners().alone.remove(&key);
             send(answer(call.number(), became));
         });
     }
 
-    fn other(&self, mac: &str, kind: &str, with: Value) -> Result<Answer, Refused> {
+    fn other(&self, mac: &str, kind: &str, with: Value, changes: u64) -> Result<Answer, Refused> {
         self.macs
             .while_approved(mac, |_| ())
             .ok_or_else(super::check::not_approved)?;
@@ -135,14 +172,21 @@ impl<A: Approved + Sync> Records<A> {
                 let ask: Ask = read(with)?;
                 number(&ask.number)?;
                 let wait = if ask.wait { TO_THE_END } else { Duration::ZERO };
+                if ask.wait {
+                    let mut all = self.listeners();
+                    let alone = all.alone(mac, changes);
+                    if let Some(a) = all.alone.get_mut(&(mac.into(), ask.number.clone())) {
+                        *a = alone;
+                    }
+                }
                 let became = calls.became(mac, &ask.number, ask.age, wait);
                 return Ok(answer(&ask.number, became));
             }
             "stop" => {
-                let of: Of = read(with)?;
+                let of: Ask = read(with)?;
                 number(&of.number)?;
                 // It can overtake its call, which has a stream of its own. This notes a number that is not known, so that it never runs.
-                calls.became(mac, &of.number, None, Duration::ZERO);
+                calls.became(mac, &of.number, of.age, Duration::ZERO);
                 calls.unwanted(mac, &of.number).map_err(cannot)?;
                 let why = "The command was ended on its own Mac";
                 json!({ "stopped": self.runner.stop(mac, &of.number, why) })
@@ -167,38 +211,38 @@ impl<A: Approved + Sync> Records<A> {
         Ok((line, vec![]))
     }
 
-    /// Said by the link, at each change.
-    pub fn connected(&self, mac: &str, yes: bool) {
-        let mut away = self.away.lock().unwrap();
-        if yes {
-            away.remove(mac);
-        } else {
-            away.entry(mac.into()).or_insert_with(steady);
+    /// Said by the link, each time a Mac is connected or not any more. Its streams from before have nobody at the other end.
+    pub fn changed(&self, mac: &str) {
+        let mut all = self.listeners();
+        *all.changes.entry(mac.into()).or_default() += 1;
+        let of_it = all.alone.iter_mut().filter(|((m, _), _)| m == mac);
+        for (_, alone) in of_it {
+            alone.get_or_insert_with(steady);
         }
     }
 
     /// Said by the link, once this Mac is not approved any more.
     pub fn removed(&self, mac: &str) {
-        self.away.lock().unwrap().remove(mac);
         let why = "This Mac is not approved there any more";
         self.runner.stop_all_of(mac, why);
     }
 
-    /// Every few seconds: ends what waits for a Mac that has been away for too long.
+    /// Every few seconds: ends what waits and has had no listener for too long.
     pub fn look(&self) {
         self.look_at(steady());
     }
 
-    fn gone(&self, now: i64) -> Vec<String> {
-        let away = self.away.lock().unwrap();
-        let long = away.iter().filter(|(_, since)| now - **since >= AWAY);
-        long.map(|(mac, _)| mac.clone()).collect()
+    fn alone(&self, now: i64) -> Vec<(String, String)> {
+        let all = self.listeners();
+        let long = |since: &Option<i64>| since.is_some_and(|s| now - s >= ALONE);
+        let calls = all.alone.iter().filter(|(_, since)| long(since));
+        calls.map(|(call, _)| call.clone()).collect()
     }
 
     fn look_at(&self, now: i64) {
-        for mac in self.gone(now) {
-            let why = "This Mac was not connected for two minutes, so the command was ended. Start it again";
-            self.runner.stop_all_of(&mac, why);
+        for (mac, number) in self.alone(now) {
+            let why = "The connection broke and nobody asked for this command for two minutes, so it was ended. Start it again";
+            self.runner.stop(&mac, &number, why);
         }
     }
 }
@@ -472,10 +516,11 @@ pub(super) mod tests {
         assert_eq!(became(1)["answer"]["state"], "stopped");
         assert_eq!(stop(1), json!({ "stopped": false }));
 
-        // Its Mac is away.
+        // Its Mac is away. It is no help that the Mac is back, if the program is not.
         let _second = wait(2);
-        p.records.connected(LAPTOP, false);
-        p.records.look_at(steady() + AWAY);
+        p.records.changed(LAPTOP);
+        p.records.changed(LAPTOP);
+        p.records.look_at(steady() + ALONE);
         let said = became(2);
         assert_eq!(said["answer"]["state"], "stopped");
         assert!(said["answer"]["text"]
@@ -494,30 +539,62 @@ pub(super) mod tests {
     #[test]
     fn a_stop_that_overtakes_its_call_keeps_it_from_running() {
         let p = Place::new();
-        let stop = json!({ "stop": { "number": number_of(1) } });
-        assert_eq!(p.ask(stop).0, json!({ "stopped": false }));
-        p.write("inbox", "exec sleep 60");
-        let said = p.ask(command(1, "inbox", json!([["--wait"]]))).0;
-        assert_eq!(
-            (&said["answer"]["state"], p.starts()),
-            (&json!("unknown"), 0)
-        );
+        p.write("inbox", "echo a");
+        let stop = |n, age| json!({ "stop": { "number": number_of(n), "age": age } });
+        let call = |n| command(n, "inbox", json!([["--wait"]]));
+        // The age says that these numbers are whole. So it is sure that nothing was done.
+        p.records.runner.calls.whole_for_an_hour();
+        assert_eq!(p.ask(stop(1, json!(1))).0, json!({ "stopped": false }));
+        assert_eq!(p.ask(call(1)).0["answer"]["state"], "never");
+        p.ask(stop(2, json!(null)));
+        assert_eq!(p.ask(call(2)).0["answer"]["state"], "unknown");
+        assert_eq!(p.starts(), 0);
+        // It says nothing about the number of another Mac.
+        p.ask_as(DESK, stop(3, json!(1)));
+        assert_eq!(p.ask(call(3)).1, "a\n");
     }
 
     #[test]
-    fn a_mac_is_gone_after_two_minutes_and_not_after_a_short_break() {
+    fn a_command_is_alone_after_a_break_until_somebody_asks_for_it() {
         let p = Place::new();
+        p.write("inbox", "echo x > waits; exec sleep 60");
         let r = &p.records;
-        let start = steady();
-        r.connected(LAPTOP, false);
-        assert_eq!(r.gone(start + AWAY - 1), [""; 0]);
+        let mut s = p.open(LAPTOP);
+        let call = command(1, "inbox", json!([["--wait"]]));
+        s.write_all(format!("{call}\n").as_bytes()).unwrap();
+        p.until("waits");
+        let later = || steady() + ALONE;
+        let one = [(LAPTOP.to_string(), number_of(1))];
+        assert_eq!(r.alone(later()), []);
+        r.changed(DESK);
+        assert_eq!(r.alone(later()), []);
+        let before = steady();
+        r.changed(LAPTOP);
+        assert_eq!(r.alone(before + ALONE - 1), []);
         std::thread::sleep(Duration::from_millis(20));
-        // Said twice, it counts from the first time.
+        // At the next change it counts on from the first.
         let first = steady();
-        r.connected(LAPTOP, false);
-        assert_eq!(r.gone(first + AWAY - 1), [LAPTOP]);
-        r.connected(LAPTOP, true);
-        assert_eq!(r.gone(first + AWAY * 2), [""; 0]);
+        r.changed(LAPTOP);
+        assert_eq!(r.alone(first + ALONE - 1), one);
+
+        // Only looking is not listening, and neither is another Mac.
+        let ask = |wait| json!({ "ask": { "number": number_of(1), "age": 1, "wait": wait } });
+        p.ask(ask(false));
+        p.ask_as(DESK, ask(true));
+        assert_eq!(r.alone(later()), one);
+        let mut s = p.open(LAPTOP);
+        s.write_all(format!("{}\n", ask(true)).as_bytes()).unwrap();
+        let start = Instant::now();
+        while !r.alone(later()).is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // A stream from before the break that is only read now.
+        let old = r.listeners().changes(LAPTOP) - 1;
+        assert!(r.listeners().alone(LAPTOP, old).is_some());
+        r.removed(LAPTOP);
+        p.ask(ask(true));
+        assert!(r.listeners().alone.is_empty());
     }
 
     /// An answer that nobody got, and the messages in it.

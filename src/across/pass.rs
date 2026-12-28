@@ -3,6 +3,7 @@
 //! The launcher and the MCP process know the number of their call and ask again after a break. Here every connection is one stream, and
 //! nothing in it is changed. One thing is added: when the program is gone, the other Mac is told that nobody waits any more.
 
+use super::calls::steady;
 use super::check::{Refused, LINE};
 use super::link::Road;
 use serde::de::IgnoredAny;
@@ -24,7 +25,9 @@ const HELLO: u64 = 16 * 1024;
 const BYTES: u64 = 64 * 1024 * 1024;
 /// For one read or write, while the program still has something to say.
 const SAYS: Duration = Duration::from_secs(30);
-/// After two minutes without this Mac, the other one ends what waits for it by itself.
+/// A call does not say how old its number is, in seconds. Its program waits for an update for a minute, and for the app for ten seconds.
+const CALL: u64 = 120;
+/// Two minutes after a break, the other Mac ends by itself what nobody asked for.
 const TELL: Duration = Duration::from_secs(150);
 
 /// The line to say, and whether the two fit. Given what the other one said.
@@ -79,7 +82,8 @@ fn one(c: UnixStream, hello: &Hello, road: &dyn Road) -> Option<()> {
     far.finish().ok()?;
     // Some commands wait for hours. The link says when it is broken.
     far.limit(None).ok()?;
-    let Some(number) = waits_for(&first) else {
+    let came = steady();
+    let Some((number, age)) = waits_for(&first) else {
         return pass(&mut far, |b| (&c).write_all(b)).ok().map(|_| ());
     };
     let done = AtomicBool::new(false);
@@ -87,7 +91,10 @@ fn one(c: UnixStream, hello: &Hello, road: &dyn Road) -> Option<()> {
         s.spawn(|| {
             until_gone(&c);
             if !done.load(SeqCst) {
-                tell(road, &number);
+                // By the clock that counts sleep, too.
+                tell(road, &number, || {
+                    Some(age? + (steady() - came) as u64 / 1000 + 1)
+                });
             }
         });
         let mut there = true;
@@ -133,11 +140,13 @@ fn pass(from: &mut impl Read, mut to: impl FnMut(&[u8]) -> Result<()>) -> Result
     }
 }
 
-/// The number of the call, if the program waits for its end.
-fn waits_for(line: &[u8]) -> Option<String> {
+/// The number of the call, if the program waits for its end, and how old it is at most, if that is known. Too young, it could count as never
+/// run although nobody knows.
+fn waits_for(line: &[u8]) -> Option<(String, Option<u64>)> {
     #[derive(Deserialize)]
     struct Of {
         number: String,
+        age: Option<u64>,
         #[serde(default)]
         wait: bool,
     }
@@ -150,7 +159,8 @@ fn waits_for(line: &[u8]) -> Option<String> {
     }
     let line: Line = serde_json::from_slice(line).ok()?;
     let ask = line.ask.filter(|a| a.wait);
-    line.call.or(ask).map(|of| of.number)
+    let call = line.call.map(|c| (c.number, Some(CALL)));
+    call.or(ask.map(|a| (a.number, a.age)))
 }
 
 /// The program has closed all of its end. Before that it closes one direction, once it has said everything, and that is no reason to leave.
@@ -203,12 +213,12 @@ fn until_gone(c: &UnixStream) {
 }
 
 /// Until the other Mac has heard it. If it cannot be reached for so long, it has ended the command by itself.
-fn tell(road: &dyn Road, number: &str) {
-    let line = json!({ "stop": { "number": number } });
+fn tell(road: &dyn Road, number: &str, age: impl Fn() -> Option<u64>) {
     let once = || -> Result<bool> {
         let Ok(mut far) = road.open() else {
             return Ok(false);
         };
+        let line = json!({ "stop": { "number": number, "age": age() } });
         far.write_all(format!("{line}\n").as_bytes())?;
         far.finish()?;
         let mut said = vec![];
@@ -419,12 +429,14 @@ mod tests {
         let of = |line: Value| waits_for(line.to_string().as_bytes());
         assert_eq!(
             of(json!({ "call": { "number": "1", "x": [1] } })),
-            Some("1".into())
+            Some(("1".into(), Some(CALL)))
         );
         assert_eq!(
-            of(json!({ "ask": { "number": "1", "wait": true } })),
-            Some("1".into())
+            of(json!({ "ask": { "number": "1", "age": 7, "wait": true } })),
+            Some(("1".into(), Some(7)))
         );
+        let old = json!({ "ask": { "number": "1", "age": null, "wait": true } });
+        assert_eq!(of(old), Some(("1".into(), None)));
         for line in [
             json!({ "ask": { "number": "1", "age": 1 } }),
             json!({ "got": { "number": "1" } }),
