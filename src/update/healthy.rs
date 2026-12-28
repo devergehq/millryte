@@ -132,6 +132,7 @@ impl Watch {
     /// `from` and `to` are when this look began and ended. A run of good looks counts from the beginning of the first to the
     /// end of the last. It takes two at least: a single one that takes very long says nothing about the time in between.
     pub fn saw(&mut self, seen: Seen, from: Time, to: Time) -> Verdict {
+        let so_far = to.awake.saturating_sub(self.began.awake);
         match &seen {
             Seen::Good(who) => match &mut self.good {
                 Some(g) if g.who == *who => g.looks += 1,
@@ -152,8 +153,15 @@ impl Watch {
                     });
                 }
             },
-            // The Mac slept while somebody was waiting for an answer. That says nothing about the new version.
-            _ if to.slept_since(from) => {}
+            // The Mac slept while somebody was waiting for an answer. That says nothing about the new version, so the next look
+            // decides, also after the limit. But not for ever.
+            _ if to.slept_since(from) => {
+                if so_far < self.limit * 2 {
+                    return Verdict::GoOn;
+                }
+                let why = "The Mac went to sleep again and again during the check";
+                return Verdict::Later(why.into());
+            }
             _ => {
                 self.good = None;
                 self.last = seen;
@@ -164,7 +172,7 @@ impl Watch {
         if looks > 1 {
             return Verdict::Healthy;
         }
-        if to.awake.saturating_sub(self.began.awake) < self.limit {
+        if so_far < self.limit {
             return Verdict::GoOn;
         }
         // A single look took so long that there is no time for the second. That is the Mac's fault, so one more decides.
@@ -330,6 +338,36 @@ mod tests {
         w.saw(good(7), t(1, 1), t(1, 1));
         w.saw(bad(), t(20, 20), t(21, 21));
         assert_eq!(w.saw(good(7), t(31, 31), t(31, 31)), Verdict::GoOn);
+    }
+
+    #[test]
+    fn a_look_that_fails_in_a_sleep_decides_nothing() {
+        let t = |awake, all| Time {
+            awake: Duration::from_secs(awake),
+            all: Duration::from_secs(all),
+        };
+        let ended = || Seen::Bad("Floor ended and was started again".into());
+        // The 30 seconds are over in a look that found a tool started again, and the Mac slept in it.
+        for (floor, then) in [(40, Verdict::Healthy), (41, Verdict::GoOn)] {
+            let mut w = Watch::new(t(0, 0), WHOLE, LIMIT);
+            w.saw(good(7), t(1, 1), t(1, 1));
+            w.saw(good(7), t(2, 2), t(2, 2));
+            assert_eq!(w.saw(ended(), t(30, 30), t(32, 3632)), Verdict::GoOn);
+            let next = w.saw(with(7, floor), t(33, 3633), t(33, 3633));
+            assert_eq!(next, then, "the next look decides");
+        }
+        // It does not use up the one more look.
+        let mut w = Watch::new(t(0, 0), WHOLE, LIMIT);
+        assert_eq!(w.saw(good(7), t(0, 0), t(130, 130)), Verdict::GoOn);
+        assert_eq!(w.saw(bad(), t(131, 131), t(132, 3732)), Verdict::GoOn);
+        let end = w.saw(good(7), t(133, 3733), t(133, 3733));
+        assert_eq!(end, Verdict::Healthy);
+        // A Mac that sleeps in every look.
+        let mut w = Watch::new(t(0, 0), WHOLE, LIMIT);
+        let mut looks = (0..).map(|n| (n, w.saw(bad(), t(n, n * 60), t(n + 1, n * 60 + 60))));
+        let (n, end) = looks.find(|(_, v)| *v != Verdict::GoOn).unwrap();
+        assert_eq!(n + 1, 240);
+        assert!(matches!(end, Verdict::Later(why) if why.contains("sleep")));
     }
 
     #[test]
