@@ -378,7 +378,7 @@ fn what_cannot_be_exchanged_is_known_before() {
             let stores: Vec<_> = p.iter().map(Place::store).collect();
             let e = old::prepare(w.home(), &p, None, &w.quiet(&stores)).unwrap_err();
             // The user reads this instead of having joined.
-            let place = p[2].store().display().to_string();
+            let place = p[2].folder.display().to_string();
             for part in [
                 "floor",
                 "damaged",
@@ -672,20 +672,71 @@ fn without_a_backup_nothing_has_changed_and_the_text_says_what_helps() {
 
     // The third one, so that the first two are copied already.
     let store = archive.join("floor/store.db");
+    let folder = archive.join("floor");
     let mut bytes = whole[Path::new("floor/store.db")].clone();
     // Its first page is whole, so only the look at the copy finds it.
     bytes[4096..].fill(0x5a);
     for spoilt in [bytes, b"no store at all, but long enough".to_vec()] {
         std::fs::write(&store, spoilt).unwrap();
-        let place = store.display().to_string();
+        let place = format!("Move the folder {} to", folder.display());
         refused(&["the records of floor are damaged", "Time Machine", &place]);
         assert_eq!(w.backups(), [] as [PathBuf; 0], "half a backup stays");
     }
-    // As the text says.
-    std::fs::rename(&store, w.dir.path().join("moved.db")).unwrap();
-    let made = w.back_up(&archive).unwrap().unwrap();
-    assert!(made.join("rulebook.db").exists() && !made.join("floor.db").exists());
-    w.put_back(&archive).unwrap();
+}
+
+/// The log beside a damaged store belongs to that one, and would spoil a whole copy that is put beside it.
+#[test]
+fn what_the_text_says_about_a_damaged_store_helps_also_with_a_log_beside_it() {
+    for empty in [false, true] {
+        let w = World::full();
+        // The one with rows only in the log, so its copy has a log of its own.
+        let kept = w.dir.path().join("kept");
+        std::fs::create_dir(&kept).unwrap();
+        for f in ["store.db", "store.db-wal"] {
+            std::fs::copy(w.dir.path().join("review-desk").join(f), kept.join(f)).unwrap();
+        }
+        let (_, archive) = w.prepare();
+        w.put_aside(&archive).unwrap();
+        made_by(&archive, Some("0.1.0"));
+        let folder = archive.join("review-desk");
+        std::fs::write(folder.join("store.db"), "no store at all, but long enough").unwrap();
+        assert!(folder.join("store.db-wal").exists());
+        let e = w.back_up(&archive).unwrap_err();
+        assert!(e.contains("the records of review-desk are damaged"), "{e}");
+
+        std::fs::rename(&folder, w.dir.path().join("moved")).unwrap();
+        if empty {
+            std::fs::create_dir(&folder).unwrap();
+        } else {
+            std::fs::rename(&kept, &folder).unwrap();
+        }
+        let made = w.back_up(&archive).unwrap().unwrap();
+        assert_eq!(made.join("review-desk.db").exists(), !empty);
+        w.put_back(&archive).unwrap();
+        old::clear_unused(w.home(), None).unwrap();
+        assert!(!archive.exists());
+        let store = w.dir.path().join("review-desk/store.db");
+        assert_eq!(store.exists(), !empty);
+        if !empty {
+            assert_eq!((rows(&made.join("review-desk.db")), rows(&store)), (5, 5));
+        }
+        assert!(w.dir.path().join("moved/store.db-wal").exists());
+    }
+}
+
+/// The new one is whole, so this Mac can leave.
+#[test]
+fn an_old_backup_that_cannot_be_deleted_keeps_nobody_from_leaving() {
+    let w = World::full();
+    let (_, archive) = w.prepare();
+    w.put_aside(&archive).unwrap();
+    made_by(&archive, None);
+    let first = w.back_up(&archive).unwrap().unwrap();
+    mode(&first, 0o500).unwrap();
+    let made = w.back_up(&archive);
+    mode(&first, 0o700).unwrap();
+    let made = made.unwrap().unwrap();
+    assert_eq!(w.backups(), [first, made]);
 }
 
 #[test]

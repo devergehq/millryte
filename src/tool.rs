@@ -177,6 +177,8 @@ struct Machine {
     answer_due: bool,
     /// Counts processes, so that news of an earlier one is not taken for news of this one.
     run: u64,
+    /// The last of them that was healthy with a version that stays.
+    well: u64,
     /// Why no tool may start now, if so.
     held: Option<&'static str>,
     /// The custom host name for the next start.
@@ -284,6 +286,7 @@ impl Machine {
             asking: Arc::default(),
             answer_due: false,
             run: 0,
+            well: 0,
             held: None,
             hostname,
             still: None,
@@ -766,7 +769,9 @@ impl Machine {
         match h {
             Ok(h) => {
                 child.misses = 0;
-                if self.r.shared.lock().unwrap().status.state != State::Running {
+                // Not while a new version is being checked: it can be taken back, and then the tool fails as before.
+                if self.r.changes && self.well != self.run {
+                    self.well = self.run;
                     update::store::has_started(&self.r.home, &self.r.tool.name);
                 }
                 self.shared(|s| {

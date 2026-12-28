@@ -379,10 +379,10 @@ bring its store up to date at its next start. `about.json` says which version se
 - The backup is `~/.millryte/backups/<time>-before-leaving-<name of the folder>`, with a file for each tool that has a store. It is made from
   clones, so the records stay as they are, byte for byte.
 - **Without a backup, this Mac does not leave.** Nothing has been moved then, and the text says why and what to do: make room on the disk, or
-  replace a store that is damaged or move it away.
+  replace the folder of a tool whose store is damaged. The whole folder, because a `-wal` file that stays beside another store spoils it.
 - Leaving again, after a stop or an error, replaces the backup of the same folder.
 - `<tool>.not-started` beside a copy means that the tool has not run with these records yet. It goes when the tool is healthy for the first
-  time. Until then the backup is not deleted, and if the tool does not start, the menu and `millryte status` say where it is.
+  time, but not while a new version is being checked, which can still be taken back. Until then the backup is not deleted, and if the tool does not start, the menu and `millryte status` say where it is.
 
 To put a backup back, choose Stop in the menu if the tool still runs, and then:
 `rm -f <the store>-wal <the store>-shm <the store>-journal`, `cp <the backup> <the store>`. Do this only once a version of Millryte is

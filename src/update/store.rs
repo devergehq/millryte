@@ -33,7 +33,10 @@ pub enum Problem {
         need: u64,
         free: u64,
     },
-    /// SQLite will not work with the file as it is: not a database, damaged, not there, or not to be written to.
+    /// SQLite says so of what is in the file: it is no database, or not a whole one.
+    Damaged(String),
+    /// SQLite will not work with the file as it is, which says nothing about what is in it: not there, not to be opened, or not to be
+    /// written to.
     Refused(String),
     /// The backup is damaged or gone. The store was not touched.
     NoBackup(String),
@@ -53,7 +56,7 @@ impl std::fmt::Display for Problem {
                 let (need, free) = (mb(need), free / 1_000_000);
                 write!(f, "the disk needs {need} MB free, and has {free} MB")
             }
-            Problem::Refused(s) | Problem::Other(s) => f.write_str(s),
+            Problem::Damaged(s) | Problem::Refused(s) | Problem::Other(s) => f.write_str(s),
             Problem::NothingLeft => {
                 f.write_str("its data is gone, from its own place and from the backup")
             }
@@ -70,13 +73,13 @@ impl From<rusqlite::Error> for Problem {
         match e.sqlite_error().map(|e| e.extended_code) {
             Some(776 | 264) => Problem::NeedsRecovery,
             _ => match e.sqlite_error_code() {
+                Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt) => {
+                    Problem::Damaged(e.to_string())
+                }
                 // The last one is also the answer for another page size in WAL mode.
-                Some(
-                    ErrorCode::NotADatabase
-                    | ErrorCode::DatabaseCorrupt
-                    | ErrorCode::CannotOpen
-                    | ErrorCode::ReadOnly,
-                ) => Problem::Refused(e.to_string()),
+                Some(ErrorCode::CannotOpen | ErrorCode::ReadOnly) => {
+                    Problem::Refused(e.to_string())
+                }
                 _ => Problem::Other(e.to_string()),
             },
         }
@@ -200,7 +203,7 @@ fn check(c: &Connection) -> Result<()> {
     if says == "ok" {
         return Ok(());
     }
-    Err(Problem::Refused(format!("it is damaged: {says}")))
+    Err(Problem::Damaged(format!("it is damaged: {says}")))
 }
 
 /// Why there is no backup.
@@ -301,8 +304,17 @@ fn make(
     }
     File::open(&all)?.sync_all()?;
 
+    match (drop_old(&all, &whole, leaving), leaving) {
+        // It is whole, and that counts. The next one tries again.
+        (Err(e), Some(_)) => crate::tell!("millryte: an old backup could not be deleted: {e}"),
+        (deleted, _) => deleted?,
+    }
+    Ok(whole)
+}
+
+fn drop_old(all: &Path, whole: &Path, leaving: Option<&str>) -> std::io::Result<()> {
     // The one just made is not counted by its name: the clock may have been set back.
-    let mut old = list(&all, false)?;
+    let mut old = list(all, false)?;
     old.retain(|p| *p != whole);
     if let Some(end) = leaving {
         let is_same = |p: &PathBuf| p.to_str().is_some_and(|p| p.ends_with(end));
@@ -316,7 +328,7 @@ fn make(
     for p in &old[..spare] {
         std::fs::remove_dir_all(p)?;
     }
-    Ok(whole)
+    Ok(())
 }
 
 const NOT_STARTED: &str = "not-started";
@@ -464,7 +476,7 @@ pub fn keep(backup: &Path, store: &Path, quiet: &Quiet) -> Result<Kept> {
     match recover(store).and_then(|()| copy(store, &part)) {
         // An empty one is what a return that was cut off leaves.
         Ok(()) => nothing_new = is_empty(&part),
-        Err(Problem::Refused(_) | Problem::NeedsRecovery) => {
+        Err(Problem::Damaged(_) | Problem::Refused(_) | Problem::NeedsRecovery) => {
             remove_store(&part)?;
             // Nobody has it open, this process included, so the files themselves may be opened.
             for end in ["-wal", "-journal", ""] {
@@ -655,7 +667,7 @@ pub fn put_back(backup: &Path, store: &Path, quiet: &Quiet, kept: &Kept) -> Resu
         .and_then(|c| check(&c).map(|()| c))
         .map_err(|e| Problem::NoBackup(e.to_string()))?;
     match write_all(&from, store) {
-        Err(Problem::Refused(_) | Problem::NeedsRecovery) => {}
+        Err(Problem::Damaged(_) | Problem::Refused(_) | Problem::NeedsRecovery) => {}
         other => return other,
     }
     make_empty(store)?;
@@ -712,5 +724,21 @@ pub(super) fn remove(folder: &Path, patience: Duration) -> std::io::Result<()> {
             }
             other => return other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_is_in_a_file_makes_it_damaged() {
+        let d = tempfile::tempdir().unwrap();
+        // As with too many open files.
+        let cannot_open = about(&d.path().join("not there"));
+        assert!(matches!(cannot_open, Err(Problem::Refused(_))));
+        let at = d.path().join("s.db");
+        std::fs::write(&at, "no store at all, but long enough").unwrap();
+        assert!(matches!(about(&at), Err(Problem::Damaged(_))));
     }
 }

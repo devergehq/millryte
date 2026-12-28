@@ -305,10 +305,11 @@ pub fn prepare(
 fn uncounted(p: &Place, e: &Problem) -> String {
     let title = &p.title;
     match e {
-        Problem::Refused(_) => format!(
-            "The records of {title} could not be counted, because they are damaged: {e}. Nothing was changed. Put a copy that is whole in \
-             the place of {}, such as one from Time Machine, and join again",
-            p.store().display()
+        // The whole folder: a log of SQLite's that stays beside another store would spoil that one.
+        Problem::Damaged(_) => format!(
+            "The records of {title} could not be counted, because they are damaged: {e}. Nothing was changed. Stop {title} in the menu, and \
+             move the folder {} to another place. Put a whole copy of that folder there, such as one from Time Machine, and join again",
+            p.folder.display()
         ),
         _ => format!(
             "The records of {title} could not be counted: {e}. Nothing was changed. Try again in a minute"
@@ -648,12 +649,13 @@ pub fn back_up(
 /// Whatever is wrong, the user must have a way to leave in the end.
 fn not_backed_up(whose: Option<(&str, &Path)>, e: &Problem) -> String {
     let (why, help) = match (e, whose) {
-        (Problem::Refused(_), Some((title, store))) => (
+        // The whole folder, as in `uncounted`.
+        (Problem::Damaged(_), Some((title, store))) => (
             format!(", because the records of {title} are damaged: {e}"),
             format!(
-                "Put a copy that is whole in the place of {}, such as one from Time Machine. Or move that file to another place, and \
-                 {title} begins with no records. Then leave again",
-                store.display()
+                "Move the folder {} to another place. Put a whole copy of that folder there, such as one from Time Machine. Or put an \
+                 empty folder with the same name there, and {title} begins with no records. Then leave again",
+                store.parent().unwrap_or(store).display()
             ),
         ),
         (Problem::NoSpace { .. }, _) => (
@@ -746,6 +748,16 @@ mod tests {
         let e = not_backed_up(None, &e);
         let says = "could not be made: the disk needs 300 MB free, and has 120 MB. This Mac is still joined, and nothing was changed. \
                     Make room on the disk, and leave again";
+        assert!(e.ends_with(says), "{e}");
+    }
+
+    /// Too many open files, for example. Nobody may be told to begin with no records because of that.
+    #[test]
+    fn a_store_that_cannot_be_opened_is_not_called_damaged() {
+        let e = Problem::Refused("unable to open database file".into());
+        let e = not_backed_up(Some(("Floor", Path::new("/m/floor/floor.db"))), &e);
+        let says = "could not be made: unable to open database file. This Mac is still joined, and nothing was changed. \
+                    Try again in a minute";
         assert!(e.ends_with(says), "{e}");
     }
 }

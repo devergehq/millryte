@@ -451,3 +451,34 @@ fn if_leaving_cannot_be_saved_the_records_are_set_aside_again_at_once() {
     assert!(!w.home().join("backups").exists());
     w.is_clean();
 }
+
+/// It can be taken back, and then the tool fails as it did before.
+#[test]
+fn a_backup_from_leaving_is_named_until_a_tool_is_well_with_a_version_that_stays() {
+    let _budget = Budget::take(1);
+    let dir = tempfile::tempdir_in(budget::short()).unwrap();
+    let tool = serde_json::json!({ "name": "floor", "title": "Floor", "port": free(), "program": env!("CARGO_BIN_EXE_stand-in") });
+    let table = serde_json::json!({ "identifier": "test", "home": dir.path(), "tools": [tool] });
+    let file = dir.path().join("table.json");
+    std::fs::write(&file, table.to_string()).unwrap();
+    let backup = dir.path().join("backups/1-before-leaving-0");
+    std::fs::create_dir_all(&backup).unwrap();
+    for f in ["floor.db", "floor.not-started"] {
+        std::fs::write(backup.join(f), "").unwrap();
+    }
+    let timing = Timing {
+        health_every: Duration::from_millis(100),
+        ..Timing::default()
+    };
+    let tools = Supervisor::checking(&Config::load(&file).unwrap(), timing).unwrap();
+    soon("it runs", || {
+        tools.status().tools[0].state == State::Running
+    });
+    // Some more looks at its health.
+    std::thread::sleep(S(1));
+    let named = || millryte::update::store::before_leaving(dir.path(), "floor").is_some();
+    assert!(named(), "the version was not checked yet");
+    tools.accept_changes();
+    soon("it is still named", || !named());
+    tools.quit();
+}
