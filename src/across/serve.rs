@@ -141,6 +141,8 @@ impl<A: Approved + Sync> Records<A> {
             "stop" => {
                 let of: Of = read(with)?;
                 number(&of.number)?;
+                // It can overtake its call, which has a stream of its own. This notes a number that is not known, so that it never runs.
+                calls.became(mac, &of.number, None, Duration::ZERO);
                 calls.unwanted(mac, &of.number).map_err(cannot)?;
                 let why = "The command was ended on its own Mac";
                 json!({ "stopped": self.runner.stop(mac, &of.number, why) })
@@ -243,7 +245,7 @@ fn answer(number: &str, became: Became) -> Answer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::check::Mac;
     use super::super::run::tests::{in_time, runner};
     use super::*;
@@ -252,11 +254,12 @@ mod tests {
     use std::sync::Arc;
     use std::time::Instant;
 
-    const LAPTOP: &str = "3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a";
+    pub(in crate::across) const LAPTOP: &str =
+        "3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a";
     const DESK: &str = "d35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35c";
     const TOWER: &str = "c01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01d";
 
-    struct Macs(Mutex<Vec<&'static str>>);
+    pub(in crate::across) struct Macs(Mutex<Vec<&'static str>>);
     impl Approved for Macs {
         fn while_approved<T>(&self, id: &str, f: impl FnOnce(&Mac) -> T) -> Option<T> {
             let all = self.0.lock().unwrap();
@@ -268,27 +271,27 @@ mod tests {
         }
     }
 
-    struct Place {
-        dir: tempfile::TempDir,
-        records: Arc<Records<Macs>>,
+    pub(in crate::across) struct Place {
+        pub(in crate::across) dir: tempfile::TempDir,
+        pub(in crate::across) records: Arc<Records<Macs>>,
         _in_time: Arc<()>,
     }
 
-    fn number_of(n: u32) -> String {
+    pub(in crate::across) fn number_of(n: u32) -> String {
         format!("{n:032x}")
     }
 
-    fn command(n: u32, words: &str, args: Value) -> Value {
+    pub(in crate::across) fn command(n: u32, words: &str, args: Value) -> Value {
         json!({ "call": { "number": number_of(n), "kind": "command", "tool": "floor", "command": words, "args": args,
             "stdin": null, "start_within": 20, "from": { "session": "a" } } })
     }
 
-    fn say(n: u32, does: &str) -> Value {
+    pub(in crate::across) fn say(n: u32, does: &str) -> Value {
         command(n, "say", json!([["", does]]))
     }
 
     impl Place {
-        fn new() -> Place {
+        pub(in crate::across) fn new() -> Place {
             let (dir, r) = runner();
             let macs = Macs(Mutex::new(vec![LAPTOP, DESK]));
             Place {
@@ -324,7 +327,7 @@ mod tests {
             (serde_json::from_slice(&all[..at]).unwrap(), rest)
         }
 
-        fn ask(&self, line: Value) -> (Value, String) {
+        pub(in crate::across) fn ask(&self, line: Value) -> (Value, String) {
             self.ask_as(LAPTOP, line)
         }
 
@@ -334,17 +337,17 @@ mod tests {
             said["refused"]["code"].as_str().expect("a refusal").into()
         }
 
-        fn until(&self, file: &str) {
+        pub(in crate::across) fn until(&self, file: &str) {
             let start = Instant::now();
             while !self.dir.path().join(file).exists() {
                 assert!(start.elapsed() < Duration::from_secs(20), "{file}");
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        fn write(&self, name: &str, text: &str) {
+        pub(in crate::across) fn write(&self, name: &str, text: &str) {
             std::fs::write(self.dir.path().join(name), text).unwrap();
         }
-        fn starts(&self) -> usize {
+        pub(in crate::across) fn starts(&self) -> usize {
             let all = std::fs::read_to_string(self.dir.path().join("starts"));
             all.unwrap_or_default().lines().count()
         }
@@ -372,7 +375,7 @@ mod tests {
         let mut s = p.open(LAPTOP);
         let call = say(
             1,
-            "echo x > runs; while [ ! -e go ]; do sleep 0.02; done; echo done",
+            "echo x > runs; while [ ! -e go ] && kill -0 $PPID; do sleep 0.02; done; echo done",
         );
         s.write_all(format!("{call}\n").as_bytes()).unwrap();
         p.until("runs");
@@ -493,6 +496,19 @@ mod tests {
         p.records.removed(LAPTOP);
         assert_eq!(became(3)["answer"]["state"], "stopped");
         drop(first);
+    }
+
+    #[test]
+    fn a_stop_that_overtakes_its_call_keeps_it_from_running() {
+        let p = Place::new();
+        let stop = json!({ "stop": { "number": number_of(1) } });
+        assert_eq!(p.ask(stop).0, json!({ "stopped": false }));
+        p.write("inbox", "exec sleep 60");
+        let said = p.ask(command(1, "inbox", json!([["--wait"]]))).0;
+        assert_eq!(
+            (&said["answer"]["state"], p.starts()),
+            (&json!("unknown"), 0)
+        );
     }
 
     /// An answer that nobody got, and the messages in it.

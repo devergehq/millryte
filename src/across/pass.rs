@@ -1,0 +1,438 @@
+//! A joined Mac passes on what its agents say: "From the agent to the Millryte on its own Mac" in part 1.
+//!
+//! The launcher and the MCP process know the number of their call and ask again after a break. Here every connection is one stream, and
+//! nothing in it is changed. One thing is added: when the program is gone, the other Mac is told that nobody waits any more.
+
+use super::check::{Refused, LINE};
+use super::link::Road;
+use serde::de::IgnoredAny;
+use serde::Deserialize;
+use serde_json::json;
+use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result, Write};
+use std::net::Shutdown;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Of a `hello`, part 4.
+const HELLO: u64 = 16 * 1024;
+/// What follows a line.
+const BYTES: u64 = 64 * 1024 * 1024;
+/// For one read or write, while the program still has something to say.
+const SAYS: Duration = Duration::from_secs(30);
+/// After two minutes without this Mac, the other one ends what waits for it by itself.
+const TELL: Duration = Duration::from_secs(150);
+
+/// The line to say, and whether the two fit. Given what the other one said.
+pub type Hello = dyn Fn(&str) -> (String, bool) + Send + Sync;
+
+/// Answers at `calls.sock` from now on. The caller must be the only app in this folder.
+pub fn serve(home: &Path, hello: Arc<Hello>, road: Arc<dyn Road>) -> Result<()> {
+    let at = home.join("calls.sock");
+    match std::fs::remove_file(&at) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let l = UnixListener::bind(&at)?;
+    std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o600))?;
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(c) = c else {
+                // Out of files, for example. Do not spin.
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            };
+            let (hello, road) = (hello.clone(), road.clone());
+            std::thread::spawn(move || one(c, &*hello, &*road));
+        }
+    });
+    Ok(())
+}
+
+/// Every end without an answer looks the same to the program: it asks again by its number.
+fn one(c: UnixStream, hello: &Hello, road: &dyn Road) -> Option<()> {
+    c.set_read_timeout(Some(SAYS)).ok()?;
+    c.set_write_timeout(Some(SAYS)).ok()?;
+    let mut from = BufReader::new(&c);
+    let theirs = line(&mut from, HELLO)?;
+    let (ours, fit) = hello(std::str::from_utf8(&theirs).ok()?);
+    (&c).write_all(format!("{}\n", ours.trim_end()).as_bytes())
+        .ok()?;
+    if !fit {
+        return None;
+    }
+    let first = line(&mut from, LINE as u64 + 1)?;
+    let mut far = match road.open() {
+        Ok(far) => far,
+        Err(why) => return refuse(&c, &why),
+    };
+    // From here on, some of it can have arrived.
+    far.write_all(&first).ok()?;
+    let whole = pass(&mut from.take(BYTES + 1), |b| far.write_all(b)).ok()?;
+    if whole > BYTES {
+        return None;
+    }
+    far.finish().ok()?;
+    // Some commands wait for hours. The link says when it is broken.
+    far.limit(None).ok()?;
+    let Some(number) = waits_for(&first) else {
+        return pass(&mut far, |b| (&c).write_all(b)).ok().map(|_| ());
+    };
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            until_gone(&c);
+            if !done.load(SeqCst) {
+                tell(road, &number);
+            }
+        });
+        let mut there = true;
+        let _ = pass(&mut far, |b| {
+            (&c).write_all(b).inspect_err(|_| there = false)
+        });
+        done.store(there && !is_gone(&c, 0), SeqCst);
+        // This wakes the thread above, too. Not `Both`, which macOS refuses once the program has closed its direction.
+        let _ = c.shutdown(Shutdown::Write);
+    });
+    Some(())
+}
+
+/// With its end. `None` if it is longer, or cut off.
+fn line(from: &mut impl BufRead, most: u64) -> Option<Vec<u8>> {
+    let mut line = vec![];
+    from.take(most).read_until(b'\n', &mut line).ok()?;
+    line.ends_with(b"\n").then_some(line)
+}
+
+fn refuse(mut c: &UnixStream, why: &Refused) -> Option<()> {
+    let line = json!({ "refused": why });
+    c.write_all(format!("{line}\n").as_bytes()).ok()?;
+    // Closed with something unread, it could lose the answer.
+    c.shutdown(Shutdown::Write).ok()?;
+    pass(&mut c.take(BYTES), |_| Ok(())).ok().map(|_| ())
+}
+
+/// Each piece at once, up to the end.
+fn pass(from: &mut impl Read, mut to: impl FnMut(&[u8]) -> Result<()>) -> Result<u64> {
+    let mut all = 0;
+    let mut piece = vec![0; 64 * 1024];
+    loop {
+        match from.read(&mut piece) {
+            Ok(0) => return Ok(all),
+            Ok(n) => {
+                to(&piece[..n])?;
+                all += n as u64;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The number of the call, if the program waits for its end.
+fn waits_for(line: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Of {
+        number: String,
+        #[serde(default)]
+        wait: bool,
+    }
+    #[derive(Deserialize)]
+    struct Line {
+        call: Option<Of>,
+        ask: Option<Of>,
+        #[serde(flatten)]
+        _other: std::collections::BTreeMap<String, IgnoredAny>,
+    }
+    let line: Line = serde_json::from_slice(line).ok()?;
+    let ask = line.ask.filter(|a| a.wait);
+    line.call.or(ask).map(|of| of.number)
+}
+
+/// The program has closed all of its end. Before that it closes one direction, once it has said everything, and that is no reason to leave.
+fn is_gone(c: &UnixStream, wait: i32) -> bool {
+    let mut p = libc::pollfd {
+        fd: c.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // macOS says so only to one who asks whether it can write. Then it answers at once, so there is nothing to wait in.
+    p.events = libc::POLLOUT;
+    let n = unsafe { libc::poll(&mut p, 1, wait) };
+    n > 0 && p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+}
+
+fn until_gone(c: &UnixStream) {
+    // Woken by the system when it is, and not by looking again and again.
+    let queue = unsafe { libc::kqueue() };
+    if queue < 0 {
+        while !is_gone(c, 0) {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        return;
+    }
+    let mut look: libc::kevent = unsafe { std::mem::zeroed() };
+    look.ident = c.as_raw_fd() as usize;
+    look.filter = libc::EVFILT_WRITE;
+    // Said once at each change, or a socket that can be written to would wake it all the time.
+    look.flags = libc::EV_ADD | libc::EV_CLEAR;
+    let mut said: libc::kevent = unsafe { std::mem::zeroed() };
+    let mut first: *const libc::kevent = &look;
+    loop {
+        let n = unsafe {
+            libc::kevent(
+                queue,
+                first,
+                (!first.is_null()).into(),
+                &mut said,
+                1,
+                std::ptr::null(),
+            )
+        };
+        first = std::ptr::null();
+        let error = n < 0 && Error::last_os_error().kind() != ErrorKind::Interrupted;
+        if error || (n > 0 && said.flags & (libc::EV_EOF | libc::EV_ERROR) != 0) {
+            break;
+        }
+    }
+    unsafe { libc::close(queue) };
+}
+
+/// Until the other Mac has heard it. If it cannot be reached for so long, it has ended the command by itself.
+fn tell(road: &dyn Road, number: &str) {
+    let line = json!({ "stop": { "number": number } });
+    let once = || -> Result<bool> {
+        let Ok(mut far) = road.open() else {
+            return Ok(false);
+        };
+        far.write_all(format!("{line}\n").as_bytes())?;
+        far.finish()?;
+        let mut said = vec![];
+        far.take(HELLO).read_to_end(&mut said)?;
+        Ok(said.ends_with(b"\n"))
+    };
+    let start = Instant::now();
+    while !once().unwrap_or(false) && start.elapsed() < TELL {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::check::{Approved, Code};
+    use super::super::link::Stream;
+    use super::super::serve::tests::{command, number_of, say, Place, LAPTOP};
+    use super::super::serve::Records;
+    use super::*;
+    use serde_json::Value;
+    use std::sync::Mutex;
+
+    /// The link: two ends on this Mac, and the real answers behind it.
+    struct Link<A> {
+        records: Arc<Records<A>>,
+        down: AtomicBool,
+        /// The far ends of all streams so far.
+        streams: Mutex<Vec<UnixStream>>,
+    }
+
+    impl<A: Approved + Sync + Send + 'static> Road for Link<A> {
+        fn open(&self) -> std::result::Result<Box<dyn Stream>, Refused> {
+            if self.down.load(SeqCst) {
+                let why = "Tower cannot be reached";
+                return Err(Refused::new(Code::Unavailable, why));
+            }
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            self.streams
+                .lock()
+                .unwrap()
+                .push(theirs.try_clone().unwrap());
+            let records = self.records.clone();
+            std::thread::spawn(move || records.serve(LAPTOP, Box::new(theirs)));
+            Ok(Box::new(ours))
+        }
+    }
+
+    impl<A> Link<A> {
+        fn opened(&self) -> usize {
+            self.streams.lock().unwrap().len()
+        }
+        fn cut(&self) {
+            self.down.store(true, SeqCst);
+            for s in &*self.streams.lock().unwrap() {
+                let _ = s.shutdown(Shutdown::Write);
+            }
+        }
+    }
+
+    /// This Mac, with its own folder.
+    macro_rules! joined {
+        ($place:ident, $link:ident, $home:ident) => {
+            let $place = Place::new();
+            let $link = Arc::new(Link {
+                records: $place.records.clone(),
+                down: AtomicBool::new(false),
+                streams: Mutex::default(),
+            });
+            let $home = tempfile::tempdir().unwrap();
+            serve($home.path(), Arc::new(hello), $link.clone()).unwrap();
+        };
+    }
+
+    fn hello(theirs: &str) -> (String, bool) {
+        ("ours".into(), theirs == "fits\n")
+    }
+
+    /// Everything said, and one direction closed.
+    fn send(home: &tempfile::TempDir, text: &str) -> UnixStream {
+        let mut c = UnixStream::connect(home.path().join("calls.sock")).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        c.write_all(text.as_bytes()).unwrap();
+        let _ = c.shutdown(Shutdown::Write);
+        c
+    }
+
+    fn rest(mut c: UnixStream) -> String {
+        let mut all = String::new();
+        c.read_to_string(&mut all).unwrap();
+        all
+    }
+
+    fn state(p: &Place, n: u32, wait: bool) -> Value {
+        let ask = json!({ "ask": { "number": number_of(n), "age": 1, "wait": wait } });
+        p.ask(ask).0["answer"]["state"].take()
+    }
+
+    #[test]
+    fn a_call_and_its_answer_arrive_unchanged() {
+        joined!(p, link, home);
+        let call = say(1, "echo out; echo e >&2; exit 3");
+        let said = rest(send(&home, &format!("fits\n{call}\n")));
+        let (line, out) = p.ask(call);
+        let (hello, said) = said.split_once('\n').unwrap();
+        let (said, after) = said.split_once('\n').unwrap();
+        assert_eq!(hello, "ours");
+        assert_eq!(serde_json::from_str::<Value>(said).unwrap(), line);
+        assert_eq!((after, &*out), ("out\ne\n", "out\ne\n"));
+        // It was given its answer, so nobody is told that it is gone.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!((link.opened(), p.starts()), (1, 1));
+    }
+
+    #[test]
+    fn only_this_user_can_open_it_and_a_new_app_takes_it_over() {
+        joined!(_p, link, home);
+        let at = home.path().join("calls.sock");
+        let mode = std::fs::metadata(at).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let other = |_: &str| ("new".into(), false);
+        serve(home.path(), Arc::new(other), link).unwrap();
+        assert_eq!(rest(send(&home, "fits\n")), "new\n");
+    }
+
+    #[test]
+    fn nothing_is_sent_before_there_is_a_whole_line_of_one_that_fits() {
+        joined!(_p, link, home);
+        let call = say(1, "echo a").to_string();
+        assert_eq!(rest(send(&home, &format!("older\n{call}\n"))), "ours\n");
+        assert_eq!(rest(send(&home, &format!("fits\n{call}"))), "ours\n");
+        assert_eq!(rest(send(&home, "fits\n")), "ours\n");
+        assert_eq!(rest(send(&home, "fits")), "");
+        assert_eq!(link.opened(), 0);
+    }
+
+    #[test]
+    fn without_a_link_it_says_why() {
+        joined!(p, link, home);
+        link.cut();
+        let said = rest(send(&home, &format!("fits\n{}\n", say(1, "echo a"))));
+        let said: Value = serde_json::from_str(said.lines().nth(1).unwrap()).unwrap();
+        let why = "Tower cannot be reached. Nothing was done.";
+        assert_eq!(
+            said,
+            json!({ "refused": { "code": "unavailable", "text": why } })
+        );
+        assert_eq!(p.starts(), 0);
+    }
+
+    #[test]
+    fn a_command_ends_with_the_program_that_waits_for_it() {
+        joined!(p, link, home);
+        p.write("inbox", "echo x > waits; exec sleep 60");
+        let call = command(1, "inbox", json!([["--wait"]]));
+        let c = send(&home, &format!("fits\n{call}\n"));
+        p.until("waits");
+        // It has closed one direction, and is still there.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!((state(&p, 1, false), link.opened()), (json!("running"), 1));
+        let start = Instant::now();
+        drop(c);
+        assert_eq!(state(&p, 1, true), "stopped");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_program_that_goes_while_the_link_is_down_is_told_once_it_is_back() {
+        joined!(p, link, home);
+        p.write("inbox", "echo x > waits; exec sleep 60");
+        let call = command(1, "inbox", json!([["--wait"]]));
+        let _first = send(&home, &format!("fits\n{call}\n"));
+        p.until("waits");
+        link.cut();
+        // The program saw the end, and asks. While it does, the link is there again.
+        link.down.store(false, SeqCst);
+        let ask = json!({ "ask": { "number": number_of(1), "age": 1, "wait": true } });
+        let c = send(&home, &format!("fits\n{ask}\n"));
+        while link.opened() < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        link.down.store(true, SeqCst);
+        drop(c);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(state(&p, 1, false), "running");
+        link.down.store(false, SeqCst);
+        assert_eq!(state(&p, 1, true), "stopped");
+    }
+
+    #[test]
+    fn a_link_that_breaks_ends_the_connection_and_not_the_call() {
+        joined!(p, link, home);
+        let call = say(
+            1,
+            "echo x > runs; while [ ! -e go ] && kill -0 $PPID; do sleep 0.02; done; echo done",
+        );
+        let c = send(&home, &format!("fits\n{call}\n"));
+        p.until("runs");
+        link.cut();
+        assert_eq!(rest(c), "ours\n");
+        assert_eq!(state(&p, 1, false), "running");
+        p.write("go", "");
+        assert_eq!(state(&p, 1, true), "ended");
+        assert_eq!(p.starts(), 1);
+    }
+
+    #[test]
+    fn it_knows_whose_end_the_program_waits_for() {
+        let of = |line: Value| waits_for(line.to_string().as_bytes());
+        assert_eq!(
+            of(json!({ "call": { "number": "1", "x": [1] } })),
+            Some("1".into())
+        );
+        assert_eq!(
+            of(json!({ "ask": { "number": "1", "wait": true } })),
+            Some("1".into())
+        );
+        for line in [
+            json!({ "ask": { "number": "1", "age": 1 } }),
+            json!({ "got": { "number": "1" } }),
+            json!({ "stop": { "number": "1" } }),
+            json!({ "list": {} }),
+            json!([]),
+        ] {
+            assert_eq!(of(line), None);
+        }
+    }
+}

@@ -615,6 +615,8 @@ pub(super) mod tests {
 
     /// Plays the Floor. The text of `floor say` and of `floor_say` is what it does, as a line of shell. `floor inbox` runs the file
     /// `inbox`. Each start leaves a line in `starts`.
+    ///
+    /// Its loops end with `kill -0 $PPID` once the test is gone. Otherwise they would go on after a run that was cut off.
     const TOOL: &str = r#"#!/bin/sh
 cd "$PLACE"; echo x >> starts
 case $1 in
@@ -800,7 +802,7 @@ esac
         let p = Place::new();
         let show =
             "echo $MILLRYTE_CALLER; echo $MILLRYTE_LOCK_FD $MILLRYTE_SWAPS; echo hold > held; \
-                    while [ -e held ]; do sleep 0.02; done; read x || echo no input";
+                    while [ -e held ] && kill -0 $PPID; do sleep 0.02; done; read x || echo no input";
         let c = p.say(1, show);
         std::thread::scope(|s| {
             s.spawn(|| p.r.run(&c, steady()).unwrap());
@@ -874,7 +876,7 @@ esac
         // It does not listen to SIGTERM, and is gone within five seconds.
         p.write(
             "inbox",
-            "trap '' TERM; echo $$ > pid; while :; do sleep 0.1; done",
+            "trap '' TERM; echo $$ > pid; while kill -0 $PPID; do sleep 0.1; done",
         );
         let (waits, other) = (p.inbox(1), p.say(2, "echo $$ > other; sleep 1; echo done"));
         std::thread::scope(|s| {
