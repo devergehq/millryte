@@ -301,11 +301,16 @@ impl<A: Approved + Sync> Records<A> {
             macs: &self.macs,
         };
         // A command with files has its time to start from when they are there. Whoever started it waits for as long as they need.
+        // An agent does not wait for its tool so long.
         let ready = Cell::new(came);
         let bring = |all: &Incoming| {
-            let until = steady() + FILES.as_millis() as i64;
+            let until = if all.for_an_agent {
+                came + all.start_within as i64 * 1000
+            } else {
+                steady() + FILES.as_millis() as i64
+            };
             let folder = self.runner.folders.bring(mac, all, stream, until)?;
-            if !all.files.is_empty() {
+            if !all.files.is_empty() && !all.for_an_agent {
                 ready.set(steady());
             }
             Ok(folder)
@@ -702,6 +707,26 @@ pub(super) mod tests {
         Socket(&s).read_to_string(&mut said).unwrap();
         assert!(said.contains(r#""state":"ended""#), "{said}");
         assert_eq!(p.starts(), 1);
+    }
+
+    /// An agent gives up after the time that its call names, so its tool may not start later than that.
+    #[test]
+    fn pictures_that_come_too_slowly_for_an_agent_start_nothing() {
+        let p = Place::new();
+        let mut s = p.open(LAPTOP);
+        let call = json!({ "call": { "number": number_of(1), "kind": "tool", "tool": "drafting-desk", "command": "drafting_add",
+            "arguments": { "session": "a", "figures": [{ "png": { "file": 0 } }] }, "stdin": null, "start_within": 1,
+            "from": { "session": "a" }, "files": [{ "name": "a.png", "size": 4, "modified": 1 }] } });
+        s.write_all(format!("{call}\n").as_bytes()).unwrap();
+        for b in b"slow" {
+            std::thread::sleep(Duration::from_millis(500));
+            // It can have been refused already.
+            let _ = s.write_all(&[*b]);
+        }
+        let mut said = String::new();
+        Socket(&s).read_to_string(&mut said).unwrap();
+        assert!(said.contains(r#""code":"updating""#), "{said}");
+        assert_eq!(p.starts(), 0);
     }
 
     #[test]

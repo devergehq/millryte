@@ -1,9 +1,12 @@
-//! The files that a command names, for the Mac with the records: part 6 of docs/mac-agreement.md.
+//! The files that a command or an agent tool names, for the Mac with the records: part 6 of docs/mac-agreement.md.
 //!
 //! **Only what the fixed list marks is opened**, by this process, with the rights of the agent that started it. All of it is read before
 //! anything is sent, and what was read is what is sent. An error is for the agent, and then nothing was done.
+//!
+//! For an agent tool these are pictures, and `figures.rs` says which.
 
-use super::list::Takes;
+use super::figures;
+use super::list::{Lists, Takes};
 use super::words::Sent;
 use serde::de::IgnoredAny;
 use serde_json::{json, Value};
@@ -29,7 +32,7 @@ pub struct Files {
     there: String,
 }
 
-/// What the agent wrote before the name of a file, by the place of its argument: `run/` of `run/evidence.json`, and of `--dir run`.
+/// What the agent wrote before the name of a file, by the place of its argument, or for an agent tool by its place among the files: `run/` of `run/evidence.json`, and of `--dir run`.
 #[derive(Clone, Default)]
 pub struct Places(BTreeMap<usize, String>);
 
@@ -49,16 +52,45 @@ fn cannot_be_read(path: &str, e: std::io::Error) -> Not {
 }
 
 impl Files {
-    /// Puts the numbers of the files in the place of their paths. `input` is what was read from standard input, for the next time.
-    pub fn of(sent: &mut Sent, there: &str, input: &mut Option<Vec<u8>>) -> Result<Files, Not> {
-        let mut all = Files {
+    fn none(there: &str) -> Files {
+        Files {
             list: vec![],
             contents: vec![],
             stdin: None,
             places: Places::default(),
             left: BYTES,
             there: there.into(),
-        };
+        }
+    }
+
+    /// The same for an agent tool. This process runs outside the sandbox that the agent may have, so it reads pictures only, and not from
+    /// everywhere.
+    pub fn of_a_tool(name: &str, arguments: &mut Value, there: &str) -> Result<Files, Not> {
+        let mut all = Files::none(there);
+        let marked = Lists::built_in().files_of(name, arguments);
+        if marked.is_empty() {
+            return Ok(all);
+        }
+        let places = figures::Places::here()
+            .map_err(|e| nothing(format!("The folder of this session cannot be read: {e}")))?;
+        for (n, v) in marked.into_iter().enumerate() {
+            // Whatever else stands there is for the other Mac to refuse.
+            let Some(path) = v.as_str().map(String::from) else {
+                continue;
+            };
+            let picture = figures::read(&path, &places).map_err(nothing)?;
+            let name = Path::new(&path).file_name().unwrap_or_default();
+            let i = all.list.len();
+            all.take(&name.to_string_lossy(), &path, picture, now())?;
+            all.places.0.insert(n, before_name(&path));
+            *v = json!({ "file": i });
+        }
+        Ok(all)
+    }
+
+    /// Puts the numbers of the files in the place of their paths. `input` is what was read from standard input, for the next time.
+    pub fn of(sent: &mut Sent, there: &str, input: &mut Option<Vec<u8>>) -> Result<Files, Not> {
+        let mut all = Files::none(there);
         let text = |args: &[Value], n: usize| args[n][1].as_str().unwrap_or_default().to_string();
         let is_input = |takes: &Takes, path: &str| {
             matches!(takes, Takes::File { stdin: true, .. }) && path == "-"
@@ -204,9 +236,8 @@ impl Files {
                 input.insert(all).clone()
             }
         };
-        let now = SystemTime::UNIX_EPOCH.elapsed();
         self.stdin = Some(self.list.len());
-        self.take("stdin", "-", all, now.map_or(0, |d| d.as_secs() as i64))
+        self.take("stdin", "-", all, now())
     }
 
     /// `path` is as the agent knows it.
@@ -260,6 +291,12 @@ impl Files {
             self.there
         ))
     }
+}
+
+/// For contents without a time that anything goes by.
+fn now() -> i64 {
+    let now = SystemTime::UNIX_EPOCH.elapsed();
+    now.map_or(0, |d| d.as_secs() as i64)
 }
 
 /// `run/` of `run/evidence.json`.
@@ -344,6 +381,19 @@ impl Places {
         }
         new.extend(rest);
         new
+    }
+
+    /// The same in every text of an answer for an agent. One can be JSON itself.
+    pub fn put_back_in(&self, folder: &str, v: &mut Value) {
+        match v {
+            Value::String(s) => {
+                let new = self.put_back(folder, std::mem::take(s).into_bytes());
+                *s = String::from_utf8_lossy(&new).into_owned();
+            }
+            Value::Array(all) => all.iter_mut().for_each(|v| self.put_back_in(folder, v)),
+            Value::Object(all) => all.values_mut().for_each(|v| self.put_back_in(folder, v)),
+            _ => {}
+        }
     }
 
     /// For `/2/shots/a.png` the path before `shots`, and how much of this it stands for.

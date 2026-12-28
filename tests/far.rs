@@ -1967,3 +1967,94 @@ fn on_a_mac_alone_a_command_with_files_is_the_same_as_ever() {
     );
     assert!(!t.at(".millryte/calls").exists());
 }
+
+/// The parts of a PNG, with this in the middle.
+fn png(of: &[u8]) -> Vec<u8> {
+    let mut all = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (name, holds) in [(b"IHDR", &[0u8; 13][..]), (b"IDAT", of), (b"IEND", &[][..])] {
+        all.extend((holds.len() as u32).to_be_bytes());
+        all.extend(name);
+        all.extend(holds);
+        all.extend([0; 4]);
+    }
+    all
+}
+
+/// What the tool does with the path that it was given.
+const LOOKS: &str = r#"f="${line#*\"png\":\"}"; f="${f%%\"*}"; cp "$f" got.png; n=$(find "$HERE" -type f | wc -l); "#;
+
+#[test]
+fn the_pictures_of_an_agent_tool_arrive_and_their_paths_are_those_of_the_agent() {
+    let t = Two::desks();
+    let picture = png(&vec![7; 300_000]);
+    t.puts("a \"b\"/login.png", &picture);
+    t.puts("other/login.png", png(b"other"));
+    let here = t.at("work").canonicalize().unwrap();
+    let path = |f: &str| here.join(f).to_str().unwrap().to_string();
+    let first = path("a \"b\"/login.png");
+    let what = json!({ "session": "a", "figures": [
+        { "title": "Login", "png": first },
+        { "title": "None", "png": null },
+        { "title": "Other", "png": path("other/login.png") },
+    ] });
+    let mut s = Session::new(&t, "drafting-desk");
+    s.open();
+    t.writes(
+        "call",
+        &format!(r#"{LOOKS} TEXT="$((n)) files, first $f.""#),
+    );
+    let id = s.call("drafting_add", what.clone());
+    assert_eq!(s.text(id), format!("2 files, first {first}."));
+    let got = std::fs::read(t.there.path().join("got.png")).unwrap();
+    assert!(got == picture, "{} bytes", got.len());
+    t.no_folder_stays();
+    // An answer that is JSON stays JSON.
+    t.writes(
+        "call",
+        &format!(r#"{LOOKS} TEXT='{{\"file\":\"'"$f"'\"}}'"#),
+    );
+    let id = s.call("drafting_add", what);
+    let text = s.text(id);
+    let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    assert_eq!(v["file"], first);
+}
+
+#[test]
+fn a_picture_that_may_not_be_read_is_refused_before_anything_leaves_this_mac() {
+    let t = Two::desks();
+    t.puts("good.png", png(b"x"));
+    t.puts("text.png", "a secret");
+    t.puts("../.ssh/a.png", png(b"x"));
+    let here = t.at("work").canonicalize().unwrap();
+    symlink(t.at(".ssh/a.png"), here.join("link.png")).unwrap();
+    t.writes("call", "TEXT=ran");
+    let mut s = Session::new(&t, "drafting-desk");
+    s.open();
+    let hidden = here.parent().unwrap().join(".ssh/a.png");
+    let path = |f: &str| here.join(f).to_str().unwrap().to_string();
+    let good = path("good.png");
+    for (bad, says) in [
+        ("good.png".to_string(), "is not a full path"),
+        (path("no.png"), "No such file or directory"),
+        (path("text.png"), "is not a PNG"),
+        (
+            path("link.png"),
+            "is in no folder that figures are read from",
+        ),
+        (
+            hidden.to_str().unwrap().into(),
+            "is in no folder that figures are read from",
+        ),
+    ] {
+        // Also when another one is good.
+        let what = json!({ "session": "a", "figures": [{ "png": good }, { "png": bad }] });
+        let id = s.call("drafting_add", what);
+        let text = s.text(id);
+        assert!(text.starts_with("NO: "), "{bad}: {text}");
+        assert!(text.contains(says) && text.contains(&bad), "{bad}: {text}");
+        assert!(text.ends_with("Nothing was done."), "{bad}: {text}");
+        assert!(!text.contains("a secret"), "{text}");
+    }
+    assert_eq!(t.link.numbers("call"), Vec::<String>::new());
+    assert_eq!(t.folders(), 0);
+}
