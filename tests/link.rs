@@ -144,7 +144,7 @@ impl Mac {
     }
 
     fn key(&self) -> Key {
-        match keep::load(self.dir.path(), self.name).unwrap() {
+        match keep::load(self.dir.path(), &|| self.name.into()).unwrap() {
             keep::Found::Good(_, k) => k,
             _ => panic!("no key"),
         }
