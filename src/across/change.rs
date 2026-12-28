@@ -519,7 +519,15 @@ mod tests {
 
     #[test]
     fn an_answer_that_cannot_be_read_means_that_nobody_knows() {
-        for bad in ["", "hello", "HTTP/1.1 200 OK\r\nA: b\nC: d\r\n\r\n"] {
+        for bad in [
+            "",
+            "hello",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nA: b\nC: d\r\n\r\n",
+            // Without a length, and with two.
+            "HTTP/1.1 200 OK\r\n\r\nhello",
+            "HTTP/1.1 403 Forbidden\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        ] {
             let (port, made) = answers(bad);
             let p = Place::new(port);
             let known = json!({ "answer": { "number": number_of(1), "state": "unknown" } });

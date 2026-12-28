@@ -248,7 +248,7 @@ On a joined Mac, Millryte holds the tools' usual ports, on that Mac only, and pa
 {"answer":{"status":200,"headers":[["content-type","text/html"],["set-cookie","…"]],"stdout":412}}
 ```
 
-The second line is the answer, and the body follows it. `stdout` is its size, or `null` if only its end shows it. **The Mac with the records finishes the stream only after the whole body.** So the other
+The second line is the answer, and the body follows it. `stdout` is its size, or `null` if the tool sends it in chunks, so that only its end shows it. An answer with neither a length nor chunks is refused, but for `HEAD`, `204` and `304`, which have no body: nobody could tell its end from a break. **The Mac with the records finishes the stream only after the whole body.** So the other
 one never takes a page that was cut off for a whole one. A refusal comes in place of the answer, never after a part of it.
 
 #### A change on a page
@@ -263,7 +263,7 @@ It is made once, or not at all, as any call. The tool runs already, so what take
 - **What the page sends and what it is answered is in memory only**, never in a file, a log or a message, and neither is a hash of it. It can hold a passphrase, and an agent there could read a file. `calls.db` has the line of the list and the status.
 - So **the answer is given once**. Whoever asks later, or sends the same number again, gets `state` and `status`, without `headers` and `stdout`, and no bytes follow. There is no `exit`.
 - A `stop` keeps one that has not started from starting. One that its tool has goes to its end.
-- A tool that has not answered after 2 minutes, or whose answer cannot be read: `unknown`.
+- A tool that has not answered after 2 minutes: `unknown`. The same for an answer that [breaks a rule](#what-a-page-request-may-say): the tool can have made the change by then, whatever status it gives.
 
 If the answer got lost, the `status` says what became of it:
 
@@ -425,8 +425,8 @@ The joined Mac looks at its own copy of the list first, to save a trip and to gi
 | The value of a header | Visible ASCII characters, spaces and tabs |
 | A body | Only in a `call`. A `page` that announces one is refused |
 
-- **These headers are thrown away and set anew by Millryte**, in any spelling: `Host`, `Origin`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `Expect`, `TE`, `Trailer`, every one that begins with `Proxy-`, and
-  `Millryte-Caller` and `Millryte-Says`. `Content-Length` is the size of the body that really came.
+- **These headers are thrown away and set anew by Millryte**, in any spelling: `Host`, `Origin`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `Expect`, `TE`, `Trailer`, and every one that
+  begins with `Proxy-` or `Millryte-`. Of the last kind there are `Millryte-Caller` and `Millryte-Says`, and a later version can have more. `Content-Length` is the size of the body that really came.
 - **Every request has a connection of its own** to the tool, with `Connection: close`. Millryte reads one answer from it and closes it.
 - **A `{…}` in the list stands for exactly one part of the path**, compared before anything is decoded. What stands after `?` is not compared, and is passed on.
 - **`unless:<field>`** makes a change a sign-off if its body has this field with anything but `false`. A body that is not one JSON object, or that has the field twice, is refused: the tool could read it in another way.

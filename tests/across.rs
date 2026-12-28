@@ -5,6 +5,8 @@
 mod budget;
 
 use budget::Budget;
+use millryte::across::link::Road;
+use millryte::link::{find, Link, LinkState, Pace, With};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -311,6 +313,98 @@ fn a_command_of_a_joined_mac_runs_on_the_one_with_the_records() {
     let (code, _, err) = mac.say("echo no");
     assert_eq!(code, Some(77), "{err}");
     assert_eq!((hub.starts(), mac.starts()), (before, 1));
+}
+
+/// No app asks for a page yet, and `calls.sock` rightly refuses to. So once two apps have joined, this takes the place of the joined one, with
+/// its key, and speaks to the other over the link.
+#[test]
+fn a_page_of_the_mac_with_the_records_is_read_and_changed_over_the_link() {
+    let _budget = Budget::take(8);
+    let (hub, mut mac) = (Mac::new(), Mac::new());
+    mac.joins(&hub);
+    mac.kills_its_app();
+    let link = Link::start(With {
+        own: None,
+        home: mac.at(".millryte"),
+        real: false,
+        port: mac.port,
+        pace: Pace::default(),
+        near: find::at_home,
+        name: Box::new(|| "Laptop".into()),
+        tools: Box::new(Default::default),
+        still: Box::new(|write| {
+            write();
+            Ok(())
+        }),
+        calls: None,
+    });
+    mac.waits_for("not connected again", || {
+        let joined = link.status().and_then(|s| s.joined);
+        joined.is_some_and(|j| j.state == LinkState::Connected)
+    });
+    // The first line of the answer, and what stands behind it. An error if the stream was not finished.
+    let sends = |line: Value, body: &str| -> (Value, String) {
+        let mut s = link.handle().open().expect("a stream");
+        write!(s, "{line}\n{body}").unwrap();
+        s.finish().unwrap();
+        let mut all = String::new();
+        s.read_to_string(&mut all).unwrap();
+        let (first, rest) = all.split_once('\n').expect("a line");
+        (serde_json::from_str(first).unwrap(), rest.into())
+    };
+    let ask = |line: Value| sends(line, "");
+    let page = |method: &str, path: &str| json!({ "page": { "tool": "floor", "method": method, "path": path, "headers": [] } });
+
+    let (said, body) = ask(page("GET", "/health"));
+    assert_eq!(said["answer"]["status"], 200, "{said}");
+    assert_eq!(said["answer"]["stdout"], body.len());
+    let health: Value = serde_json::from_str(&body).unwrap();
+    // Not the Floor of this Mac.
+    assert_eq!(health["store"]["path"], json!(hub.at("data/store.db")));
+    let (said, body) = ask(page("GET", "/"));
+    assert_eq!(said["answer"]["status"], 200, "{said}");
+    assert!(body.starts_with("This is a test page"), "{body}");
+
+    for (line, code) in [
+        (
+            page("GET", "/ HTTP/1.1\r\nHost: x\r\n\r\nPOST /use"),
+            "malformed",
+        ),
+        (page("GET", "/a%2fb"), "malformed"),
+        (page("POST", "/use"), "malformed"),
+    ] {
+        let (said, body) = ask(line);
+        assert_eq!((&said["refused"]["code"], &*body), (&json!(code), ""));
+    }
+
+    // A change that `/health` shows.
+    let number = |n: u32| format!("{n:032x}");
+    let change = |n: u32, tool: &str, path: &str, body: &str| {
+        let line = json!({ "call": { "number": number(n), "kind": "page", "tool": tool, "method": "POST", "path": path,
+            "headers": [["Origin", "http://localhost:1"]], "start_within": 20,
+            "files": [{ "name": "", "size": body.len(), "modified": 0 }] } });
+        sends(line, body).0
+    };
+    let unsent = || {
+        let health: Value = serde_json::from_str(&ask(page("GET", "/health")).1).unwrap();
+        health["unsent"].clone()
+    };
+    let (yes, no) = (r#"{"unsent":true}"#, r#"{"unsent":false}"#);
+    let said = change(1, "floor", "/use", yes);
+    assert_eq!(said["answer"]["status"], 204, "{said}");
+    assert_eq!(unsent(), true);
+    assert_eq!(change(2, "floor", "/use", no)["answer"]["status"], 204);
+    assert_eq!(unsent(), false);
+    // The first one again. Only that it was made is said, and it is not made a second time.
+    let known = json!({ "answer": { "number": number(1), "state": "ended", "status": 204 } });
+    assert_eq!(change(1, "floor", "/use", yes), known);
+    assert_eq!(unsent(), false);
+    let said = change(3, "rulebook", "/decide", "{}");
+    assert_eq!(said["refused"]["code"], "sign_off", "{said}");
+
+    // No command was run for any of it.
+    assert_eq!(hub.starts(), 0);
+    link.shut_down();
 }
 
 /// One session, as an agent's program has it.

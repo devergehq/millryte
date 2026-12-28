@@ -427,7 +427,7 @@ impl<A: Approved + Sync> Records<A> {
 
     /// Said by the link. Its streams have nobody at the other end any more.
     pub fn broke(&self, connection: u64) {
-        // First, so that a page that begins now sees it.
+        // First, so that a page that begins now sees it: it is noted before it looks. No test can hit that moment.
         self.listeners().broke(connection);
         self.pages.broke(connection);
         self.runner.calls.look_again();

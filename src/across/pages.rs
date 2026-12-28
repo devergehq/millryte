@@ -23,7 +23,8 @@ const AT_ONCE: usize = 96;
 /// How much is read ahead, in pieces. The rulebook answers one after the other, and a slow link must not hold it up.
 const PIECE: usize = 64 << 10;
 const AHEAD: usize = 16;
-/// Until a tool has taken a request. That is no wait for its answer.
+/// Until a tool has taken a request. That is no wait for its answer. **No test sees this limit or the next one:** a tool on the same Mac
+/// takes a request at once, and macOS loses such an end only now and then.
 const TAKES: Duration = Duration::from_secs(30);
 /// Between two looks whether the tool has closed a connection. macOS does not always wake one that waits for that.
 const LOOK: Duration = Duration::from_secs(5);
@@ -164,41 +165,13 @@ impl Page {
 
     /// Passes it on while it comes. `said` is what else the line of the answer has. After an error nothing was written.
     pub(super) fn pass_on(self, mut said: Value, to: &mut dyn Stream) -> Io<()> {
-        let Page {
-            tool,
-            mut from,
-            status,
-            headers,
-            body,
-        } = self;
-        let (say, hear) = sync_channel::<Option<Vec<u8>>>(AHEAD);
-        std::thread::scope(|s| {
-            // `None` once all of it is there. Cut off, it just ends.
-            let reads = move || {
-                let gone = |_| Error::from(ErrorKind::BrokenPipe);
-                let whole = body.pass(&mut from, |b| say.send(Some(b.to_vec())).map_err(gone));
-                if whole.is_ok() {
-                    let _ = say.send(None);
-                }
-            };
-            std::thread::Builder::new().spawn_scoped(s, reads)?;
-            said["status"] = json!(status);
-            said["headers"] = json!(headers);
-            said["stdout"] = json!(body.size());
-            let mut write = || -> Io<()> {
-                to.write_all(format!("{}\n", json!({ "answer": said })).as_bytes())?;
-                while let Some(piece) = hear.recv().map_err(|_| ErrorKind::UnexpectedEof)? {
-                    to.write_all(&piece)?;
-                }
-                to.finish()
-            };
-            // The other Mac sees that something is missing.
-            let _ = write();
-            // Wakes the thread above, wherever it waits.
-            let _ = tool.shutdown(Shutdown::Both);
-            drop(hear);
-            Ok(())
-        })
+        said["status"] = json!(self.status);
+        said["headers"] = json!(self.headers);
+        said["stdout"] = json!(self.body.size());
+        let head = format!("{}\n", json!({ "answer": said }));
+        // Wakes whoever reads from it, wherever that waits.
+        let wake = || drop(self.tool.shutdown(Shutdown::Both));
+        pass_on(self.from, self.body, &head, to, wake)
     }
 }
 
@@ -253,13 +226,45 @@ impl<A: Approved + Sync> Records<A> {
     }
 }
 
+/// Reads ahead on a thread of its own, so that a slow link does not hold up the tool. An error only if there is no such thread, and then
+/// nothing was written. If something is missing at the end, `to` is not finished, and the other Mac sees that.
+fn pass_on(
+    mut from: impl BufRead + Send,
+    body: Body,
+    head: &str,
+    to: &mut dyn Stream,
+    wake: impl Fn(),
+) -> Io<()> {
+    let (say, hear) = sync_channel::<Option<Vec<u8>>>(AHEAD);
+    std::thread::scope(|s| {
+        // `None` once all of it is there. Cut off, it just ends.
+        let reads = move || {
+            let gone = |_| Error::from(ErrorKind::BrokenPipe);
+            let whole = body.pass(&mut from, |b| say.send(Some(b.to_vec())).map_err(gone));
+            if whole.is_ok() {
+                let _ = say.send(None);
+            }
+        };
+        std::thread::Builder::new().spawn_scoped(s, reads)?;
+        let mut write = || -> Io<()> {
+            to.write_all(head.as_bytes())?;
+            while let Some(piece) = hear.recv().map_err(|_| ErrorKind::UnexpectedEof)? {
+                to.write_all(&piece)?;
+            }
+            to.finish()
+        };
+        let _ = write();
+        wake();
+        drop(hear);
+        Ok(())
+    })
+}
+
 /// How the end of a body is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Body {
     Of(u64),
     Chunked,
-    /// The tool closes the connection.
-    ToEnd,
 }
 
 /// What the tool says, up to its body. **By the same rules as a request.** An answer that breaks one is an error as a whole.
@@ -279,22 +284,23 @@ fn answer(from: &mut impl BufRead, method: &str) -> Io<(u16, Vec<Header>, Body)>
         let same = headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name));
         same.map(|(_, v)| v.as_str()).collect()
     };
+    let none = method == "HEAD" || status == 204 || status == 304;
     let body = match (&all("transfer-encoding")[..], &all("content-length")[..]) {
-        ([], []) => Body::ToEnd,
+        ([], []) if none => Body::Of(0),
         ([], [n]) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
             Body::Of(n.parse().map_err(|_| wrong())?)
         }
         ([how], []) if how.eq_ignore_ascii_case("chunked") => Body::Chunked,
-        // Two that contradict each other, or one that is not known.
+        // Two that contradict each other, or one that is not known. Or none: where such a body ends, only the end of the connection would
+        // show, and that is the same if the tool has crashed in the middle. The four tools always say it.
         _ => return Err(wrong()),
     };
-    let none = method == "HEAD" || status == 204 || status == 304;
     let headers = headers.into_iter().filter(|(n, _)| !is_ours(n)).collect();
     Ok((status, headers, if none { Body::Of(0) } else { body }))
 }
 
 impl Body {
-    /// `None` if only its end shows it.
+    /// `None` if it comes in chunks: then only its end shows it.
     fn size(self) -> Option<u64> {
         match self {
             Body::Of(n) => Some(n),
@@ -306,15 +312,6 @@ impl Body {
     fn pass(self, from: &mut impl BufRead, mut to: impl FnMut(&[u8]) -> Io<()>) -> Io<()> {
         match self {
             Body::Of(n) => pieces(from, n, &mut to),
-            Body::ToEnd => loop {
-                let piece = from.fill_buf()?;
-                if piece.is_empty() {
-                    return Ok(());
-                }
-                let n = piece.len();
-                to(piece)?;
-                from.consume(n);
-            },
             Body::Chunked => loop {
                 let wrong = || Error::from(ErrorKind::InvalidData);
                 let size = line(from, &mut 1024)?;
@@ -416,7 +413,7 @@ mod tests {
     fn a_page_comes_from_the_tool_as_it_says_it() {
         let (floor, asked) = says(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: a=1; HttpOnly\r\nset-cookie: b=2\r\n\
-             Content-Length: 5\r\nConnection: close\r\nMillryte-Says: done\r\n\r\nhello and more",
+             Content-Length: 5\r\nConnection: close\r\nMillryte-Says: done\r\nmillryte-later: a\r\n\r\nhello and more",
         );
         let p = Place::showing(floor);
         let (said, body) = p.ask(get("GET", "/wall?a=1"));
@@ -438,7 +435,6 @@ mod tests {
     #[test]
     fn a_body_is_read_to_its_end_however_that_is_shown() {
         for (method, says_it, size, body) in [
-            ("GET", "200 OK\r\n\r\nto the end", None, "to the end"),
             (
                 "GET",
                 "404 No\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\nA;x=y\r\n0123456789\r\n0\r\nX: y\r\n\r\nmore",
@@ -465,15 +461,20 @@ mod tests {
         for bad in [
             "",
             "hello",
-            "HTTP/2 200 OK\r\n\r\n",
-            "HTTP/1.1 20 OK\r\n\r\n",
-            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
-            "HTTP/1.1 200 OK\r\nA: b\nC: d\r\n\r\n",
-            "HTTP/1.1 200 OK\r\nA: b\r\n folded\r\n\r\n",
+            // From here to the last two, each says where it ends, so that this is not why it is refused.
+            "HTTP/2 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 20 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 0200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nA: b\nC: d\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nA: b\r\n folded\r\n\r\n",
             "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab",
             "HTTP/1.1 200 OK\r\nContent-Length: +1\r\n\r\na",
             "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
+            // Nobody could tell this from one that was cut off.
+            "HTTP/1.1 200 OK\r\n\r\nhalf of a pa",
+            "HTTP/1.1 200 OK\r\n\r\n",
         ] {
             let (floor, asked) = says(bad);
             let p = Place::showing(floor);
@@ -557,9 +558,10 @@ mod tests {
         let (go, wait) = channel::<()>();
         let wait = Mutex::new(wait);
         let (floor, _asked) = tool(move |c| {
-            c.write_all(b"HTTP/1.1 200 OK\r\n\r\nfirst\n").unwrap();
+            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            write!(c, "{head}6\r\nfirst\n\r\n").unwrap();
             let _ = wait.lock().unwrap().recv_timeout(LONG);
-            let _ = c.write_all(b"second\n");
+            let _ = c.write_all(b"7\r\nsecond\n\r\n0\r\n\r\n");
         });
         let p = Place::showing(floor);
         let mut s = p.open(LAPTOP);
@@ -633,6 +635,88 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_is_let_go_of_when_nobody_reads_its_page_any_more() {
+        let (go, wait) = channel::<()>();
+        let (tell, closed) = channel();
+        let wait = Mutex::new(wait);
+        let (floor, _asked) = tool(move |c| {
+            // Not later: macOS refuses it once the other side has closed.
+            c.set_read_timeout(Some(LONG / 2)).unwrap();
+            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            write!(c, "{head}6\r\nfirst\n\r\n").unwrap();
+            let _ = wait.lock().unwrap().recv_timeout(LONG);
+            // Only this shows that the reader is gone. After it the tool is silent for good.
+            let _ = c.write_all(b"7\r\nsecond\n\r\n");
+            let n = c.read(&mut [0; 1]);
+            let _ = tell
+                .send(matches!(n, Ok(0)) || n.is_err_and(|e| e.kind() != ErrorKind::WouldBlock));
+        });
+        let p = Place::showing(floor);
+        let mut s = p.open(LAPTOP);
+        s.set_read_timeout(Some(LONG)).unwrap();
+        writeln!(s, "{}", get("GET", "/")).unwrap();
+        let mut lines = BufReader::new(s).lines();
+        lines.next().unwrap().unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "first");
+        drop(lines);
+        go.send(()).unwrap();
+        assert!(closed.recv_timeout(LONG).unwrap(), "it is still held");
+    }
+
+    /// The rulebook answers one after the other, writes all at once and gives up after two seconds. Without a socket, because macOS holds
+    /// back some of it by itself, and each time another amount.
+    #[test]
+    fn a_slow_reader_does_not_hold_up_a_tool() {
+        struct Tool(Arc<Mutex<usize>>);
+        impl Read for Tool {
+            fn read(&mut self, to: &mut [u8]) -> Io<usize> {
+                *self.0.lock().unwrap() += to.len();
+                to.fill(b'a');
+                Ok(to.len())
+            }
+        }
+        /// Takes nothing until it is told to.
+        struct Stuck(Receiver<()>);
+        impl Read for Stuck {
+            fn read(&mut self, _: &mut [u8]) -> Io<usize> {
+                Ok(0)
+            }
+        }
+        impl Write for Stuck {
+            fn write(&mut self, _: &[u8]) -> Io<usize> {
+                let _ = self.0.recv_timeout(LONG * 2);
+                Err(ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> Io<()> {
+                Ok(())
+            }
+        }
+        impl Stream for Stuck {
+            fn finish(&mut self) -> Io<()> {
+                Ok(())
+            }
+            fn limit(&mut self, _: Option<Duration>) -> Io<()> {
+                Ok(())
+            }
+        }
+        let read = Arc::new(Mutex::new(0));
+        let (go, wait) = channel();
+        let from = BufReader::with_capacity(PIECE, Tool(read.clone()));
+        std::thread::scope(|s| {
+            s.spawn(|| pass_on(from, Body::Of(64 << 20), "head\n", &mut Stuck(wait), || {}));
+            let start = Instant::now();
+            while *read.lock().unwrap() < 1 << 20 {
+                assert!(start.elapsed() < LONG, "{}", read.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // And not without an end.
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(*read.lock().unwrap() < 2 << 20);
+            go.send(()).unwrap();
+        });
+    }
+
+    #[test]
     fn nothing_reaches_a_tool_that_does_not_run_or_may_not_be_asked() {
         let refused = |p: &Place, line: Value| {
             let (said, _) = p.ask(line);
@@ -645,7 +729,7 @@ mod tests {
         assert_eq!(refused(&p, get("GET", "/")), "unavailable");
         assert_eq!(refused(&Place::new(), get("GET", "/")), "unavailable");
 
-        let (floor, asked) = says("HTTP/1.1 200 OK\r\n\r\n");
+        let (floor, asked) = says("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         let p = Place::showing(floor);
         for (line, code) in [
             (get("POST", "/close"), "malformed"),
@@ -657,6 +741,10 @@ mod tests {
         ] {
             assert_eq!(refused(&p, line.clone()), code, "{:.80}", line.to_string());
         }
+        // This Mac has joined another one, and the records there count now.
+        p.records.runner.give_answers(false);
+        assert_eq!(refused(&p, get("GET", "/")), "not_approved");
+        p.records.runner.give_answers(true);
         p.removes_all();
         assert_eq!(refused(&p, get("GET", "/")), "not_approved");
         let long = get("GET", &"a".repeat(PAGE));
