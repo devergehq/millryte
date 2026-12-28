@@ -142,6 +142,13 @@ impl Answers for Desk {
                 let e = s.read(&mut [0]);
                 self.hears(format!("listened {}", e.is_err()));
             }
+            // Only the link can wake it: nobody else does, and it does not look again by itself for a minute.
+            "wait" => {
+                while !s.gone() {
+                    std::thread::park_timeout(Duration::from_secs(60));
+                }
+                self.hears(format!("gone, and still so {}", s.gone()));
+            }
             // Has its answer only a while after `hold` would have it, and more than is sent at once.
             "hold long" => {
                 self.0.holding.fetch_add(1, SeqCst);
@@ -224,6 +231,77 @@ fn an_answer_that_was_not_finished_never_looks_whole() {
     desk.until("serve 1 listen");
     drop(gives_up);
     desk.until("listened true");
+}
+
+#[test]
+fn whoever_answers_hears_at_once_that_nobody_reads_any_more() {
+    let (hub, desk, mac) = pair();
+    let gone = "gone, and still so true";
+    let mut left = opens(&mac, "wait\n");
+    let mut stays = opens(&mac, "wait\n");
+    // Whoever has said everything still waits for the answer.
+    left.finish().unwrap();
+    stays.finish().unwrap();
+    desk.until("serve 1 wait");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(desk.count(gone), 0);
+    let t = Instant::now();
+    drop(left);
+    desk.until(gone);
+    assert!(t.elapsed() < Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(desk.count(gone), 1, "the other one is still there");
+    // And with the connection.
+    hub.link.remove(&mac.id());
+    let t = Instant::now();
+    while desk.count(gone) < 2 {
+        assert!(t.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(stays);
+}
+
+/// As when it falls asleep or its cable is pulled: nothing says that it is gone.
+#[test]
+fn whoever_answers_hears_of_a_mac_that_vanished_without_a_word() {
+    let desk = Desk::default();
+    let silence = Duration::from_secs(3);
+    let pace = Pace { silence, ..PACE };
+    let hub = Mac::with_desk("Studio", pace, Some(desk.clone()));
+    let mac = Mac::new("Laptop");
+    mac.joins(&hub);
+    // One with its key takes its place, and this one must not come back.
+    mac.link.shut_down();
+    let twin = Stranger::new(mac.key());
+    let c = twin.dial(&hub.id(), hub.port, wire::LINK);
+    let streams = twin.rt.block_on(async {
+        let (mut to, from) = c.open_bi().await.unwrap();
+        let hello = wire::Hello {
+            speaks: wire::SPEAKS,
+            millryte: "1".into(),
+            tools: Default::default(),
+            host: None,
+        };
+        wire::send(&mut to, &Line::Hello(hello)).await.unwrap();
+        let mut lines = Lines::new(from, wire::HELLO);
+        lines.next().await.unwrap();
+        let (mut asks, hears) = c.open_bi().await.unwrap();
+        asks.write_all(b"wait\n").await.unwrap();
+        asks.finish().unwrap();
+        (to, lines, asks, hears)
+    });
+    becomes("it is not served", || {
+        desk.heard().iter().any(|h| h.ends_with(" wait"))
+    });
+    let Stranger { rt, ep, .. } = twin;
+    // Without its threads it sends nothing any more, and dropped it would say goodbye.
+    rt.shutdown_background();
+    std::mem::forget((ep, c, streams));
+    let t = Instant::now();
+    desk.until("gone, and still so true");
+    // Not because somebody said so.
+    assert!(t.elapsed() > silence / 3, "{:?}", t.elapsed());
+    assert!(t.elapsed() < silence * 4, "{:?}", t.elapsed());
 }
 
 #[test]
