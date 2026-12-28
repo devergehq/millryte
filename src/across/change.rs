@@ -679,11 +679,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(p.say(&confirm(1), "{}").1, "hello");
         made.recv_timeout(LONG).unwrap();
+        // Nobody waits for the body of one that is known.
+        assert_eq!(p.say(&confirm(1), "").0, known(1));
 
         p.records.macs.0.store(false, SeqCst);
         assert_eq!(p.say(&confirm(1), "{}").0, known(1));
-        // Nobody waits for the body of one that is known.
-        assert_eq!(p.say(&confirm(1), "").0, known(1));
         late.write_all(b"{}").unwrap();
         let mut said = String::new();
         BufReader::new(Socket(late)).read_line(&mut said).unwrap();
