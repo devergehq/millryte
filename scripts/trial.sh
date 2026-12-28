@@ -144,6 +144,7 @@ real_tools() { # <where to put them> <what keeps them in>
     mkdir -p "$src" && git init -q --template= "$src" \
       && GIT_TERMINAL_PROMPT=0 git -C "$src" fetch -q --no-tags "https://github.com/devergehq/$t.git" "${BRANCHES[i]}" \
       && git -C "$src" merge-base --is-ancestor "${COMMITS[i]}" FETCH_HEAD && git -C "$src" checkout -q --detach "${COMMITS[i]}" \
+      && "$ROOT/scripts/check-pages.sh" "$t" "$src" \
       && (cd "$src" && clean "$WORK" "$rust" CARGO_BUILD_JOBS=4 cargo rustc -q --release --locked -p "${PACKAGES[i]}" --bin "$t" \
         --target-dir "$WORK/target/$t" -- -C link-arg="$2") \
       && cp "$WORK/target/$t/release/$t" "$1/$t" || return 1

@@ -943,7 +943,7 @@ free      floor POST /close
 sign-off  review-desk POST /api/v1/reviews/{id}/draft/approve
 ```
 
-With taking a review comes `sign-off review-desk POST /api/v1/reviews/{id}/release`, the user's own release.
+With taking a review came `sign-off review-desk POST /api/v1/reviews/{id}/release`, the user's own release.
 
 **A message is free, and it is no approval.** A tool stores the `mac` and the `sign_off` of that moment with each message from a page. If `sign_off` was false, it says so in both
 places: on the page, "from Laptop, no approval", and to the agent, `"mac_name":"Laptop","approval":false` beside the text. An agent must not take
@@ -951,6 +951,7 @@ such a message for a yes, whatever its words are.
 
 *Test.* One that compares the lists with the tools in the bundle, before each release: every command and argument in their `--help`, every agent
 tool, and every page route that is not `GET`. Something new in a tool fails it until it is put on a list or left off by name.
+For the page routes that is `scripts/check-pages.sh`: each tool writes its own down in `docs/page-changes.txt`, and no release is built if one of them and the list differ.
 
 ## 8. Commands that wait
 

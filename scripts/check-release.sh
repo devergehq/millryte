@@ -28,6 +28,7 @@ tool() { # <name> <version> [web]
   local at="$R/$1"; mkdir -p "$at/src"; git init -q "$at"
   printf '[package]\nname = "%s"\nversion = "%s"\nedition = "2021"\nlicense = "Apache-2.0"\n' "$1" "$2" > "$at/Cargo.toml"
   cp "$ROOT/LICENSE" "$at/"
+  mkdir "$at/docs"; awk -v t="$1" '($1 == "free" || $1 == "sign-off") && $2 == t { print $3, $4 }' "$ROOT/resources/mac-commands.txt" > "$at/docs/page-changes.txt"
   printf 'version = 4\n\n[[package]]\nname = "%s"\nversion = "%s"\n' "$1" "$2" > "$at/Cargo.lock"
   { echo '#[cfg(from_outside)] compile_error!("a setting from outside got in");'
     echo '#[cfg(debug_assertions)] compile_error!("the settings of a release are not the usual ones");'
@@ -132,6 +133,14 @@ change review-desk src/main.rs "sed -i '' -e 's/include_bytes.*;/b\"none\";/'"
 that "a dashboard that is not in the program stops it" stops "its dashboard is not in the program"; undo
 change review-desk web/package.json "sed -i '' -e 's/\"nosy\": \"file/\"other\": \"file/'"
 that "a lock file of the dashboard that does not fit stops it" stops "its dashboard cannot be built"; undo
+change review-desk docs/page-changes.txt "echo 'POST /api/v1/new/{id}' >>"
+that "a change on a page that our list does not have stops it" stops "review-desk: POST /api/v1/new/{id} is not in resources/mac-commands.txt"; undo
+change floor docs/page-changes.txt "sed -i '' -e '/reopen/d'"
+that "and one that only our list has" stops "floor: resources/mac-commands.txt has POST /reopen, and the tool does not"; undo
+change rulebook docs/page-changes.txt "rm"
+that "and a tool that does not say what its pages change" stops "rulebook: docs/page-changes.txt is missing in this commit"; undo
+change drafting-desk docs/page-changes.txt "sed -i '' -e 's/{slug}/{name}/'"
+that "but not another name for a part of a path" with true; undo
 change floor Cargo.lock "sed -i '' -e 's/3.0.0/2.9.9/'"
 that "and so does one of cargo" stops "floor cannot be built"; undo
 change drafting-desk web/package.json "sed -i '' -e 's/\"private\"/\"pnpm\": { \"onlyBuiltDependencies\": [\"nosy\"] }, \"private\"/'"
