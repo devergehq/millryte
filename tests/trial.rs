@@ -12,11 +12,12 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// The lines of the script that say what is the trial's own.
-const ITS_OWN: [&str; 4] = [
-    "ID=test.millryte.trial1",
-    "NAME=millryte-trial",
-    "PORTS=(28411 28412 28413 28414)",
+const ITS_OWN: [&str; 5] = [
+    "ID=test.millryte.trial2",
+    "NAME=millryte-trial2",
+    "PORTS=(28421 28422 28423 28424)",
     "LINK=47342 ",
+    "PLACE=/Users/Shared ",
 ];
 
 struct Trial {
@@ -48,6 +49,7 @@ impl Trial {
             format!("NAME={name}"),
             format!("PORTS=({} {} {} {})", port(0), port(1), port(2), port(3)),
             format!("LINK={} ", port(4)),
+            format!("PLACE='{}' ", at.join("home").display()),
         ];
         let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/trial.sh");
         let mut text = std::fs::read_to_string(from).unwrap();
@@ -58,7 +60,13 @@ impl Trial {
         }
         let lines = text.lines().filter(|l| !l.trim_start().starts_with('#'));
         let lines = lines.collect::<Vec<_>>().join("\n");
-        for its in ["millryte.trial", "millryte-trial", "2841", "47342"] {
+        for its in [
+            "millryte.trial",
+            "millryte-trial",
+            "2842",
+            "47342",
+            "/Users/Shared",
+        ] {
             assert!(!lines.contains(its), "the copy still names {its}");
         }
         let patience = "\nPATIENCE=20 ";
@@ -101,10 +109,14 @@ impl Trial {
 
     /// Whether it ended well, and what it said.
     fn end(&self) -> (bool, String) {
+        self.script("end")
+    }
+
+    fn script(&self, what: &str) -> (bool, String) {
         let bin = self.dir.path().join("bin");
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
         let mut c = Command::new("/bin/bash");
-        c.arg(self.dir.path().join("end.sh")).arg("end");
+        c.arg(self.dir.path().join("end.sh")).arg(what);
         let done = c
             .env("HOME", &self.home)
             .env("PATH", path)
@@ -307,15 +319,181 @@ fn the_folder_stays_until_macos_has_given_up_the_login_item() {
 #[test]
 fn what_cannot_be_deleted_is_said_and_the_next_time_ends_it() {
     let t = Trial::new();
-    let locked = t.own.join("data");
-    std::fs::create_dir(&locked).unwrap();
-    std::fs::write(locked.join("floor.db"), "").unwrap();
-    let may = |mode| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode));
-    may(0o500).unwrap();
+    let locked = t.own.join("floor.db");
+    std::fs::write(&locked, "").unwrap();
+    // As the Finder's "Locked" does it.
+    let flags = |f: &str| {
+        let done = Command::new("/usr/bin/chflags")
+            .arg(f)
+            .arg(&locked)
+            .status();
+        assert!(done.unwrap().success());
+    };
+    flags("uchg");
     let (well, said) = t.end();
-    may(0o700).unwrap();
+    flags("nouchg");
     assert!(!well && said.contains("LEFT  folder"), "{said}");
     t.ends_clean();
+}
+
+/// A Mac that has joined another one has such folders in the place of its own records.
+#[test]
+fn a_folder_that_can_only_be_read_is_deleted_as_well() {
+    let t = Trial::new();
+    let folder = t.own.join(".floor");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("Where these records are.txt"), "").unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+    t.ends_clean();
+}
+
+const WALL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/trial-tool.c");
+
+/// A program made of these files, for a trial with this folder.
+fn made(to: &Path, own: &Path, from: &[&Path]) {
+    let mut c = Command::new("/usr/bin/cc");
+    c.args(["-Wall", "-Werror"])
+        .arg(format!("-DDIR=\"{}\"", own.display()));
+    let done = c.arg("-o").arg(to).args(from).status().unwrap();
+    assert!(done.success(), "{}", to.display());
+}
+
+#[test]
+fn check_refuses_a_tool_that_was_built_without_the_wall() {
+    let t = Trial::new();
+    let helpers = t.own.join("Millryte.app/Contents/Helpers");
+    for d in [&helpers, &t.own.join("tmp")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let bare = t.dir.path().join("bare.c");
+    std::fs::write(&bare, "int main(void) { return 0; }").unwrap();
+    let wall = Path::new(WALL);
+    made(&helpers.join("floor"), &t.own, &[&bare, wall]);
+    made(&helpers.join("rulebook"), &t.own, &[&bare]);
+    let (well, said) = t.script("check");
+    assert!(!well, "{said}");
+    for line in [
+        "ok    floor shuts itself in",
+        "ok    floor can reach nothing outside of it",
+        "FAIL  rulebook shuts itself in",
+        "FAIL  rulebook can reach nothing outside of it",
+    ] {
+        assert!(said.contains(line), "{line}: {said}");
+    }
+}
+
+/// `ditto` puts what it unpacks among whatever is there already.
+#[test]
+fn check_refuses_a_folder_with_something_old_in_it() {
+    let t = Trial::new();
+    let own_folder = |t: &Trial| {
+        let said = t.script("check").1;
+        said.contains("ok    it was unpacked into a folder of its own")
+    };
+    for d in ["Millryte.app", "tmp"] {
+        std::fs::create_dir(t.own.join(d)).unwrap();
+    }
+    for f in ["build", "trial.sh"] {
+        std::fs::write(t.own.join(f), "this one\n").unwrap();
+    }
+    assert!(own_folder(&t));
+    std::fs::create_dir(t.own.join(".floor")).unwrap();
+    assert!(!own_folder(&t), "records from before");
+    // `show` leaves this, and from then on the tools' records are there.
+    std::fs::write(t.own.join("shown"), "this one\n").unwrap();
+    assert!(own_folder(&t));
+    std::fs::write(t.own.join("shown"), "another one\n").unwrap();
+    assert!(!own_folder(&t), "an older copy was shown here");
+}
+
+/// The wall, linked into a program that tries to get out.
+#[test]
+fn a_tool_of_the_trial_reaches_nothing_outside_its_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().canonicalize().unwrap();
+    let (own, other) = (at.join("own"), at.join("other"));
+    for d in [&own.join("tmp"), &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let from = Path::new(WALL);
+    let inside = at.join("inside.c");
+    let made = |wall: &Path, name: &str| {
+        made(&at.join(name), &own, &[&inside, wall]);
+        at.join(name)
+    };
+    let said = |program: &Path, args: &[&str]| {
+        let mut c = Command::new(program);
+        let o = c.args(args).env("GH_TOKEN", "made-up").output().unwrap();
+        let all = [o.stdout, o.stderr].concat();
+        (o.status.code(), String::from_utf8_lossy(&all).into_owned())
+    };
+    std::fs::write(
+        &inside,
+        r#"#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(int n, char **a) {
+  if (n == 2 && a[1][0] == '-') return puts("floor 1.2.3") < 0;
+  if (open("made", O_CREAT | O_WRONLY, 0600) < 0) return 1;
+  if (open(a[1], O_CREAT | O_WRONLY, 0600) >= 0 || errno != EPERM) return 2;
+  if (getenv("GH_TOKEN")) return 3;
+  execl("/usr/bin/git", "git", "--version", NULL);
+  if (errno != EPERM) return 4;
+  puts(getenv("HOME"));
+  return n != 2;
+}"#,
+    )
+    .unwrap();
+    let tool = made(from, "floor");
+    assert_eq!(
+        said(&tool, &["--version"]),
+        (Some(0), "floor 1.2.3\n".into())
+    );
+    let kept = format!("floor is kept in {}\n", own.display());
+    assert_eq!(said(&tool, &["--kept-in"]), (Some(0), kept));
+    let out = other.join("no");
+    let home = format!("{}\n", own.display());
+    assert_eq!(said(&tool, &[out.to_str().unwrap()]), (Some(0), home));
+    assert!(own.join("made").exists() && !out.exists());
+
+    // Whatever starts before main() could open a file before the wall is up, in whichever order the linker has put the two.
+    let early = at.join("early.c");
+    let opens = "#include <fcntl.h>\n__attribute__((constructor)) static void e(void) { open(\"/etc/hosts\", O_RDONLY); }";
+    std::fs::write(&early, opens).unwrap();
+    for files in [[&early, from], [from, &early]] {
+        let two = at.join("two");
+        self::made(&two, &own, &[&inside, files[0], files[1]]);
+        let (code, says) = said(&two, &["--kept-in"]);
+        assert!(code == Some(78) && says.contains("runs before"), "{says}");
+    }
+
+    // Without one of the rules it does not start.
+    let text = std::fs::read_to_string(from).unwrap();
+    let home = r#"(subpath \"%s\") (subpath \"/Users\")"#;
+    for (rule, instead, why) in [
+        (home, r#"(literal \"%s/no\")"#, "read the home folder"),
+        (r#" (subpath \"/Users\")"#, "", "read other home folders"),
+        (r#" (subpath \"/Volumes\")"#, "", "read other disks"),
+        ("(deny file-write*)", "", "write outside"),
+        ("(deny network-outbound)", "", "connect to something"),
+        ("(deny process-exec*)", "", "start other programs"),
+        ("(deny lsopen)", "", "have macOS open"),
+        ("(deny appleevent-send)", "", "send Apple events"),
+        ("(deny signal)", "", "send signals"),
+        (
+            r#"(deny mach-lookup (global-name \"au.com.deverge.millryte.links\"))"#,
+            "",
+            "ask the installed Millryte",
+        ),
+    ] {
+        assert_eq!(text.matches(rule).count(), 1, "{rule}");
+        let c = at.join("without.c");
+        std::fs::write(&c, text.replace(rule, instead)).unwrap();
+        let (code, says) = said(&made(&c, "without"), &["--kept-in"]);
+        assert!(code == Some(78) && says.contains(why), "{rule}: {says}");
+    }
 }
 
 #[test]
