@@ -116,6 +116,25 @@ pub struct LinkStatus {
     pub joined: Option<Joined>,
     /// What does not work, in a sentence.
     pub wrong: Option<String>,
+    /// That sentence is about something that is still so. The user cannot put it away, and it goes by itself.
+    #[serde(default)]
+    pub stays: bool,
+    /// Its list cannot be read, so nothing can be begun.
+    #[serde(default)]
+    pub broken: bool,
+    /// Another program has the port, so nobody can connect although `listens` says so.
+    #[serde(default)]
+    pub port_taken: bool,
+}
+
+/// What came of a click that answers a question.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Answered {
+    InTime,
+    /// The question was gone, and nothing has come of it.
+    Over,
+    /// The Mac with this name is approved already, or this Mac has joined it. The click has not changed that.
+    Already(String),
 }
 
 impl LinkStatus {
@@ -233,8 +252,10 @@ pub enum LinkState {
 }
 
 impl LinkState {
+    /// Not while the other Mac cannot be reached: a laptop away from home is that all day, and it comes back by itself.
     pub fn needs_attention(self) -> bool {
-        !matches!(self, LinkState::Connecting | LinkState::Connected)
+        use LinkState::*;
+        !matches!(self, Connecting | Connected | CannotReach)
     }
 }
 
@@ -302,6 +323,10 @@ struct State {
     port_wrong: Option<String>,
     /// The last thing that did not work after a click.
     wrong: Option<String>,
+    /// The questions that have led to an approval, and the id of the Mac.
+    approved_by: Vec<(u64, String)>,
+    /// The number that was compared when this Mac joined.
+    joined_by: Option<String>,
 }
 
 impl State {
@@ -349,9 +374,14 @@ impl State {
             Mode::Broken(why) => Some(words::broken(why)),
             _ => s.wrong.clone().or(s.port_wrong.clone()),
         };
+        let broken = matches!(s.mode, Mode::Broken(_));
+        let port_taken = s.port_wrong.is_some();
         let mut now_is = LinkStatus {
             listens: s.listens(),
             wrong,
+            stays: broken || s.unsaved || s.wrong.is_none() && port_taken,
+            broken,
+            port_taken,
             joining: s.joining.clone(),
             asking: s.asking.iter().map(|a| a.shown.clone()).collect(),
             ..LinkStatus::default()
@@ -387,6 +417,13 @@ impl State {
         let quiet = LinkStatus::default();
         // Once joined by somebody, and by nobody any more: that is normal again.
         (now_is != quiet).then_some(now_is)
+    }
+
+    /// Until it is saved, that a removed Mac could come back has to stay there.
+    fn put_away(&mut self) {
+        if !self.unsaved {
+            self.wrong = None;
+        }
     }
 
     fn is_free(&self) -> bool {
@@ -502,6 +539,8 @@ impl Link {
                 stop_link: None,
                 port_wrong: None,
                 wrong: None,
+                approved_by: vec![],
+                joined_by: None,
             }),
             before: Mutex::new(None),
             runtime: OnceLock::new(),
@@ -568,7 +607,7 @@ impl Link {
     /// Put away what did not work, once the user has seen it.
     pub fn seen(&self) {
         let mut s = self.0.lock();
-        s.wrong = None;
+        s.put_away();
         if matches!(s.joining, Some(Joining::Failed { .. })) {
             s.joining = None;
         }
@@ -632,7 +671,10 @@ impl Inner {
             wire::why::LEFT
         };
         s.mode = Mode::Known(Box::new(b), key);
-        s.joining = None;
+        s.joined_by = match s.joining.take() {
+            Some(Joining::Waiting { number, .. }) => Some(number),
+            _ => None,
+        };
         s.same = None;
         // Said before the task that holds it ends: that one says only that it is done, and the other Mac would keep this one on its list.
         if let Some(c) = s.up.take() {

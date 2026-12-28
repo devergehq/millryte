@@ -1,0 +1,571 @@
+//! What the menu holds about other Macs, as plain data. The texts about their states are in src/link/words.rs.
+
+use crate::layout::{entry, line, rows, short, Action, Entry, Mark, Question};
+use millryte::link::{words, Approved, Asking, Joined, Joining, LinkState, LinkStatus};
+
+/// What a click does. Whatever lets a Mac in or takes one away asks first, in a window that stays as it is. The rows of an open menu can
+/// change under the pointer, and a click could then be meant for another Mac.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Click {
+    LetJoin,
+    StopLetting,
+    /// The ticket of the question that was on the screen.
+    Approve(u64, Question),
+    Refuse(u64),
+    Remove(String, Question),
+    /// Asks for the name, beginning with this one.
+    Join(String),
+    /// The number that was on the screen.
+    Same(String, Question),
+    NotSame(String),
+    StopJoining,
+    Leave(Question),
+    /// Put away what did not work.
+    Seen,
+    /// The page of System Settings where the user allows the local network.
+    AllowNetwork,
+}
+
+impl Click {
+    /// What the user is asked before it does anything. Every click is named here, so that nobody forgets a new one.
+    pub fn asks(&self) -> Option<&Question> {
+        match self {
+            Click::Approve(_, q) | Click::Remove(_, q) | Click::Same(_, q) | Click::Leave(q) => {
+                Some(q)
+            }
+            // This one asks for a name, and lets nobody in by itself.
+            Click::Join(_) => None,
+            // Say no, take something back, or only show something.
+            Click::Refuse(_)
+            | Click::NotSame(_)
+            | Click::StopLetting
+            | Click::StopJoining
+            | Click::Seen
+            | Click::AllowNetwork => None,
+            // Whoever asks then still has to be approved.
+            Click::LetJoin => None,
+        }
+    }
+}
+
+fn click(label: &str, c: Click) -> Entry {
+    entry(label, Some(Action::Macs(c)))
+}
+
+fn under((label, below): (String, String), mark: Mark, children: Vec<Entry>) -> Entry {
+    Entry {
+        below: short(&below),
+        mark: Some(mark),
+        children,
+        ..entry(&short(&label), None)
+    }
+}
+
+fn question(title: String, text: &str, yes: &'static str) -> Question {
+    let text = text.into();
+    Question { title, text, yes }
+}
+
+pub fn to_approve(name: &str, number: &str, same_name: bool) -> Question {
+    let same_name = if same_name {
+        " Another Mac with this name is approved already, and stays approved."
+    } else {
+        ""
+    };
+    question(
+        format!("Does {name} show {number}?"),
+        &format!(
+            "Approve it only if that Mac is in front of you and shows the same number. If it is another number, somebody may be in \
+             between.{same_name}"
+        ),
+        "Approve",
+    )
+}
+
+pub fn to_compare(name: &str, number: &str) -> Question {
+    question(
+        format!("Does {name} show {number}?"),
+        "Go on only if you see the same number on that Mac. If it is another number, somebody may be in between.",
+        "Same Number",
+    )
+}
+
+fn asking(a: &Asking) -> Entry {
+    let mark = if a.waits_for_other {
+        Mark::Busy
+    } else {
+        Mark::Bad
+    };
+    let mut can = vec![];
+    if !a.waits_for_other {
+        let q = to_approve(&a.name, &a.number, a.same_name);
+        can.push(click("Approve…", Click::Approve(a.ticket, q)));
+    }
+    can.push(click("Refuse", Click::Refuse(a.ticket)));
+    under(words::asking(a), mark, can)
+}
+
+fn joining(j: &Joining) -> Entry {
+    let stop = || click("Stop Joining", Click::StopJoining);
+    let (mark, can) = match j {
+        Joining::Looking { .. } | Joining::Waiting { .. } => (Mark::Busy, vec![stop()]),
+        Joining::Compare { name, number } => {
+            let q = to_compare(name, number);
+            let can = vec![
+                click("Same Number…", Click::Same(number.clone(), q)),
+                click("Another Number", Click::NotSame(number.clone())),
+            ];
+            (Mark::Bad, can)
+        }
+        Joining::Failed { host, .. } => {
+            let can = vec![
+                click("Try Again…", Click::Join(host.clone())),
+                click("Hide This", Click::Seen),
+            ];
+            (Mark::Bad, can)
+        }
+    };
+    let (label, below) = words::joining(j);
+    match j {
+        // The reason can be long, and it is the whole point.
+        Joining::Failed { .. } => {
+            let mut all = rows(&below);
+            all.push(line());
+            all.extend(can);
+            under((label, String::new()), mark, all)
+        }
+        _ => under((label, below), mark, can),
+    }
+}
+
+/// `busy`: this Mac is on its way to join one.
+fn joined(j: &Joined, busy: bool) -> Entry {
+    let (label, below) = words::joined(j);
+    let mark = match j.state {
+        LinkState::Connected => Mark::Good,
+        LinkState::Connecting => Mark::Busy,
+        LinkState::CannotReach => Mark::Off,
+        _ => Mark::Bad,
+    };
+    let mut can = rows(&below);
+    if !can.is_empty() {
+        can.push(line());
+    }
+    can.extend(match j.state {
+        LinkState::NotAllowed => Some(click("Open System Settings", Click::AllowNetwork)),
+        // It can have been removed there while it could not be told.
+        LinkState::CannotReach
+        | LinkState::Removed
+        | LinkState::JoinAgain
+        | LinkState::AnotherMac
+            if !busy =>
+        {
+            Some(click("Join Again…", Click::Join(j.host.clone())))
+        }
+        _ => None,
+    });
+    let q = question(
+        format!("Leave {}?", j.name),
+        "This Mac is on its own again. Nothing is deleted on either Mac. To join again, the number has to be compared anew.",
+        "Leave",
+    );
+    can.push(click(&format!("Leave {}…", j.name), Click::Leave(q)));
+    under((label, String::new()), mark, can)
+}
+
+fn approved(m: &Approved, all: &[Approved]) -> Entry {
+    let name = words::called(m, all);
+    let mark = match (m.versions, m.connected) {
+        (Some(_), _) => Mark::Bad,
+        (None, true) => Mark::Good,
+        (None, false) => Mark::Off,
+    };
+    let q = question(
+        format!("Remove {name}?"),
+        "Its connection ends at once. It can join again only if you let it.",
+        "Remove",
+    );
+    let remove = click("Remove…", Click::Remove(m.id.clone(), q));
+    under((name, words::approved(m)), mark, vec![remove])
+}
+
+fn quiet(j: &Joined) -> bool {
+    matches!(j.state, LinkState::Connected | LinkState::Connecting)
+}
+
+/// What the user has to see at once, for the menu itself.
+pub fn first(l: &LinkStatus) -> Vec<Entry> {
+    let mut all: Vec<Entry> = l.asking.iter().map(asking).collect();
+    all.extend(l.joining.as_ref().map(joining));
+    if let Some(j) = l.joined.as_ref().filter(|j| !quiet(j)) {
+        all.push(joined(j, l.joining.is_some()));
+    }
+    all
+}
+
+/// "Other Macs", with everything else in it. None if there is nothing else.
+pub fn entries(l: Option<&LinkStatus>) -> Option<Entry> {
+    let normal = LinkStatus::default();
+    let l = l.unwrap_or(&normal);
+    let mut all = vec![];
+    if let Some(w) = &l.wrong {
+        all.extend(rows(w));
+        if !l.stays {
+            all.push(click("Hide This", Click::Seen));
+        }
+        all.push(line());
+    }
+    // One that needs the user stands in the menu itself: see `first`.
+    let calm = l.joined.as_ref().filter(|j| quiet(j));
+    all.extend(calm.map(|j| joined(j, l.joining.is_some())));
+    if !l.macs.is_empty() {
+        all.extend(l.macs.iter().map(|m| approved(m, &l.macs)));
+        all.push(line());
+    }
+    if let Some((minutes, host)) = &l.letting {
+        let (label, below) = words::letting(*minutes, host);
+        all.push(Entry {
+            below,
+            ..entry(&label, None)
+        });
+        all.push(click("Stop Letting Macs Join", Click::StopLetting));
+    } else if l.joined.is_none() && l.joining.is_none() && !l.broken {
+        all.push(click("Let Another Mac Join", Click::LetJoin));
+    }
+    // One that others use cannot use another.
+    if l.joined.is_none() && l.joining.is_none() && !l.listens && !l.broken {
+        all.push(click("Join Another Mac…", Click::Join(String::new())));
+    }
+    if let Some(t) = words::listens(l) {
+        all.extend([line(), entry(t, None)]);
+    }
+    let below = match (&l.wrong, &l.joined, l.macs.len()) {
+        (Some(_), ..) => "Something needs your attention".into(),
+        (_, Some(j), _) if quiet(j) => words::joined(j).0,
+        _ if l.listens && l.macs.is_empty() => "Listening for another Mac".into(),
+        _ if l.listens => {
+            let on = l.macs.iter().filter(|m| m.connected).count();
+            format!("Listening. {on} of {} connected", l.macs.len())
+        }
+        _ => String::new(),
+    };
+    let it = Entry {
+        below: short(&below),
+        mark: l.wrong.as_ref().map(|_| Mark::Bad),
+        children: all,
+        ..entry("Other Macs", None)
+    };
+    (!it.children.is_empty()).then_some(it)
+}
+
+/// One of each, for tests and pictures.
+#[cfg(test)]
+pub fn examples() -> Vec<(&'static str, Option<LinkStatus>)> {
+    use millryte::link::{NotJoined, Update};
+    let s = LinkStatus::default;
+    let joined = |state| {
+        Some(LinkStatus {
+            joined: Some(Joined {
+                name: "Studio".into(),
+                host: "studio.local".into(),
+                state,
+            }),
+            ..s()
+        })
+    };
+    let joining = |j| {
+        Some(LinkStatus {
+            joining: Some(j),
+            ..s()
+        })
+    };
+    let mac = |name: &str, connected, versions| Approved {
+        id: name.into(),
+        name: name.into(),
+        connected,
+        sign_off: false,
+        versions,
+    };
+    let (host, name, number) = (
+        || "studio.local".to_owned(),
+        || "Studio".to_owned(),
+        || "338 963".to_owned(),
+    );
+    let ask = Asking {
+        ticket: 7,
+        name: "Laptop".into(),
+        number: number(),
+        waits_for_other: false,
+        same_name: false,
+    };
+    let letting = LinkStatus {
+        listens: true,
+        letting: Some((9, host())),
+        ..s()
+    };
+    vec![
+        ("normal", None),
+        ("letting", Some(letting.clone())),
+        (
+            "asking",
+            Some(LinkStatus {
+                asking: vec![ask.clone()],
+                ..letting
+            }),
+        ),
+        (
+            "approved-here",
+            Some(LinkStatus {
+                listens: true,
+                asking: vec![Asking {
+                    waits_for_other: true,
+                    ..ask
+                }],
+                ..s()
+            }),
+        ),
+        (
+            "macs",
+            Some(LinkStatus {
+                listens: true,
+                macs: vec![
+                    mac("Laptop", true, None),
+                    mac("Mini", false, None),
+                    mac("Old Mac", false, Some(Update::Other)),
+                ],
+                ..s()
+            }),
+        ),
+        ("looking", joining(Joining::Looking { host: host() })),
+        (
+            "compare",
+            joining(Joining::Compare {
+                name: name(),
+                number: number(),
+            }),
+        ),
+        (
+            "waiting-for-approval",
+            joining(Joining::Waiting {
+                name: name(),
+                number: number(),
+            }),
+        ),
+        (
+            "not-joined",
+            joining(Joining::Failed {
+                host: host(),
+                why: NotJoined::NotLetting,
+            }),
+        ),
+        ("joined", joined(LinkState::Connected)),
+        ("cannot-reach", joined(LinkState::CannotReach)),
+        ("not-allowed", joined(LinkState::NotAllowed)),
+        ("another-mac", joined(LinkState::AnotherMac)),
+        ("removed", joined(LinkState::Removed)),
+        ("versions", joined(LinkState::Versions(Update::This))),
+        ("join-again", joined(LinkState::JoinAgain)),
+        (
+            "wrong",
+            Some(LinkStatus {
+                wrong: Some(words::TOO_MANY.into()),
+                ..s()
+            }),
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all(e: &[Entry]) -> Vec<&Entry> {
+        e.iter()
+            .flat_map(|e| [vec![e], all(&e.children)].concat())
+            .collect()
+    }
+
+    fn clicks(l: Option<&LinkStatus>) -> Vec<Click> {
+        let mut top = l.map(first).unwrap_or_default();
+        top.extend(entries(l));
+        let of = all(&top).into_iter().filter_map(|e| e.action.clone());
+        of.map(|a| match a {
+            Action::Macs(c) => c,
+            other => panic!("{other:?}"),
+        })
+        .collect()
+    }
+
+    fn of(name: &str) -> Option<LinkStatus> {
+        let mut all = examples().into_iter();
+        all.find(|(n, _)| *n == name).unwrap().1
+    }
+
+    #[test]
+    fn a_mac_on_its_own_has_one_quiet_entry() {
+        assert_eq!(clicks(None), [Click::LetJoin, Click::Join(String::new())]);
+        let e = entries(None).unwrap();
+        assert_eq!((&*e.label, &*e.below, e.mark), ("Other Macs", "", None));
+    }
+
+    #[test]
+    fn approving_asks_first_with_the_number_that_was_clicked() {
+        let l = of("asking").unwrap();
+        let c = clicks(Some(&l));
+        let Some(Click::Approve(7, q)) = c.iter().find(|c| matches!(c, Click::Approve(..))) else {
+            panic!("{c:?}");
+        };
+        assert!(q.title.contains("Laptop") && q.title.contains("338 963"));
+        assert!(c.contains(&Click::Refuse(7)));
+        // Approved here: it is the other user's turn, and there is nothing more to approve.
+        let c = clicks(of("approved-here").as_ref());
+        assert!(!c.iter().any(|c| matches!(c, Click::Approve(..))), "{c:?}");
+    }
+
+    #[test]
+    fn whatever_lets_a_mac_in_or_takes_one_away_asks_first() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, l) in examples() {
+            for c in clicks(l.as_ref()) {
+                let (what, yes) = match &c {
+                    Click::Approve(..) => ("approve", Some("Approve")),
+                    Click::Remove(..) => ("remove", Some("Remove")),
+                    Click::Same(..) => ("same", Some("Same Number")),
+                    Click::Leave(_) => ("leave", Some("Leave")),
+                    _ => ("else", None),
+                };
+                seen.insert(what);
+                assert_eq!(c.asks().map(|q| q.yes), yes, "{name}: {c:?}");
+            }
+        }
+        assert_eq!(seen.len(), 5, "{seen:?}");
+    }
+
+    #[test]
+    fn return_means_no() {
+        let [no, yes] = to_approve("Laptop", "338 963", false).buttons();
+        assert_eq!(no, ("Not Now", crate::layout::RETURN));
+        assert_eq!(yes, ("Approve", ""));
+    }
+
+    #[test]
+    fn approving_says_that_a_mac_with_this_name_is_there_already() {
+        let says = |same| to_approve("Laptop", "338 963", same).text;
+        let already = "Another Mac with this name is approved already";
+        assert!(says(true).contains(already) && !says(false).contains(already));
+        // And the menu passes it on.
+        let mut l = of("asking").unwrap();
+        l.asking[0].same_name = true;
+        let c = clicks(Some(&l));
+        assert!(c
+            .iter()
+            .filter_map(Click::asks)
+            .any(|q| q.text.contains(already)));
+    }
+
+    #[test]
+    fn it_offers_only_what_is_possible() {
+        let may = |name: &str| {
+            let c = clicks(of(name).as_ref());
+            (
+                c.contains(&Click::LetJoin),
+                c.iter().any(|c| matches!(c, Click::Join(_))),
+                c.iter().any(|c| matches!(c, Click::Leave(_))),
+            )
+        };
+        assert_eq!(may("macs"), (true, false, false), "others use this one");
+        assert_eq!(may("joined"), (false, false, true));
+        assert_eq!(may("cannot-reach"), (false, true, true));
+        assert_eq!(may("removed"), (false, true, true));
+        assert_eq!(may("compare"), (false, false, false));
+        assert_eq!(may("not-joined"), (false, true, false));
+        assert!(clicks(of("not-allowed").as_ref()).contains(&Click::AllowNetwork));
+    }
+
+    #[test]
+    fn nothing_is_offered_that_would_do_nothing() {
+        let wrong = |change: fn(&mut LinkStatus)| {
+            let mut l = of("wrong").unwrap();
+            change(&mut l);
+            clicks(Some(&l))
+        };
+        assert!(wrong(|_| {}).contains(&Click::Seen));
+        assert!(!wrong(|l| l.stays = true).contains(&Click::Seen));
+        let broken = wrong(|l| (l.stays, l.broken) = (true, true));
+        assert_eq!(broken, [], "its list cannot be read");
+        // On its way to join again.
+        let mut l = of("cannot-reach").unwrap();
+        l.joining = of("looking").unwrap().joining;
+        let c = clicks(Some(&l));
+        assert!(!c.iter().any(|c| matches!(c, Click::Join(_))), "{c:?}");
+    }
+
+    #[test]
+    fn two_macs_with_one_name_can_be_told_apart() {
+        let mut l = of("macs").unwrap();
+        l.macs.truncate(2);
+        for (m, id) in l.macs.iter_mut().zip(["3f9a11c25e", "80aa11c25e"]) {
+            (m.id, m.name) = (id.into(), "Laptop".into());
+        }
+        let titles = clicks(Some(&l)).into_iter().filter_map(|c| match c {
+            Click::Remove(id, q) => Some((id, q.title)),
+            _ => None,
+        });
+        for (id, title) in titles.clone() {
+            assert_eq!(title, format!("Remove Laptop (key {})?", &id[..8]));
+        }
+        assert_eq!(titles.count(), 2);
+    }
+
+    #[test]
+    fn with_the_port_taken_it_does_not_say_that_it_listens() {
+        let mut l = of("letting").unwrap();
+        l.port_taken = true;
+        assert!(!words::lines(&l).join(" ").contains(words::LISTENS));
+        let all_of = entries(Some(&l)).unwrap().children;
+        assert!(!all_of.iter().any(|e| e.label.contains(words::LISTENS)));
+    }
+
+    #[test]
+    fn the_menu_says_that_it_listens_and_every_state_in_words() {
+        for (name, l) in examples() {
+            let mut top = l.as_ref().map(first).unwrap_or_default();
+            top.extend(entries(l.as_ref()));
+            let text: Vec<_> = all(&top)
+                .iter()
+                .map(|e| format!("{} {}", e.label, e.below))
+                .collect();
+            // A long sentence has several rows.
+            let text = text
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(
+                text.contains(words::LISTENS),
+                l.is_some_and(|l| l.listens),
+                "{name}"
+            );
+            let says = match name {
+                "joined" => "Joined to Studio",
+                "waiting-for-approval" => "Waiting for approval on Studio",
+                "cannot-reach" => "Cannot reach Studio",
+                "removed" => "Studio has removed this Mac",
+                "versions" => "Update Millryte on this Mac",
+                "not-allowed" => "Privacy & Security, Local Network",
+                "compare" => "Does Studio show 338 963?",
+                "looking" => "Looking for studio.local",
+                "another-mac" => "is not Studio",
+                "join-again" => "has to join Studio again",
+                "not-joined" => "Could not join",
+                _ => "Other Macs",
+            };
+            assert!(text.contains(says), "{name}: {text}");
+            assert_eq!(
+                text.matches(says).count(),
+                1 + usize::from(name == "joined"),
+                "{name}: {text}"
+            );
+        }
+    }
+}
