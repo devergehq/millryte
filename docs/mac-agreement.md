@@ -522,6 +522,7 @@ a killed app left right after the next start. **They always go in small steps**,
 - **An answer that nobody has confirmed stays for its 24 hours.** If one Mac has 512 MB of only such ones, its next call is refused before its tool starts: `unavailable`, with the reason. A `got` makes room at once. If all together have 2 GB, only a Mac with more than its share
   is refused.
 - **When the end of a call cannot be written down**, whoever asks hears of it all the same, with its exit code and as [`no_room`](#the-answer). It is tried again each minute and before each new call. So messages that such an `inbox` marked as read are given out again without a new start of the app.
+  If it cannot be written down that a call was given up before it ran, the answer is `unknown` and not `never`: after a crash the store could not show that nothing was done.
 - Over any limit for calls or outputs a call is refused before its number is noted, so nothing was done. A number that is known gets its answer all the same, also while the app closes.
 - **What was taken out is in no file any more** within a minute, the log beside the store included.
 
