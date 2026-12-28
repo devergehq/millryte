@@ -206,7 +206,18 @@ the link to the app, and notices a command that was replaced. Nothing puts the c
 - The words are read by the list that the other Mac sent the last time, in `~/.millryte/mcp/commands.json`, or by that of this app. Only if a command is not in it, or is
   refused there, is the list asked for, and the command tried once more. A refusal means that nothing was done.
 - It takes in `list.rs`, `socket.rs` and `speaks.rs` of the library as files, too, so that each rule is written once.
-- `tests/far.rs` has both Macs in two folders, and a link between them that breaks where a test wants it to.
+- `tests/far.rs` has both Macs in two folders, and a link between them that breaks where a test wants it to. `tests/across.rs` has two whole apps
+  and the real link, and kills an app at each step.
+
+**What the app does for it** is in `src/across/`. `wired.rs` gives it to the link, and on a Mac without `mac.json` it makes no file, no socket and no thread.
+
+| When | What |
+|---|---|
+| This Mac keeps records, and another one is on its list or connects | It opens `calls.db`, ends what an app before it has left waiting, and answers |
+| This Mac has joined another one | It answers its own agents at `calls.sock`, and passes on what they say |
+| This Mac is about to join another one | No call runs any more. If one goes on after five seconds, it does not join. Nothing is removed |
+| The new role is in `mac.json` | The kept answers are removed, now and at each start, until it has worked. The numbers of the calls stay |
+| The app ends | What waits is ended, and the others get five seconds |
 
 ### An agent's connection
 
@@ -665,4 +676,4 @@ The tests in `together::` are about `millryte mcp`, which a launcher up to 0.13.
 Putting the commands on PATH.
 
 Using the tools of another Mac, as [mac-agreement.md](mac-agreement.md) describes it. What passes calls on and answers them is in `src/across/`, and the
-launcher uses it on a joined Mac, but the app starts none of it yet: the link has no streams for calls. Files and changes on pages are missing, too.
+link carries it. What is missing: files, reading and changing pages, and notices.

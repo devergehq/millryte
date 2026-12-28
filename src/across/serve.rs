@@ -16,6 +16,10 @@ use std::time::Duration;
 
 /// A command that waits is ended when nobody has asked for it for so long after a break, in milliseconds.
 const ALONE: i64 = 120_000;
+/// So much of a line any stream may bring. Nearly every line ends before that.
+const SHORT: usize = 64 << 10;
+/// How many streams of one Mac may bring more at once. Otherwise all that it can have would hold half a gigabyte here.
+const LARGE: usize = 8;
 /// Until the end of a call, whenever that is.
 const TO_THE_END: Duration = Duration::from_secs(365 * 24 * 3600);
 
@@ -25,6 +29,34 @@ pub struct Records<A> {
     /// The id of this Mac, from `mac.json`.
     pub me: String,
     listeners: Mutex<Listeners>,
+    /// Streams with a long line, by their Mac.
+    large: Mutex<BTreeMap<String, usize>>,
+}
+
+/// One of the places for a long line. The stream has it to its end, because its call holds the text for so long.
+struct Large<'a>(&'a Mutex<BTreeMap<String, usize>>, &'a str);
+
+impl<'a> Large<'a> {
+    fn of(all: &'a Mutex<BTreeMap<String, usize>>, mac: &'a str) -> Option<Large<'a>> {
+        let mut now = all.lock().unwrap();
+        let n = now.entry(mac.into()).or_default();
+        (*n < LARGE).then(|| {
+            *n += 1;
+            Large(all, mac)
+        })
+    }
+}
+
+impl Drop for Large<'_> {
+    fn drop(&mut self) {
+        let mut now = self.0.lock().unwrap();
+        if let Some(n) = now.get_mut(self.1) {
+            *n -= 1;
+            if *n == 0 {
+                now.remove(self.1);
+            }
+        }
+    }
 }
 
 /// Who still hears the end of a call. A stream does until its connection breaks, and nothing says so to the thread that waits here. So the
@@ -105,6 +137,7 @@ impl<A: Approved + Sync> Records<A> {
             macs,
             me,
             listeners: Mutex::default(),
+            large: Mutex::default(),
         }
     }
 
@@ -112,11 +145,22 @@ impl<A: Approved + Sync> Records<A> {
     pub fn serve(&self, mac: &str, connection: u64, mut stream: Box<dyn Stream>) {
         let came = steady();
         let mut line = vec![];
-        // One more than it may be, to see that it is longer.
-        let most = LINE as u64 + 2;
-        let read = BufReader::new(&mut stream)
-            .take(most)
+        let mut from = BufReader::new(&mut stream);
+        let mut read = from
+            .by_ref()
+            .take(SHORT as u64)
             .read_until(b'\n', &mut line);
+        let long = line.len() == SHORT && !line.ends_with(b"\n");
+        let place = if long {
+            Large::of(&self.large, mac)
+        } else {
+            None
+        };
+        if place.is_some() {
+            // One more than it may be, to see that it is longer.
+            let most = (LINE + 2 - SHORT) as u64;
+            read = from.take(most).read_until(b'\n', &mut line);
+        }
         if read.is_err() || line.is_empty() {
             return;
         }
@@ -130,6 +174,13 @@ impl<A: Approved + Sync> Records<A> {
             // The other Mac asks again by the number.
             let _ = write();
         };
+        if long && place.is_none() {
+            let why = "Too many long calls of this Mac are there at the moment. Try again later";
+            return send((
+                json!({ "refused": Refused::new(Code::Unavailable, why) }),
+                vec![],
+            ));
+        }
         if !whole && line.len() <= LINE {
             // Cut off on its way. Nobody reads an answer.
             return;
@@ -637,6 +688,30 @@ pub(super) mod tests {
         p.records.removed(LAPTOP);
         assert_eq!(became(3)["answer"]["state"], "stopped");
         drop(first);
+    }
+
+    #[test]
+    fn only_a_few_long_lines_of_a_mac_are_held_at_once() {
+        let p = Place::new();
+        let long = |n| say(n, &format!("echo ok # {}", "a".repeat(SHORT * 2)));
+        let held: Vec<_> = (0..LARGE)
+            .map(|_| {
+                let mut s = p.open(LAPTOP);
+                s.write_all(&vec![b' '; SHORT + 1]).unwrap();
+                s
+            })
+            .collect();
+        let taken = || p.records.large.lock().unwrap().get(LAPTOP).copied();
+        p.wait(|| taken() == Some(LARGE));
+        assert_eq!(p.refused(long(1)), "unavailable");
+        assert_eq!(taken(), Some(LARGE), "a refused one takes no place");
+        assert_eq!(p.starts(), 0);
+        assert_eq!(p.ask(say(2, "echo short")).1, "short\n");
+        assert_eq!(p.ask_as(DESK, long(1)).1, "ok\n", "each Mac has its own");
+        drop(held);
+        p.wait(|| taken().is_none());
+        assert_eq!(p.ask(long(1)).1, "ok\n");
+        p.wait(|| taken().is_none());
     }
 
     /// With a thread left behind at each break, a few of them would fill the link, and nobody could ask any more.

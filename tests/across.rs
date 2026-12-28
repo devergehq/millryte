@@ -7,6 +7,7 @@ mod budget;
 use budget::Budget;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
@@ -67,7 +68,8 @@ impl Mac {
         let tool_port = free();
         let table = json!({ "identifier": "test", "home": at(".millryte"), "tools": [
             { "name": "floor", "title": "Floor", "port": tool_port, "program": program,
-              "env": { "PLACE": at("place"), "SERVES": env!("CARGO_BIN_EXE_stand-in") } }] });
+              "env": { "PLACE": at("place"), "SERVES": env!("CARGO_BIN_EXE_stand-in"),
+                "PLAYS": concat!(env!("CARGO_MANIFEST_DIR"), "/tests/far/tool.sh") } }] });
         std::fs::write(at("table.json"), table.to_string()).unwrap();
         let mut m = Mac {
             dir,
@@ -298,6 +300,63 @@ fn a_command_of_a_joined_mac_runs_on_the_one_with_the_records() {
     let (code, _, err) = mac.say("echo no");
     assert_eq!(code, Some(77), "{err}");
     assert_eq!((hub.starts(), mac.starts()), (before, 1));
+}
+
+/// One session, as an agent's program has it.
+#[test]
+fn an_agent_of_a_joined_mac_uses_the_tools_of_the_one_with_the_records() {
+    let _budget = Budget::take(8);
+    let (hub, mac) = (Mac::new(), Mac::new());
+    mac.joins(&hub);
+    for (m, text) in [(&hub, "from the hub"), (&mac, "from here")] {
+        let call = format!("echo x >> ran; TEXT='{text}'");
+        std::fs::write(m.at("place/call"), call).unwrap();
+    }
+    let mut c = mac.command(&["mcp"]).stdin(Stdio::piped()).spawn().unwrap();
+    let mut to = c.stdin.take().unwrap();
+    let mut from = BufReader::new(c.stdout.take().unwrap()).lines();
+    let mut ask = |id: u32, method: &str, params: Value| -> Value {
+        let line = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        writeln!(to, "{line}").unwrap();
+        let said: Value = serde_json::from_str(&from.next().unwrap().unwrap()).unwrap();
+        assert_eq!(said["id"], id, "{said}");
+        said["result"].clone()
+    };
+    let hello = ask(
+        1,
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {} }),
+    );
+    assert_eq!(hello["instructions"], "from there");
+    let list = ask(2, "tools/list", json!({}));
+    let names: Vec<_> = list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["name"])
+        .collect();
+    assert_eq!(
+        names,
+        ["floor_say", "floor_inbox"],
+        "one of them is not for agents"
+    );
+    let said = ask(
+        3,
+        "tools/call",
+        json!({ "name": "floor_say", "arguments": { "body": "x" } }),
+    );
+    assert_eq!(said["content"][0]["text"], "from the hub");
+    let ran = |m: &Mac| std::fs::read_to_string(m.at("place/ran")).unwrap_or_default();
+    assert_eq!((&*ran(&hub), &*ran(&mac)), ("x\n", ""));
+    let caller = std::fs::read(hub.at("place/caller")).unwrap();
+    let caller: Value = serde_json::from_slice(&caller).unwrap();
+    assert_eq!(
+        (&caller["here"], &caller["session"]),
+        (&json!(false), &json!("one"))
+    );
+    // It ends with its input, as when the session is closed.
+    drop(to);
+    assert!(c.wait().unwrap().success());
 }
 
 #[test]
