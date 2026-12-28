@@ -13,10 +13,13 @@ use super::list::Lists;
 use super::pages::Page;
 use super::serve::{Reader, Records, Share, HELD};
 use serde_json::json;
-use std::io::{Read, Result as Io, Write};
+use std::io::{ErrorKind, Read, Result as Io, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Instant;
+
+/// So long a body may take, in milliseconds, if its call has no time left to start.
+const LATE: i64 = 30_000;
 
 /// What a status says about a change whose answer got lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,15 +151,22 @@ impl<A: Approved + Sync> Records<A> {
             refused(Code::Unavailable, why)
         })?;
         let until = came + change.start_within() as i64 * 1000;
-        let in_time = steady() < until;
+        let now = steady();
+        // One without time is refused later, with the reason that counts.
+        let until = if now < until { until } else { now + LATE };
         let mut body = vec![0; change.size()];
-        if stream.read_exact(&mut body).is_err() {
-            return Ok(None);
-        }
-        // Otherwise it would be told that an update is the reason.
-        if in_time && steady() >= until {
-            let why = "What this page sends took too long to arrive";
-            return Err(refused(Code::Unavailable, why));
+        let mut has = 0;
+        while has < body.len() {
+            match stream.read(&mut body[has..]) {
+                Ok(n) if n > 0 => has += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                _ => return Ok(None),
+            }
+            // With each piece: one that sends a byte now and then holds room here. And later it would be told that an update is the reason.
+            if steady() >= until {
+                let why = "What this page sends took too long to arrive";
+                return Err(refused(Code::Unavailable, why));
+            }
         }
         let call = check.changed(mac, change, body, |a| self.runner.note(a))?;
         Ok(Some((call, held)))
@@ -236,8 +246,8 @@ mod tests {
     const DONE: &str =
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
 
-    /// Approved, and whether it may sign off.
-    struct Laptop(AtomicBool);
+    /// Whether it may sign off, and whether it was removed.
+    struct Laptop(AtomicBool, AtomicBool);
 
     impl Approved for Laptop {
         fn while_approved<T>(&self, id: &str, f: impl FnOnce(&Mac) -> T) -> Option<T> {
@@ -245,7 +255,7 @@ mod tests {
                 name: "Laptop".into(),
                 sign_off: self.0.load(SeqCst),
             };
-            (id == LAPTOP).then(|| f(&mac))
+            (id == LAPTOP && !self.1.load(SeqCst)).then(|| f(&mac))
         }
     }
 
@@ -299,7 +309,7 @@ mod tests {
 
     fn records(dir: &Path, port: u16) -> Records<Laptop> {
         let site: Arc<dyn Site> = Arc::new(Tool(port));
-        let laptop = Laptop(AtomicBool::new(false));
+        let laptop = Laptop(AtomicBool::new(false), AtomicBool::new(false));
         let all = Records::new(runner_in(dir), laptop, TOWER.into()).showing(Some(site));
         all.connected(1);
         all
@@ -339,18 +349,19 @@ mod tests {
             self.say(&ask, "").0["answer"].clone()
         }
 
+        fn noted(&self, n: u32) -> bool {
+            let db = rusqlite::Connection::open(self.dir.path().join("home/calls.db")).unwrap();
+            let one = "SELECT count(*) FROM calls WHERE number = ?1";
+            let get = |r: &rusqlite::Row| r.get::<_, i64>(0);
+            db.query_row(one, [number_of(n)], get).unwrap() == 1
+        }
+
         fn until_noted(&self, n: u32) {
-            let noted = || {
-                let db = rusqlite::Connection::open(self.dir.path().join("home/calls.db")).unwrap();
-                let one = "SELECT count(*) FROM calls WHERE number = ?1";
-                let get = |r: &rusqlite::Row| r.get::<_, i64>(0);
-                db.query_row(one, [number_of(n)], get).unwrap() == 1
-            };
-            let start = Instant::now();
-            while !noted() {
-                assert!(start.elapsed() < LONG);
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            until(|| self.noted(n));
+        }
+
+        fn removed(&self, yes: bool) {
+            self.records.macs.1.store(yes, SeqCst);
         }
 
         fn refused(&self, line: &Value, body: &str) -> String {
@@ -358,6 +369,20 @@ mod tests {
             let code = said["refused"]["code"].as_str();
             code.unwrap_or_else(|| panic!("{said}")).into()
         }
+    }
+
+    fn until(so: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !so() {
+            assert!(start.elapsed() < LONG);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn line_of(s: UnixStream) -> Value {
+        let mut said = String::new();
+        BufReader::new(Socket(s)).read_line(&mut said).unwrap();
+        serde_json::from_str(&said).unwrap()
     }
 
     fn answer_on(mut s: UnixStream, line: &Value, body: &str) -> (Value, String) {
@@ -690,9 +715,7 @@ mod tests {
         p.records.macs.0.store(false, SeqCst);
         assert_eq!(p.say(&confirm(1), "{}").0, known(1));
         late.write_all(b"{}").unwrap();
-        let mut said = String::new();
-        BufReader::new(Socket(late)).read_line(&mut said).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&said).unwrap(), known(1));
+        assert_eq!(line_of(late), known(1));
 
         let _all = Share::of(&p.records.held, LAPTOP, HELD, HELD).unwrap();
         assert_eq!(p.say(&confirm(1), "{}").0, known(1));
@@ -727,6 +750,87 @@ mod tests {
         assert!(made.try_recv().is_err(), "the tool has heard something");
     }
 
+    /// At each of the three looks: with its line, once its body is here, and when it begins.
+    #[test]
+    fn a_mac_that_was_removed_changes_nothing() {
+        let (port, made) = answers(DONE);
+        let p = Place::new(port);
+        assert_eq!(p.say(&close(1), CLOSE).1, "hello");
+        made.recv_timeout(LONG).unwrap();
+        // It does not even hear what became of its own, and nobody waits for the body.
+        p.removed(true);
+        for n in [1, 2] {
+            assert_eq!(p.refused(&close(n), ""), "not_approved");
+        }
+        p.removed(false);
+
+        let mut s = p.open();
+        writeln!(s, "{}", close(3)).unwrap();
+        until(|| p.records.held.lock().unwrap().contains_key(LAPTOP));
+        p.removed(true);
+        s.write_all(CLOSE.as_bytes()).unwrap();
+        assert_eq!(line_of(s)["refused"]["code"], "not_approved");
+        assert!(!p.noted(3));
+        p.removed(false);
+
+        let lock = Lock::open(&p.records.runner.home).unwrap();
+        let alone = lock.try_alone().unwrap();
+        let mut s = p.open();
+        write!(s, "{}\n{CLOSE}", close(4)).unwrap();
+        p.until_noted(4);
+        p.removed(true);
+        drop(alone);
+        assert_eq!(line_of(s)["refused"]["code"], "not_approved");
+        p.removed(false);
+        assert_eq!(p.asks(4)["state"], "never");
+        assert!(made.try_recv().is_err(), "the tool has heard something");
+    }
+
+    #[test]
+    fn a_connection_that_breaks_gets_no_more_of_the_answer() {
+        let (go, wait) = channel::<()>();
+        let (port, made) = tool(move |c| {
+            let _ = wait.recv_timeout(LONG);
+            let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe");
+            // The rest never comes.
+            let _ = wait.recv_timeout(LONG * 2);
+        });
+        let p = Place::new(port);
+        let begins = |n| {
+            let mut s = p.open();
+            write!(s, "{}\n{CLOSE}", close(n)).unwrap();
+            made.recv_timeout(LONG).unwrap();
+            s
+        };
+        // Before the tool has answered.
+        let mut s = begins(1);
+        p.records.broke(1);
+        go.send(()).unwrap();
+        let mut said = String::new();
+        s.read_to_string(&mut said).unwrap();
+        assert_eq!(said, "");
+        go.send(()).unwrap();
+        p.records.connected(1);
+
+        // And in the middle of it. If the tool were still waited for, this would take too long.
+        let mut s = begins(2);
+        go.send(()).unwrap();
+        let mut some = vec![];
+        while !some.ends_with(b"\nhe") {
+            let mut one = [0];
+            s.read_exact(&mut one).unwrap();
+            some.push(one[0]);
+        }
+        p.records.broke(1);
+        s.read_to_string(&mut said).unwrap();
+        assert_eq!(said, "");
+        p.records.connected(1);
+        for n in [1, 2] {
+            assert_eq!(p.asks(n)["status"], 200);
+        }
+        drop(go);
+    }
+
     #[test]
     fn a_body_that_comes_too_late_is_not_called_an_update() {
         let (port, made) = answers(DONE);
@@ -737,13 +841,26 @@ mod tests {
         writeln!(s, "{line}").unwrap();
         std::thread::sleep(Duration::from_millis(1200));
         s.write_all(CLOSE.as_bytes()).unwrap();
-        let mut said = String::new();
-        BufReader::new(Socket(s)).read_line(&mut said).unwrap();
         let why = "What this page sends took too long to arrive. Nothing was done.";
-        assert_eq!(
-            serde_json::from_str::<Value>(&said).unwrap(),
-            json!({ "refused": { "code": "unavailable", "text": why } })
-        );
+        let late = json!({ "refused": { "code": "unavailable", "text": why } });
+        assert_eq!(line_of(s), late);
+
+        // Byte by byte, and nobody waits for all of them.
+        let mut line = change(2, "floor", "/close", &"x".repeat(100));
+        line["call"]["start_within"] = json!(1);
+        let mut s = p.open();
+        writeln!(s, "{line}").unwrap();
+        let mut slow = s.try_clone().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..50 {
+                std::thread::sleep(Duration::from_millis(100));
+                if slow.write_all(b"x").is_err() {
+                    return;
+                }
+            }
+            let _ = slow.shutdown(std::net::Shutdown::Write);
+        });
+        assert_eq!(line_of(s), late);
         assert!(made.try_recv().is_err());
     }
 

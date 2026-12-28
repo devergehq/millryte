@@ -2368,6 +2368,19 @@ mod tests {
         // As `note` leaves it if the commit fails.
         let end = (Became::Unknown, p.now.load(SeqCst));
         c.lock().not_written.insert(key, end);
+        // The same for a change on a page of which only the line is here.
+        let page = json!({ "call": { "number": number(1), "kind": "page", "tool": "floor", "method": "POST",
+            "path": "/close", "headers": [], "start_within": 41 } });
+        let check = Check {
+            lists: Lists::built_in(),
+            me: TOWER,
+            macs: &All,
+        };
+        let page = check.change(LAPTOP, page.to_string().as_bytes()).unwrap();
+        assert!(matches!(
+            c.known_change(LAPTOP, &page),
+            Err(No::Known(_, Became::Unknown))
+        ));
         // While nothing can be written, nobody knows, and it does not run.
         c.lock().db.execute_batch("PRAGMA query_only = ON").unwrap();
         assert!(matches!(

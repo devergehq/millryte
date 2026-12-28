@@ -1911,6 +1911,9 @@ mod tests {
     fn a_change_that_is_not_as_agreed_is_refused() {
         let good = a_change();
         assert_eq!(on_page(&good).unwrap().size(), 0);
+        let mut long = good.clone();
+        long["start_within"] = json!(u64::MAX);
+        assert_eq!(on_page(&long).unwrap().start_within(), 60);
         for needed in [
             "number",
             "tool",
