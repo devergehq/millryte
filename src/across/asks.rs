@@ -20,14 +20,18 @@ pub fn can_be_a_name(name: &str) -> bool {
     name.len() <= bytes && name.split('/').count() <= parts && name.split('/').all(plain)
 }
 
-/// The one folder that all these files of an export are in. `None` if they are no export: a name that cannot be used, one that begins with a
-/// dot or has a character that is not seen, two that are one for macOS, or too many. **Both Macs ask this**, the one that writes the folder in the end by itself.
+/// The one folder that all these files of an export are in. `None` if they are no export: a name that cannot be used or begins with a dot, two
+/// that are one for macOS, or too many. **Both Macs ask this**, the one that writes the folder in the end by itself.
+///
+/// Drafting Desk makes its names of letters, digits and `-`, and never of a title. So a part has only these, `_` and `.`: every disk keeps them
+/// as they are, and none leaves one out or takes it for another, but for capitals.
 pub fn one_folder<'a>(names: &[&'a str]) -> Option<&'a str> {
     let first = names.first()?.split('/').next()?;
     let (files, folders) = EXPORT;
     let dot = |name: &str| name.split('/').any(|part| part.starts_with('.'));
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./".contains(c);
     let good = |name: &&str| {
-        can_be_a_name(name) && !dot(name) && !name.contains(hidden) && name.contains('/')
+        can_be_a_name(name) && !dot(name) && name.chars().all(plain) && name.contains('/')
     };
     if names.len() > files || !names.iter().all(good) {
         return None;
@@ -100,6 +104,13 @@ mod tests {
         assert_eq!(one_folder(&["bread/README.md"]), Some("bread"));
         let all = ["bread/README.md", "bread/sheets/a.md", "bread/sheets/b/c"];
         assert_eq!(one_folder(&all), Some("bread"));
+        // As Drafting Desk makes them.
+        let all = [
+            "dev-1290-snooze/01-scope_and.md",
+            "dev-1290-snooze/areas/rye-2.md",
+            "dev-1290-snooze/package.json",
+        ];
+        assert_eq!(one_folder(&all), Some("dev-1290-snooze"));
         for bad in [
             &[][..],
             // Beside the folder, or in two.
@@ -119,6 +130,17 @@ mod tests {
             &["a/.git/config"],
             &["a/\u{202e}dm.x"],
             &["a\u{200b}/x"],
+            // Some disks leave these out, or have a second name for it.
+            &["a/\u{200c}.git/config"],
+            &["a/.g\u{200d}it/config"],
+            &["\u{200c}.git/config"],
+            &["a\u{200d}/x"],
+            &["a/git~1/config"],
+            // Not made by Drafting Desk.
+            &["a/x y"],
+            &["a/x:y"],
+            &["a/\u{ff0e}git/config"],
+            &["a/e\u{301}"],
             // One for macOS.
             &["a/x", "a/x"],
             &["a/x", "a/X"],

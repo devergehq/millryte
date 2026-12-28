@@ -817,6 +817,7 @@ impl Mcp {
                 Err(RecvTimeoutError::Disconnected) => return Err(nobody_knows()),
             }
         };
+        let mut left = None;
         let (out, folder, got) = match end {
             End::Ran {
                 exit,
@@ -828,7 +829,7 @@ impl Mcp {
             } => {
                 // A tool that said no has written nothing. Its own words say why.
                 if let Some(place) = export.filter(|_| exit == 0) {
-                    place.keep(came, &mac.name).map_err(No::Because)?;
+                    left = place.keep(came, &mac.name).map_err(No::Because)?;
                 }
                 (out, folder, (reads || confirm).then_some(number))
             }
@@ -842,6 +843,12 @@ impl Mcp {
                 if let Some(v) = said.get_mut(what) {
                     places.put_back_in(&folder, v);
                 }
+            }
+        }
+        if let Some(left) = left {
+            let content = said.as_mut().and_then(|a| a.pointer_mut("/result/content"));
+            if let Some(content) = content.and_then(Value::as_array_mut) {
+                content.push(json!({ "type": "text", "text": left }));
             }
         }
         match said.and_then(|a| theirs::answer(&r.id, &a)) {

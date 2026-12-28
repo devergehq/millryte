@@ -149,7 +149,7 @@ impl Files {
                 Takes::Folder(which) => folders.push((*n, path, which.clone())),
                 // `which` is that of this app's own list, or `apart` would have said no. The path itself goes nowhere.
                 Takes::Out(which) => {
-                    let place = Place::of_a_command(&path, which)?;
+                    let place = Place::of_a_command(&path, which, exported(&sent.args))?;
                     all.places.0.insert(*n, place.before());
                     all.export = Some(place);
                     sent.args[*n][1] = out();
@@ -321,6 +321,20 @@ impl Files {
             shown(path),
             self.there
         ))
+    }
+}
+
+/// The session or project that a command exports: `--session`, or the one word behind the command. The folder will be called so.
+fn exported(args: &[Value]) -> Option<&str> {
+    let of = |name: &str| {
+        let named = args.iter().filter(|a| a[0] == name);
+        named.filter_map(|a| a[1].as_str()).collect::<Vec<_>>()
+    };
+    let session = of("--session");
+    let named = if session.is_empty() { of("") } else { session };
+    match named[..] {
+        [one] => Some(one),
+        _ => None,
     }
 }
 
@@ -528,6 +542,17 @@ mod tests {
             let (text, new) = put(folder);
             assert_eq!(new, text, "{folder}");
         }
+    }
+
+    #[test]
+    fn a_command_names_one_session_or_project() {
+        let of = |args: Value| exported(args.as_array().unwrap()).map(String::from);
+        let bread = Some("bread".to_string());
+        assert_eq!(of(json!([["--session", "bread"], ["--repo", "x"]])), bread);
+        assert_eq!(of(json!([["", "bread"], ["--repo", "x"]])), bread);
+        assert_eq!(of(json!([["--with-source"], ["--repo", "x"]])), None);
+        assert_eq!(of(json!([["--session", "a"], ["--session", "b"]])), None);
+        assert_eq!(of(json!([["", "a"], ["", "b"]])), None);
     }
 
     /// The path of the agent can be much longer than the one it takes the place of.
