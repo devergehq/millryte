@@ -218,7 +218,10 @@ impl<A: Approved + Sync> Records<A> {
                 if ask.wait {
                     self.listeners().listens(&call, connection);
                 }
-                let became = calls.became(mac, &ask.number, ask.age, wait);
+                // After a break the program asks again, on a new connection. Going on here, each break would leave one more thread behind
+                // for every command that waits.
+                let listens = || self.listeners().connections.contains(&connection);
+                let became = calls.became_while(mac, &ask.number, ask.age, wait, listens);
                 if ask.wait && became != Became::Running {
                     self.listeners().asked(&call);
                 }
@@ -262,6 +265,7 @@ impl<A: Approved + Sync> Records<A> {
     /// Said by the link. Its streams have nobody at the other end any more.
     pub fn broke(&self, connection: u64) {
         self.listeners().broke(connection);
+        self.runner.calls.look_again();
     }
 
     /// Said by the link, once this Mac is not approved any more.
@@ -625,6 +629,45 @@ pub(super) mod tests {
         p.records.removed(LAPTOP);
         assert_eq!(became(3)["answer"]["state"], "stopped");
         drop(first);
+    }
+
+    /// With a thread left behind at each break, a few of them would fill the link, and nobody could ask any more.
+    #[test]
+    fn an_ask_ends_with_its_connection_and_its_command_does_not() {
+        let p = Place::new();
+        let mut s = p.open(LAPTOP);
+        let call = say(
+            1,
+            "echo x > runs; while [ ! -e go ] && kill -0 $PPID; do sleep 0.02; done; echo done",
+        );
+        s.write_all(format!("{call}\n").as_bytes()).unwrap();
+        p.until("runs");
+        let ask = json!({ "ask": { "number": number_of(1), "age": 1, "wait": true } });
+        let key = (LAPTOP.to_string(), number_of(1));
+        for _ in 0..3 {
+            let old = p.connect(LAPTOP);
+            let new = p.connections.lock().unwrap()[LAPTOP];
+            let mut waits = p.open(LAPTOP);
+            waits.write_all(format!("{ask}\n").as_bytes()).unwrap();
+            p.wait(|| p.records.listeners().calls[&key].by.contains(&new));
+            // The end of another connection is nothing to it.
+            p.records.broke(old);
+            waits
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            assert!(Socket(&waits).read(&mut [0; 1]).is_err(), "it still waits");
+            p.records.broke(new);
+            waits
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut said = String::new();
+            Socket(&waits).read_to_string(&mut said).unwrap();
+            assert!(said.contains("running"), "{said}");
+        }
+        p.connect(LAPTOP);
+        p.write("go", "");
+        assert_eq!(p.ask(ask).1, "done\n");
+        assert_eq!(p.starts(), 1);
     }
 
     #[test]
