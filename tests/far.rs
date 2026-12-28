@@ -177,13 +177,17 @@ fn joined() -> Value {
 impl Two {
     /// Without the app on the joined Mac.
     fn alone() -> Two {
+        Two::with(Path::new(env!("CARGO_BIN_EXE_launcher")))
+    }
+
+    fn with(launcher: &Path) -> Two {
         let here = tempfile::tempdir_in(budget::short()).unwrap();
         let there = tempfile::tempdir_in(budget::short()).unwrap();
         let at = |p: &str| here.path().join(p);
         for d in [".millryte", "bin", "M.app/Contents/Helpers", "work"] {
             std::fs::create_dir_all(at(d)).unwrap();
         }
-        std::fs::copy(env!("CARGO_BIN_EXE_launcher"), at(".millryte/launcher")).unwrap();
+        std::fs::copy(launcher, at(".millryte/launcher")).unwrap();
         // macOS checks a new program at its first start, which can take longer than a test waits.
         let first = Command::new(at(".millryte/launcher")).output().unwrap();
         assert_eq!(first.status.code(), Some(64));
@@ -301,6 +305,28 @@ impl Two {
             assert!(start.elapsed() < LONG, "no {name}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// The Mac with the records keeps an answer of so many bytes for this one, which nobody has got. Its bytes are not there.
+    fn keeps(&self, bytes: i64) {
+        let db = self.there.path().join("home/calls.db");
+        let db = rusqlite::Connection::open(db).unwrap();
+        db.busy_timeout(LONG).unwrap();
+        let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+        db.execute(
+            "INSERT INTO calls (mac, number, tool, at, ended, state, exit, kept, out_size, err_size)
+             VALUES (?1, 'before', 'floor', ?2, ?2, 'ended', 0, 1, ?3, 0)",
+            rusqlite::params![LAPTOP, now.as_millis() as i64, bytes],
+        )
+        .unwrap();
+    }
+
+    /// The answers that the other Mac heard of are exactly these calls, by their place from 0.
+    #[track_caller]
+    fn heard_of(&self, which: &[usize]) {
+        let calls = self.link.numbers("call");
+        let want: Vec<_> = which.iter().map(|n| calls[*n].clone()).collect();
+        assert_eq!(self.link.numbers("got"), want);
     }
 
     /// The app here saw that the program is gone, and said so.
@@ -911,6 +937,148 @@ fn the_other_mac_hears_that_an_inbox_arrived_and_only_then() {
     assert_eq!(t.link.numbers("got").len(), 1);
 }
 
+/// What one Mac may have on the other one, as in the agreement.
+const ROOM: i64 = 512 << 20;
+
+/// Reads nothing of it, as `| head` does once it has enough.
+fn nobody_reads(mut c: Command) -> Said {
+    let (reads, writes) = std::io::pipe().unwrap();
+    drop(reads);
+    c.stdout(writes);
+    said(c.spawn().unwrap())
+}
+
+#[test]
+fn a_large_answer_is_confirmed_whatever_it_was_for() {
+    let t = Two::new();
+    assert_eq!(t.say("head -c 65535 /dev/zero").out.len(), 65_535);
+    t.heard_of(&[]);
+    // Both outputs together.
+    let s = t.say("head -c 65535 /dev/zero; printf e >&2; exit 3");
+    assert_eq!((s.code, s.out.len(), &*s.err), (Some(3), 65_535, "e"));
+    t.heard_of(&[1]);
+    // Whoever has read enough wants no more of it. But messages in it would be lost.
+    let s = nobody_reads(t.command("floor", &["say", "head -c 70000 /dev/zero; exit 3"]));
+    assert_eq!((s.code, &*s.err), (Some(3), ""));
+    t.heard_of(&[1, 2]);
+    // The other Mac hears that, because it alone surely knows which commands mark messages as read.
+    let said = String::from_utf8(t.link.said.lock().unwrap().clone()).unwrap();
+    assert_eq!(said.matches("\"all\":false").count(), 1, "{said}");
+    t.writes("inbox", "head -c 70000 /dev/zero");
+    nobody_reads(t.command("floor", &["inbox"]));
+    t.heard_of(&[1, 2]);
+    // What did not come was not got.
+    t.say("head -c 68000000 /dev/zero").is(74, &["too large"]);
+    t.heard_of(&[1, 2]);
+}
+
+#[test]
+fn a_large_answer_that_was_cut_is_not_confirmed_and_can_still_be_fetched() {
+    let t = Two::new();
+    let does = "touch began; while [ ! -e go ]; do kill -0 $PPID || exit 1; sleep 0.02; done; head -c 70000 /dev/zero";
+    *t.link.cut_after.lock().unwrap() = Some(50_000);
+    let c = t.begins(&["say", does]);
+    t.until("began");
+    // Whoever asks again is not answered.
+    t.link.down.store(true, SeqCst);
+    t.writes("go", "");
+    said(c).is(76, &["The link to Tower broke."]);
+    t.heard_of(&[]);
+    t.link.up();
+    let number = t.link.numbers("call").remove(0);
+    let look = || said(t.command("millryte", &["call", &number]).spawn().unwrap());
+    for _ in 0..2 {
+        assert_eq!(look().out.len(), 70_000);
+        // It could have been an inbox, and nobody here knows that.
+        t.heard_of(&[]);
+    }
+}
+
+#[test]
+fn an_answer_that_was_confirmed_can_be_fetched_until_its_room_is_needed() {
+    let t = Two::new();
+    t.say("head -c 70000 /dev/zero; exit 5");
+    t.heard_of(&[0]);
+    let number = t.link.numbers("call").remove(0);
+    let look = || said(t.command("millryte", &["call", &number]).spawn().unwrap());
+    let s = look();
+    assert_eq!((s.code, s.out.len()), (Some(5), 70_000));
+    // Together with the next one that is more than there is room for.
+    t.keeps(ROOM - 80_000);
+    assert_eq!(look().out.len(), 70_000);
+    assert_eq!(t.say("head -c 20000 /dev/zero").out.len(), 20_000);
+    look().is(74, &["ended with 5", "not kept"]);
+}
+
+/// Each time more than there is room for, one after the other. The first answer is one that never arrived.
+#[test]
+fn answers_that_arrive_never_fill_the_room() {
+    for bytes in [30_000, 70_000] {
+        let t = Two::new();
+        t.keeps(ROOM - 100_000);
+        for n in 0..8 {
+            let s = t.say(&format!("head -c {bytes} /dev/zero"));
+            assert_eq!((s.code, s.out.len()), (Some(0), bytes), "{n}: {}", s.err);
+        }
+        t.heard_of(&[0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+}
+
+#[test]
+fn an_inbox_that_went_nowhere_is_not_confirmed_even_if_the_other_mac_asks_for_it() {
+    let t = Two::new();
+    t.keeps(ROOM / 2);
+    t.writes("inbox", "echo news");
+    nobody_reads(t.command("floor", &["inbox"]));
+    t.heard_of(&[]);
+    // It was asked for: any other command confirms it then.
+    nobody_reads(t.command("floor", &["say", "echo hi"]));
+    t.heard_of(&[1]);
+    assert_eq!(t.floor(&["inbox"]).out, "news\n");
+    t.heard_of(&[1, 2]);
+}
+
+/// Also an app from before this, which says nothing of `confirm`.
+#[test]
+fn a_command_ends_as_it_did_whatever_becomes_of_the_confirmation() {
+    let away = "{\"refused\":{\"code\":\"unavailable\",\"text\":\"away\"}}\n";
+    for then in [
+        App::Cuts(0),
+        App::Hangs,
+        App::Says(0, away.into()),
+        App::Says(0, "{\"got\":true}\n".into()),
+        App::Says(60_000, String::new()),
+    ] {
+        let t = Two::alone();
+        let line = json!({ "answer": { "state": "ended", "exit": 4, "stdout": 70_000, "stderr": 2, "files": [] } });
+        let all = format!("{line}\n{}e\n", "x".repeat(70_000));
+        plays(&t, vec![App::Says(0, all), then]);
+        let mut c = t.command("floor", &["say", ":"]);
+        // So that nothing else ends it.
+        c.env("LAUNCHER_PATIENCE_MS", LONG.as_millis().to_string());
+        let start = Instant::now();
+        let s = said(c.spawn().unwrap());
+        assert_eq!((s.code, s.out.len(), &*s.err), (Some(4), 70_000, "e\n"));
+        assert!(start.elapsed() < LONG / 2, "{:?}", start.elapsed());
+    }
+}
+
+/// It takes the new word for nothing, confirms no ordinary answer, and has the room that it had.
+#[test]
+#[ignore = "needs a launcher from before `confirm`, built for tests: OLD_LAUNCHER=<its path> cargo test --test far older -- --ignored"]
+fn an_older_launcher_works_with_this_app_as_before() {
+    let old = std::env::var_os("OLD_LAUNCHER").expect("OLD_LAUNCHER");
+    let t = Two::with(Path::new(&old));
+    t.opens_the_app();
+    t.keeps(ROOM - 100_000);
+    for bytes in [30_000, 70_000] {
+        let s = t.say(&format!("head -c {bytes} /dev/zero; exit 3"));
+        assert_eq!((s.code, s.out.len(), &*s.err), (Some(3), bytes, ""));
+    }
+    t.heard_of(&[]);
+    t.say(":").is(69, &["Too many answers for this Mac"]);
+}
+
 #[test]
 fn an_unreadable_role_is_never_taken_for_normal() {
     let t = Two::new();
@@ -1160,6 +1328,32 @@ fn an_agent_tool_runs_on_the_other_mac() {
     }
     let calls = t.link.numbers("call");
     assert_eq!(t.link.numbers("got"), calls[calls.len() - 1..]);
+}
+
+#[test]
+fn a_large_answer_of_an_agent_tool_is_confirmed_and_a_small_one_when_it_is_asked_for() {
+    let t = Two::new();
+    let mut s = Session::new(&t, "floor");
+    s.open();
+    let mut say = |text: &str, bytes: usize| {
+        t.writes("call", text);
+        let id = s.call("floor_say", json!({ "body": "x" }));
+        assert_eq!(s.text(id).len(), bytes);
+    };
+    let hears_of = |which: &[usize]| {
+        let start = Instant::now();
+        while t.link.numbers("got").len() < which.len() {
+            assert!(start.elapsed() < LONG, "the other Mac did not hear of it");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        t.heard_of(which);
+    };
+    say("TEXT=hi", 2);
+    say("TEXT=$(head -c 70000 /dev/zero | tr '\\0' a)", 70_000);
+    hears_of(&[1]);
+    t.keeps(ROOM / 2);
+    say("TEXT=hi", 2);
+    hears_of(&[1, 2]);
 }
 
 #[test]

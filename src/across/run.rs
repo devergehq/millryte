@@ -1366,7 +1366,7 @@ pub(super) mod tests {
         }
         let again = p.note(1, say("echo a")).unwrap_err();
         assert!(matches!(again, No::Known(_, Became::Ended(_))));
-        p.r.calls.got(LAPTOP, &number(1)).unwrap();
+        p.r.calls.got(LAPTOP, &number(1), true).unwrap();
         assert!(p.note(2, say("echo b")).is_ok());
     }
 

@@ -164,9 +164,9 @@ fn a_command_that_fills_the_disk_is_said_to_have_run() {
     let runner = Runner::new(home.clone(), tools, calls.clone());
     let records = Records::new(runner, All, TOWER.into());
     records.connected(1);
-    let said = |n: u32, does: &str| {
+    let send = |n: u32, command: &str, args: serde_json::Value| {
         let line = serde_json::json!({ "call": { "number": format!("{n:032x}"), "tool": "floor", "start_within": 41,
-            "from": {}, "kind": "command", "command": "say", "args": [["", does]] } });
+            "from": { "project": "bakery", "session": "a" }, "kind": "command", "command": command, "args": args } });
         let (ours, theirs) = UnixStream::pair().unwrap();
         (&ours).write_all(format!("{line}\n").as_bytes()).unwrap();
         let mut all = vec![];
@@ -179,6 +179,7 @@ fn a_command_that_fills_the_disk_is_said_to_have_run() {
         let line: serde_json::Value = serde_json::from_slice(&all[..at]).unwrap();
         (line, all.len() - at - 1)
     };
+    let said = |n: u32, does: &str| send(n, "say", serde_json::json!([["", does]]));
     let (line, more) = said(1, "head -c 20000000 /dev/zero; echo x >> ran; exit 3");
     let a = &line["answer"];
     assert_eq!(
@@ -198,6 +199,17 @@ fn a_command_that_fills_the_disk_is_said_to_have_run() {
         (&0.into(), 1_000_000),
         "{line}"
     );
+    // With less than 100 MB left, only an output of 64 KB or more is lost, and an inbox is like any other.
+    d.fill_but(50 << 20);
+    std::fs::write(d.dir.path().join("inbox"), "cat message").unwrap();
+    for (n, size, kept) in [(10, 3, true), (11, 65_535, true), (12, 65_536, false)] {
+        std::fs::write(d.dir.path().join("message"), vec![b'x'; size]).unwrap();
+        let (line, more) = send(n, "inbox", serde_json::json!([]));
+        assert_eq!(line["answer"]["exit"], 0, "{line}");
+        assert_eq!(line["answer"]["no_room"] == true, !kept, "{line}");
+        assert_eq!(more, if kept { size } else { 0 }, "{line}");
+    }
+    assert_eq!(said(13, "echo hi").1, 3);
     d.fill();
     let (line, _) = said(3, "echo hi; echo x >> ran");
     // Either it could be noted and has run, or it was refused and has not.

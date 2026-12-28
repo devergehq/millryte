@@ -11,7 +11,7 @@ use super::left::Process;
 use super::list::READS;
 use crate::update::store::{room, Problem};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -32,7 +32,7 @@ const GOT: i64 = 2 * MINUTE;
 const NOTED: i64 = 10_000;
 
 /// How many bytes of answers are kept, for one Mac and for all. Beyond that those that were got go, the oldest first. One that nobody has got
-/// stays for its [`RESULT`], and if there are too many of them, no more calls are taken. In a week of real use all answers of one Mac
+/// stays for its [`RESULT`], and if there are too many of them, no more calls are taken: see [`Calls::half_full`]. In a week of real use all answers of one Mac
 /// together were 18 MB, and the largest one 1.6 MB.
 const KEPT: (i64, i64) = (512 << 20, 2 << 30);
 /// An answer is kept, and given out, in pieces of so many bytes. So one that is asked for many times at once is never here as a whole, and
@@ -473,13 +473,18 @@ impl Calls {
     /// large, that is so only for those with more than their share.
     pub fn full(&self, mac: &str) -> rusqlite::Result<bool> {
         let all = self.lock();
-        let (of_one, of_all) = all.kept;
-        let mut q = all.db.prepare_cached(
-                "WITH s AS (SELECT mac, sum(out_size + err_size) AS n FROM calls WHERE kept AND NOT got GROUP BY mac)
-                 SELECT EXISTS (SELECT 1 FROM s WHERE mac = ?1 AND (n >= ?2
-                   OR (SELECT sum(n) FROM s) >= ?3 AND n >= ?3 / (SELECT count(*) FROM s)))",
-            )?;
-        q.query_row((mac, of_one, of_all), |r| r.get(0))
+        let (its, of_all, macs) = all.nobody_got(mac)?;
+        let (one, every) = all.kept;
+        Ok(its >= one || (of_all >= every && its >= every / macs))
+    }
+
+    /// Whether half of that room is taken, for this Mac or for all. From then on each answer asks to be confirmed, however small it is.
+    /// Otherwise a command that is repeated all day could fill the room with answers that did arrive. **Whatever the share of this Mac is**:
+    /// a share gets smaller with each Mac that comes, and many small ones could fill the room together.
+    pub fn half_full(&self, mac: &str) -> rusqlite::Result<bool> {
+        let all = self.lock();
+        let (its, of_all, _) = all.nobody_got(mac)?;
+        Ok(its >= all.kept.0 / 2 || of_all >= all.kept.1 / 2)
     }
 
     /// The tools that an app before this one had started, as far as nobody has seen that they are gone, and whether each waits.
@@ -584,8 +589,15 @@ impl Calls {
     }
 
     /// The agent was given the answer to this call. If the call ended well and carried lost ones, their messages were in that answer.
-    pub fn got(&self, mac: &str, number: &str) -> rusqlite::Result<()> {
+    ///
+    /// Not `whole` if whoever read it stopped before its end. **Then a call that marks messages as read is not got**, and that is decided
+    /// here: the other Mac can be older than such a command, and take it for any other.
+    pub fn got(&self, mac: &str, number: &str, whole: bool) -> rusqlite::Result<()> {
         let mut all = self.lock();
+        if !whole {
+            let other = "UPDATE calls SET got = 1 WHERE mac = ?1 AND number = ?2 AND NOT reads";
+            return all.db.execute(other, (mac, number)).map(|_| ());
+        }
         let t = all.db.transaction()?;
         t.execute(
             "UPDATE calls SET got = 1 WHERE mac = ?1 AND number = ?2",
@@ -812,6 +824,14 @@ fn lost(
 }
 
 impl Inner {
+    /// The bytes of answers that nobody has got, of this Mac and of all, and how many Macs have some, or 1.
+    fn nobody_got(&self, mac: &str) -> rusqlite::Result<(i64, i64, i64)> {
+        let sums = "SELECT coalesce(sum(n) FILTER (WHERE mac = ?1), 0), coalesce(sum(n), 0), max(count(*), 1)
+             FROM (SELECT mac, sum(out_size + err_size) AS n FROM calls WHERE kept AND NOT got GROUP BY mac)";
+        let mut q = self.db.prepare_cached(sums)?;
+        q.query_row([mac], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    }
+
     /// Takes in a piece of a call that runs. An error says why it cannot be kept.
     fn take(&mut self, key: &Key, out: i64, n: i64, piece: &[u8]) -> Result<(), Output> {
         let Some(says) = self.says.get(key).filter(|s| s.lost.is_none()) else {
@@ -888,31 +908,27 @@ impl Inner {
         if enough(&of) {
             return Ok(true);
         }
-        // Those that may go, for each Mac. The last is the oldest.
-        let mut got: BTreeMap<String, Vec<(i64, i64)>> = BTreeMap::new();
-        let mut q = self.db.prepare(
-            "SELECT mac, id, out_size + err_size FROM calls WHERE got AND kept ORDER BY ended DESC, id DESC",
-        )?;
-        let mut rows = q.query([])?;
-        while let Some(r) = rows.next()? {
-            got.entry(r.get(0)?)
-                .or_default()
-                .push((r.get(1)?, r.get(2)?));
-        }
-        drop(rows);
-        drop(q);
+        // By the index, one after the other: there can be hundreds of thousands, and nearly always only a few have to go.
+        let oldest = "SELECT id, out_size + err_size FROM calls WHERE mac = ?1 AND got = 1 AND kept ORDER BY ended LIMIT 1";
+        // Macs that have none left.
+        let mut none = BTreeSet::new();
         // In one step. One for each answer would hold up every other Mac for a minute, if there are thousands.
         let t = self.db.transaction()?;
         let mut removed = false;
         loop {
-            let can = of.iter().filter(|(mac, n)| {
-                got.get(*mac).is_some_and(|g| !g.is_empty()) && too_many(&of, **n)
-            });
+            let can = of
+                .iter()
+                .filter(|(mac, n)| !none.contains(*mac) && too_many(&of, **n));
             let Some(mac) = can.max_by_key(|(_, n)| **n).map(|(mac, _)| mac.clone()) else {
                 break;
             };
-            let Some((id, size)) = got.get_mut(&mac).and_then(Vec::pop) else {
-                break;
+            let found = t
+                .prepare_cached(oldest)?
+                .query_row([&mac], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                .optional()?;
+            let Some((id, size)) = found else {
+                none.insert(mac);
+                continue;
             };
             t.prepare_cached("UPDATE calls SET kept = 0 WHERE id = ?1")?
                 .execute([id])?;
@@ -1189,6 +1205,35 @@ mod tests {
             Became::Ended(e) => e.output,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_call_that_was_given_up_and_cannot_be_written_down_is_unknown() {
+        let p = Place::new();
+        let c = p.open();
+        p.pass(MINUTE);
+        let a = send(&c, LAPTOP, 1, "a").unwrap();
+        c.lock().db.execute_batch("PRAGMA query_only = ON").unwrap();
+        c.given_up(&a);
+        assert_eq!(ask(&c, 1, 0), Became::Unknown);
+        c.lock()
+            .db
+            .execute_batch("PRAGMA query_only = OFF")
+            .unwrap();
+        c.tick().unwrap();
+        assert_eq!(ask(&c, 1, 0), Became::Unknown);
+    }
+
+    #[test]
+    fn more_than_an_answer_may_have_goes_while_the_command_runs() {
+        let p = Place::new();
+        let c = p.open();
+        let a = runs(&c, LAPTOP, 1, ANSWER / PAGE, "Kuchen");
+        assert_eq!(pieces(&c), ANSWER / PAGE);
+        says(&c, &a, ANSWER / PAGE, "Kuchen");
+        assert_eq!(pieces(&c), 0);
+        c.ended(&a, 0, (ANSWER + PAGE, 0), [b"", b""]);
+        assert_eq!(output(&c, LAPTOP, 1), Output::TooLarge);
     }
 
     #[test]
@@ -1497,7 +1542,7 @@ mod tests {
         // Answers that were got make room first, also for one that still runs.
         let old = runs(&c, LAPTOP, 1, 2, "a");
         c.ended(&old, 0, (2 * PAGE, 0), [b"", b""]);
-        c.got(LAPTOP, &number(1)).unwrap();
+        c.got(LAPTOP, &number(1), true).unwrap();
         let large = runs(&c, LAPTOP, 2, 3, "Kuchen");
         assert_eq!(output(&c, LAPTOP, 1), Output::Gone);
         // Others that run at the same time, one with little and one with a piece of its own.
@@ -1688,7 +1733,7 @@ mod tests {
             c.started(&a, &no_tool()).unwrap();
             ends(&c, &a, 3, b"Kuchen", b"!");
             if got {
-                c.got(LAPTOP, &number(n)).unwrap();
+                c.got(LAPTOP, &number(n), true).unwrap();
             }
         }
         assert!(has(&on_the_disk(&p), b"Kuchen"));
@@ -1764,7 +1809,7 @@ mod tests {
         c.started(&a, &no_tool()).unwrap();
         ends(c, &a, 3, &[b'x'; 40], b"");
         if got {
-            c.got(mac, &number(n)).unwrap();
+            c.got(mac, &number(n), true).unwrap();
         }
         p.pass(1);
     }
@@ -1805,6 +1850,20 @@ mod tests {
     }
 
     #[test]
+    fn a_mac_with_the_most_and_nothing_to_give_does_not_keep_the_next_one_from_making_room() {
+        let p = Place::new();
+        let c = p.open();
+        c.lock().kept = (1000, 130);
+        for n in [1, 2, 3] {
+            answered(&p, &c, LAPTOP, n, false);
+        }
+        answered(&p, &c, DESK, 1, true);
+        answered(&p, &c, DESK, 2, false);
+        assert_eq!(kept(&c, LAPTOP, [1, 2, 3]), [true; 3]);
+        assert_eq!(kept(&c, DESK, [1, 2]), [false, true]);
+    }
+
+    #[test]
     fn with_too_many_answers_that_nobody_got_no_more_calls_are_taken() {
         let p = Place::new();
         let c = p.open();
@@ -1821,7 +1880,7 @@ mod tests {
         // All together have too much now, and this one has less than its share.
         answered(&p, &c, DESK, 1, false);
         assert_eq!(full(), [true, false]);
-        c.got(LAPTOP, &number(1)).unwrap();
+        c.got(LAPTOP, &number(1), true).unwrap();
         assert_eq!(full(), [false, false]);
         // Two halves of what all may have.
         answered(&p, &c, DESK, 2, false);
@@ -1829,6 +1888,25 @@ mod tests {
         // After a day there is room again.
         p.run(&c, RESULT);
         assert_eq!(full(), [false, false]);
+    }
+
+    #[test]
+    fn from_half_of_the_room_on_every_answer_is_to_be_confirmed() {
+        let p = Place::new();
+        let c = p.open();
+        c.lock().kept = (100, 200);
+        let half = || [LAPTOP, DESK].map(|m| c.half_full(m).unwrap());
+        answered(&p, &c, LAPTOP, 1, false);
+        assert_eq!(half(), [false, false]);
+        answered(&p, &c, LAPTOP, 2, false);
+        assert_eq!(half(), [true, false]);
+        // Half of what all may have. This one has less than its share.
+        answered(&p, &c, DESK, 1, false);
+        assert_eq!(half(), [true, true]);
+        for n in [1, 2] {
+            c.got(LAPTOP, &number(n), true).unwrap();
+        }
+        assert_eq!(half(), [false, false]);
     }
 
     #[test]
@@ -1923,7 +2001,7 @@ mod tests {
         assert_eq!(run(1, "inbox", me()), NOTHING);
         // The answer can still be on its way.
         assert_eq!(run(2, "inbox", me()), NOTHING);
-        c.got(LAPTOP, &number(2)).unwrap();
+        c.got(LAPTOP, &number(2), true).unwrap();
         c.unwanted(LAPTOP, &number(1)).unwrap();
         // `read` marks messages as read, and does not ask for an inbox.
         assert_eq!(run(3, "read", me()), NOTHING);
@@ -1932,9 +2010,9 @@ mod tests {
         p.run(&c, GOT);
         let later = json!({ "workspace": "9f2c1a7b", "session": "b" });
         assert_eq!(run(5, "inbox", later), [1, 3, 4]);
-        c.got(LAPTOP, &number(5)).unwrap();
+        c.got(LAPTOP, &number(5), true).unwrap();
         assert_eq!(run(6, "inbox", me()), NOTHING);
-        c.got(LAPTOP, &number(6)).unwrap();
+        c.got(LAPTOP, &number(6), true).unwrap();
         p.run(&c, GOT);
         assert_eq!(run(7, "inbox", me()), NOTHING);
     }
@@ -2011,11 +2089,11 @@ mod tests {
         assert_eq!(lost_in(&third), [1]);
         // It was got, and had failed: `end` is one with 3.
         ends(&c, &third, 3, b"no", b"!");
-        c.got(LAPTOP, &number(3)).unwrap();
+        c.got(LAPTOP, &number(3), true).unwrap();
         let fourth = inbox(&c, LAPTOP, 4, "floor", "inbox", me());
         assert_eq!(lost_in(&fourth), [1]);
         // Another Mac cannot say it.
-        c.got(DESK, &number(1)).unwrap();
+        c.got(DESK, &number(1), true).unwrap();
         drop(c);
         // Also over a restart. Those that ran are unknown by then, and lost after a while.
         let c = p.open();

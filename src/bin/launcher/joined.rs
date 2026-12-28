@@ -47,10 +47,17 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
                 // The answer is there. While it is written, nothing may be said about it.
                 drop(stopped);
                 match end {
-                    End::Ran { exit, out, err } => {
-                        give(name, exit, &out, &err);
-                        if marks_read {
-                            far.got(&call.number);
+                    End::Ran {
+                        exit,
+                        out,
+                        err,
+                        confirm,
+                    } => {
+                        let all = give(name, exit, &out, &err);
+                        // Messages that nobody has read come again. Of anything else, whoever stopped reading wants no more.
+                        let confirm = if marks_read { all } else { confirm };
+                        if confirm {
+                            far.got(&call.number, all);
                         }
                         std::process::exit(exit)
                     }
@@ -101,7 +108,8 @@ pub fn look_up(home: &Path, there: &Mac) -> ! {
         fail(OURS, &args, &far::wrong_words(why))
     }
     match Far::new(home, &there.name).look_up(number) {
-        End::Ran { exit, out, err } => {
+        // Not confirmed: nobody here knows whether that call marked messages as read.
+        End::Ran { exit, out, err, .. } => {
             give(OURS, exit, &out, &err);
             std::process::exit(exit)
         }
@@ -198,15 +206,14 @@ impl Drop for Stopped {
     }
 }
 
-/// Both outputs as they are. Returns only if they were given.
-fn give(name: &str, exit: i32, out: &[u8], err: &[u8]) {
+/// Both outputs as they are. `false` if whoever reads had enough before the end, as with `| head`. Returns only if nothing else went wrong.
+fn give(name: &str, exit: i32, out: &[u8], err: &[u8]) -> bool {
     let write = |to: &mut dyn Write, all: &[u8]| to.write_all(all).and_then(|()| to.flush());
     let given = write(&mut std::io::stdout().lock(), out)
         .and_then(|()| write(&mut std::io::stderr().lock(), err));
     match given {
-        Ok(()) => {}
-        // Whoever reads has enough, as with `| head`.
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => std::process::exit(exit),
+        Ok(()) => true,
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => false,
         Err(e) => {
             let why = format!("This ran and ended with {exit}, but its output cannot be written: {e}. Do not run it again for that.");
             let s = far::not_given(why);

@@ -15,6 +15,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 /// As in part 1. The three that a tool can end with, too, are `NO_APP`, `TRY_AGAIN` and `WRONG_USE`.
@@ -25,6 +26,8 @@ const DOES_NOT_FIT: i32 = 78;
 
 /// What follows a line at most, and a line itself. That of the lists has the descriptions of all agent tools in it.
 const BYTES: u64 = 64 << 20;
+/// An answer of so many bytes is confirmed, whatever it was for: part 8. Few are so long, and they are what takes the room there.
+const LARGE: u128 = 64 << 10;
 /// Between two tries.
 const AGAIN: Duration = Duration::from_millis(200);
 /// An `ask` that held for so long waited there for the end. The time to connect again then begins anew.
@@ -45,6 +48,8 @@ pub enum End {
         exit: i32,
         out: Vec<u8>,
         err: Vec<u8>,
+        /// The other Mac has to hear that this has arrived, also if it marked nothing as read. Then it can make room.
+        confirm: bool,
     },
     Said(Said),
 }
@@ -129,6 +134,8 @@ struct Answer {
     gone: bool,
     #[serde(default)]
     no_room: bool,
+    #[serde(default)]
+    confirm: bool,
     text: Option<String>,
 }
 
@@ -297,7 +304,13 @@ impl Far {
                     (all.len() as u64 == size).then_some(all)
                 };
                 let (out, err) = (piece(a.stdout)?, piece(a.stderr)?);
-                Some(End::Ran { exit, out, err })
+                let confirm = a.confirm || large >= LARGE;
+                Some(End::Ran {
+                    exit,
+                    out,
+                    err,
+                    confirm,
+                })
             }
             "never" => say(super::TRY_AGAIN, format!("The link to {there} broke before the call arrived. Nothing was done. You can run it again.")),
             "stopped" => say(super::TRY_AGAIN, text),
@@ -344,10 +357,25 @@ impl Far {
         }
     }
 
-    /// The agent was given the whole answer. If this does not arrive, it gets the same messages once more.
-    pub fn got(&self, number: &str) {
-        let limit = Some(Duration::from_secs(5));
-        let _ = self.exchange("got", json!({ "number": number }), limit);
+    /// The agent was given the whole answer. If this does not arrive, it gets the same messages once more, and an answer without any
+    /// takes up room there for a day.
+    ///
+    /// Not `all` if whoever read it stopped before its end. The other Mac knows whether that matters.
+    pub fn got(&self, number: &str, all: bool) {
+        let mut got = json!({ "number": number });
+        if !all {
+            got["all"] = json!(false);
+        }
+        let limit = Duration::from_secs(5);
+        let (far, (tx, done)) = (self.clone(), channel());
+        let tell = move || {
+            let _ = far.exchange("got", got, Some(limit));
+            let _ = tx.send(());
+        };
+        // The agent waits for this. An app that hangs before its first word has a longer limit of its own.
+        if std::thread::Builder::new().spawn(tell).is_ok() {
+            let _ = done.recv_timeout(limit);
+        }
     }
 
     /// Nobody waits for this call any more.

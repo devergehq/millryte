@@ -511,6 +511,25 @@ mod tests {
         }
     }
 
+    /// The next `tick` comes a minute later, and nobody waits here for so long.
+    #[test]
+    fn what_a_killed_app_has_left_goes_right_after_the_next_start() {
+        let mac = Mac::new(records());
+        let app = mac.app();
+        let r = app.answers(macs()).unwrap();
+        says(&r, cake());
+        drop((app, r));
+        // It had said so and no more, as if it had been killed there.
+        let db = Connection::open(mac.home().join("calls.db")).unwrap();
+        db.busy_timeout(LONG).unwrap();
+        db.execute("UPDATE calls SET kept = 0", []).unwrap();
+        drop(db);
+        assert!(mac.gives_cake());
+        let app = mac.app();
+        let _r = app.answers(macs()).unwrap();
+        mac.until(|| !mac.gives_cake());
+    }
+
     /// Another program can have the file open for as long as it likes.
     #[test]
     fn a_joined_mac_gives_out_no_answer_and_tries_until_they_are_gone() {

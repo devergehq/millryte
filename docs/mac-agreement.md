@@ -98,7 +98,7 @@ The first stream after connecting says [hello](#4-versions). After that, the kin
 | `{"call":{...}}` | Joined Mac | Something to run: a command, an agent tool or a change on a page. Always with a number |
 | `{"ask":{...}}` | Joined Mac | What became of a number ([part 5](#5-call-numbers)) |
 | `{"stop":{...}}` | Joined Mac | Nobody waits for this call any more ([part 8](#8-commands-that-wait)) |
-| `{"got":{...}}` | Joined Mac | The agent was given the answer to this call ([part 8](#what-was-read-and-never-arrived)) |
+| `{"got":{...}}` | Joined Mac | The agent was given the answer to this call ([part 8](#which-answers-are-confirmed)) |
 | `{"list":{}}` | Joined Mac | The [fixed lists](#7-the-fixed-lists) and the agent tools with their descriptions |
 | `{"page":{...}}` | Joined Mac | A page or a part of one, to read. No number |
 | `{"sign_in":{"tool":"floor"}}` | Joined Mac | A sign-in link, for a click in its menu |
@@ -160,6 +160,8 @@ output is its reply. For a page there are `status` and `headers`, and standard o
 
 The launcher ends with 74, and not with the call's own code: a script would take that for a success with nothing to say. An agent tool says the same as a result with `isError`. A reader that does not know `no_room` says that the output is not kept
 there any more, which is true as well.
+
+**`"confirm":true`** in an answer with its output asks the joined Mac to say that it has arrived, however small it is. [Which answers are confirmed](#which-answers-are-confirmed) says when.
 
 For the state `stopped`, `text` says why Millryte ended the command.
 
@@ -520,6 +522,7 @@ a killed app left right after the next start. **They always go in small steps**,
 - **When there is no more room, answers that were confirmed with `got` go first**, the oldest first. They are then `gone`. If that is not enough, the command that goes over loses its output and runs on: [`no_room`](#the-answer).
 - **100 MB of the disk stay free.** With less than that left, a command that says 64 KB or more loses its output, as [`no_room`](#the-answer), and runs on. What it had said so far can only be taken out while there is still room to do it.
 - **A large output never costs another call its small one.** What is written only at the end, less than 64 KB of each output, is kept over the limit, too. That is at most 32 MB more for one Mac. Otherwise an `inbox` could lose messages that are marked as read by then.
+- **From half of that room on, every answer asks to be confirmed**: once those that nobody has confirmed take 256 MB for this Mac, or 1 GB for all together. So small answers that arrive cannot fill it either, however many there are.
 - **An answer that nobody has confirmed stays for its 24 hours.** If one Mac has 512 MB of only such ones, its next call is refused before its tool starts: `unavailable`, with the reason. A `got` makes room at once. If all together have 2 GB, only a Mac with more than its share
   is refused.
 - **When the end of a call cannot be written down**, whoever asks hears of it all the same, with its exit code and as [`no_room`](#the-answer). It is tried again each minute and before each new call. So messages that such an `inbox` marked as read are given out again without a new start of the app.
@@ -791,7 +794,7 @@ Reading an inbox marks the messages as read, and then the answer can be lost for
 | **They mark messages as read** | `floor inbox`, `floor read`, `drafting-desk inbox`, and the agent tools `floor_inbox`, `floor_read` and `drafting_inbox` |
 | **They ask for an inbox** | The same without the two that read one thread |
 
-1. Whoever gave the answer to the agent says so: the launcher when it has written the whole output without an error, the MCP process when it has written the reply. Not if the output was too large to send. It sends `{"got":{"number":"…"}}` over `calls.sock`, for the calls in the first row only, and the app
+1. Whoever gave the answer to the agent says so: the launcher when it has written the whole output without an error, the MCP process when it has written the reply. Not if the output did not come. It sends `{"got":{"number":"…"}}` over `calls.sock`, for each call in the first row and for [some others](#which-answers-are-confirmed), and the app
    passes it on. The answer is `{"got":true}`. A `got` that cannot be sent is dropped, and those messages come twice.
 2. **A call of the first row is lost** if it is `ended`, `stopped` or `unknown`, has no `got`, and `stop` was sent for it or two minutes have gone by since.
 3. **Only a call that asks for an inbox carries `lost`**: all lost calls of the same agent to the same tool. The same agent is `mac` and `workspace`, or `mac` and `session` outside Allele, by [the one rule](#2-who-made-it). Without either there is no `lost`.
@@ -807,6 +810,26 @@ So a message is given out **again rather than never**. The agent can see one twi
 *Test.* Break the link for 20 seconds while `drafting-desk inbox --wait` waits, and write on the page in that time: the agent gets the message once. Break it for three
 minutes: the page stops showing "listening", and the command ends with 75. A message written in those three minutes comes with the next plain `drafting-desk inbox`, also after `/clear`. The same with `floor inbox --wait` and the agent tool `floor_inbox`. Lose the answer to a `floor inbox`, run `floor say`, then `floor inbox`: the messages come. Lose that answer too: they come with the next one. Two agents outside Allele on one Mac: neither gets
 the other's. Kill the command on the joined Mac: the process on the other one is gone within five seconds.
+
+### Which answers are confirmed
+
+A `got` also says that the Mac with the records may take that answer out when [it needs the room](#what-is-kept-of-an-output). Until then `millryte call` still gives it out.
+
+| The answer | Is confirmed |
+|---|---|
+| Of a call that marks messages as read | Always, once all of it was written |
+| Of any other call, 64 KB or more, both outputs together | Once it was given to the agent. Also if whoever reads it stops before the end, as with `head`: nobody wants the rest. It then sends `"all":false` |
+| Of any other call, less than that | The same, but only if it says [`confirm`](#the-answer). Otherwise each small command would need one exchange more |
+| Without its output: `too_large`, `gone` or `no_room` | Never |
+| Cut off on its way, or not written because of any other error | Never |
+| Fetched with `millryte call` | Never: nobody there knows whether that call marked messages as read |
+
+- **What becomes of a `got` changes nothing for the command.** Its output is written before, and its exit code stays. It is given up after five seconds, whatever hangs.
+- **`"all":false` in a `got` says that whoever read the answer stopped before its end.** The Mac with the records then leaves a call that marks messages as read unconfirmed. It decides that, and not the launcher, which can be older than such a command and take it for any other. An app that did not know `all` would confirm it, but there is none: no release before this one could join another Mac.
+- `confirm` never makes an exception to the first row.
+- **A launcher that does not know `confirm`** ignores it, and confirms the first row only. Its other answers stay for 24 hours. An app that does not send it still takes each `got`.
+
+*Test.* Fetch more than the room holds, one answer after the other, small ones and large ones: every call is taken. Cut a large answer: it is not confirmed, and `millryte call` gives it out. Let the `got` fail and hang: output and exit code are the same.
 
 ## 9. Notices and session states
 
