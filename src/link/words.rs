@@ -318,6 +318,14 @@ pub fn lines(l: &LinkStatus) -> Vec<String> {
         })
     }));
     all.extend(l.old.iter().flat_map(old));
+    // The menu shows the folder in the Finder.
+    let done = |o: &&Old| o.waits.is_none() && !o.folder.as_os_str().is_empty();
+    all.extend(l.old.iter().filter(done).map(|o| {
+        format!(
+            "This Mac's own records are set aside in {}",
+            o.folder.display()
+        )
+    }));
     all.extend(l.joining.as_ref().map(|j| match j {
         // It is a question for the user, and only the menu can take the answer.
         Joining::Compare { .. } => format!("{}. Answer in the menu.", joining(j).0),

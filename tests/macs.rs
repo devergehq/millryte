@@ -517,6 +517,9 @@ fn a_mac_that_joins_runs_no_tool_and_has_its_own_records_again_when_it_leaves() 
             "{page}"
         );
         mac.are_aside(&TOOLS);
+        let text = mac.command(&["status"]).1;
+        let folder = mac.archive().display().to_string();
+        assert!(text.contains(&folder), "{text}");
         // Nobody can start one here, and an app that starts again starts none either.
         mac.command(&["start", "floor"]);
         mac.ends();
@@ -718,4 +721,19 @@ fn an_open_store_at_a_start_is_named_and_the_mac_stays_joined() {
     assert!(text.contains("not all set aside yet"), "{text}");
     drop(open);
     mac.are_aside(&TOOLS);
+
+    // The same when it wants to leave: it stays joined, with nothing moved, until that program is gone.
+    let at = mac.archive().join("floor/store.db");
+    let open = rusqlite::Connection::open(&at).unwrap();
+    open.query_row("SELECT count(*) FROM notes", [], |_| Ok(()))
+        .unwrap();
+    mac.click("leave");
+    assert!(mac.joined_as_file() && at.exists());
+    mac.all_elsewhere();
+    mac.are_aside(&TOOLS);
+    drop(open);
+    mac.click("leave");
+    mac.until("still joined", |s| s.get("link").is_none());
+    mac.all_run();
+    mac.are_back(&TOOLS);
 }
