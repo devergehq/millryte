@@ -533,6 +533,7 @@ scripts/check-waits.sh
 cargo test --test links -- --ignored --test-threads 4
 cargo test --test full -- --ignored
 cargo test --test far a_full_disk -- --ignored
+DRAFTING_DESK=<a build of it> cargo test --test far a_real_drafting_desk -- --ignored
 scripts/check-launchd.sh
 ```
 

@@ -2737,10 +2737,9 @@ fn an_export_is_written_only_as_the_list_of_this_app_says_whatever_the_other_lis
 #[test]
 fn nothing_is_written_that_was_not_asked_for_or_that_leads_elsewhere() {
     let answer = |names: &[&str]| {
-        let files: Vec<_> = names
-            .iter()
-            .map(|n| json!({ "name": n, "size": 1, "modified": 1 }));
-        let line = json!({ "answer": { "state": "ended", "exit": 0, "stdout": 3, "stderr": 0, "files": files.collect::<Vec<_>>() } });
+        let one = |n: &&str| json!({ "name": n, "size": 1, "modified": 1 });
+        let files: Vec<_> = names.iter().map(one).collect();
+        let line = json!({ "answer": { "state": "ended", "exit": 0, "stdout": 3, "stderr": 0, "files": files } });
         format!("{line}\nok\n{}", "x".repeat(names.len()))
     };
     let bad: [&[&str]; 6] = [
@@ -2798,4 +2797,86 @@ fn an_older_launcher_exports_nothing_and_hears_what_to_do() {
         );
     }
     assert_eq!((t.starts(), t.folders(), holds(repo).len()), (0, 0, 0));
+}
+
+/// With made-up homes on both Macs, and a store that is thrown away.
+#[test]
+#[ignore = "needs a Drafting Desk that works for several Macs: DRAFTING_DESK=<its path> cargo test --test far a_real_drafting_desk -- --ignored"]
+fn a_real_drafting_desk_exports_here_and_looks_at_it_without_opening_a_store() {
+    use std::os::unix::fs::PermissionsExt;
+    let real = std::env::var("DRAFTING_DESK").expect("DRAFTING_DESK");
+    let t = Two::desks();
+    // On the Mac with the records. Never the home of whoever runs this.
+    let desk = t.there.path().join("drafting-desk");
+    std::fs::remove_file(&desk).unwrap();
+    std::fs::create_dir(t.there.path().join("made-up")).unwrap();
+    let runs = format!("#!/bin/bash\nexport HOME=\"$PLACE/made-up\" DRAFTING_DESK_DB=\"$PLACE/made-up/desk.db\"\nexec '{real}' \"$@\"\n");
+    std::fs::write(&desk, runs).unwrap();
+    std::fs::set_permissions(&desk, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let new = Command::new(&desk)
+        .args(["session", "new", "--title", "Rye bread"])
+        .env_clear()
+        .env("PLACE", t.there.path())
+        .output()
+        .unwrap();
+    let new: Value = serde_json::from_slice(&new.stdout).unwrap_or_else(|e| panic!("{e}: {new:?}"));
+    let session = new["slug"].as_str().unwrap();
+
+    // The one of the joined Mac. In the place of its store is something that nobody can open as one.
+    let app = t.at("M.app/Contents");
+    std::fs::create_dir_all(app.join("Resources")).unwrap();
+    std::fs::write(app.join("Resources/agent-tools.txt"), "drafting_export\n").unwrap();
+    std::fs::remove_file(app.join("Helpers/drafting-desk")).unwrap();
+    symlink(&real, app.join("Helpers/drafting-desk")).unwrap();
+    let store = t.at(".drafting-desk");
+    let trap = vec![("desk.db".to_string(), "this is no store ".repeat(100))];
+    std::fs::create_dir(&store).unwrap();
+    std::fs::write(store.join("desk.db"), &trap[0].1).unwrap();
+    // It would be noticed: the same home, on a Mac alone.
+    let alone = tempfile::tempdir().unwrap();
+    std::fs::create_dir(alone.path().join(".drafting-desk")).unwrap();
+    std::fs::write(alone.path().join(".drafting-desk/desk.db"), &trap[0].1).unwrap();
+    let opens = Command::new(&real)
+        .args(["session", "list"])
+        .env_clear()
+        .env("HOME", alone.path())
+        .output()
+        .unwrap();
+    assert!(!opens.status.success(), "{opens:?}");
+
+    let repo = t.repo("bakery");
+    let there = format!("{repo}/docs/desk/{session}");
+    let s = t.drafts(&["export", "--session", session, "--repo", "bakery"]);
+    assert_eq!(s.code, Some(0), "{s:?}");
+    let v: Value = serde_json::from_str(&s.out).unwrap_or_else(|e| panic!("{e}: {s:?}"));
+    assert_eq!(v["dir"], there);
+    let mut agent = Session::new(&t, "millryte");
+    agent.open();
+    let id = agent.call(
+        "drafting_export",
+        json!({ "session": session, "repo": repo }),
+    );
+    let text = agent.text(id);
+    let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    assert_eq!(v["dir"], there);
+
+    let calls = t.link.numbers("call").len();
+    assert_eq!(calls, 2);
+    let mut looks = |t: &Two| {
+        let s = t.drafts(&["verify", &there]);
+        let command: Value = serde_json::from_str(&s.out).unwrap_or_else(|e| panic!("{e}: {s:?}"));
+        let id = agent.call("drafting_export", json!({ "verify": there }));
+        let text = agent.text(id);
+        let tool: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(command["ok"], tool["ok"]);
+        tool["ok"].as_bool().unwrap()
+    };
+    assert!(looks(&t));
+    assert_eq!(holds(&store), trap);
+    // Without a store none is made, and a package that was changed is still noticed.
+    std::fs::remove_dir_all(&store).unwrap();
+    std::fs::write(format!("{there}/README.md"), "other").unwrap();
+    assert!(!looks(&t));
+    assert!(!store.exists());
+    assert_eq!(t.link.numbers("call").len(), calls);
 }

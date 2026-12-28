@@ -661,7 +661,7 @@ nothing else is taken. If the other Mac's list has another mark for `--repo`, it
   sandbox that the agent may have. A command has the rights of whoever typed it, and follows links as it does without another Mac.
 - The names and the limits are looked at here again.
 - It writes a new folder beside the old one, `.<name>.millryte-<process>`, and exchanges both in one step. At every moment the old one is there or the new one, and each is whole. What one that was killed has left there is deleted by the next export. A disk that cannot exchange two folders in one step gets the first export, and for the next one the
-  message says to delete the old one first.
+  message says to move the old one away first, or to rename it. It never says to delete it: something of the user's can be in it.
 - **It writes first, then gives the outputs, and then says `got`.** If it cannot write, or the files did not arrive, the old folder stays and nothing goes to standard output, because the tool's own words there say that the export is written. The command ends with 74, without a `got`. The message says that Drafting Desk shows the session as exported although the files are not there, and that
   exporting again settles it. `project export` notes nothing there, and then only the last part is said.
 - After a break, `millryte call <number>` shows the outputs, says that the files are not kept, and ends with 74. Millryte never repeats an export by itself (D-14).

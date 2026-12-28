@@ -4,7 +4,7 @@ mod disk;
 
 use disk::Disk;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 

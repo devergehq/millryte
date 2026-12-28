@@ -1460,10 +1460,11 @@ mod tests {
             let args = json!([["--review", "7"], ["--file", { "file": 0 }], ["--dir", { "files": which }]]);
             with("review-desk", "evidence put", args, json!(all))
         };
-        assert!(ask(evidence(vec![deep(NAME.1)])).is_ok());
-        refused(evidence(vec![deep(NAME.1 + 1)]), Code::File);
-        assert!(ask(evidence(vec!["a".repeat(NAME.0)])).is_ok());
-        refused(evidence(vec!["a".repeat(NAME.0 + 1)]), Code::File);
+        // 1,024 bytes and 16 parts.
+        assert!(ask(evidence(vec![deep(16)])).is_ok());
+        refused(evidence(vec![deep(17)]), Code::File);
+        assert!(ask(evidence(vec!["a".repeat(1024)])).is_ok());
+        refused(evidence(vec!["a".repeat(1025)]), Code::File);
         // 0 and 1 are the folders of the two arguments.
         let names = |n: usize| -> Vec<String> {
             let two = |i| format!("{i}/x/f");

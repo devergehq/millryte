@@ -265,7 +265,7 @@ impl Place {
         }
         rename(desk, new, name, libc::RENAME_SWAP).map_err(|e| match cannot(&e) {
             true => Error::other(
-                "this disk cannot exchange two folders in one step, so delete the old one first",
+                "this disk cannot exchange two folders in one step, so move the old one away first, or rename it",
             ),
             false => e,
         })?;
