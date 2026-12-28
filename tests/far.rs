@@ -1217,9 +1217,9 @@ fn only_the_own_list_starts_a_tool_on_this_mac() {
     // A mark, a command that this app does not know, words that go on, and a `--version` that is no argument there.
     for (theirs, tool, args) in [
         (
-            "here floor say <BODY>\n",
+            "here floor reply <ID> <BODY>\n",
             "floor",
-            &["say", "echo ok"] as &[&str],
+            &["reply", "1", "echo ok"] as &[&str],
         ),
         ("here floor shout <BODY>\n", "floor", &["shout", "x"]),
         ("read floor serve now\n", "floor", &["serve"]),
@@ -1238,7 +1238,7 @@ fn only_the_own_list_starts_a_tool_on_this_mac() {
         let s = said(t.command(tool, args).spawn().unwrap());
         assert_ne!(s.code, Some(RAN_HERE), "{theirs} {s:?}");
         match args[0] {
-            "say" => assert_eq!(s.out, "ok\n", "{s:?}"),
+            "reply" => assert_eq!(s.out, "ok\n", "{s:?}"),
             "shout" | "serve" => s.is(77, &["Nothing was done."]),
             _ => {}
         }
@@ -1653,8 +1653,11 @@ fn what_a_tool_said_is_kept_for_its_own_mac_only() {
                 .is_some_and(|i| i.contains("from there"));
             (from_there, tools.len())
         };
-        assert_eq!(Session::new(&t, name).open().1.len(), 2);
+        // A session has its answer before that is kept, so it stays open until then.
+        let mut first = Session::new(&t, name);
+        assert_eq!(first.open().1.len(), 2);
         let far = kept();
+        drop(first);
         assert_eq!((&far["format"], &far["mac"]), (&json!(2), &json!(TOWER)));
 
         // While that Mac is away it counts, also where no command could run.
@@ -1677,8 +1680,10 @@ fn what_a_tool_said_is_kept_for_its_own_mac_only() {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/far/tool.sh");
         symlink(script, &program).unwrap();
         std::fs::remove_file(&file).unwrap();
-        assert!(opens().0);
+        let mut first = Session::connected(&t, name);
+        first.open();
         let own = kept();
+        drop(first);
         let keys: Vec<_> = own.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["format", "initialize", "tools/list"]);
         assert_eq!(own["format"], 1);

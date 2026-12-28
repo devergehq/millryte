@@ -527,7 +527,10 @@ impl Mcp {
 
     /// Once the session has it. What it marked as read is given out again otherwise, and a large one takes up room there.
     fn tell_that_it_arrived(&mut self, a: &Answer) {
-        let Some(There { far, got: Some(n) }) = &a.there else {
+        let Some(There {
+            far, got: Some(n), ..
+        }) = &a.there
+        else {
             return;
         };
         let (far, n) = (far.clone(), n.clone());
