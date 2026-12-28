@@ -1581,7 +1581,7 @@ pub(super) mod tests {
             p.until(|p| !p.read("asked").is_empty());
             stop(&p, 1);
             std::thread::sleep(Duration::from_millis(500));
-            assert!(!runs.is_finished());
+            assert_eq!(p.became(1), Became::Running);
             p.write("answer", "");
             runs.join().unwrap().unwrap();
         });
@@ -1595,15 +1595,15 @@ pub(super) mod tests {
         std::thread::scope(|s| {
             let runs = s.spawn(|| p.r.run(&c, steady()));
             p.until(|p| !p.read("asked").is_empty());
-            // It counts from the stop, and not from the start.
+            // It counts from the stop, and not from the start. The end of `run` does not show it: that waits for the server, too.
             std::thread::sleep(Duration::from_millis(1500));
-            assert!(!runs.is_finished());
+            assert_eq!(p.became(2), Became::Running);
             let stopped = Instant::now();
             stop(&p, 2);
+            p.until(|p| p.became(2) == Became::Unknown);
+            assert!(stopped.elapsed() >= p.r.agent_waits);
             runs.join().unwrap().unwrap();
-            assert!((p.r.agent_waits..LONG).contains(&stopped.elapsed()));
         });
-        assert_eq!(p.became(2), Became::Unknown);
         // An update can go on.
         p.until(Place::lock_is_free);
     }
