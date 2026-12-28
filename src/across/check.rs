@@ -700,7 +700,7 @@ mod tests {
     fn only_a_line_that_can_be_read_has_a_weight() {
         for line in [
             "[]",
-            r#"{"call":[]}"#,
+            r#"{"call":[[1],[1],[1]]}"#,
             r#"{"call":{"args":[1]}"#,
             r#"{"call":{"args":[1],"args":[]}}"#,
             r#"{"call":{"arguments":[1],"arguments":[]}}"#,
