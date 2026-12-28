@@ -1030,6 +1030,28 @@ pub(super) mod tests {
         assert_eq!(p.starts(), 2);
     }
 
+    /// Neither gets as far as the check.
+    #[test]
+    fn a_known_number_is_answered_when_its_line_has_no_weight_or_too_much() {
+        let p = Place::new();
+        assert_eq!(p.ask(say(1, "echo first")).1, "first\n");
+        let said = |line: String| {
+            let all = p.raw(LAPTOP, format!("{line}\n").as_bytes());
+            let end = all.iter().position(|b| *b == b'\n').unwrap();
+            serde_json::from_slice::<Value>(&all[..end]).unwrap()
+        };
+        let twice = |n| {
+            let number = number_of(n);
+            format!(r#"{{"call":{{"number":"{number}","kind":"command","args":[1],"args":[]}}}}"#)
+        };
+        let small_parts = |n| command(n, "say", json!(vec![json!([]); 300_000])).to_string();
+        assert_eq!(said(twice(1))["answer"]["state"], "ended");
+        assert_eq!(said(small_parts(1))["answer"]["state"], "ended");
+        assert_eq!(said(twice(2))["refused"]["code"], "malformed");
+        assert_eq!(said(small_parts(2))["refused"]["code"], "too_large");
+        assert_eq!(p.starts(), 1);
+    }
+
     #[test]
     fn a_call_whose_stream_broke_runs_on_and_can_be_asked_for() {
         let p = Place::new();
