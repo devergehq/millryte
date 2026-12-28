@@ -414,6 +414,8 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
                 return plain("400 Bad Request", "unsent is missing");
             };
             *t.used.lock().unwrap() = (Some("2026-01-01T00:00:00Z".into()), unsent);
+            // Done, and the answer takes so many milliseconds.
+            std::thread::sleep(Duration::from_millis(v["slow"].as_u64().unwrap_or(0)));
             return ("204 No Content", String::new(), String::new());
         }
         if !t.changes.load(SeqCst) {
@@ -485,6 +487,15 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
                 }),
             )
         }
+        // Which cookies came, and one of its own.
+        "/cookies" => (
+            "200 OK",
+            format!(
+                "Set-Cookie: who={}; HttpOnly; SameSite=Strict; Path=/\r\n",
+                std::process::id()
+            ),
+            m.header("cookie").unwrap_or("none").into(),
+        ),
         // Takes a second, to see whether a stop waits for it.
         "/slow" => {
             std::thread::sleep(Duration::from_secs(1));

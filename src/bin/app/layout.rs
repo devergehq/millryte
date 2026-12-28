@@ -257,7 +257,7 @@ pub fn short(s: &str) -> String {
 /// The row of a tool. A click does the most useful thing there is: open it, or else help to get there.
 fn row(t: &ToolStatus) -> Entry {
     let action = match t.state {
-        State::Running => Some(Action::Open(t.name.clone())),
+        State::Running | State::Elsewhere => Some(Action::Open(t.name.clone())),
         State::Stopped => Some(Action::OpenWhenUp {
             tool: t.name.clone(),
             start: true,
@@ -491,7 +491,8 @@ pub fn ready(waiting: &mut Vec<Waiting>, s: &Status) -> Vec<String> {
         let Some(t) = s.tools.iter().find(|t| t.name == w.tool) else {
             return false;
         };
-        if t.state == State::Running {
+        // Stopped by the user before this Mac joined another one, it has its page from there.
+        if matches!(t.state, State::Running | State::Elsewhere) {
             open.push(t.name.clone());
             return false;
         }
@@ -1043,11 +1044,21 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_that_uses_another_mac_can_neither_be_opened_nor_started() {
+    fn a_tool_that_uses_another_mac_can_be_opened_and_not_started() {
         let s = status(State::Elsewhere, None);
+        // A click on one that was stopped starts it, and waits for this.
+        let mut waiting = vec![];
+        wait_for(
+            &mut waiting,
+            "floor",
+            Instant::now() + std::time::Duration::from_secs(9),
+        );
+        assert_eq!(ready(&mut waiting, &s), ["floor"]);
+        assert!(waiting.is_empty());
+        let open = Some(Action::Open("floor".into()));
         assert_eq!(
             (row(&s.tools[0]).action, s.needs_attention()),
-            (None, false)
+            (open, false)
         );
         let acts = manage(&s.tools);
         assert!(!acts

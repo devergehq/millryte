@@ -4,7 +4,8 @@
 //! **A call is sent once.** Whatever happens after that, only its number is asked for, so it never runs twice. If nobody can tell what
 //! became of it, that is what the agent hears.
 
-use super::asks::{hidden, LINE};
+pub use super::asks::shown;
+use super::asks::LINE;
 use super::patience;
 use super::socket::Socket;
 use super::speaks::{fits, Fit, Hello, HELLO, SPEAKS};
@@ -586,14 +587,6 @@ fn refusal(line: &Value) -> Option<Refusal> {
     let r: Refusal = object(line, "refused")?;
     let text = shown(&r.text);
     Some(Refusal { text, ..r })
-}
-
-/// What the other Mac wrote for a person, on one line and without anything that a terminal obeys. The outputs of a tool are not touched.
-pub fn shown(text: &str) -> String {
-    let one_line = text
-        .chars()
-        .map(|c| if c.is_whitespace() { ' ' } else { c });
-    one_line.filter(|c| !hidden(*c)).collect()
 }
 
 /// The table in "The answer" of part 1.
