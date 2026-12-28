@@ -6,7 +6,7 @@ This is version **1** of the link.
 
 - **The Mac with the records** has the four stores. **A joined Mac** has none in use, and passes every call on.
 - *Must* means a test fails without it. The design says why; `D-` and `R-` numbers point there.
-- It is the text that the app and the tools are built from. Not built yet: files that travel (DEV-1996), notices (DEV-1997), pages (DEV-1998) and moving the records (DEV-2006).
+- It is the text that the app and the tools are built from. Not built yet: files that travel (DEV-1996), notices (DEV-1997), of the pages (DEV-1998) everything but reading them there, and moving the records (DEV-2006).
 - A Mac that never joined another one is in **normal mode**. For it, [nothing changes](#10-normal-mode).
 
 | Part | The answer in one line |
@@ -115,6 +115,8 @@ after one at most 64 MB together. A call that is larger is refused. [An answer t
 | Lines of more than 64 KB at once | 8 | `unavailable` |
 | One call, once it is read | 4 MB. A line of many small parts takes a hundred times its size | `too_large`, before anything is made of it |
 | All calls that run, once they are read | 32 MB | `unavailable` |
+| Pages that are being read | 96 | `unavailable` |
+| The line of a `page` | 64 KB. The tools take no more either | `too_large` |
 
 ### The call
 
@@ -199,7 +201,7 @@ An unknown `code` is shown with its text and ends with 77. **Refused always mean
 
 The launcher and the MCP process give their calls to the Millryte on their own Mac, at `~/.millryte/calls.sock`, mode 0600. It is a socket of its own, because `app.sock` takes one short line. **What is said
 there is the same as between the Macs:** a connection stands for a stream, and begins with a [`hello`](#4-versions) each way, so that a launcher or an MCP process that is a release older or newer is judged by the same rule. Then
-comes one exchange, `call`, `ask`, `stop`, `got` or `list`, with its bytes. The app passes it on and changes nothing in it.
+comes one exchange, `call`, `ask`, `stop`, `got` or `list`, with its bytes. The app passes it on and changes nothing in it. **Anything else is refused there**, also a `call` of kind `page`: pages and sign-ins are for the browser and the menu.
 
 1. The launcher reads `mac.json`, then the journal under the shared lock, as [today](tool-agreement.md#the-launcher). While commands must wait on this Mac, it waits, for up to 60 seconds, and ends with 75. **It lets the lock
    go before it sends the call**: no store is opened here, and an update of this Mac must not wait for the other one.
@@ -241,7 +243,11 @@ On a joined Mac, Millryte holds the tools' usual ports, on that Mac only, and pa
 
 ```json
 {"page":{"tool":"floor","method":"GET","path":"/wall","headers":[["accept","text/html"],["cookie","…"]]}}
+{"answer":{"status":200,"headers":[["content-type","text/html"],["set-cookie","…"]],"stdout":412}}
 ```
+
+The second line is the answer, and the body follows it. `stdout` is its size, or `null` if the tool sends it in chunks, so that only its end shows it. An answer with neither a length nor chunks is refused, but for `HEAD`, `204` and `304`, which have no body: nobody could tell its end from a break. **The Mac with the records finishes the stream only after the whole body.** So the other
+one never takes a page that was cut off for a whole one. A refusal comes in place of the answer, never after a part of it.
 
 **Signing in from the menu.** The joined Mac sends `{"sign_in":{"tool":"floor"}}`. The other one gets a link from its tool as in
 [part 7](tool-agreement.md#7-the-sign-in-link) and answers `{"sign_in":{"fragment":"sign-in=…"}}`: only what stands after `#`. The joined
@@ -393,11 +399,12 @@ The joined Mac looks at its own copy of the list first, to save a trip and to gi
 | The value of a header | Visible ASCII characters, spaces and tabs |
 | A body | Only in a `call`. A `page` that announces one is refused |
 
-- **These headers are thrown away and set anew by Millryte**, in any spelling: `Host`, `Origin`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `Expect`, `TE`, `Trailer`, every one that begins with `Proxy-`, and
-  `Millryte-Caller`. `Content-Length` is the size of the body that really came.
+- **These headers are thrown away and set anew by Millryte**, in any spelling: `Host`, `Origin`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `Expect`, `TE`, `Trailer`, and every one that
+  begins with `Proxy-` or `Millryte-`. Of the last kind there are `Millryte-Caller` and `Millryte-Says`, and a later version can have more. `Content-Length` is the size of the body that really came.
 - **Every request has a connection of its own** to the tool, with `Connection: close`. Millryte reads one answer from it and closes it.
 - **A `{…}` in the list stands for exactly one part of the path**, compared before anything is decoded. What stands after `?` is not compared, and is passed on.
-- The joined Mac holds the headers of an answer to the same two rules before it gives them to the browser.
+- **The headers of an answer are held to the same two rules**, on the Mac with the records and again on the joined one, before the browser gets them. The same ones are thrown away, and an answer that breaks a rule is refused as a whole.
+- A tool is asked only while Millryte itself knows that it runs. At any other time its port could be another program's, and a request can hold a sign-in.
 
 **The object can only take rights away.** A tool must hold to this:
 

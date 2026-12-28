@@ -8,6 +8,8 @@
 //! | `left.rs` | Ends what an app that was killed has left running, part 8 |
 //! | `link.rs` | One stream to the other Mac, whatever makes the connection |
 //! | `socket.rs` | Reads a socket so that its end is always noticed |
+//! | `request.rs` | What a request for a page may say, part 3 |
+//! | `pages.rs` | Gets a page from the tool on the Mac with the records, part 1 |
 //! | `serve.rs` | Answers a stream on the Mac with the records, parts 1, 5 and 8 |
 //! | `pass.rs` | On a joined Mac, passes on what its agents say at `calls.sock`, part 1 |
 //! | `side.rs` | What the app holds of it, and what a change of the role does to it |
@@ -23,8 +25,10 @@ pub mod check;
 pub mod left;
 pub mod link;
 pub mod list;
+pub mod pages;
 pub mod pass;
 mod reply;
+pub mod request;
 pub mod run;
 pub mod serve;
 pub mod side;

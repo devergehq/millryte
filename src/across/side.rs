@@ -14,6 +14,7 @@
 
 use super::calls::{self, Calls};
 use super::check::{Approved, Code, Refused};
+use super::pages::Site;
 use super::run::{Runner, Tool};
 use super::serve::Records;
 use std::collections::BTreeMap;
@@ -50,6 +51,8 @@ struct Inner {
     tools: Mutex<Option<BTreeMap<String, Tool>>>,
     role: Box<Role>,
     again: Duration,
+    /// The tools' pages on this Mac.
+    site: Option<Arc<dyn Site>>,
     /// Held while the runner is made, and while answers are removed. That can take seconds.
     making: Mutex<()>,
     now: Mutex<Now>,
@@ -94,12 +97,14 @@ impl Side {
         home: PathBuf,
         tools: BTreeMap<String, Tool>,
         role: impl Fn() -> Io<Is> + Send + Sync + 'static,
+        site: Option<Arc<dyn Site>>,
     ) -> Side {
         Side(Arc::new(Inner {
             home,
             tools: Mutex::new(Some(tools)),
             role: Box::new(role),
             again: AGAIN,
+            site,
             making: Mutex::default(),
             now: Mutex::default(),
         }))
@@ -118,7 +123,7 @@ impl Side {
             Err(e) => return Err(format!("mac.json cannot be read there: {e}")),
         };
         let runner = self.0.runner()?;
-        let records = Arc::new(Records::new(runner, macs, me));
+        let records = Arc::new(Records::new(runner, macs, me).showing(self.0.site.clone()));
         beat(&records);
         Ok(records)
     }
@@ -385,7 +390,12 @@ mod tests {
         fn app(&self) -> Side {
             let role = self.role.clone();
             let tools = tools_in(self.dir.path());
-            let mut side = Side::new(self.home(), tools, move || Ok(role.lock().unwrap().clone()));
+            let mut side = Side::new(
+                self.home(),
+                tools,
+                move || Ok(role.lock().unwrap().clone()),
+                None,
+            );
             Arc::get_mut(&mut side.0).unwrap().again = Duration::from_millis(50);
             side
         }

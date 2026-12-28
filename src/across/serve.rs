@@ -6,6 +6,7 @@ use super::calls::{steady, Became, No, Output};
 use super::check::{self, is_number, not_approved, Approved, Check, Code, Line, Refused, LINE};
 use super::link::{Answers, Stream};
 use super::list::Lists;
+use super::pages::{Pages, Site};
 use super::run::Runner;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -36,17 +37,18 @@ pub struct Records<A> {
     large: Mutex<BTreeMap<String, usize>>,
     /// Bytes that calls take, by their Mac.
     held: Mutex<BTreeMap<String, usize>>,
+    pub(super) pages: Pages,
 }
 
 /// So much of what one Mac may have here at once: places for a long line, or bytes. Given back when it is dropped, at the end of the call.
-struct Share<'a> {
+pub(super) struct Share<'a> {
     of_all: &'a Mutex<BTreeMap<String, usize>>,
     mac: &'a str,
     n: usize,
 }
 
 impl<'a> Share<'a> {
-    fn of(
+    pub(super) fn of(
         of_all: &'a Mutex<BTreeMap<String, usize>>,
         mac: &'a str,
         n: usize,
@@ -160,7 +162,19 @@ impl<A: Approved + Sync> Records<A> {
             listeners: Mutex::default(),
             large: Mutex::default(),
             held: Mutex::default(),
+            pages: Pages::default(),
         }
+    }
+
+    /// With the pages of these tools. Without them, every `page` is refused.
+    pub fn showing(mut self, site: Option<Arc<dyn Site>>) -> Records<A> {
+        self.pages.site = site;
+        self
+    }
+
+    /// This connection has not ended yet.
+    pub(super) fn is_there(&self, connection: u64) -> bool {
+        self.listeners().connections.contains(&connection)
     }
 
     /// Answers one stream of this connection, of which nothing was read yet. **A call runs to its end whatever becomes of the stream.**
@@ -219,6 +233,7 @@ impl<A: Approved + Sync> Records<A> {
         }
         // Only its kind is looked at here. The check reads a call itself.
         match check::kind(&line) {
+            Some(kind) if kind == "page" => self.page(mac, connection, line, &mut *stream),
             Some(kind) if kind != "call" => {
                 let said = self.other(mac, &kind, line, connection);
                 send(said.unwrap_or_else(|r| (json!({ "refused": r }), None)));
@@ -383,7 +398,7 @@ impl<A: Approved + Sync> Records<A> {
                 let agents = self.runner.offers(Lists::built_in());
                 json!({ "list": { "commands": commands, "pages": pages, "agents": agents } })
             }
-            // To read a page and to sign in: DEV-1998. Also whatever a newer Millryte has.
+            // To sign in: DEV-1998. Also whatever a newer Millryte has.
             _ => {
                 let why = "This kind of exchange is not known there";
                 return Err(Refused::new(Code::UnknownKind, why));
@@ -400,7 +415,9 @@ impl<A: Approved + Sync> Records<A> {
 
     /// Said by the link. Its streams have nobody at the other end any more.
     pub fn broke(&self, connection: u64) {
+        // First, so that a page that begins now sees it: it is noted before it looks. No test can hit that moment.
         self.listeners().broke(connection);
+        self.pages.broke(connection);
         self.runner.calls.look_again();
     }
 
@@ -545,12 +562,20 @@ pub(super) mod tests {
 
     impl Place {
         pub(in crate::across) fn new() -> Place {
+            Place::with(None)
+        }
+
+        pub(in crate::across) fn showing(site: impl Site + 'static) -> Place {
+            Place::with(Some(Arc::new(site)))
+        }
+
+        fn with(site: Option<Arc<dyn Site>>) -> Place {
             let (dir, r) = runner();
             let macs = Macs(Mutex::new(vec![LAPTOP, DESK]));
             Place {
                 dir,
                 records: {
-                    let records = Records::new(r, macs, TOWER.into());
+                    let records = Records::new(r, macs, TOWER.into()).showing(site);
                     records.connected(1);
                     records.connected(2);
                     Arc::new(records)
@@ -574,7 +599,7 @@ pub(super) mod tests {
         }
 
         /// The stand-in for the link: the end of the other Mac.
-        fn open(&self, mac: &'static str) -> UnixStream {
+        pub(in crate::across) fn open(&self, mac: &'static str) -> UnixStream {
             let (ours, theirs) = UnixStream::pair().unwrap();
             let records = self.records.clone();
             let connection = self.connections.lock().unwrap()[mac];
@@ -623,6 +648,9 @@ pub(super) mod tests {
                 assert!(start.elapsed() < Duration::from_secs(20));
                 std::thread::sleep(Duration::from_millis(5));
             }
+        }
+        pub(in crate::across) fn removes_all(&self) {
+            self.records.macs.0.lock().unwrap().clear();
         }
         pub(in crate::across) fn write(&self, name: &str, text: &str) {
             std::fs::write(self.dir.path().join(name), text).unwrap();
@@ -699,7 +727,8 @@ pub(super) mod tests {
         };
         for (line, code) in [
             (command(1, "serve", json!([])), "not_allowed"),
-            (json!({ "page": {} }), "unknown_kind"),
+            (json!({ "page": {} }), "malformed"),
+            (json!({ "sign_in": { "tool": "floor" } }), "unknown_kind"),
             (json!({ "sing": {} }), "unknown_kind"),
             (json!({ "ask": {} }), "malformed"),
             (json!({ "ask": { "number": "x", "age": 1 } }), "malformed"),
