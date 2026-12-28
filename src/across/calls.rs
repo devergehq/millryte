@@ -9,6 +9,7 @@
 use super::check::{Allowed, Code, Refused};
 use super::left::Process;
 use super::list::READS;
+use crate::update::store::{room, Problem};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -137,6 +138,8 @@ struct Inner {
     /// Something that was kept is not any more, and its pieces are still there: see [`Calls::sweep`].
     sweep: bool,
     kept: (i64, i64),
+    /// Whether the disk has too little left for another piece.
+    full: Box<dyn Fn() -> bool + Send>,
 }
 
 pub(super) fn file(home: &Path) -> PathBuf {
@@ -180,6 +183,8 @@ impl Calls {
         let (mut db, whole) = open(&at, now).map_err(|e| bad(&e))?;
         // Before anybody asks: the app can have been away for days.
         clean(&mut db, now).map_err(|e| bad(&e))?;
+        let home = home.to_owned();
+        let full = move || matches!(room(&home, 0), Err(Problem::NoSpace { .. }));
         Ok(Calls {
             all: Mutex::new(Inner {
                 db,
@@ -188,6 +193,7 @@ impl Calls {
                 says: BTreeMap::new(),
                 sweep: false,
                 kept: KEPT,
+                full: Box::new(full),
             }),
             news: Condvar::new(),
             clock,
@@ -812,6 +818,11 @@ impl Inner {
         };
         if says.bytes() + piece.len() as i64 > ANSWER {
             return Err(Output::TooLarge);
+        }
+        // **Before the disk is full**: to take pieces out, the log needs room, and to empty the log, the store does. With none left for
+        // either, all of it would stay until somebody makes room by hand.
+        if (self.full)() {
+            return Err(Output::NoRoom);
         }
         let put = |all: &mut Inner| {
             if !all.make_room(Some((&key.0, piece.len() as i64)))? {
@@ -1563,6 +1574,21 @@ mod tests {
             };
             assert_eq!((e.exit, e.output), (exit, Output::NoRoom), "{n}");
         }
+    }
+
+    /// What is left is needed to take out what was said so far. The small end of an output is kept all the same.
+    #[test]
+    fn a_large_output_stops_before_the_disk_is_full() {
+        let p = Place::new();
+        let c = p.open();
+        let a = runs(&c, LAPTOP, 1, 2, "Kuchen");
+        c.lock().full = Box::new(|| true);
+        says(&c, &a, 1, "Kuchen");
+        assert_eq!(pieces(&c), 0);
+        c.ended(&a, 0, (3 * PAGE, 0), [b"", b""]);
+        assert_eq!(output(&c, LAPTOP, 1), Output::NoRoom);
+        ends(&c, &runs(&c, LAPTOP, 2, 0, ""), 0, b"a", b"");
+        assert_eq!(c.said(LAPTOP, &number(2)), b"a");
     }
 
     /// The disk is full just when it ends: there is room to take out one piece after the other, but not all of them in one step.

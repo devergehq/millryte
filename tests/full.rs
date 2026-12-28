@@ -11,7 +11,7 @@ struct Disk {
 }
 
 impl Disk {
-    fn new() -> Disk {
+    fn new(size: &str) -> Disk {
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("small.dmg");
         let ok = |program: &str, args: &[&str]| {
@@ -24,7 +24,7 @@ impl Disk {
         ok(
             hdiutil,
             &[
-                "create", "-size", "8m", "-fs", "HFS+", "-volname", "full", image,
+                "create", "-size", size, "-fs", "HFS+", "-volname", "full", image,
             ],
         );
         // In two steps: `hdiutil` mounts nothing in a folder on an external drive. The volume is on the last line.
@@ -71,7 +71,7 @@ fn log(at: &Path) -> std::fs::File {
 #[test]
 #[ignore = "attaches a small disk image, which a stopped run would leave behind: cargo test --test full -- --ignored"]
 fn on_a_full_disk_the_app_and_its_tools_go_on() {
-    let d = Disk::new();
+    let d = Disk::new("8m");
     let home = d.at().join("home");
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let table = serde_json::json!({ "identifier": "test", "home": home, "tools": [
@@ -143,7 +143,7 @@ fn a_command_that_fills_the_disk_is_said_to_have_run() {
     use std::{io::Read, os::unix::net::UnixStream, sync::Arc};
     const LAPTOP: &str = "3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a";
     const TOWER: &str = "c01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01d";
-    let d = Disk::new();
+    let d = Disk::new("115m");
     let program = d.dir.path().join("floor");
     let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/src/across/stand-in.sh");
     std::os::unix::fs::symlink(tool, &program).unwrap();
@@ -161,9 +161,12 @@ fn a_command_that_fills_the_disk_is_said_to_have_run() {
             "from": {}, "kind": "command", "command": "say", "args": [["", does]] } });
         let (ours, theirs) = UnixStream::pair().unwrap();
         (&ours).write_all(format!("{line}\n").as_bytes()).unwrap();
-        records.serve(LAPTOP, 1, Box::new(Socket(theirs)));
         let mut all = vec![];
-        Socket(&ours).read_to_end(&mut all).unwrap();
+        // At the same time: a socket holds only a few KB.
+        std::thread::scope(|s| {
+            s.spawn(|| records.serve(LAPTOP, 1, Box::new(Socket(theirs))));
+            Socket(&ours).read_to_end(&mut all).unwrap();
+        });
         let at = all.iter().position(|b| *b == b'\n').unwrap();
         let line: serde_json::Value = serde_json::from_slice(&all[..at]).unwrap();
         (line, all.len() - at - 1)
@@ -180,7 +183,7 @@ fn a_command_that_fills_the_disk_is_said_to_have_run() {
         (&true.into(), &20_000_000.into(), 0),
         "{line}"
     );
-    // The disk is not left full.
+    // 100 MB stay free, and what it had said is gone.
     let (line, more) = said(2, "head -c 1000000 /dev/zero; echo x >> ran");
     assert_eq!(
         (&line["answer"]["exit"], more),
@@ -204,7 +207,7 @@ fn a_command_that_fills_the_disk_is_said_to_have_run() {
 #[ignore = "attaches a small disk image, which a stopped run would leave behind: cargo test --test full -- --ignored"]
 fn a_store_that_fills_the_disk_can_be_opened_again() {
     use millryte::across::calls::Calls;
-    let d = Disk::new();
+    let d = Disk::new("8m");
     let home = d.at().join("home");
     std::fs::create_dir(&home).unwrap();
     drop(Calls::open(&home).unwrap());

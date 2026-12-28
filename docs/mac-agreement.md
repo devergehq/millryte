@@ -518,6 +518,7 @@ a killed app left right after the next start. **They always go in small steps**,
 | Numbers that were asked for or stopped and never had a call | 10,000. For more, the answer is `unknown` and nothing is written | |
 
 - **When there is no more room, answers that were confirmed with `got` go first**, the oldest first. They are then `gone`. If that is not enough, the command that goes over loses its output and runs on: [`no_room`](#the-answer).
+- **100 MB of the disk stay free.** With less than that left, a command that says 64 KB or more loses its output, as [`no_room`](#the-answer), and runs on. What it had said so far can only be taken out while there is still room to do it.
 - **A large output never costs another call its small one.** What is written only at the end, less than 64 KB of each output, is kept over the limit, too. That is at most 32 MB more for one Mac. Otherwise an `inbox` could lose messages that are marked as read by then.
 - **An answer that nobody has confirmed stays for its 24 hours.** If one Mac has 512 MB of only such ones, its next call is refused before its tool starts: `unavailable`, with the reason. A `got` makes room at once. If all together have 2 GB, only a Mac with more than its share
   is refused.
