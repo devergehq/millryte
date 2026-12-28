@@ -45,7 +45,7 @@
     { "name": "a text", "make": [{ "file": "home/work/a.png", "holds": "text" }], "path": "home/work/a.png", "is": "refused" },
     { "name": "a file that is empty", "make": [{ "file": "home/work/a.png", "holds": "nothing" }], "path": "home/work/a.png", "is": "refused" },
     { "name": "only the first bytes of a PNG, and then a text", "make": [{ "file": "home/work/a.png", "holds": "begins like a png" }], "path": "home/work/a.png", "is": "refused" },
-    { "name": "a PNG with a text behind its end", "make": [{ "file": "home/work/a.png", "holds": "png and text" }], "path": "home/work/a.png", "is": "refused" },
+    { "name": "a PNG with a text behind its end", "make": [{ "file": "home/work/a.png", "holds": "png and text" }], "path": "home/work/a.png", "is": "read", "gives": "png and text" },
     { "name": "a PNG over 8 MiB", "make": [{ "file": "home/work/a.png", "holds": "large png" }], "path": "home/work/a.png", "is": "refused" },
 
     { "name": "the file becomes a link to a hidden one", "make": [{ "file": "home/work/a.png" }, { "file": "home/.keys/k.png", "holds": "other png" }], "path": "home/work/a.png", "looked": { "link": "home/work/a.png", "to": "home/.keys/k.png" }, "is": "refused" },

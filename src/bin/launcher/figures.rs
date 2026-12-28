@@ -2,8 +2,8 @@
 //!
 //! An agent's connection runs outside the sandbox that its commands may have, so it could read any file of the user. It reads a PNG from the
 //! folder that the session works in, from a temporary folder, or from the home folder without what is hidden there, and nothing else.
-//! **Drafting Desk has the same rule for a session on its own Mac.** The cases in tests/figures/cases.json are for both. Where they differ,
-//! the stricter one is right.
+//! **Drafting Desk has the same rule for a session on its own Mac.** The cases in tests/figures/cases.json are for both. Where they differ
+//! about folders and links, the stricter one is right.
 
 use std::fs::File;
 use std::io::{Error, Read};
@@ -169,7 +169,8 @@ fn place(file: &File) -> Result<PathBuf, Error> {
     Ok(std::ffi::OsString::from_vec(to).into())
 }
 
-/// Whether these are the parts of a PNG, from its header to its end, and nothing after that. A name says nothing.
+/// Whether these are the parts of a PNG, from its header to its end. A name says nothing, and what is behind the end does not matter: some
+/// programs put something there.
 fn is_png(all: &[u8]) -> bool {
     let Some(mut rest) = all.strip_prefix(b"\x89PNG\r\n\x1a\n") else {
         return false;
@@ -187,8 +188,7 @@ fn is_png(all: &[u8]) -> bool {
             return false;
         };
         if name == b"IEND" {
-            // Anything behind it would go along unseen.
-            return length == 0 && next.is_empty();
+            return true;
         }
         rest = next;
     }
