@@ -24,10 +24,10 @@ const PACE: Pace = Pace {
 };
 
 /// None twice in this program, and none that macOS gives to a connection by itself (from 49152). Programs that run at once have a
-/// hundred each.
+/// hundred each, below those that `program.rs` takes.
 fn free() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let from = 20000 + (std::process::id() % 270) as u16 * 100;
+    let from = 10000 + (std::process::id() % 95) as u16 * 100;
     loop {
         let port = from + NEXT.fetch_add(1, Relaxed) % 100;
         // Also none where a program listens on this one address only: it would get what is meant for the test.
