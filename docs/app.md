@@ -373,6 +373,9 @@ Leaving goes the other way round: the folders come back first, and then `mac.jso
 still joined**, so the next start sets aside again what had come back, and the user can leave once more. If leaving stops halfway without a
 stop of the app, the menu says so, and the app sets the rest aside again at once.
 
+Before this Mac leaves, the question says from which day its own records are, by this Mac's clock. It names no day if
+`about.json` does not say, if that day cannot be, if the records changed after they were counted, or if not all are set aside.
+
 **If Millryte has changed since the records were set aside, it backs them up before the first folder comes back**, because each tool may
 bring its store up to date at its next start. `about.json` says which version set them aside. If it does not say, they are backed up, too.
 

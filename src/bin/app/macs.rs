@@ -2,6 +2,8 @@
 
 use crate::layout::{entry, line, rows, short, Action, Entry, Mark, Question};
 use millryte::link::{words, Approved, Asking, Joined, Joining, LinkState, LinkStatus, NotJoined};
+use millryte::old_records::Old;
+use millryte::update::words::day;
 
 /// What a click does. Whatever lets a Mac in or takes one away asks first, in a window that stays as it is. The rows of an open menu can
 /// change under the pointer, and a click could then be meant for another Mac.
@@ -165,6 +167,26 @@ fn joining(j: &Joining) -> Entry {
     }
 }
 
+/// It can have joined again since its own records were set aside, also another Mac, so with a day the text says neither that it joined then,
+/// nor where the newer records are. If they may have changed after they were counted, it does not say as of when they are.
+fn to_leave(name: &str, old: Option<&Old>) -> Question {
+    let as_they_were = match old.and_then(|o| o.set_aside).map(day) {
+        _ if old.is_some_and(|o| !o.is_as_counted()) => String::new(),
+        Some(day) => {
+            format!(", as they were on {day}. What was written since then is not in them")
+        }
+        None => ", as they were when it joined".into(),
+    };
+    question(
+        format!("Leave {name}?"),
+        &format!(
+            "This Mac uses its own records again{as_they_were}. The tools stop for a moment. Nothing is deleted on either Mac. \
+             To join again, the number has to be compared anew."
+        ),
+        "Leave",
+    )
+}
+
 fn joined(j: &Joined, l: &LinkStatus) -> Entry {
     if l.leaving {
         return under(words::leaving(j), Mark::Busy, vec![]);
@@ -197,12 +219,7 @@ fn joined(j: &Joined, l: &LinkStatus) -> Entry {
         }
         _ => None,
     });
-    let q = question(
-        format!("Leave {}?", j.name),
-        "This Mac uses its own records again, as they were when it joined. The tools stop for a moment. Nothing is deleted on either Mac. \
-         To join again, the number has to be compared anew.",
-        "Leave",
-    );
+    let q = to_leave(&j.name, l.old.as_ref());
     let folder = l.old.as_ref().map(|o| o.folder.clone());
     if let Some(folder) = folder.filter(|f| !f.as_os_str().is_empty()) {
         let show = Action::Show(vec![folder]);
@@ -312,7 +329,6 @@ pub fn entries(l: Option<&LinkStatus>) -> Option<Entry> {
 #[cfg(test)]
 pub fn examples() -> Vec<(&'static str, Option<LinkStatus>)> {
     use millryte::link::{NotJoined, Update};
-    use millryte::old_records::Old;
     let s = LinkStatus::default;
     let joined = |state| {
         Some(LinkStatus {
@@ -693,6 +709,57 @@ mod tests {
         assert!(of("not-left").unwrap().needs_attention());
         assert!(!of("own-records-changed").unwrap().needs_attention());
         assert_eq!(clicks(of("leaving").as_ref()), []);
+    }
+
+    #[test]
+    fn the_question_before_leaving_says_from_which_day_the_own_records_are_if_that_is_known() {
+        let asks_in = |name: &str, set_aside| {
+            let mut l = of(name).unwrap();
+            let old = l.old.get_or_insert_default();
+            old.set_aside = set_aside;
+            let mut all = clicks(Some(&l)).into_iter();
+            let q = all.find_map(|c| match c {
+                Click::Leave(q) => Some(q),
+                _ => None,
+            });
+            q.unwrap().text
+        };
+        let asks = |set_aside| asks_in("joined", set_aside);
+        let rest = "The tools stop for a moment. Nothing is deleted on either Mac. To join again, the number has to be compared anew.";
+        let at = 1_798_469_399;
+        let day = day(at);
+        assert!(day.ends_with(" December 2026"), "{day}");
+        assert_eq!(
+            asks(Some(at)),
+            format!("This Mac uses its own records again, as they were on {day}. What was written since then is not in them. {rest}")
+        );
+        let without =
+            format!("This Mac uses its own records again, as they were when it joined. {rest}");
+        assert_eq!(asks(None), without);
+        // They may not be as they were on that day.
+        for name in ["own-records-changed", "own-records-wait", "not-left"] {
+            for set_aside in [Some(at), None] {
+                let says = asks_in(name, set_aside);
+                assert_eq!(
+                    says,
+                    format!("This Mac uses its own records again. {rest}"),
+                    "{name}"
+                );
+            }
+        }
+        let mut old = Old {
+            set_aside: Some(at),
+            ..Old::default()
+        };
+        assert!(to_leave("Studio", Some(&old)).text.contains(&day));
+        old.not_yet = true;
+        let says = to_leave("Studio", Some(&old)).text;
+        assert_eq!(says, format!("This Mac uses its own records again. {rest}"));
+        // Nothing at all is known of them.
+        let l = of("joined").unwrap();
+        assert!(l.old.is_none());
+        let mut all = clicks(Some(&l)).into_iter();
+        assert!(all.any(|c| matches!(c, Click::Leave(q) if q.text == without)));
     }
 
     #[test]

@@ -103,6 +103,7 @@ impl Records {
             let t = self.config.tools.iter().find(|t| t.name == tool);
             t.map_or(tool, |t| &t.title).to_owned()
         };
+        let set_aside = about.as_ref().ok().and_then(old::About::set_aside);
         let differ = about.iter().flat_map(|a| &a.tools);
         let differ = differ.filter(|k| k.differs.is_some());
         Old {
@@ -110,6 +111,8 @@ impl Records {
             folder: archive,
             waits,
             not_left: None,
+            set_aside,
+            not_yet: false,
         }
     }
 }
@@ -218,13 +221,19 @@ impl Own for Records {
         let away = self.away().ok()??;
         let archive = away.archive.map(|n| old::folder(&self.config.home, &n));
         let Some(Ok(archive)) = archive else {
-            return Some((Old::default(), false));
+            let none = Old {
+                not_yet: true,
+                ..Old::default()
+            };
+            return Some((none, false));
         };
         let done = self.places().is_ok_and(|p| {
             let about = old::about(&archive);
             about.is_ok_and(|a| old::is_finished(&a, &p, &archive))
         });
-        Some((self.old(archive, None), done))
+        let mut now = self.old(archive, None);
+        now.not_yet = !done;
+        Some((now, done))
     }
 
     fn tidy(&self) {

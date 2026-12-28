@@ -489,13 +489,16 @@ fn stopped_on_the_way_back_all_are_set_aside_again() {
             }
             let before = w.files(w.dir.path());
             let (name, archive) = w.prepare();
-            w.put_aside(&archive).unwrap();
+            let first = w.put_aside(&archive).unwrap().set_aside();
+            assert!(first.is_some());
             // Only the first ones.
             let some = &w.places()[..done];
             let q = w.quiet(&old::stores(some, &archive));
             old::put_back(some, &archive, &q).unwrap();
             old::clear_unused(w.home(), Some(&name)).unwrap();
-            assert!(w.put_aside(&archive).unwrap().finished);
+            let again = w.put_aside(&archive).unwrap();
+            assert!(again.finished);
+            assert_eq!(again.set_aside(), first, "the day is still the first one");
             is_aside(&w, &archive, &before);
             w.put_back(&archive).unwrap();
             is_back(&w, &before);

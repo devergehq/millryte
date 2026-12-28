@@ -606,6 +606,12 @@ fn killed_after_it_has_joined_the_next_start_sets_the_rest_aside() {
     ]);
 }
 
+fn seconds() -> u64 {
+    let now = std::time::SystemTime::now();
+    let since = now.duration_since(std::time::UNIX_EPOCH);
+    since.unwrap().as_secs()
+}
+
 #[test]
 fn killed_while_it_leaves_a_mac_is_joined_or_has_all_its_records_back() {
     let _budget = Budget::take(9);
@@ -624,8 +630,12 @@ fn killed_while_it_leaves_a_mac_is_joined_or_has_all_its_records_back() {
         ];
         let mut mac = Mac::with(&TOOLS, &env);
         mac.mark_records(&TOOLS);
+        let before = seconds();
         mac.joins(&hub);
         mac.are_aside(&TOOLS);
+        let set_aside = |m: &Mac| m.now()["link"]["old"]["set_aside"].as_u64();
+        let first = set_aside(&mac).expect("it does not say when");
+        assert!((before..=seconds()).contains(&first), "{first}, {before}");
         mac.click_only("leave");
         mac.was_killed(&mark, kill);
         assert_eq!(mac.joined_as_file(), joined, "{kill}");
@@ -633,6 +643,7 @@ fn killed_while_it_leaves_a_mac_is_joined_or_has_all_its_records_back() {
         if joined {
             mac.state("connected");
             mac.are_aside(&TOOLS);
+            assert_eq!(set_aside(&mac), Some(first), "{kill}: another day");
             mac.click("leave");
         }
         mac.until("still joined", |s| s.get("link").is_none());
