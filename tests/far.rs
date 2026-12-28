@@ -3166,8 +3166,12 @@ fn nothing_is_written_that_was_not_asked_for_or_that_leads_elsewhere() {
         let line = json!({ "answer": { "state": "ended", "exit": 0, "stdout": 3, "stderr": 0, "files": files } });
         format!("{line}\nok\n{}", "x".repeat(names.len()))
     };
-    let bad: [&[&str]; 6] = [
+    let bad: [&[&str]; 9] = [
         &["../x"],
+        // Another session than the one that was named.
+        &["oven/a"],
+        &["bread/\u{200c}.git/config"],
+        &["\u{200d}bread/a"],
         &["bread/../../x"],
         &["/x/y"],
         &["bread/.git/config"],
@@ -3193,6 +3197,38 @@ fn nothing_is_written_that_was_not_asked_for_or_that_leads_elsewhere() {
     let s = t.say("x");
     assert_eq!((s.code, &*s.out, &*s.err), (Some(0), "ok\n", ""));
     assert!(holds(t.at("work")).is_empty());
+}
+
+/// The user has named the session or project, and only the folder of that is replaced.
+#[test]
+fn a_folder_that_was_not_named_stays_whatever_the_tool_wrote() {
+    let t = Two::desks();
+    let repo = t.repo("bakery");
+    for place in ["desk", "solution"] {
+        t.puts(&format!("bakery/docs/{place}/bread/a"), "old");
+        t.puts(&format!("bakery/docs/{place}/oven/a"), "mine");
+    }
+    let before = holds(&repo);
+    assert_eq!(before.len(), 4);
+    let other = r#"mv "$r/$P/bread" "$r/$P/oven""#;
+    let no = "This ran on Tower, but what it wrote there is no export. What was there before is unchanged.";
+    t.exports("new", &format!("{other}; {PLAIN}"));
+    let project = ["project", "export", "bread", "--repo", "bakery"];
+    for args in [&[&EXPORT[..], &["bakery"]].concat()[..], &project] {
+        t.drafts(args).is(74, &[no]);
+        assert_eq!(holds(&repo), before);
+    }
+    t.exports("new", other);
+    let mut s = Session::new(&t, "millryte");
+    s.open();
+    let id = s.call(
+        "drafting_export",
+        json!({ "session": "bread", "repo": repo }),
+    );
+    let said = s.text(id);
+    assert!(said.contains(no), "{said}");
+    assert_eq!(holds(&repo), before);
+    t.no_folder_stays();
 }
 
 #[test]

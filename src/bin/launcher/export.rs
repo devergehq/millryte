@@ -1,7 +1,8 @@
 //! Writes on this Mac what an export has written on the one with the records: "Out." in part 6 of docs/mac-agreement.md.
 //!
 //! **This Mac alone decides whether and where.** The place in the repository is from the list that this app was built with, and the repository is
-//! the one that the user named. That path is sent nowhere. From the other Mac come the name of one folder and what is in it, and nothing else.
+//! the one that the user named. That path is sent nowhere. The folder has the name of the session or project that the user named, and one with
+//! another name is no export. From the other Mac comes only what is in it.
 //!
 //! A new folder is written beside the old one, and then both are exchanged in one step. So at every moment the old one is there, or the new one,
 //! and each is whole.
@@ -29,6 +30,8 @@ pub struct Place {
     repo: File,
     /// `docs` and `desk`.
     parts: Vec<String>,
+    /// The session or project that was named. Drafting Desk finds it by exactly this, and calls the folder so. `None` if no folder can be called so.
+    name: Option<String>,
     /// It is written for an agent's tool.
     for_a_tool: bool,
 }
@@ -48,24 +51,33 @@ fn nothing(why: String) -> String {
 
 impl Place {
     /// `which` is as in the list of this app: `docs/desk/*`.
-    fn new(named: &str, real: PathBuf, which: &str, for_a_tool: bool) -> Io<Place> {
+    fn new(
+        named: &str,
+        real: PathBuf,
+        which: &str,
+        name: Option<&str>,
+        for_a_tool: bool,
+    ) -> Io<Place> {
         let repo = File::options()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(&real)?;
         let parts = which.trim_end_matches("/*").split('/');
+        let name = name.filter(|n| one_folder(&[&format!("{n}/x")]) == Some(*n));
         Ok(Place {
             named: named.replace(char::is_control, "?"),
             real,
             repo,
             parts: parts.map(Into::into).collect(),
+            name: name.map(Into::into),
             for_a_tool,
         })
     }
 
-    pub fn of_a_command(named: &str, which: &str) -> Result<Place, String> {
+    /// `name` is the session or project of the export.
+    pub fn of_a_command(named: &str, which: &str, name: Option<&str>) -> Result<Place, String> {
         let real = Path::new(named).canonicalize();
-        let place = real.and_then(|real| Place::new(named, real, which, false));
+        let place = real.and_then(|real| Place::new(named, real, which, name, false));
         place.map_err(|e| {
             let named = named.replace(char::is_control, "?");
             nothing(match e.kind() {
@@ -77,7 +89,6 @@ impl Place {
         })
     }
 
-    /// `name` is what the folder of the export will most likely be called.
     pub fn of_a_tool(named: &str, which: &str, name: Option<&str>) -> Result<Place, String> {
         let shown = named.replace(char::is_control, "?");
         if !Path::new(named).is_absolute() {
@@ -89,7 +100,7 @@ impl Place {
         let no_repository = || {
             format!("`{shown}` is not the root of a git repository, and a package is written nowhere else")
         };
-        let place = Place::new(named, real, which, true).map_err(|e| {
+        let place = Place::new(named, real, which, name, true).map_err(|e| {
             nothing(match e.kind() {
                 ErrorKind::NotADirectory => no_repository(),
                 _ => format!("cannot open `{shown}`: {e}"),
@@ -101,8 +112,7 @@ impl Place {
         // What is not there yet is made later.
         let mut at = place.repo.try_clone();
         let mut path = place.named.trim_end_matches('/').to_owned();
-        let name = name.filter(|n| one_folder(&[&format!("{n}/x")]) == Some(*n));
-        for part in place.parts.iter().map(String::as_str).chain(name) {
+        for part in place.parts.iter().chain(&place.name) {
             path = format!("{path}/{part}");
             let Ok(folder) = &at else { break };
             if is(folder, part).is_ok_and(|is| is == Is::Link) {
@@ -127,7 +137,8 @@ impl Place {
         let why = match export {
             Export::Files(files) => {
                 let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
-                match one_folder(&names) {
+                // Whatever has another name stays, whoever says that this is the export.
+                match one_folder(&names).filter(|n| self.name.as_deref() == Some(*n)) {
                     Some(name) => {
                         match self.write(name, &files, &mut || {}) {
                             Ok(()) => return Ok(()),
@@ -446,7 +457,7 @@ mod tests {
     }
 
     fn command(at: &Path) -> Place {
-        Place::of_a_command(at.join("repo").to_str().unwrap(), DESK).unwrap()
+        Place::of_a_command(at.join("repo").to_str().unwrap(), DESK, Some("bread")).unwrap()
     }
     fn tool(at: &Path) -> Result<Place, String> {
         Place::of_a_tool(at.join("repo").to_str().unwrap(), DESK, Some("bread"))
@@ -690,10 +701,39 @@ mod tests {
     }
 
     #[test]
+    fn only_the_folder_that_was_named_is_written() {
+        let (_dir, at) = repo();
+        let desk = at.join("repo/docs/desk");
+        fs::create_dir_all(desk.join("oven")).unwrap();
+        fs::write(desk.join("oven/a"), "mine").unwrap();
+        let repo = at.join("repo");
+        let named = |name| Place::of_a_command(repo.to_str().unwrap(), DESK, name).unwrap();
+        let oven = || Export::Files(files(&[("oven/a", "new")]));
+        for place in [
+            command(&at),
+            tool(&at).unwrap(),
+            named(None),
+            named(Some("Oven")),
+            named(Some("oven/")),
+            named(Some("")),
+        ] {
+            let said = place.keep(oven(), "Tower").unwrap_err();
+            assert!(
+                said.contains("but what it wrote there is no export."),
+                "{said}"
+            );
+            assert_eq!(all(&desk), ["oven/a: mine"]);
+        }
+        named(Some("oven")).keep(oven(), "Tower").unwrap();
+        assert_eq!(all(&desk), ["oven/a: new"]);
+    }
+
+    #[test]
     fn each_text_says_what_to_do() {
         let (_dir, at) = repo();
         let named = at.join("repo");
-        let project = Place::of_a_command(named.to_str().unwrap(), "docs/solution/*").unwrap();
+        let project = named.to_str().unwrap();
+        let project = Place::of_a_command(project, "docs/solution/*", Some("bread")).unwrap();
         let before = "What was there before is unchanged.";
         let shows = "Drafting Desk shows the session as exported although the files are not there.";
         let smaller =

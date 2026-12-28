@@ -692,8 +692,8 @@ If the JSON that names them cannot be read, only that file is sent, and the tool
 
 **Out.** Two commands and one agent tool write a folder: `drafting-desk export`, `drafting-desk project export` and `drafting_export`. The tool writes it into the call's folder, and the joined Mac gets the files and writes them where the agent said.
 
-**Whether and where a file is written on the joined Mac is decided by that Mac's own list and by what the user named, never by the other Mac.** It knows the place, `docs/desk/*` or `docs/solution/*` below `--repo`, from the list built into its own app. From the other Mac come the name of the one folder and what is in it, and
-nothing else is taken. If the other Mac's list has another mark for `--repo`, it is the refusal with 77 as for files that go out.
+**Whether and where a file is written on the joined Mac is decided by that Mac's own list and by what the user named, never by the other Mac.** It knows the place, `docs/desk/*` or `docs/solution/*` below `--repo`, from the list built into its own app. The folder in that place has the name of the session or project that the
+user named, exactly as in the call. If the files are in one with another name, they are no export, and nothing is written. From the other Mac comes only what is in the folder. If the other Mac's list has another mark for `--repo`, it is the refusal with 77 as for files that go out.
 
 **The call says that files may come back**, in the place of the path:
 
@@ -712,7 +712,7 @@ nothing else is taken. If the other Mac's list has another mark for `--repo`, it
 
 - It puts a folder of the call in the place of `{"out":true}`: `<place in args>`, or for an agent tool the first number behind those of its files.
 - 64 MB are set aside **before the tool starts**, in the same step as for files that come in, so an export never fails for room after Drafting Desk has noted it. So at most 8 exports of one Mac run at once, and the ninth is refused with `unavailable`.
-- When the tool has ended with 0, exactly one folder may be in its place, with nothing beside it: plain files only and no link, at most 1,000 files in 2,000 folders and 64 MB. Their names follow the rule for a `name`, begin with that one folder, have no part that begins with a dot and no character that a terminal does not show, and no two differ only in capitals.
+- When the tool has ended with 0, exactly one folder may be in its place, with nothing beside it: plain files only and no link, at most 1,000 files in 2,000 folders and 64 MB. Their names follow the rule for a `name`, begin with that one folder, have no part that begins with a dot, and no two differ only in capitals. They consist of the letters `a` to `z`, also as capitals, digits, `-`, `_` and `.`: Drafting Desk makes no others, and no disk leaves one of these out.
 - If the tool ended with another code, or an agent tool answered with an error, its outputs come as ever, and no files.
 - **Files that come back are not kept.** They are deleted once this answer was sent, or could not be.
 
