@@ -210,7 +210,8 @@ fn book(home: &Path) -> Result<Option<Book>> {
     let Some(text) = read(&file(home))? else {
         return Ok(None);
     };
-    let b: Book = serde_json::from_slice(&text)?;
+    // Always as something wrong with the file, also if it only ends too early.
+    let b: Book = serde_json::from_slice(&text).map_err(|e| bad(&e.to_string()))?;
     if b.format != FORMAT {
         return Err(bad("it is from another version of Millryte"));
     }
@@ -236,14 +237,19 @@ fn named(at: PathBuf) -> impl Fn(Error) -> Error {
     }
 }
 
+/// This Mac's key, if the list belongs to it.
+fn key_of(home: &Path, b: &Book) -> Result<Option<Key>> {
+    let k = key(home).map_err(named(key_file(home)))?;
+    Ok(k.filter(|k| hex(k.public().as_bytes()) == b.id))
+}
+
 /// An error means: nobody knows whether this Mac has joined another. Then nothing may be opened, and nothing taken as normal.
 /// `name` says what this Mac is called now. It is asked only for a list that is begun anew.
 pub fn load(home: &Path, name: &dyn Fn() -> String) -> Result<Found> {
     let Some(b) = book(home).map_err(named(file(home)))? else {
         return Ok(Found::Nothing);
     };
-    let k = key(home).map_err(named(key_file(home)))?;
-    match k.filter(|k| hex(k.public().as_bytes()) == b.id) {
+    match key_of(home, &b)? {
         Some(k) => Ok(Found::Good(Box::new(b), k)),
         None if b.role == Role::Joined => Ok(Found::JoinAgain(Box::new(b))),
         // Copied from the Mac with the records, or the key is lost. The approved Macs look for the other key, so none of them could get
@@ -263,9 +269,23 @@ pub fn load(home: &Path, name: &dyn Fn() -> String) -> Result<Found> {
 
 /// This Mac as `mac.json` has it now: its id and its name. For the start line of a tool, which is made anew each time (A8 of the
 /// agreement between two Macs). `None` in normal mode.
+///
+/// **Never the id of another Mac.** `load` gives a copied list a new one, and that can fail. A row with the wrong id keeps it for ever.
+/// `InvalidData` means that the files themselves are wrong. Any other error can pass.
 pub fn this_mac(home: &Path) -> Result<Option<(String, String)>> {
-    let b = book(home).map_err(named(file(home)))?;
-    Ok(b.map(|b| (b.id, b.name)))
+    let Some(b) = book(home).map_err(named(file(home)))? else {
+        return Ok(None);
+    };
+    if key_of(home, &b)?.is_none() {
+        let why = match b.role {
+            Role::Records => "it is from another Mac, and this Mac could not get an id of its own",
+            Role::Joined => {
+                "it is from another Mac, or this Mac's key is gone. This Mac has to join again"
+            }
+        };
+        return Err(named(file(home))(bad(why)));
+    }
+    Ok(Some((b.id, b.name)))
 }
 
 fn fresh(key: &Key, name: &str) -> Book {
@@ -483,6 +503,46 @@ mod tests {
             load(h.path(), &|| "Now".into()).unwrap(),
             Found::JoinAgain(_)
         ));
+    }
+
+    /// Giving a copied list a new id can fail in the middle, as on a full disk.
+    #[test]
+    fn a_tool_never_gets_the_id_of_another_mac() {
+        let wrong = |h: &Path| {
+            let e = this_mac(h).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::InvalidData, "{e}");
+            e.to_string()
+        };
+        for stuck in ["mac.json.from-another-mac.new", "mac.json.new"] {
+            let h = home();
+            assert_eq!(this_mac(h.path()).unwrap(), None);
+            let (b, _) = begin(h.path(), "Old").unwrap();
+            save(h.path(), &b).unwrap();
+            let old = Some((b.id.clone(), "Old".into()));
+            assert_eq!(this_mac(h.path()).unwrap(), old);
+            from_another_mac(h.path());
+            assert!(wrong(h.path()).contains("from another Mac"));
+            let stuck = h.path().join(stuck);
+            std::fs::create_dir(&stuck).unwrap();
+            assert!(load(h.path(), &|| "Now".into()).is_err());
+            assert!(wrong(h.path()).contains("from another Mac"));
+            std::fs::remove_dir(&stuck).unwrap();
+            let (now, _) = good(h.path());
+            assert_ne!(now.id, b.id);
+            assert_eq!(this_mac(h.path()).unwrap(), Some((now.id, "Now".into())));
+        }
+        let h = home();
+        let (b, _) = begin(h.path(), "Old").unwrap();
+        save(h.path(), &joined(&b)).unwrap();
+        assert!(this_mac(h.path()).unwrap().is_some());
+        write(&key_file(h.path()), b"{").unwrap();
+        assert_eq!(wrong(h.path()), "mac.key: it is damaged");
+        std::fs::remove_file(key_file(h.path())).unwrap();
+        assert!(wrong(h.path()).contains("has to join again"));
+        for text in ["", "{", "{}"] {
+            write(&file(h.path()), text.as_bytes()).unwrap();
+            assert!(wrong(h.path()).starts_with("mac.json: "));
+        }
     }
 
     #[test]

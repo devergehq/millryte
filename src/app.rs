@@ -90,8 +90,8 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
         (Start::Stay(_), Some(why)) => Start::Stay(why),
         (other, _) => other,
     };
-    // Before the first tool. A list from another Mac gets a new id here, and a tool that had the old one would answer nobody. What is
-    // wrong with it is said by the link and by each tool.
+    // Before the first tool. A list from another Mac gets a new id here. If that fails, `keep::this_mac` gives none to the tools: then
+    // none of them starts, and the link and each tool say what is wrong.
     if !matches!(start, Start::Stay(_)) {
         let _ = keep::load(&config.home, &find::my_name);
     }

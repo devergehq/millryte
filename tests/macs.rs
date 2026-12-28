@@ -3,6 +3,7 @@
 mod budget;
 
 use budget::Budget;
+use millryte::link::keep;
 use serde_json::Value;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 use std::process::{Child, Command, Stdio};
@@ -329,5 +330,48 @@ fn killed_at_any_step_of_the_first_approval_the_tools_run_with_what_the_file_say
         mac.joins(&hub);
         mac.click("leave");
         mac.until("still joined", |s| s.get("link").is_none());
+    }
+}
+
+/// As after moving to a new Mac whose disk is full. A row that is written with the other Mac's id keeps it for ever.
+#[test]
+fn while_a_copied_list_cannot_get_a_new_id_no_tool_starts_and_the_menu_says_why() {
+    let _budget = Budget::take(5);
+    // Before the new key is made, and after it.
+    for stuck in ["mac.json.from-another-mac.new", "mac.json.new"] {
+        let mut m = Mac::with(&TOOLS, &[]);
+        m.signal(libc::SIGTERM);
+        let _ = m.child.wait();
+        let home = m.dir.path().join("home");
+        let (b, _) = keep::begin(&home, "Old").unwrap();
+        keep::save(&home, &b).unwrap();
+        let mut key = m.file("mac.key");
+        key["hardware"] = "00".repeat(16).into();
+        std::fs::write(home.join("mac.key"), key.to_string()).unwrap();
+        // Nothing can be written there.
+        std::fs::create_dir(home.join(stuck)).unwrap();
+        m.child = run(m.dir.path(), m.link);
+        let now = m.until("a tool is not refused", |s| {
+            let all = s["tools"].as_array();
+            all.is_some_and(|a| a.len() == 4 && a.iter().all(|t| t["state"] == "refused"))
+        });
+        for t in now["tools"].as_array().unwrap() {
+            let why = t["reason"].as_str().unwrap();
+            assert!(why.contains("mac.json: it is from another Mac"), "{why}");
+        }
+        assert_eq!(now["link"]["broken"], true, "{now:#}");
+        for t in TOOLS {
+            assert_eq!(m.ids(t), [Value::Null], "{stuck}: {t} has started");
+        }
+        m.signal(libc::SIGTERM);
+        let _ = m.child.wait();
+        std::fs::remove_dir(home.join(stuck)).unwrap();
+        m.child = run(m.dir.path(), m.link);
+        m.all_run();
+        let id = m.file("mac.json")["id"].clone();
+        assert!(id.is_string() && id != *b.id);
+        for t in TOOLS {
+            assert_eq!(m.ids(t), [Value::Null, id.clone()], "{stuck}: {t}");
+        }
     }
 }

@@ -522,10 +522,12 @@ impl Machine {
         // Read just before each start, and never kept: a tool that gets an old id ends with 78, and is not tried again.
         let mac = match keep::this_mac(&self.r.home) {
             Ok(m) => m,
-            Err(e) => {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                 self.phase = Phase::Down;
                 return self.set(State::Refused, "Will not start", Some(e.to_string()));
             }
+            // Too many open files, for example. That passes, and it is tried again as after any other start that failed.
+            Err(e) => return self.crashed(format!("it could not be started: {e}")),
         };
         self.placeholder = None;
         self.run += 1;

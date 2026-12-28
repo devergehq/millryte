@@ -257,8 +257,9 @@ fn each_start_line_is_made_from_the_file_as_it_is_then() {
     soon("a second start", || w.macs("floor").len() == 2);
     w.all_run();
     let first = mac(&b);
-    b.id = "ab".repeat(32);
-    b.name = "Tower".into();
+    // Another key, and so another id.
+    std::fs::remove_file(w.home().join("mac.key")).unwrap();
+    (b, _) = keep::begin(w.home(), "Tower").unwrap();
     keep::save(w.home(), &b).unwrap();
     w.tools.act("floor", Act::Restart);
     soon("a third start", || w.macs("floor").len() == 3);
@@ -275,6 +276,30 @@ fn each_start_line_is_made_from_the_file_as_it_is_then() {
     keep::save(w.home(), &b).unwrap();
     w.tools.act("floor", Act::Start);
     w.all_run();
+}
+
+/// Such as too many open files. Before there was a `mac.json`, that was one more try and never the end.
+#[test]
+fn a_file_that_cannot_be_opened_at_the_moment_is_tried_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new("");
+    let (b, _) = keep::begin(w.home(), "Studio").unwrap();
+    keep::save(w.home(), &b).unwrap();
+    let may = |m| {
+        let to = std::fs::Permissions::from_mode(m);
+        std::fs::set_permissions(keep::file(w.home()), to).unwrap();
+    };
+    may(0);
+    w.tools.act("floor", Act::Restart);
+    let floor = || w.tools.status().tools[2].clone();
+    soon("it is tried again", || floor().state == State::Restarting);
+    let why = floor().reason.unwrap();
+    assert!(why.contains("mac.json: "), "{why}");
+    assert_eq!((floor().pid, w.macs("floor").len()), (None, 1));
+    may(0o600);
+    // Nobody has clicked.
+    w.all_run();
+    assert_eq!(w.macs("floor"), ["none".into(), mac(&b)]);
 }
 
 /// The list and the key came from another Mac, as after moving to a new one.
