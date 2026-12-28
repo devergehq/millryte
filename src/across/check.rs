@@ -3,12 +3,12 @@
 //! **Only this file can make an [`Allowed`]**, and what starts a tool for another Mac takes nothing else. So there is no second way in,
 //! and the words that were checked are the words that the tool gets.
 
+use super::asks::wrong_with;
+pub use super::asks::LINE;
 use super::list::{How, Lists, Takes, Unlisted};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// The longest line, part 1.
-pub const LINE: usize = 1 << 20;
 /// The longest that a call may wait for its start. An agent has given up by then.
 const START_WITHIN: u64 = 60;
 
@@ -409,16 +409,8 @@ fn read(line: &[u8]) -> Result<Call, Refused> {
     Ok(call)
 }
 
-/// Part 3. These names are shown in terminals and on pages, and Allele's session is found by how its id begins. So each has to look like
-/// one. What is refused is said without the name itself, which could do in a terminal what it is refused for.
+/// Part 3. The names of the agent, by the rule that its own Mac has, too.
 fn look_like_names(from: &From) -> Result<(), Refused> {
-    // Also those that turn the direction of the text round, end a line, or are not seen at all, so that two names look the same. The two that
-    // join or part letters, U+200C and U+200D, are allowed: Persian names and many emoji have them.
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
-    };
     for (what, name) in [
         ("project", &from.project),
         ("workspace", &from.workspace),
@@ -427,28 +419,10 @@ fn look_like_names(from: &From) -> Result<(), Refused> {
         ("name for the rulebook", &from.agent.rulebook),
     ] {
         // An empty one is as if it was not there.
-        let Some(name) = name.as_deref().filter(|n| !n.is_empty()) else {
-            continue;
-        };
-        let begins_well = name.starts_with(|c: char| c.is_ascii_alphanumeric());
-        let of_an_id = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
-        let rule = if name.len() > 255 {
-            "is longer than 255 bytes"
-        } else if name.contains(hidden) {
-            "has a character that cannot be shown"
-        } else if what == "project" && (name.contains('/') || name == "." || name == "..") {
-            "is a path and not the name of a folder"
-        } else if what == "session" && name.contains('/') {
-            // A tool's store can have one between the Mac and the session. This would then be another Mac's agent.
-            "has a \"/\""
-        } else if what == "workspace"
-            && !(begins_well && (8..=64).contains(&name.len()) && name.bytes().all(of_an_id))
-        {
-            "is not 8 to 64 letters, digits and \"-\", beginning with a letter or digit"
-        } else {
-            continue;
-        };
-        return Err(malformed(format!("The {what} of this agent {rule}")));
+        let name = name.as_deref().filter(|n| !n.is_empty());
+        if let Some(rule) = name.and_then(|n| wrong_with(what, n)) {
+            return Err(malformed(format!("The {what} of this agent {rule}")));
+        }
     }
     Ok(())
 }

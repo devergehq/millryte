@@ -15,6 +15,7 @@
 //! **The app does not start any of this yet.** The launcher and an agent's connection already ask at `calls.sock` on a joined Mac, and the
 //! link carries streams (`src/link/streams.rs`), but nothing yet joins the two: `With::calls` is empty in `Link::of`.
 
+pub mod asks;
 pub mod calls;
 pub mod check;
 pub mod left;
