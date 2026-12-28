@@ -446,7 +446,7 @@ int main(int n, char **a) {
 }"#,
     )
     .unwrap();
-    let tool = made(&from, "floor");
+    let tool = made(from, "floor");
     assert_eq!(
         said(&tool, &["--version"]),
         (Some(0), "floor 1.2.3\n".into())
@@ -470,7 +470,7 @@ int main(int n, char **a) {
     }
 
     // Without one of the rules it does not start.
-    let text = std::fs::read_to_string(&from).unwrap();
+    let text = std::fs::read_to_string(from).unwrap();
     let home = r#"(subpath \"%s\") (subpath \"/Users\")"#;
     for (rule, instead, why) in [
         (home, r#"(literal \"%s/no\")"#, "read the home folder"),
