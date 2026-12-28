@@ -27,7 +27,7 @@ const SHORT: usize = 64 << 10;
 const LARGE: usize = 8;
 /// What one call may take here once it is read, and all calls of one Mac that run. A line of small parts takes a hundred times its size.
 const READ: usize = 4 * LINE;
-const HELD: usize = 32 * LINE;
+pub(super) const HELD: usize = 32 * LINE;
 /// Until the end of a call, whenever that is.
 const TO_THE_END: Duration = Duration::from_secs(365 * 24 * 3600);
 
@@ -40,7 +40,7 @@ pub struct Records<A> {
     /// Streams with a long line, by their Mac.
     large: Mutex<BTreeMap<String, usize>>,
     /// Bytes that calls take, by their Mac.
-    held: Mutex<BTreeMap<String, usize>>,
+    pub(super) held: Mutex<BTreeMap<String, usize>>,
     pub(super) pages: Pages,
 }
 
@@ -79,7 +79,8 @@ fn too_slow_for_an_agent() -> Refused {
     Refused::new(Code::Updating, why)
 }
 
-/// A stream, with what was read from it and not looked at yet: files come right behind the line. What is written goes to the stream itself.
+/// A stream, with what was read from it and not looked at yet: files, or the body of a page, come right behind the line. So **nobody reads
+/// the stream itself any more**. What is written goes to it.
 pub(super) type Reader = BufReader<Box<dyn Stream>>;
 
 /// So much of what one Mac may have here at once: places for a long line, or bytes. Given back when it is dropped, at the end of the call.
@@ -266,13 +267,16 @@ impl<A: Approved + Sync> Records<A> {
                 return self.page(mac, connection, line, stream.get_mut().as_mut())
             }
             Some(kind) if kind != "call" => self.other(mac, &kind, line, connection),
+            // Before anything else sees it: what it says and what follows it can hold a sign-in, and is written into no file.
+            _ if check::changes_a_page(&line) => {
+                return self.change(mac, line, (came, connection), &mut stream)
+            }
             _ => return self.call(mac, line, (came, connection), &mut stream),
         };
         self.send(mac, &mut stream, said.unwrap_or_else(refused));
     }
 
-    /// The other Mac asks again by the number if this does not arrive.
-    fn send(&self, mac: &str, stream: &mut Reader, answer: Answer) {
+    pub(super) fn send(&self, mac: &str, stream: &mut Reader, answer: Answer) {
         self.send_with(mac, stream, answer, &[]);
     }
 
@@ -287,6 +291,7 @@ impl<A: Approved + Sync> Records<A> {
             out::send(files, to)?;
             to.finish()
         };
+        // The other Mac asks again by the number if this does not arrive.
         let _ = write();
     }
 
@@ -315,7 +320,7 @@ impl<A: Approved + Sync> Records<A> {
     }
 
     /// With `confirm` if the other Mac is to say that this one has arrived, however small it is. It always does so for some: part 8.
-    fn answer(&self, mac: &str, number: &str, became: Became) -> Answer {
+    pub(super) fn answer(&self, mac: &str, number: &str, became: Became) -> Answer {
         let done = matches!(&became, Became::Ended(e) if e.exit == 0);
         let (mut line, rest) = answer(number, became);
         let about = self.runner.calls.about(mac, number);
@@ -369,7 +374,7 @@ impl<A: Approved + Sync> Records<A> {
 
     /// **A number that is known gets its own answer, whatever is wrong with this call:** it can have run before, and then nobody may hear that
     /// nothing was done. Files can take long to arrive, so a Mac that is not approved any more is told apart here once more.
-    fn refuse(&self, mac: &str, line: &[u8], stream: &mut Reader, r: Refused) {
+    pub(super) fn refuse(&self, mac: &str, line: &[u8], stream: &mut Reader, r: Refused) {
         let approved = self.macs.while_approved(mac, |_| ());
         let number = approved.and_then(|()| check::number_in(line));
         let known = number.and_then(|n| Some((self.runner.calls.knows(mac, &n)?, n)));
@@ -619,6 +624,11 @@ fn answer(number: &str, became: Became) -> Answer {
         Became::Never => "never",
         Became::Unknown => "unknown",
         Became::TooOld => "too_old",
+        // It has no `exit`, or somebody could take it for a command.
+        Became::Answered(status) => {
+            line["status"] = json!(status);
+            "ended"
+        }
         Became::Stopped(why) => {
             line["text"] = json!(why);
             "stopped"

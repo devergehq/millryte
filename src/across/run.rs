@@ -213,6 +213,35 @@ impl Runner {
         done
     }
 
+    /// A change on a page that was noted. It is for a server that runs already, so `says` does the rest, with the shared lock held. That has to
+    /// call what it is given **directly before the first byte goes to the tool**, may say nothing after an error of it, and gives an error itself
+    /// only if the tool has got nothing. What came of it is for `says` to write down.
+    pub(super) fn change<T>(
+        &self,
+        call: &Allowed,
+        came: i64,
+        says: impl FnOnce(&dyn Fn() -> Result<(), Refused>) -> Result<T, Refused>,
+    ) -> Result<T, Refused> {
+        let key = key(call);
+        // In one step with the look whether anybody still waits: after a `stop` it begins no more.
+        let begins = || {
+            let now = self.now();
+            may_start(&now, &key)?;
+            self.calls.begins(call)
+        };
+        let done = self.wait(call, &key, came).and_then(|(lock, _)| {
+            let done = says(&begins);
+            drop(lock);
+            done
+        });
+        if done.is_err() {
+            self.calls.given_up(call);
+        }
+        self.now().all.remove(&key);
+        self.news.notify_all();
+        done
+    }
+
     /// An error means that no tool has got the call.
     fn start(&self, call: &Allowed, key: &Key, came: i64) -> Result<(), Refused> {
         let name = call.tool();
@@ -226,6 +255,7 @@ impl Runner {
                 let until = until(call, came);
                 self.agent_tool(call, key, tool, (name, arguments), &env, (lock, until))
             }
+            What::Page(..) => Err(unavailable("A change on a page starts no program")),
         }
     }
 
@@ -235,15 +265,7 @@ impl Runner {
         let lock = Lock::open(&self.home).map_err(cannot)?;
         let until = until(call, came);
         loop {
-            {
-                let now = self.now();
-                if let Some(why) = &now.closed {
-                    return Err(why.clone());
-                }
-                if now.all.get(key).is_some_and(|r| r.unwanted.is_some()) {
-                    return Err(unavailable("Nobody waits for this call any more"));
-                }
-            }
+            may_start(&self.now(), key)?;
             if steady() >= until {
                 return Err(updating());
             }
@@ -282,12 +304,12 @@ impl Runner {
             extra.insert("MILLRYTE_CALLER".into(), call.caller().into());
         }
         let mut all = crate::env::for_tool(std::env::vars_os(), &path, &extra);
-        if let Some(call) = call {
+        if let Some(folder) = call.and_then(Allowed::folder) {
             // It works in a folder that has nothing of the user's. By this one it finds its store, and `gh` and `git` their settings and
             // sign-ins. launchd does not promise it.
             all.retain(|(k, _)| k != "HOME" && k != "PWD");
             all.push(("HOME".into(), crate::env::home().into()));
-            all.push(("PWD".into(), call.folder().into()));
+            all.push(("PWD".into(), folder.into()));
         }
         all
     }
@@ -371,6 +393,7 @@ impl Runner {
         lock: Lock,
     ) -> Result<(), Refused> {
         let cannot = |e| cannot_start(call, e);
+        let dir = folder_of(call)?;
         let (out, to_out) = std::io::pipe().map_err(cannot)?;
         let (err, to_err) = std::io::pipe().map_err(cannot)?;
         // Before the tool is there: without a thread for them, nothing was done.
@@ -389,7 +412,7 @@ impl Runner {
             path: &tool.program,
             args: &args,
             env,
-            dir: Some(call.folder()),
+            dir: Some(dir),
             fds: &fds,
         })
         .map_err(cannot)?;
@@ -423,7 +446,7 @@ impl Runner {
         (lock, until): (Lock, i64),
     ) -> Result<(), Refused> {
         let says = Says::of(&self.calls, key, 0);
-        let dir = call.folder();
+        let dir = folder_of(call)?;
         let server = Server::start(tool, (env, dir), lock, spawn::start_paused, says)
             .map_err(|e| cannot_start(call, e))?;
         self.begin(call, key, server.pid)?;
@@ -618,6 +641,17 @@ fn end_what_is_left(tools: &BTreeMap<String, Tool>, calls: &Calls) -> Option<Vec
     Some(left)
 }
 
+/// Or why this call is not started any more.
+fn may_start(now: &Now, key: &Key) -> Result<(), Refused> {
+    if let Some(why) = &now.closed {
+        return Err(why.clone());
+    }
+    if now.all.get(key).is_some_and(|r| r.unwanted.is_some()) {
+        return Err(unavailable("Nobody waits for this call any more"));
+    }
+    Ok(())
+}
+
 fn stop_one(run: &mut Run, why: &str) -> bool {
     if run.waits {
         run.stop.get_or_insert_with(|| (why.into(), Instant::now()));
@@ -635,6 +669,12 @@ fn until(call: &Allowed, came: i64) -> i64 {
 
 fn key(call: &Allowed) -> Key {
     (call.mac().into(), call.number().into())
+}
+
+/// Where its tool works. Never the folder of this app: a change on a page has none, and is not run as a command.
+fn folder_of(call: &Allowed) -> Result<&Path, Refused> {
+    call.folder()
+        .ok_or_else(|| unavailable(format!("{} has no folder to work in there", call.tool())))
 }
 
 fn cannot_start(call: &Allowed, e: std::io::Error) -> Refused {
@@ -912,7 +952,7 @@ pub(super) mod tests {
     }
 
     /// As at a start of the app, also for a folder that had one before.
-    fn runner_in(dir: &Path) -> Runner {
+    pub(in crate::across) fn runner_in(dir: &Path) -> Runner {
         let home = dir.join("home");
         std::fs::create_dir_all(&home).unwrap();
         let calls = Arc::new(Calls::open(&home).unwrap());
@@ -1268,7 +1308,7 @@ pub(super) mod tests {
             1,
             r#"cd "$OLDPWD"; pwd -P; echo "$HOME"; echo "$PLACE"; ls -A; echo x > left"#,
         );
-        let at = a.folder().to_owned();
+        let at = a.folder().unwrap().to_owned();
         assert_eq!(std::fs::read_dir(&at).unwrap().count(), 0);
         p.r.run(&a, steady()).unwrap();
         let home = crate::env::home();
@@ -1283,8 +1323,9 @@ pub(super) mod tests {
             r#"echo '{"jsonrpc":"2.0","id":"'"$(printf %032x 2)"'","result":"'"$OLDPWD $HOME"'"}'"#,
         );
         let a = p.tool(2);
+        let at = a.folder().unwrap();
         p.r.run(&a, steady()).unwrap();
-        let want = format!("{} {}", a.folder().display(), home.display());
+        let want = format!("{} {}", at.display(), home.display());
         assert!(p.out(2).contains(&want), "{}", p.out(2));
 
         // Whatever the app itself was started with. A shell would put a wrong PWD right by itself.
@@ -1293,7 +1334,7 @@ pub(super) mod tests {
             tool.env.insert(name.into(), "/nowhere".into());
         }
         let env = p.r.env(&tool, Some(&a), 0);
-        for (name, want) in [("HOME", &*home), ("PWD", a.folder())] {
+        for (name, want) in [("HOME", &*home), ("PWD", at)] {
             let all: Vec<_> = env.iter().filter(|(k, _)| k == name).collect();
             assert_eq!(all, [&(name.into(), want.into())]);
         }

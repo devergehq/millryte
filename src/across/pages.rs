@@ -5,23 +5,21 @@
 //!
 //! An answer may take as long as it likes. One that is cut off never looks whole: its stream is then not finished.
 
-use super::check::{Approved, Check, Code, Reading, Refused};
+use super::check::{Approved, Check, Code, Refused, PAGE};
 use super::link::Stream;
 use super::list::Lists;
 use super::request::{is_ours, line, read_head, Header};
 use super::serve::{Records, Share};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result as Io, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpStream};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How many pages one Mac may read at once. Of its streams, the others stay for its agents.
 const AT_ONCE: usize = 96;
-/// The most that a request may take, as JSON. The tools take no more either.
-const LINE: usize = 64 << 10;
 /// How much is read ahead, in pieces. The rulebook answers one after the other, and a slow link must not hold it up.
 const PIECE: usize = 64 << 10;
 const AHEAD: usize = 16;
@@ -30,6 +28,11 @@ const AHEAD: usize = 16;
 const TAKES: Duration = Duration::from_secs(30);
 /// Between two looks whether the tool has closed a connection. macOS does not always wake one that waits for that.
 const LOOK: Duration = Duration::from_secs(5);
+/// Until a tool has answered a change. After that nobody knows, and an update need not wait any longer.
+const ANSWERS: Duration = Duration::from_secs(120);
+/// Until all of what a page sends with a change is there. 4 MB at 0.6 Mbit/s take about one minute. **It is not what ends one that stands
+/// still:** the link gives up on a read after 30 seconds. It is for one that sends a byte now and then, and holds room here.
+const BODIES: Duration = Duration::from_secs(120);
 
 /// Where a tool answers.
 pub struct At {
@@ -51,15 +54,47 @@ struct Open {
     all: BTreeMap<(u64, u64), Arc<TcpStream>>,
 }
 
-#[derive(Default)]
 pub(super) struct Pages {
     pub(super) site: Option<Arc<dyn Site>>,
     /// How many each Mac reads now.
     places: Mutex<BTreeMap<String, usize>>,
     open: Mutex<Open>,
+    /// Shorter in tests.
+    pub(super) answers: Duration,
+    pub(super) bodies: Duration,
+}
+
+impl Default for Pages {
+    fn default() -> Pages {
+        Pages {
+            site: None,
+            places: Mutex::default(),
+            open: Mutex::default(),
+            answers: ANSWERS,
+            bodies: BODIES,
+        }
+    }
 }
 
 impl Pages {
+    /// A connection to this tool, on which nothing was said yet.
+    pub(super) fn connect(&self, name: &str) -> Result<(Arc<TcpStream>, At), Refused> {
+        let unavailable = |why: &str| Refused::new(Code::Unavailable, why);
+        let site = self.site.as_ref();
+        let at = site
+            .ok_or_else(|| unavailable("There are no pages on that Mac"))?
+            .at(name)?;
+        let tool = || {
+            let to = (Ipv4Addr::LOCALHOST, at.port).into();
+            let tool = TcpStream::connect_timeout(&to, TAKES)?;
+            tool.set_write_timeout(Some(TAKES))?;
+            tool.set_read_timeout(Some(LOOK))?;
+            Io::Ok(tool)
+        };
+        let silent = |_| unavailable(&format!("{name} did not answer there"));
+        Ok((Arc::new(tool().map_err(silent)?), at))
+    }
+
     /// Nobody reads these any more. A tool that is still thinking would otherwise keep a thread here.
     pub(super) fn broke(&self, connection: u64) {
         let mut open = self.open.lock().unwrap();
@@ -71,7 +106,7 @@ impl Pages {
         });
     }
 
-    fn opened(&self, connection: u64, tool: &Arc<TcpStream>) -> Opened<'_> {
+    pub(super) fn opened(&self, connection: u64, tool: &Arc<TcpStream>) -> Opened<'_> {
         let mut open = self.open.lock().unwrap();
         open.last += 1;
         let key = (connection, open.last);
@@ -81,7 +116,7 @@ impl Pages {
 }
 
 /// Closed and forgotten when it is dropped.
-struct Opened<'a> {
+pub(super) struct Opened<'a> {
     pages: &'a Pages,
     key: (u64, u64),
 }
@@ -95,13 +130,19 @@ impl Drop for Opened<'_> {
     }
 }
 
-/// Reads until something is there or the other side has closed, however long that takes.
-struct Patient<'a>(&'a TcpStream);
+/// Reads until something is there or the other side has closed, however long that takes, or until this moment.
+struct Patient {
+    tool: Arc<TcpStream>,
+    until: Option<Instant>,
+}
 
-impl Read for Patient<'_> {
+impl Read for Patient {
     fn read(&mut self, to: &mut [u8]) -> Io<usize> {
         loop {
-            match self.0.read(to) {
+            if self.until.is_some_and(|until| Instant::now() >= until) {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            match (&*self.tool).read(to) {
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -110,6 +151,46 @@ impl Read for Patient<'_> {
                 other => return other,
             }
         }
+    }
+}
+
+/// An answer of a tool, of which all but the body was read.
+pub(super) struct Page {
+    pub(super) tool: Arc<TcpStream>,
+    from: BufReader<Patient>,
+    pub(super) status: u16,
+    headers: Vec<Header>,
+    body: Body,
+}
+
+impl Page {
+    /// What the tool says on this connection to a request with this method.
+    pub(super) fn of(tool: Arc<TcpStream>, method: &str, until: Option<Instant>) -> Io<Page> {
+        let reads = Patient {
+            tool: tool.clone(),
+            until,
+        };
+        let mut from = BufReader::with_capacity(PIECE, reads);
+        let (status, headers, body) = answer(&mut from, method)?;
+        from.get_mut().until = None;
+        Ok(Page {
+            tool,
+            from,
+            status,
+            headers,
+            body,
+        })
+    }
+
+    /// Passes it on while it comes. `said` is what else the line of the answer has. After an error nothing was written.
+    pub(super) fn pass_on(self, mut said: Value, to: &mut dyn Stream) -> Io<()> {
+        said["status"] = json!(self.status);
+        said["headers"] = json!(self.headers);
+        said["stdout"] = json!(self.body.size());
+        let head = format!("{}\n", json!({ "answer": said }));
+        // Wakes whoever reads from it, wherever that waits.
+        let wake = || drop(self.tool.shutdown(Shutdown::Both));
+        pass_on(self.from, self.body, &head, to, wake)
     }
 }
 
@@ -134,7 +215,7 @@ impl<A: Approved + Sync> Records<A> {
             me: &self.me,
             macs: &self.macs,
         };
-        if line.len() > LINE {
+        if line.len() > PAGE {
             // A Mac that is not approved hears that, and nothing else.
             self.macs
                 .while_approved(mac, |_| ())
@@ -147,27 +228,19 @@ impl<A: Approved + Sync> Records<A> {
         let unavailable = |why: &str| Refused::new(Code::Unavailable, why);
         let _place = Share::of(&self.pages.places, mac, 1, AT_ONCE)
             .ok_or_else(|| unavailable("This Mac reads too many pages there at once"))?;
-        let site = self.pages.site.as_ref();
-        let at = site
-            .ok_or_else(|| unavailable("There are no pages on that Mac"))?
-            .at(reading.tool())?;
         let name = reading.tool();
+        let (tool, at) = self.pages.connect(name)?;
+        let head = reading.asked().head(&at.host, reading.caller(), None);
         let silent = |_| unavailable(&format!("{name} did not answer there"));
-        let tool = Arc::new(ask(&reading, &at).map_err(silent)?);
+        (&*tool).write_all(head.as_bytes()).map_err(silent)?;
         let _open = self.pages.opened(connection, &tool);
         // It can have broken just before that, and nobody would say so again.
         if !self.is_there(connection) {
             return Err(unavailable("The connection broke"));
         }
-        let mut from = BufReader::with_capacity(PIECE, Patient(&tool));
-        let (status, headers, body) = answer(&mut from, reading.asked().method())
+        let page = Page::of(tool, reading.asked().method(), None)
             .map_err(|_| unavailable(&format!("The answer of {name} cannot be read there")))?;
-
-        let head =
-            json!({ "answer": { "status": status, "headers": headers, "stdout": body.size() } });
-        // Wakes whoever reads from it, wherever that waits.
-        let wake = || drop(tool.shutdown(Shutdown::Both));
-        pass_on(from, body, &format!("{head}\n"), to, wake)
+        page.pass_on(json!({}), to)
             .map_err(|_| unavailable("Millryte has no thread for this page there"))
     }
 }
@@ -204,17 +277,6 @@ fn pass_on(
         drop(hear);
         Ok(())
     })
-}
-
-/// Says it to the tool, on a connection that is only for this.
-fn ask(reading: &Reading, at: &At) -> Io<TcpStream> {
-    let to = (Ipv4Addr::LOCALHOST, at.port).into();
-    let mut tool = TcpStream::connect_timeout(&to, TAKES)?;
-    tool.set_write_timeout(Some(TAKES))?;
-    tool.set_read_timeout(Some(LOOK))?;
-    let head = reading.asked().head(&at.host, reading.caller(), None);
-    tool.write_all(head.as_bytes())?;
-    Ok(tool)
 }
 
 /// How the end of a body is known.
@@ -693,7 +755,7 @@ mod tests {
             (get("GET", "/ HTTP/1.1\r\n\r\nPOST /close"), "malformed"),
             (get("GET\r\n", "/"), "malformed"),
             (get("GET", "/a%2Fb"), "malformed"),
-            (get("GET", &format!("/{}", "a".repeat(LINE))), "too_large"),
+            (get("GET", &format!("/{}", "a".repeat(PAGE))), "too_large"),
             (json!({ "page": {} }), "malformed"),
         ] {
             assert_eq!(refused(&p, line.clone()), code, "{:.80}", line.to_string());
@@ -704,7 +766,7 @@ mod tests {
         p.records.runner.give_answers(true);
         p.removes_all();
         assert_eq!(refused(&p, get("GET", "/")), "not_approved");
-        let long = get("GET", &"a".repeat(LINE));
+        let long = get("GET", &"a".repeat(PAGE));
         assert_eq!(refused(&p, long), "not_approved");
         assert!(asked.try_recv().is_err(), "the tool has heard something");
     }
