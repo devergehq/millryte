@@ -229,6 +229,12 @@ fn book(home: &Path) -> Result<Option<Book>> {
     Ok(Some(b))
 }
 
+/// What the file says at this moment, and the id of this Mac. `None`: it has never joined one or let one in. An error is never that.
+pub fn role(home: &Path) -> Result<Option<(Role, String)>> {
+    let b = book(home).map_err(named(file(home)))?;
+    Ok(b.map(|b| (b.role, b.id)))
+}
+
 /// With the name of the file. The user reads it.
 fn named(at: PathBuf) -> impl Fn(Error) -> Error {
     move |e| {

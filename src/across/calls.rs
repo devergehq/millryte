@@ -34,6 +34,8 @@ const NOTED: i64 = 10_000;
 /// stays for its [`RESULT`], and if there are too many of them, no more calls are taken. In a week of real use all answers of one Mac
 /// together were 18 MB, and the largest one 1.6 MB.
 const KEPT: (i64, i64) = (512 << 20, 2 << 30);
+/// An answer is kept, and given out, in pieces of so many bytes. So one that is asked for many times at once is never here as a whole.
+const PIECE: usize = 64 << 10;
 
 /// The app writes down once a minute that it runs. After a longer pause nobody knows what is missing.
 const PAUSE: i64 = 5 * MINUTE;
@@ -44,8 +46,8 @@ pub struct Ended {
     pub exit: i32,
     /// How long standard output and standard error were, also when they are not there any more.
     pub sizes: (i64, i64),
-    /// Both. `None` once they are too old to be kept, or if they were too large.
-    pub said: Option<(Vec<u8>, Vec<u8>)>,
+    /// Both can be read with [`Calls::piece`]. Not once they are too old to be kept, and not if they were too large.
+    pub kept: bool,
     pub too_large: bool,
 }
 
@@ -97,7 +99,7 @@ struct Inner {
     kept: (i64, i64),
 }
 
-fn file(home: &Path) -> PathBuf {
+pub(super) fn file(home: &Path) -> PathBuf {
     home.join("calls.db")
 }
 
@@ -152,18 +154,15 @@ impl Calls {
         self.all.lock().unwrap()
     }
 
-    /// Only for a Mac with records that joins another one, once no call runs any more. Nobody can ask it for an answer then, and nobody would
+    /// Only for a Mac that has joined another one, once no call runs any more. Nobody can ask it for an answer then, and nobody would
     /// take one out after its time. The numbers stay, so that none runs twice if the records come back.
     ///
     /// **Not when the records move to another Mac.** Numbers and answers go along then, and the agents ask for them there.
     ///
-    /// With `Ok` they are in no file any more. With an error they may still be, so the role must not change. It can be called again.
+    /// With `Ok` they are in no file any more. With an error they may still be, and it has to be called again.
     pub fn take_out_all_answers(&self) -> rusqlite::Result<()> {
         let all = self.lock();
-        all.db.execute(
-            "UPDATE calls SET out = NULL, err = NULL WHERE out IS NOT NULL",
-            [],
-        )?;
+        all.db.execute("UPDATE calls SET kept = 0 WHERE kept", [])?;
         if forget(&all.db)? {
             return Ok(());
         }
@@ -263,20 +262,44 @@ impl Calls {
         });
     }
 
-    pub fn ended(&self, call: &Allowed, e: &Ended) {
+    /// `said` is both outputs, and is noted only if they are to be `kept`.
+    pub fn ended(&self, call: &Allowed, e: &Ended, said: [&[u8]; 2]) {
         self.end(call, |db, key, now| {
-            let end = |said: Option<&(Vec<u8>, Vec<u8>)>| {
-                let (out, err) = said.map(|(out, err)| (out, err)).unzip();
-                db.execute(
-                    "UPDATE calls SET state = 'ended', ended = ?3, exit = ?4, large = ?5, out = ?6, err = ?7, out_size = ?8, err_size = ?9, pid = NULL
+            let end = |kept: bool| {
+                let t = db.unchecked_transaction()?;
+                let n = t.execute(
+                    "UPDATE calls SET state = 'ended', ended = ?3, exit = ?4, large = ?5, kept = ?6, out_size = ?7, err_size = ?8, pid = NULL
                      WHERE mac = ?1 AND number = ?2 AND state = 'started'",
-                    params![key.0, key.1, now, e.exit, e.too_large, out, err, e.sizes.0, e.sizes.1],
-                )
+                    params![key.0, key.1, now, e.exit, e.too_large, kept, e.sizes.0, e.sizes.1],
+                )?;
+                if kept && n == 1 {
+                    let id = "SELECT id FROM calls WHERE mac = ?1 AND number = ?2";
+                    let id: i64 = t.query_row(id, key, |r| r.get(0))?;
+                    let mut put = t.prepare_cached("INSERT INTO said VALUES (?1, ?2, ?3)")?;
+                    let pieces = said.iter().flat_map(|s| s.chunks(PIECE));
+                    for (n, piece) in pieces.enumerate() {
+                        put.execute(params![id, n as i64, piece])?;
+                    }
+                }
+                t.commit()?;
+                Ok(n)
             };
             // Without room for what it said, that it has ended is still worth something.
-            end(e.said.as_ref()).or_else(|_| end(None))
+            end(e.kept).or_else(|_: rusqlite::Error| end(false))
         });
         self.make_room();
+    }
+
+    /// The next piece of a kept answer, standard output first. `None` behind the last one, and also if it was taken out meanwhile: whoever
+    /// gives it out has to count.
+    pub fn piece(&self, mac: &str, number: &str, n: i64) -> rusqlite::Result<Option<Vec<u8>>> {
+        self.lock()
+            .db
+            .prepare_cached(
+                "SELECT bytes FROM said WHERE n = ?3 AND call = (SELECT id FROM calls WHERE mac = ?1 AND number = ?2)",
+            )?
+            .query_row(params![mac, number, n], |r| r.get(0))
+            .optional()
     }
 
     /// Whether this Mac has so many answers that nobody has got that no more can be kept for it. If it is the sum of all Macs that is too
@@ -285,7 +308,7 @@ impl Calls {
         let all = self.lock();
         let (of_one, of_all) = all.kept;
         let mut q = all.db.prepare_cached(
-                "WITH s AS (SELECT mac, sum(out_size + err_size) AS n FROM calls WHERE out IS NOT NULL AND NOT got GROUP BY mac)
+                "WITH s AS (SELECT mac, sum(out_size + err_size) AS n FROM calls WHERE kept AND NOT got GROUP BY mac)
                  SELECT EXISTS (SELECT 1 FROM s WHERE mac = ?1 AND (n >= ?2
                    OR (SELECT sum(n) FROM s) >= ?3 AND n >= ?3 / (SELECT count(*) FROM s)))",
             )?;
@@ -297,7 +320,7 @@ impl Calls {
         let mut all = self.lock();
         let (of_one, of_all) = all.kept;
         let make = |db: &mut Connection| -> rusqlite::Result<()> {
-            let sums = "SELECT mac, sum(out_size + err_size) FROM calls WHERE out IS NOT NULL GROUP BY mac";
+            let sums = "SELECT mac, sum(out_size + err_size) FROM calls WHERE kept GROUP BY mac";
             let mut of: BTreeMap<String, i64> = db
                 .prepare_cached(sums)?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -311,7 +334,7 @@ impl Calls {
             // Those that may go, for each Mac. The last is the oldest.
             let mut got: BTreeMap<String, Vec<(i64, i64)>> = BTreeMap::new();
             let mut q = db.prepare(
-                "SELECT mac, rowid, out_size + err_size FROM calls WHERE got AND out IS NOT NULL ORDER BY ended DESC, rowid DESC",
+                "SELECT mac, id, out_size + err_size FROM calls WHERE got AND kept ORDER BY ended DESC, id DESC",
             )?;
             let mut rows = q.query([])?;
             while let Some(r) = rows.next()? {
@@ -330,11 +353,11 @@ impl Calls {
                 let Some(mac) = can.max_by_key(|(_, n)| **n).map(|(mac, _)| mac.clone()) else {
                     break;
                 };
-                let Some((row, size)) = got.get_mut(&mac).and_then(Vec::pop) else {
+                let Some((id, size)) = got.get_mut(&mac).and_then(Vec::pop) else {
                     break;
                 };
-                t.prepare_cached("UPDATE calls SET out = NULL, err = NULL WHERE rowid = ?1")?
-                    .execute([row])?;
+                t.prepare_cached("UPDATE calls SET kept = 0 WHERE id = ?1")?
+                    .execute([id])?;
                 of.entry(mac).and_modify(|n| *n -= size);
             }
             t.commit()?;
@@ -482,6 +505,11 @@ impl Calls {
     pub(super) fn hold(&self) -> impl Sized + '_ {
         self.lock()
     }
+    /// All that is kept of this answer.
+    pub(super) fn said(&self, mac: &str, number: &str) -> Vec<u8> {
+        let piece = |n| self.piece(mac, number, n).unwrap();
+        (0..).map_while(piece).flatten().collect()
+    }
     pub(super) fn keep_at_most(&self, bytes: i64) {
         self.lock().kept = (bytes, bytes);
     }
@@ -510,7 +538,7 @@ fn sum_of(db: &Connection, key: (&str, &str)) -> rusqlite::Result<Option<Option<
 fn clean(db: &mut Connection, now: i64) -> rusqlite::Result<()> {
     let t = db.transaction()?;
     t.execute(
-        "UPDATE calls SET out = NULL, err = NULL WHERE out IS NOT NULL AND ended <= ?1",
+        "UPDATE calls SET kept = 0 WHERE kept AND ended <= ?1",
         [now - RESULT],
     )?;
     t.execute(
@@ -549,6 +577,7 @@ fn open(at: &Path, now: i64) -> Result<(Connection, i64), Box<dyn std::error::Er
     match version {
         0 => t.execute_batch(
             "CREATE TABLE calls (
+                id INTEGER PRIMARY KEY,
                 mac TEXT NOT NULL, number TEXT NOT NULL,
                 tool TEXT, command TEXT,
                 sum TEXT,               -- SHA-256 of what is run. Never the arguments themselves
@@ -558,10 +587,15 @@ fn open(at: &Path, now: i64) -> Result<(Connection, i64), Box<dyn std::error::Er
                 waits INTEGER NOT NULL DEFAULT 0,
                 pid INTEGER, began INTEGER, program TEXT,       -- its tool, until that is gone
                 reads INTEGER NOT NULL DEFAULT 0,       -- it marks messages as read
-                unwanted INTEGER NOT NULL DEFAULT 0, got INTEGER NOT NULL DEFAULT 0, exit INTEGER, out_size INTEGER, err_size INTEGER, large INTEGER, out BLOB, err BLOB,
-                PRIMARY KEY (mac, number));
+                unwanted INTEGER NOT NULL DEFAULT 0, got INTEGER NOT NULL DEFAULT 0, exit INTEGER, out_size INTEGER, err_size INTEGER, large INTEGER,
+                kept INTEGER NOT NULL DEFAULT 0,        -- `said` has what it said
+                UNIQUE (mac, number));
+             -- Both outputs, one behind the other, in pieces.
+             CREATE TABLE said (call INTEGER NOT NULL, n INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (call, n));
+             CREATE TRIGGER not_kept AFTER UPDATE OF kept ON calls WHEN NOT new.kept BEGIN DELETE FROM said WHERE call = new.id; END;
+             CREATE TRIGGER forgotten AFTER DELETE ON calls BEGIN DELETE FROM said WHERE call = old.id; END;
              CREATE INDEX lost ON calls (mac, agent, tool) WHERE reads AND NOT got;
-             CREATE INDEX kept ON calls (mac, got, ended, out_size, err_size) WHERE out IS NOT NULL;
+             CREATE INDEX kept ON calls (mac, got, ended, out_size, err_size) WHERE kept;
              CREATE INDEX tools ON calls (pid) WHERE pid IS NOT NULL;
              CREATE INDEX noted ON calls (mac) WHERE tool IS NULL;
              -- Which lost calls a call for an inbox was given.
@@ -637,18 +671,18 @@ impl Inner {
         }
         self.db
             .query_row(
-                "SELECT state, exit, large, out, err, why, out_size, err_size FROM calls WHERE mac = ?1 AND number = ?2",
+                "SELECT state, exit, large, kept, why, out_size, err_size FROM calls WHERE mac = ?1 AND number = ?2",
                 (mac, number),
                 |r| {
                     Ok(match r.get::<_, String>(0)?.as_str() {
                         "arrived" | "started" => Became::Running,
                         "never" => Became::Never,
-                        "stopped" => Became::Stopped(r.get(5)?),
+                        "stopped" => Became::Stopped(r.get(4)?),
                         "ended" => Became::Ended(Ended {
                             exit: r.get(1)?,
                             too_large: r.get(2)?,
-                            said: r.get::<_, Option<Vec<u8>>>(3)?.zip(r.get(4)?),
-                            sizes: (r.get(6)?, r.get(7)?),
+                            kept: r.get(3)?,
+                            sizes: (r.get(5)?, r.get(6)?),
                         }),
                         _ => Became::Unknown,
                     })
@@ -762,7 +796,7 @@ mod tests {
         Ended {
             exit: 3,
             sizes: (said.len() as i64, 1),
-            said: Some((said.into(), b"!".to_vec())),
+            kept: true,
             too_large: false,
         }
     }
@@ -780,7 +814,7 @@ mod tests {
         c.started(&a, &no_tool()).unwrap();
         assert_eq!(known(&c), Became::Running);
         assert!(c.started(&a, &no_tool()).is_err(), "a second start");
-        c.ended(&a, &end("done"));
+        c.ended(&a, &end("done"), [b"done", b"!"]);
         assert_eq!(known(&c), Became::Ended(end("done")));
         assert!(c.started(&a, &no_tool()).is_err());
         // Another call under the same number.
@@ -874,7 +908,7 @@ mod tests {
         let c = p.open();
         let a = send(&c, LAPTOP, 1, "a").unwrap();
         c.started(&a, &no_tool()).unwrap();
-        c.ended(&a, &end("done"));
+        c.ended(&a, &end("done"), [b"done", b"!"]);
         drop(c);
         std::fs::write(file(p.home.path()), copy).unwrap();
         assert_eq!(ask(&p.open(), 1, 1), Became::Unknown);
@@ -886,17 +920,20 @@ mod tests {
         let c = p.open();
         let a = send(&c, LAPTOP, 1, "a").unwrap();
         c.started(&a, &no_tool()).unwrap();
-        c.ended(&a, &end("done"));
+        c.ended(&a, &end("done"), [b"done", b"!"]);
         let runs = send(&c, LAPTOP, 2, "a").unwrap();
         c.started(&runs, &no_tool()).unwrap();
         p.run(&c, RESULT - MINUTE);
         assert_eq!(ask(&c, 1, 0), Became::Ended(end("done")));
+        assert_eq!(c.said(LAPTOP, &number(1)), b"done!");
         p.run(&c, MINUTE);
         let without = Ended {
-            said: None,
+            kept: false,
             ..end("done")
         };
         assert_eq!(ask(&c, 1, 0), Became::Ended(without.clone()));
+        assert_eq!(c.said(LAPTOP, &number(1)), b"");
+        assert_eq!(pieces(&c), 0);
         p.run(&c, NUMBER - RESULT - MINUTE);
         assert_eq!(ask(&c, 1, 0), Became::Ended(without));
         p.run(&c, MINUTE);
@@ -904,6 +941,35 @@ mod tests {
         assert_eq!(ask(&c, 1, age), Became::TooOld);
         // One that still runs is not forgotten.
         assert_eq!(ask(&c, 2, age), Became::Running);
+    }
+
+    fn pieces(c: &Calls) -> i64 {
+        let n = "SELECT count(*) FROM said";
+        c.lock().db.query_row(n, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn an_answer_is_kept_and_given_out_in_pieces() {
+        let p = Place::new();
+        let c = p.open();
+        let (out, err) = ([1; PIECE + 7], [2; 3]);
+        let a = send(&c, LAPTOP, 1, "a").unwrap();
+        c.started(&a, &no_tool()).unwrap();
+        let e = Ended {
+            sizes: (out.len() as i64, err.len() as i64),
+            ..end("")
+        };
+        c.ended(&a, &e, [&out, &err]);
+        let piece = |mac, n| c.piece(mac, &number(1), n).unwrap().map(|p| p.len());
+        assert_eq!(
+            [0, 1, 2, 3].map(|n| piece(LAPTOP, n)),
+            [Some(PIECE), Some(7), Some(3), None]
+        );
+        assert_eq!(piece(DESK, 0), None);
+        assert_eq!(c.said(LAPTOP, &number(1)), [&out[..], &err].concat());
+        // The number goes before its answer if the command ran for weeks.
+        c.lock().db.execute("DELETE FROM calls", []).unwrap();
+        assert_eq!(pieces(&c), 0);
     }
 
     #[test]
@@ -919,7 +985,7 @@ mod tests {
             let waits = s.spawn(|| c.became(LAPTOP, &number(1), Some(0), long));
             std::thread::sleep(Duration::from_millis(50));
             assert!(!waits.is_finished());
-            c.ended(&a, &end("done"));
+            c.ended(&a, &end("done"), [b"done", b"!"]);
             assert_eq!(waits.join().unwrap(), Became::Ended(end("done")));
             assert!(start.elapsed() < long / 2);
         });
@@ -963,7 +1029,7 @@ mod tests {
         for (n, got) in [(1, true), (2, false)] {
             let a = send(&c, LAPTOP, n, "a").unwrap();
             c.started(&a, &no_tool()).unwrap();
-            c.ended(&a, &end("Kuchen"));
+            c.ended(&a, &end("Kuchen"), [b"Kuchen", b"!"]);
             if got {
                 c.got(LAPTOP, &number(n)).unwrap();
             }
@@ -988,7 +1054,7 @@ mod tests {
         let c = p.open();
         let a = send(&c, LAPTOP, 1, "a").unwrap();
         c.started(&a, &no_tool()).unwrap();
-        c.ended(&a, &end("Kuchen"));
+        c.ended(&a, &end("Kuchen"), [b"Kuchen", b"!"]);
         let other = Connection::open(p.home.path().join("calls.db")).unwrap();
         other.execute_batch("BEGIN").unwrap();
         let count = "SELECT count(*) FROM calls";
@@ -1016,13 +1082,14 @@ mod tests {
                     exit: 0,
                     ..end(&text)
                 },
+                [text.as_bytes(), b"!"],
             );
         }
         let there = || ["Kuchen", "BrotBrot"].map(|t| has(&on_the_disk(&p), t.as_bytes()));
         assert_eq!(there(), [true, true]);
         p.run(&c, RESULT);
         assert_eq!(there(), [false, false]);
-        assert!(matches!(ask(&c, 1, 0), Became::Ended(e) if e.said.is_none()));
+        assert!(matches!(ask(&c, 1, 0), Became::Ended(e) if !e.kept));
         drop(c);
         assert_eq!(there(), [false, false]);
     }
@@ -1033,7 +1100,7 @@ mod tests {
         let c = p.open();
         let a = send(&c, LAPTOP, 1, "a").unwrap();
         c.started(&a, &no_tool()).unwrap();
-        c.ended(&a, &end("Kuchen"));
+        c.ended(&a, &end("Kuchen"), [b"Kuchen", b"!"]);
         drop(c);
         p.pass(RESULT);
         let _c = p.open();
@@ -1048,7 +1115,7 @@ mod tests {
             sizes: (40, 0),
             ..end(&"x".repeat(40))
         };
-        c.ended(&a, &said);
+        c.ended(&a, &said, [&[b'x'; 40], b""]);
         if got {
             c.got(mac, &number(n)).unwrap();
         }
@@ -1057,7 +1124,7 @@ mod tests {
 
     fn kept<const N: usize>(c: &Calls, mac: &str, all: [u32; N]) -> [bool; N] {
         all.map(|n| match c.became(mac, &number(n), None, NONE) {
-            Became::Ended(e) => e.said.is_some(),
+            Became::Ended(e) => e.kept,
             other => panic!("{other:?}"),
         })
     }
@@ -1210,7 +1277,7 @@ mod tests {
                 exit: 0,
                 ..end("messages")
             };
-            c.ended(&a, &e);
+            c.ended(&a, &e, [b"messages", b"!"]);
             lost_in(&a)
         };
         assert_eq!(run(1, "inbox", me()), NOTHING);
@@ -1303,7 +1370,7 @@ mod tests {
         let third = inbox(&c, LAPTOP, 3, "floor", "inbox", me());
         assert_eq!(lost_in(&third), [1]);
         // It was got, and had failed: `end` is one with 3.
-        c.ended(&third, &end("no"));
+        c.ended(&third, &end("no"), [b"no", b"!"]);
         c.got(LAPTOP, &number(3)).unwrap();
         let fourth = inbox(&c, LAPTOP, 4, "floor", "inbox", me());
         assert_eq!(lost_in(&fourth), [1]);
@@ -1347,10 +1414,10 @@ mod tests {
         let c = p.open();
         let a = send(&c, LAPTOP, 1, "a").unwrap();
         c.started(&a, &no_tool()).unwrap();
-        c.ended(&a, &end("Kuchen"));
+        c.ended(&a, &end("Kuchen"), [b"Kuchen", b"!"]);
         c.lock()
             .db
-            .execute("UPDATE calls SET out = NULL, err = NULL", [])
+            .execute("UPDATE calls SET kept = 0", [])
             .unwrap();
         let q = Place {
             now: p.now.clone(),
@@ -1373,7 +1440,7 @@ mod tests {
             answered(&p, &c, LAPTOP, n, true);
         }
         let third = format!(
-            "CREATE TEMP TRIGGER t BEFORE UPDATE ON calls WHEN old.number = '{}' AND new.out IS NULL BEGIN SELECT RAISE(ABORT, 'no'); END",
+            "CREATE TEMP TRIGGER t BEFORE UPDATE ON calls WHEN old.number = '{}' AND NOT new.kept BEGIN SELECT RAISE(ABORT, 'no'); END",
             number(3)
         );
         c.lock().db.execute_batch(&third).unwrap();
@@ -1456,7 +1523,7 @@ mod tests {
         );
         assert_eq!(ask(&c, 4, 5), Became::Unknown);
         // Nobody waits for an end that has been.
-        c.ended(&runs, &end("done"));
+        c.ended(&runs, &end("done"), [b"done", b"!"]);
         assert_eq!(
             c.became(LAPTOP, &number(2), Some(5), Duration::from_secs(9)),
             Became::Unknown

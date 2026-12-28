@@ -80,7 +80,7 @@ impl Inner {
 }
 
 impl State {
-    fn stop_joining(&mut self) {
+    pub(super) fn stop_joining(&mut self) {
         self.joining = None;
         // The task that waits for it closes the connection.
         self.same = None;
@@ -113,7 +113,7 @@ impl Link {
             }
             Mode::Broken(_) => false,
         };
-        if busy || !may {
+        if busy || !may || i.quits.load(SeqCst) {
             return Err("This Mac cannot join another one now".into());
         }
         let key = match &s.mode {

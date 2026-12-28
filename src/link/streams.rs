@@ -12,7 +12,7 @@ use quinn::{Connection, RecvStream, SendStream};
 use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
 use std::pin::pin;
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
@@ -28,6 +28,24 @@ pub(super) const SERVED: usize = 1536;
 const LIMIT: Duration = Duration::from_secs(30);
 /// How long the app waits at its end for calls that still run. The agreement gives those that do not wait five seconds.
 const ENDING: Duration = Duration::from_secs(6);
+/// After an answer was given out, for all of it to arrive. A connection that is closed before that loses the rest.
+const ARRIVES: Duration = Duration::from_secs(1);
+
+/// Counts a stream until its answer has arrived, also one whose call never ends. Not the place of its stream: a Mac that has gone to sleep would keep all of them.
+struct Sending(Arc<AtomicUsize>);
+
+impl Sending {
+    fn new(all: &Arc<AtomicUsize>) -> Sending {
+        all.fetch_add(1, SeqCst);
+        Sending(all.clone())
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
 
 struct Wakes(Thread);
 
@@ -191,7 +209,7 @@ impl Road for Handle {
         let not = |why: String| Refused::new(Code::Unavailable, why);
         let ending = || not("Millryte is ending".into());
         let i = self.0.upgrade().ok_or_else(ending)?;
-        if i.ended.load(SeqCst) {
+        if i.quits.load(SeqCst) {
             return Err(ending());
         }
         let (conn, name) = i.look(State::way, |b: &Before| b.road.clone()).to?;
@@ -275,15 +293,20 @@ impl Inner {
                     crate::tell!("millryte: calls of other Macs are refused: {e}");
                 }
             }
-            (News::Role, Some(calls)) if !self.ended.load(SeqCst) => {
-                self.answers
-                    .lock()
-                    .unwrap()
-                    .take_if(|(role, _)| *role != self.roles.load(SeqCst));
+            (News::Role, Some(calls)) if !self.quits.load(SeqCst) => {
+                // Held to the end, as in `ask_before_joining`: this must not open again what the next join has just had closed.
+                let mut has = self.answers.lock().unwrap();
+                // The app can have begun to end while this waited for a join.
+                if self.quits.load(SeqCst) {
+                    return;
+                }
+                has.take_if(|(role, _)| *role != self.roles.load(SeqCst));
                 calls.role_changed(&Handle(Arc::downgrade(self)));
             }
             (News::Removed(mac), _) => {
-                if let Ok(a) = self.answers() {
+                // At the end of the app nobody is asked for any more. Its calls may still run.
+                let has = || self.answers.lock().unwrap().as_ref().map(|h| h.1.clone());
+                if let Some(a) = self.answers().ok().or_else(has) {
                     a.removed(&mac);
                 }
             }
@@ -295,7 +318,7 @@ impl Inner {
     fn answers(self: &Arc<Self>) -> Result<Arc<dyn Answers>, String> {
         let mut has = self.answers.lock().unwrap();
         let calls = self.with.calls.as_ref().ok_or("Nobody answers calls")?;
-        if self.ended.load(SeqCst) {
+        if self.quits.load(SeqCst) {
             return Err("Millryte is ending there".into());
         }
         let role = self.roles.load(SeqCst);
@@ -307,7 +330,7 @@ impl Inner {
         Ok(a)
     }
 
-    /// Nothing may be started any more for another Mac. `None`: nobody had to be told so.
+    /// Nothing may be started any more for another Mac. `None`: nobody has to do with calls here.
     ///
     /// One thread has the whole step, with `answers` held until the join has come to something or to nothing. If it is nothing, also because
     /// nobody waits for it any more, that thread takes it back itself. So it is always taken back, and never after the next try has asked.
@@ -321,19 +344,20 @@ impl Inner {
     }
 
     fn ask_before_joining(self: &Arc<Self>, says: oneshot::Sender<Result<Option<Ready>, String>>) {
-        let has = self.answers.lock().unwrap();
+        let _has = self.answers.lock().unwrap();
         // It can have taken a while to get here.
         if says.is_closed() {
             return;
         }
-        let role = self.roles.load(SeqCst);
-        let calls = match (&*has, &self.with.calls) {
-            (Some((of, _)), Some(calls)) if *of == role => calls,
-            _ => {
-                let _ = says.send(Ok(None));
-                return;
-            }
+        // Also if nobody has given any answers since the app began: what the app before it has left running is known only there.
+        let Some(calls) = &self.with.calls else {
+            let _ = says.send(Ok(None));
+            return;
         };
+        if self.quits.load(SeqCst) {
+            let _ = says.send(Err("Millryte is ending".into()));
+            return;
+        }
         let stays = match calls.before_joining() {
             Ok(()) => {
                 let (ready, joined) = mpsc::channel();
@@ -342,12 +366,12 @@ impl Inner {
             }
             Err(why) => says.send(Err(why)).is_err(),
         };
-        if stays && !self.ended.load(SeqCst) {
+        if stays && !self.quits.load(SeqCst) {
             calls.role_changed(&Handle(Arc::downgrade(self)));
         }
     }
 
-    /// At the end of the app, once.
+    /// At the end of the app, once, and with the connections still there: the last answers go out over them.
     pub(super) fn end_calls(self: &Arc<Self>) {
         let i = self.clone();
         let (tx, done) = mpsc::channel();
@@ -360,6 +384,10 @@ impl Inner {
         if thread::Builder::new().spawn(ends).is_ok() {
             let _ = done.recv_timeout(ENDING);
         }
+        let until = Instant::now() + ARRIVES;
+        while self.sending.load(SeqCst) > 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -368,7 +396,7 @@ pub(super) fn take(i: &Arc<Inner>, mac: &str, conn: &Connection) {
     let (link, mac, c) = (Arc::downgrade(i), mac.to_owned(), conn.clone());
     let takes = move || {
         let Some(i) = link.upgrade() else { return };
-        let (served, roles) = (i.served.clone(), i.roles.clone());
+        let (served, roles, sending) = (i.served.clone(), i.roles.clone(), i.sending.clone());
         // Before the answers are asked for. If the role changes in between, this number is the old one and nothing is served. The other way
         // round, answers for the old role would pass for those of the new one.
         let role = roles.load(SeqCst);
@@ -392,10 +420,13 @@ pub(super) fn take(i: &Arc<Inner>, mac: &str, conn: &Connection) {
                 )),
                 (Ok(a), Some(place)) => {
                     let (a, mac) = (a.clone(), mac.clone());
+                    let (sending, arrived) = (Sending::new(&sending), stream.to.stopped());
                     // Without a thread it is dropped, and the other Mac hears that.
                     let _ = thread::Builder::new().spawn(move || {
-                        let _place = place;
+                        let _sending = sending;
                         a.serve(&mac, n, Box::new(stream));
+                        drop(place);
+                        let _ = wait(Some(ARRIVES), arrived);
                     });
                 }
             }
@@ -430,7 +461,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
 
-    type Then = (&'static str, Box<dyn Fn() + Send>);
+    type Then = (&'static str, Arc<dyn Fn() + Send + Sync>);
 
     #[derive(Default)]
     struct Notes {
@@ -443,10 +474,10 @@ mod tests {
 
     impl Desk {
         fn hears(&self, what: &'static str) {
-            if let Some((when, then)) = &*self.0.then.lock().unwrap() {
-                if *when == what {
-                    then();
-                }
+            // Not with the lock held: whoever hears something else meanwhile would wait for it here, and not where the link lets it wait.
+            let then = self.0.then.lock().unwrap().clone();
+            if let Some((_, then)) = then.filter(|(when, _)| *when == what) {
+                then();
             }
             self.0.heard.lock().unwrap().push(what);
         }
@@ -588,7 +619,7 @@ mod tests {
             let changes = move || {
                 roles.fetch_add(once.swap(false, SeqCst).into(), SeqCst);
             };
-            *notes.then.lock().unwrap() = Some((when, Box::new(changes)));
+            *notes.then.lock().unwrap() = Some((when, Arc::new(changes)));
             let c = connected();
             let (mut to, _from) = c.rt.block_on(c.here.open_bi()).unwrap();
             c.rt.block_on(to.write_all(b"{}\n")).unwrap();
@@ -675,7 +706,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (link, notes) = link(dir.path());
         let slow = || thread::sleep(Duration::from_millis(600));
-        *notes.then.lock().unwrap() = Some(("answers", Box::new(slow)));
+        *notes.then.lock().unwrap() = Some(("answers", Arc::new(slow)));
         let i = link.0.clone();
         let asks = thread::spawn(move || i.answers().is_ok());
         thread::sleep(Duration::from_millis(200));
@@ -692,7 +723,7 @@ mod tests {
         let (link, notes) = link(dir.path());
         assert!(link.0.answers().is_ok());
         let slow = || thread::sleep(Duration::from_millis(500));
-        *notes.then.lock().unwrap() = Some(("before_joining", Box::new(slow)));
+        *notes.then.lock().unwrap() = Some(("before_joining", Arc::new(slow)));
         assert!(wait(Some(Duration::from_millis(100)), link.0.before_joining()).is_none());
         let ready = wait(None, link.0.before_joining()).unwrap();
         ready.unwrap().expect("nobody was asked").joined();
@@ -701,13 +732,41 @@ mod tests {
         assert_eq!(*notes.heard.lock().unwrap(), all);
     }
 
+    /// The user leaves the other Mac and joins again at once, while what comes of leaving still goes on.
+    #[test]
+    fn a_join_waits_for_the_end_of_the_change_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, notes) = link(dir.path());
+        let slow = || thread::sleep(Duration::from_millis(600));
+        *notes.then.lock().unwrap() = Some(("role", Arc::new(slow)));
+        link.0.news(News::Role);
+        thread::sleep(Duration::from_millis(200));
+        let ready = wait(None, link.0.before_joining()).unwrap();
+        ready.unwrap().expect("nobody was asked").joined();
+        assert_eq!(*notes.heard.lock().unwrap(), ["role", "before_joining"]);
+    }
+
+    #[test]
+    fn a_change_of_the_role_that_waited_for_a_join_is_not_said_after_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, notes) = link(dir.path());
+        // As while a join is asked for.
+        let has = link.0.answers.lock().unwrap();
+        link.0.news(News::Role);
+        thread::sleep(Duration::from_millis(200));
+        link.0.quits.store(true, SeqCst);
+        drop(has);
+        thread::sleep(Duration::from_millis(200));
+        assert!(notes.heard.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn nothing_is_served_once_the_app_ends() {
         let dir = tempfile::tempdir().unwrap();
         let (link, notes) = link(dir.path());
         let i = link.0.clone();
         let ends = move || i.ended.store(true, SeqCst);
-        *notes.then.lock().unwrap() = Some(("connected", Box::new(ends)));
+        *notes.then.lock().unwrap() = Some(("connected", Arc::new(ends)));
         let c = connected();
         let (mut to, _from) = c.rt.block_on(c.here.open_bi()).unwrap();
         c.rt.block_on(to.write_all(b"{}\n")).unwrap();

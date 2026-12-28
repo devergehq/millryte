@@ -16,6 +16,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, PipeReader, Read, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -56,6 +57,8 @@ pub struct Runner {
     offers: Mutex<BTreeMap<String, (u64, Value)>>,
     /// A call is over.
     news: Condvar,
+    /// This Mac has joined another one. An answer from before can still be in the store.
+    silent: AtomicBool,
     /// What an app before this one left waiting, and what could not be ended.
     /// `None` if that is not known.
     left: Mutex<Option<Vec<Process>>>,
@@ -109,6 +112,7 @@ impl Runner {
             now: Mutex::default(),
             offers: Mutex::default(),
             news: Condvar::new(),
+            silent: AtomicBool::new(false),
             left: Mutex::new(left),
             waiting: WAITING,
             others: OTHERS,
@@ -377,10 +381,10 @@ impl Runner {
                 Exit::Signal(s) => 128 + s,
             },
             sizes: (a, b),
-            said: (!too_large).then_some((out, err)),
+            kept: !too_large,
             too_large,
         };
-        self.calls.ended(call, &ended);
+        self.calls.ended(call, &ended, [&out, &err]);
         Ok(())
     }
 
@@ -406,9 +410,10 @@ impl Runner {
                         exit: line.as_ref().is_some_and(|l| has_failed(l)).into(),
                         sizes: (size, 0),
                         too_large: line.is_none(),
-                        said: line.map(|l| (l, vec![])),
+                        kept: line.is_some(),
                     };
-                    self.calls.ended(call, &ended);
+                    let said = line.unwrap_or_default();
+                    self.calls.ended(call, &ended, [&said, &[]]);
                 }
                 None => self.calls.lost_sight(call),
             }
@@ -523,6 +528,13 @@ impl Runner {
         let busy = |n: &mut Now| !n.all.is_empty();
         let (now, _) = self.news.wait_timeout_while(now, limit, busy).unwrap();
         now.all.is_empty()
+    }
+
+    pub fn give_answers(&self, yes: bool) {
+        self.silent.store(!yes, SeqCst);
+    }
+    pub fn gives_answers(&self) -> bool {
+        !self.silent.load(SeqCst)
     }
 
     /// Calls are run again: the move was given up.
@@ -808,6 +820,13 @@ pub(super) mod tests {
 
     /// As at a start of the app, also for a folder that had one before.
     fn runner_in(dir: &Path) -> Runner {
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let calls = Arc::new(Calls::open(&home).unwrap());
+        Runner::new(home, tools_in(dir), calls)
+    }
+
+    pub(in crate::across) fn tools_in(dir: &Path) -> BTreeMap<String, Tool> {
         let program = dir.join("floor");
         // Always the same file: macOS checks a new one before it runs, and that takes seconds on a busy Mac.
         if !program.is_symlink() {
@@ -822,10 +841,7 @@ pub(super) mod tests {
             program,
             env: [("PLACE".into(), place)].into(),
         };
-        let home = dir.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let calls = Arc::new(Calls::open(&home).unwrap());
-        Runner::new(home, [("floor".into(), tool)].into(), calls)
+        [("floor".into(), tool)].into()
     }
 
     struct Place {
@@ -901,9 +917,15 @@ pub(super) mod tests {
             match self.became(n) {
                 Became::Ended(Ended {
                     exit: 0,
-                    said: Some((out, _)),
+                    kept: true,
+                    sizes,
                     ..
-                }) => String::from_utf8(out).unwrap(),
+                }) => {
+                    let mut all = self.r.calls.said(LAPTOP, &number(n));
+                    assert_eq!(all.len() as i64, sizes.0 + sizes.1);
+                    all.truncate(sizes.0 as usize);
+                    String::from_utf8(all).unwrap()
+                }
                 other => panic!("{other:?}"),
             }
         }
@@ -1406,10 +1428,11 @@ pub(super) mod tests {
         let ended = Ended {
             exit: 7,
             sizes: (4, 4),
-            said: Some((b"a\0b\xff".to_vec(), b"why\n".to_vec())),
+            kept: true,
             too_large: false,
         };
         assert_eq!(p.became(1), Became::Ended(ended));
+        assert_eq!(p.r.calls.said(LAPTOP, &number(1)), b"a\0b\xffwhy\n");
         p.r.run(&p.say(2, "kill -9 $$"), steady()).unwrap();
         assert!(matches!(p.became(2), Became::Ended(e) if e.exit == 137));
         assert_eq!(p.starts(), 2);
@@ -1670,7 +1693,7 @@ pub(super) mod tests {
         let ended = Ended {
             exit: 0,
             sizes: (40_000_000, 40_000_000),
-            said: None,
+            kept: false,
             too_large: true,
         };
         assert_eq!(p.became(1), Became::Ended(ended));
