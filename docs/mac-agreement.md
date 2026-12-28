@@ -770,6 +770,7 @@ These numbers are a first choice. Nobody has measured them between two real Macs
 | Until the launcher gives up on the app on its own Mac | 10 seconds | DEV-1995 |
 | Running calls before a move | 5 minutes | DEV-2006 |
 | The line of an exchange | 1 MB | DEV-1995 |
+| Streams of one Mac at once, and of all together | 512, and 1,536. The next one is refused as `unavailable` | DEV-1995 |
 | The files of one call, or of one answer | 64 MB together | DEV-1996 |
 | The answer to a notice, and the first new try | 60 seconds, 5 seconds | DEV-1997 |
 

@@ -383,3 +383,191 @@ pub(super) fn take(i: &Arc<Inner>, mac: &str, conn: &Connection) {
         conn.close(wire::code(why::DONE), b"");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::keep::{self, Role};
+    use super::super::net::{Endpoint, Key, Lets};
+    use super::super::{Mode, Pace, With};
+    use super::*;
+    use crate::across::link::Calls;
+    use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Notes {
+        heard: Mutex<Vec<&'static str>>,
+        /// The role changes as soon as there is a connection.
+        changes: Mutex<Option<Arc<std::sync::atomic::AtomicU64>>>,
+    }
+
+    struct Desk(Arc<Notes>);
+
+    impl Desk {
+        fn hears(&self, what: &'static str) {
+            self.0.heard.lock().unwrap().push(what);
+        }
+    }
+
+    impl Calls for Desk {
+        fn answers(&self, _: &Handle) -> Result<Arc<dyn Answers>, String> {
+            self.hears("answers");
+            Ok(Arc::new(Desk(self.0.clone())))
+        }
+        fn role_changed(&self, _: &Handle) {}
+        fn before_joining(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn ending(&self) {}
+    }
+
+    impl Answers for Desk {
+        fn connected(&self, _: u64) {
+            if let Some(roles) = &*self.0.changes.lock().unwrap() {
+                roles.fetch_add(1, SeqCst);
+            }
+            self.hears("connected");
+        }
+        fn serve(&self, _: &str, _: u64, _: Box<dyn Stream>) {
+            self.hears("serve");
+        }
+        fn broke(&self, _: u64) {
+            self.hears("broke");
+        }
+        fn removed(&self, _: &str) {}
+    }
+
+    struct Both {
+        rt: tokio::runtime::Runtime,
+        /// On the Mac with the records, and on the joined one.
+        there: Connection,
+        here: Connection,
+        _ends: [Endpoint; 2],
+    }
+
+    /// A connection between two Macs, and nothing that looks after it.
+    fn connected() -> Both {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let free = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let (there, here, ends) = rt.block_on(async {
+            let (key, s) = (Key::generate(), Duration::from_secs(15));
+            let id = key.public();
+            let lets = Some((&[wire::LINK][..], Arc::new(|_: &_| Lets::In) as Arc<_>));
+            let a = Endpoint::new(key, port, s, lets).unwrap();
+            let b = Endpoint::new(Key::generate(), 0, s, None).unwrap();
+            let at = [SocketAddr::from((Ipv4Addr::LOCALHOST, port))];
+            let takes = async { a.accept().await.unwrap().accept().unwrap().await };
+            let (there, here) = tokio::join!(takes, b.connect(id, &at, wire::LINK, s));
+            (there.unwrap(), here.unwrap(), [a, b])
+        });
+        Both {
+            rt,
+            there,
+            here,
+            _ends: ends,
+        }
+    }
+
+    fn link(home: &std::path::Path) -> (Link, Arc<Notes>) {
+        let notes = Arc::new(Notes::default());
+        let link = Link::start(With {
+            home: home.into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(Default::default),
+            calls: Some(Box::new(Desk(notes.clone()))),
+        });
+        (link, notes)
+    }
+
+    fn broke(n: &Notes) -> Vec<&'static str> {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !n.heard.lock().unwrap().contains(&"broke") {
+            assert!(Instant::now() < end, "it does not end");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // For a `serve` on a thread of its own.
+        thread::sleep(Duration::from_millis(200));
+        n.heard.lock().unwrap().clone()
+    }
+
+    /// `quinn` still gives out what came before the end.
+    #[test]
+    fn a_stream_from_before_the_end_is_not_served_after_it() {
+        for ended in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (link, notes) = link(dir.path());
+            let c = connected();
+            let (mut to, _from) = c.rt.block_on(c.here.open_bi()).unwrap();
+            c.rt.block_on(to.write_all(b"{}\n")).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            if ended {
+                c.there.close(wire::code(why::REMOVED), b"");
+            }
+            take(&link.0, "laptop", &c.there);
+            if !ended {
+                thread::sleep(Duration::from_millis(300));
+                c.there.close(wire::code(why::REMOVED), b"");
+            }
+            let served = broke(&notes).contains(&"serve");
+            assert_eq!(served, !ended);
+        }
+    }
+
+    #[test]
+    fn nothing_made_for_one_role_answers_in_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, notes) = link(dir.path());
+        *notes.changes.lock().unwrap() = Some(link.0.roles.clone());
+        let c = connected();
+        let (mut to, _from) = c.rt.block_on(c.here.open_bi()).unwrap();
+        c.rt.block_on(to.write_all(b"{}\n")).unwrap();
+        take(&link.0, "laptop", &c.there);
+        assert_eq!(broke(&notes), ["answers", "connected", "broke"]);
+        assert!(c.there.close_reason().is_some());
+        // Before anybody has heard of the new role.
+        assert!(link.0.answers().is_ok() && link.0.answers().is_ok());
+        let asked = notes.heard.lock().unwrap().clone();
+        assert_eq!(asked.iter().filter(|h| **h == "answers").count(), 2);
+    }
+
+    /// The link itself notices the end a moment later.
+    #[test]
+    fn a_call_in_the_moment_of_the_end_says_whether_this_mac_was_removed() {
+        for (said, code) in [
+            (why::REMOVED, Code::NotApproved),
+            (why::NOT_APPROVED, Code::NotApproved),
+            (why::DONE, Code::Unavailable),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (link, _) = link(dir.path());
+            let c = connected();
+            let (mut b, k) = keep::begin(dir.path(), "Mac").unwrap();
+            b.role = Role::Joined;
+            b.records = Some(keep::Records {
+                id: "00".repeat(32),
+                name: "Studio".into(),
+                host: "studio.local".into(),
+                last: None,
+                removed: false,
+                more: Default::default(),
+            });
+            {
+                let mut s = link.0.lock();
+                s.mode = Mode::Known(Box::new(b), k);
+                (s.up, s.link) = (Some(c.here.clone()), LinkState::Connected);
+            }
+            assert!(link.handle().open().is_ok());
+            c.there.close(wire::code(said), b"");
+            c.rt.block_on(c.here.closed());
+            let r = link.handle().open().err().unwrap();
+            assert_eq!(r.code, code, "{}", r.text);
+            assert!(r.text.contains("Studio"), "{}", r.text);
+        }
+    }
+}
