@@ -1851,6 +1851,34 @@ pub(super) mod tests {
         assert_eq!(p.out(1), "a\n");
     }
 
+    /// The command has ended, and that is not written down yet. A piece that came now would be in the place of the last one.
+    #[test]
+    fn nothing_is_added_between_the_last_look_and_the_end() {
+        let p = Place::new();
+        let c = p.say(1, "echo a");
+        let tool = Process {
+            pid: 99_999_999,
+            began: 1,
+            program: "floor".into(),
+        };
+        p.r.calls.started(&c, &tool).unwrap();
+        let (from, mut to) = std::io::pipe().unwrap();
+        let out = Output::read(from, Says::of(&p.r.calls, &key(&c), 0)).unwrap();
+        to.write_all(b"a\n").unwrap();
+        p.until(|_| {
+            out.says
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| s.size == 2)
+        });
+        let (last, size) = out.all(Instant::now());
+        // A pipe holds 64 KB, so more than a piece has been read when this returns.
+        to.write_all(&[b'x'; 200_000]).unwrap();
+        p.r.calls.ended(&c, 0, (size, 0), [&last, b""]);
+        assert_eq!(p.out(1), "a\n");
+    }
+
     #[test]
     fn a_program_that_is_left_behind_does_not_hold_up_the_answer() {
         let p = Place::new();

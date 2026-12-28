@@ -1537,6 +1537,10 @@ mod tests {
         c.lock().db.execute_batch(no).unwrap();
         c.ended(&a, 5, (3 * PAGE + 1, 0), [b"!", b""]);
         assert_eq!((output(&c, LAPTOP, 1), pieces(&c)), (Output::NoRoom, 0));
+        assert!(
+            c.lock().not_written.is_empty(),
+            "it is written down at once"
+        );
         assert!(!has(&on_the_disk(&p), b"Kuchen"));
     }
 

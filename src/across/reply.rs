@@ -322,6 +322,8 @@ mod tests {
         r#"{"\u0069d":"\u0037","r\u0065sult":{"is\u0045rror":true}}"#,
         // The same names, deeper, in a list, or as values.
         r#"{"id":"7","result":{"x":{"isError":true,"error":1,"method":"m","id":"8"},"y":[{"isError":true}]}}"#,
+        r#"{"id":"7","result":{"isError":{"a":true}}}"#,
+        r#"{"id":"7","result":{"isError":[true]}}"#,
         r#"{"id":"7","params":{"isError":true},"result":[{"isError":true}]}"#,
         r#"{"id":"7","result":{"x":"isError","y":true},"z":"error"}"#,
         r#"{"x":{"id":"7","method":"m","error":1,"result":{"isError":true}}}"#,
