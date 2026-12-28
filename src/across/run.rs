@@ -16,6 +16,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, PipeReader, Read, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -56,6 +57,8 @@ pub struct Runner {
     offers: Mutex<BTreeMap<String, (u64, Value)>>,
     /// A call is over.
     news: Condvar,
+    /// This Mac has joined another one. An answer from before can still be in the store.
+    silent: AtomicBool,
     /// What an app before this one left waiting, and what could not be ended.
     /// `None` if that is not known.
     left: Mutex<Option<Vec<Process>>>,
@@ -109,6 +112,7 @@ impl Runner {
             now: Mutex::default(),
             offers: Mutex::default(),
             news: Condvar::new(),
+            silent: AtomicBool::new(false),
             left: Mutex::new(left),
             waiting: WAITING,
             others: OTHERS,
@@ -525,6 +529,13 @@ impl Runner {
         now.all.is_empty()
     }
 
+    pub fn give_answers(&self, yes: bool) {
+        self.silent.store(!yes, SeqCst);
+    }
+    pub fn gives_answers(&self) -> bool {
+        !self.silent.load(SeqCst)
+    }
+
     /// Calls are run again: the move was given up.
     pub fn open(&self) {
         self.now().closed = None;
@@ -808,6 +819,13 @@ pub(super) mod tests {
 
     /// As at a start of the app, also for a folder that had one before.
     fn runner_in(dir: &Path) -> Runner {
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let calls = Arc::new(Calls::open(&home).unwrap());
+        Runner::new(home, tools_in(dir), calls)
+    }
+
+    pub(in crate::across) fn tools_in(dir: &Path) -> BTreeMap<String, Tool> {
         let program = dir.join("floor");
         // Always the same file: macOS checks a new one before it runs, and that takes seconds on a busy Mac.
         if !program.is_symlink() {
@@ -822,10 +840,7 @@ pub(super) mod tests {
             program,
             env: [("PLACE".into(), place)].into(),
         };
-        let home = dir.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let calls = Arc::new(Calls::open(&home).unwrap());
-        Runner::new(home, [("floor".into(), tool)].into(), calls)
+        [("floor".into(), tool)].into()
     }
 
     struct Place {

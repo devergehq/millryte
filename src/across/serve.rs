@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// A command that waits is ended when nobody has asked for it for so long after a break, in milliseconds.
@@ -20,7 +20,7 @@ const ALONE: i64 = 120_000;
 const TO_THE_END: Duration = Duration::from_secs(365 * 24 * 3600);
 
 pub struct Records<A> {
-    pub runner: Runner,
+    pub runner: Arc<Runner>,
     pub macs: A,
     /// The id of this Mac, from `mac.json`.
     pub me: String,
@@ -99,9 +99,9 @@ struct Of {
 type Answer = (Value, Vec<Vec<u8>>);
 
 impl<A: Approved + Sync> Records<A> {
-    pub fn new(runner: Runner, macs: A, me: String) -> Records<A> {
+    pub fn new(runner: impl Into<Arc<Runner>>, macs: A, me: String) -> Records<A> {
         Records {
-            runner,
+            runner: runner.into(),
             macs,
             me,
             listeners: Mutex::default(),
@@ -133,6 +133,14 @@ impl<A: Approved + Sync> Records<A> {
         if !whole && line.len() <= LINE {
             // Cut off on its way. Nobody reads an answer.
             return;
+        }
+        if !self.runner.gives_answers() {
+            // Also over a connection from before. What is left in the store is on its way out.
+            let why = "That Mac does not keep the records any more";
+            return send((
+                json!({ "refused": Refused::new(Code::NotApproved, why) }),
+                vec![],
+            ));
         }
         // Only its kind is looked at here. The check reads a call itself.
         let kind = serde_json::from_slice::<BTreeMap<String, Value>>(&line).ok();
@@ -359,15 +367,15 @@ pub(super) mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
     use std::time::Instant;
 
     pub(in crate::across) const LAPTOP: &str =
         "3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a";
     const DESK: &str = "d35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35c";
-    const TOWER: &str = "c01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01d";
+    pub(in crate::across) const TOWER: &str =
+        "c01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01d";
 
-    pub(in crate::across) struct Macs(Mutex<Vec<&'static str>>);
+    pub(in crate::across) struct Macs(pub(in crate::across) Mutex<Vec<&'static str>>);
     impl Approved for Macs {
         fn while_approved<T>(&self, id: &str, f: impl FnOnce(&Mac) -> T) -> Option<T> {
             let all = self.0.lock().unwrap();

@@ -97,7 +97,7 @@ struct Inner {
     kept: (i64, i64),
 }
 
-fn file(home: &Path) -> PathBuf {
+pub(super) fn file(home: &Path) -> PathBuf {
     home.join("calls.db")
 }
 
@@ -152,12 +152,12 @@ impl Calls {
         self.all.lock().unwrap()
     }
 
-    /// Only for a Mac with records that joins another one, once no call runs any more. Nobody can ask it for an answer then, and nobody would
+    /// Only for a Mac that has joined another one, once no call runs any more. Nobody can ask it for an answer then, and nobody would
     /// take one out after its time. The numbers stay, so that none runs twice if the records come back.
     ///
     /// **Not when the records move to another Mac.** Numbers and answers go along then, and the agents ask for them there.
     ///
-    /// With `Ok` they are in no file any more. With an error they may still be, so the role must not change. It can be called again.
+    /// With `Ok` they are in no file any more. With an error they may still be, and it has to be called again.
     pub fn take_out_all_answers(&self) -> rusqlite::Result<()> {
         let all = self.lock();
         all.db.execute(
