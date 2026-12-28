@@ -386,6 +386,7 @@ stop of the app, the menu says so, and the app sets the rest aside again at once
 - **If `mac.json` is lost while this Mac is joined**, the next start takes it for a Mac that never joined one. Then no tool starts whose place
   still has the small folder, and the menu says where its records are. To use them, for example for the Floor:
   `chmod u+w <the small folder>`, `rm -r <the small folder>`, and `mv <the records> <the place of the small folder>`.
+  For a tool that had no records, the first two are enough. The Finder may refuse, because the small folder can only be read.
 - `~/.millryte/calls.db` stays where it is. It is about this Mac, not about its records.
 - The folder is deleted when this Mac has left and nothing but the small folders is in it. One with records in it is never deleted.
 

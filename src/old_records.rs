@@ -352,12 +352,13 @@ pub fn left_behind(home: &Path, tool: &ToolConfig) -> Option<String> {
     Some(match kept.filter(has_records).max() {
         Some(kept) => format!(
             "This Mac's own records of {title} are in {}. They were set aside when this Mac joined another one, and mac.json does not say \
-             that any more. To use them here, put that folder in the place of {place}, and start {title} again",
+             that any more. To use them here, put that folder in the place of {place}, and start {title} again. \
+             The commands for the Terminal are in Millryte's guide, docs/app.md",
             kept.display()
         ),
         None => format!(
             "{place} was made when this Mac joined another one, and mac.json does not say that any more. This Mac had no records of {title}. \
-             Delete that folder, and start {title} again"
+             Delete that folder, and start {title} again. The commands for the Terminal are in Millryte's guide, docs/app.md"
         ),
     })
 }
