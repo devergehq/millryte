@@ -1319,7 +1319,12 @@ mod tests {
             ("GET /", "no name\r\n", "400"),
             ("GET /", "a: b\nc: d\r\n", "400"),
             ("GET /", &*format!("a: {long}\r\n"), "400"),
-            ("GET /", &*format!("Accept: {}\r\n", &long[200..]), "400"),
+            // Short enough for a browser, and too long for the link, where each of these takes two characters.
+            (
+                "GET /",
+                &*format!("Accept: {}\r\n", "\"".repeat(40_000)),
+                "400",
+            ),
             ("POST /", &*big, "413"),
         ] {
             let said = rest(h.asks(first, more, ""));
