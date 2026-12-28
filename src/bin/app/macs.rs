@@ -135,7 +135,12 @@ fn joining(j: &Joining) -> Entry {
             let mut all = rows(&below);
             all.push(line());
             all.extend(can);
-            under((label, String::new()), mark, all)
+            // What to do is needed at once, while macOS asks, and not only when this entry is opened.
+            let at_once = match j {
+                Joining::Looking { .. } => below.split_once(". ").map_or("", |(first, _)| first),
+                _ => "",
+            };
+            under((label, at_once.into()), mark, all)
         }
         _ => under((label, below), mark, can),
     }
@@ -519,6 +524,9 @@ mod tests {
         assert_eq!(may("removed"), (false, true, true));
         assert_eq!(may("compare"), (false, false, false));
         assert_eq!(may("not-joined"), (false, true, false));
+        let top = first(&of("still-looking").unwrap());
+        let asks = "If macOS asks about the local network, allow it";
+        assert_eq!(top[0].below, asks, "seen without opening the entry");
         // Wherever the local network may be the reason, the way to that setting is there.
         for name in ["not-allowed", "still-looking", "nobody"] {
             assert!(
