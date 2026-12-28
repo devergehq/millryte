@@ -6,6 +6,7 @@ How Millryte runs Drafting Desk, Review Desk, the Floor and the rulebook. This i
 - *Must* means a test fails without it. "The app" includes its update helper unless a line says otherwise.
 - This holds the rules for every tool and for the app. The app does not do all of it yet:
   [what is not built](app.md#not-built-yet).
+- What two Macs say to each other when one uses the tools of the other is in [mac-agreement.md](mac-agreement.md).
 - The three risky parts have working proofs in [`proofs/`](../proofs/README.md).
 
 | Part | The answer in one line |
@@ -35,6 +36,7 @@ The app runs `<tool> serve --from-app` with no other option, and writes one line
 | `hostname` | One more name that the user gave this tool, such as `floor.example.test`, or `null`. The app does not check where it leads |
 | `changes` | `false`: refuse every change made on the page, and start nothing that writes by itself |
 | `end_sign_ins` | `true`: forget every sign-in kept from an earlier run (D-44). Nothing to do while sign-ins live in memory |
+| `mac` | Only on a Mac that others have joined: `{"id":"…","name":"…"}`, this Mac itself. See [the agreement between two Macs](mac-agreement.md#2-who-made-it) |
 
 Later lines are sent while the tool runs. A tool ignores fields it does not know, and a line that is not JSON.
 
@@ -320,7 +322,8 @@ with `SuccessfulExit` set to false: **after exit code 0 it stays down**, and aft
 | A command, through the launcher | Shared | While it runs |
 | A waiting command (`inbox --wait`, `report --in`) | Shared | Only while it looks |
 | An MCP server, started for one request | Shared | From its start until it has ended |
-| A tool the app started | Not at all | The app stops all four before it asks for the lock |
+| A command that the app runs for [another Mac](mac-agreement.md) | Shared | From its start until it has ended, and a waiting one as above |
+| A tool the app started, as a server for its page | Not at all | The app stops all four before it asks for the lock |
 | The app, then the helper | Alone | From `holding` to Done, only when a store changes version |
 
 **When a store changes version**, the app:
@@ -456,6 +459,9 @@ one asks during an update. It closes a lock that it was handed. The other links 
 5. Otherwise become the tool, with the lock file open and its number in `MILLRYTE_LOCK_FD`, and the `swaps` read in step 3
    in `MILLRYTE_SWAPS`. Arguments, folder and input are unchanged. The tool must not read its first `swaps` itself: a swap
    just before that would go unnoticed.
+
+**When Macs are joined**, the launcher also says who is calling, or passes the call to the other Mac: see [the agreement between two Macs](mac-agreement.md).
+Without a `mac.json` it does neither.
 
 It exits with 69 and says what to do when there is no app, when the tool cannot be started, or when the lock file cannot be
 opened. **It never runs an older copy instead.** An app or a tool that is not there is looked for again for one second,

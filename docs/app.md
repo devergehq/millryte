@@ -225,10 +225,10 @@ Its menu has one entry more, "Other Macs", to begin.
 
 | What | How |
 |---|---|
-| The link | QUIC with the library `iroh`: encrypted, and each end proves its key. Its relays, its lookup and its port mapping are off, so it talks to no server outside. IPv4, and only addresses of the home network |
+| The link | QUIC with the library `quinn`: encrypted with TLS 1.3, and each end proves its Ed25519 key. There are no certificates. It goes straight from Mac to Mac, and no server outside is asked for anything. IPv4, and it lets in only addresses of the home network. A connection stays with the address that it was made from |
 | The port | 47341, for UDP. A test copy takes another, from `MILLRYTE_LINK_PORT` |
-| When it listens | While the user lets a Mac join, which ends after 10 minutes, and as long as one is approved |
-| Finding the other Mac | By its name on the network, such as `studio.local`, through macOS, and at the address where it was last. **The key decides, not the name**: another Mac with the same name is not connected to |
+| When it listens | While the user lets a Mac join, which ends after 10 minutes, and as long as one is approved. At most 64 connections that nobody has approved can be open, and 16 of them from one address |
+| Finding the other Mac | By its name on the network, such as `studio.local`, through macOS, which asks only the home network and no DNS server, and at the address where it was last. **The key decides, not the name**: another Mac with the same name is not connected to |
 | After sleep | It drops the old connection and connects again at once. Otherwise after 1 second, then 2, 4 and so on, up to 30 |
 
 ### Joining
@@ -242,8 +242,10 @@ Its menu has one entry more, "Other Macs", to begin.
 - **Somebody in the middle has one guess in a million for each attempt, and there are ten.** An attempt counts before this Mac sends
   its value. Otherwise somebody could begin again until the number suits, and hang up before anything is on the screen. At the eleventh,
   the Mac stops letting others join, and says so.
+- What the other Mac calls itself is shown in letters only until it is approved, and the joining Mac shows the name that its user typed.
 - Whoever was refused cannot ask again until the user lets Macs join anew. At most three can ask at once, each with a number of its
   own, and a click answers the one question that it was made for.
+- One that is called like an approved Mac is pointed out. The names are compared as they look on the screen.
 - **Outside those minutes an unknown key gets nothing**, not even a question on the screen.
 - Nothing but the menu can change any of this. The app's socket and `millryte` only show it.
 - **A click that lets a Mac in or takes one away opens a window first**, which keeps the number it was opened for. The rows of an open menu
@@ -261,13 +263,28 @@ MILLRYTE_PICTURES=<folder> cargo test --bin millryte-app -- --ignored pictures
 The Mac goes off the list, and its open connection ends, in one step. If the list cannot be written, it is cut off all the same. The app then
 keeps trying to write it, and says that the Mac would be back after a restart until that is done.
 
+The removed Mac hears it, also later when it comes back. **But if it was the only one and away at that moment, it cannot hear it**, because
+nothing listens any more. So "Cannot reach" names both reasons, and the user can join again from there.
+
+### Changing the role
+
+Only `take_role` in `src/link/mod.rs` changes it, for joining and for leaving. **It does not stop the tools yet.** That comes with DEV-1994, and
+joining must not be released before it.
+
+**"Removed" comes only from the other Mac's own word**, on a connection where its key was checked, and only a Mac that knows its list says it.
+After quitting, a crash, a lost connection or an unknown reason, the joined Mac stays joined and tries again.
+
+**While something is saved, the state of the link stays locked**, so that checking and writing are one step. What the menu shows does not wait
+for that: it is what was so when saving began. A click waits, and so does another Mac that connects at that moment. On a very busy disk
+that can be seconds.
+
 ### What is kept
 
 Both in `~/.millryte`, for this user only (0600):
 
 | File | What |
 |---|---|
-| `mac.json` | The role of this Mac, the approved Macs, or the one it has joined. It is never deleted. One that cannot be read means that nothing listens and nothing connects |
+| `mac.json` | The role of this Mac, its id and name, the approved Macs, or the one it has joined. An id is always 64 lower-case hexadecimal digits. The name follows the one in System Settings, at each start and each time a Mac may join. It is never deleted. One that cannot be read means that nothing listens and nothing connects |
 | `mac.key` | This Mac's key, with the id of its hardware |
 
 If the hardware is another, such as after moving to a new Mac, the key is not used: the new Mac gets its own, and approves nobody. **This is
@@ -581,13 +598,19 @@ four programs of the release. It needs no certificate, and never opens a store o
 ```
 SIGN_ID=- scripts/bundle-mac.sh --release <folder>
 scripts/real-tools.sh <folder>/Millryte.app <new folder>
-MILLRYTE_TEST_REAL=<new folder> cargo test --test program --test mcp --test hosts -- --ignored --nocapture real_tools
+MILLRYTE_TEST_REAL=<new folder> cargo test --no-fail-fast --lib --test program --test mcp --test hosts -- --ignored --nocapture real_tools
 ```
 
 The part in `--test hosts` gives each of the four a custom host. Both addresses then have to work, and no other.
 
 The part in `--test mcp` compares what the MCP servers of the four offer with `resources/agent-tools.txt`: each tool, and each
 argument, also inside others, and the values of one that takes only certain ones. If it finds a new one, the maintainer decides whether agents get it, and only then it goes on the list.
+
+The part in `--lib` compares the commands of the four, by their `--help`, with `resources/mac-commands.txt`. A new command or argument
+fails it until it is on that list, or left off by name in the test. So does an argument whose value `--help` calls a path, such as `<PATH>` or `<BODY_FILE>`, until it has a mark for files. **It does not see what a tool
+hides from its `--help`.** Such a command is refused, because it is not on the list. The part also compares what the agent tools say of their arguments with the check: an object, a list or a plain value. And it gives each tool a `MILLRYTE_CALLER` that cannot be read, which the
+tool has to refuse. **The versions up to Drafting Desk 0.23.9, Review Desk 0.4.12, Floor 0.7.0 and rulebook 0.2.6 do not, so this part fails
+with them.** The list must not be given out with such a tool.
 
 All four go to a newer version whose stores have a higher number, once to stay there, and once to be taken back because another
 tool crashes. Meanwhile an agent writes to all four through the launcher. The stores are made up, and hold confirmed designs, an
@@ -618,3 +641,6 @@ The tests in `together::` are about `millryte mcp`, which a launcher up to 0.13.
 ## Not built yet
 
 Putting the commands on PATH.
+
+Using the tools of another Mac, as [mac-agreement.md](mac-agreement.md) describes it. So far there are the fixed list and the one check, in
+`src/across/`, and nothing uses them. Files, changes on pages and the link itself are missing.

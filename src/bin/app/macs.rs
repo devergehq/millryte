@@ -130,9 +130,11 @@ fn joined(j: &Joined) -> Entry {
     }
     can.extend(match j.state {
         LinkState::NotAllowed => Some(click("Open System Settings", Click::AllowNetwork)),
-        LinkState::Removed | LinkState::JoinAgain | LinkState::AnotherMac => {
-            Some(click("Join Again…", Click::Join(j.host.clone())))
-        }
+        // It can have been removed there while it could not be told.
+        LinkState::CannotReach
+        | LinkState::Removed
+        | LinkState::JoinAgain
+        | LinkState::AnotherMac => Some(click("Join Again…", Click::Join(j.host.clone()))),
         _ => None,
     });
     let q = question(
@@ -401,7 +403,7 @@ mod tests {
         };
         assert_eq!(may("macs"), (true, false, false), "others use this one");
         assert_eq!(may("joined"), (false, false, true));
-        assert_eq!(may("cannot-reach"), (false, false, true));
+        assert_eq!(may("cannot-reach"), (false, true, true));
         assert_eq!(may("removed"), (false, true, true));
         assert_eq!(may("compare"), (false, false, false));
         assert_eq!(may("not-joined"), (false, true, false));

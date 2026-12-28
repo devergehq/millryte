@@ -7,8 +7,9 @@ use crate::macs::Click;
 use crate::notify;
 use crate::settings;
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchTime};
+use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained, DispatchTime};
 use millryte::config::Config;
+use millryte::link::{words, Link};
 use millryte::links::Links;
 use millryte::supervisor::{Act, Supervisor};
 use millryte::update::helper::{Answer, Told};
@@ -29,7 +30,7 @@ use objc2_foundation::{
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 struct Inside {
@@ -244,13 +245,79 @@ fn check(tools: Arc<Supervisor>, offers: Arc<Offers>, again: Option<String>) {
     });
 }
 
-/// Nothing here waits for another Mac.
-fn about_macs(c: Click, tools: &Arc<Supervisor>, mtm: MainThreadMarker) {
-    let Some(link) = tools.link() else {
-        let more = "Millryte is still checking a new version. Try again when it is finished.";
-        return window::note("Not now.", more, mtm);
+/// What the user hears about a click on another Mac's entry.
+#[derive(Debug, PartialEq)]
+enum After {
+    Nothing,
+    Note(&'static str, String),
+    /// For the name of the Mac again: what was typed, and why it was not taken.
+    AskAgain(String, String),
+}
+
+/// Asks where a click needs it. What the click then does runs beside the menu, one after the other: it may have to wait for the disk.
+fn about_macs(c: Click, wrong: Option<String>, tools: Arc<Supervisor>, mtm: MainThreadMarker) {
+    static ONE_BY_ONE: OnceLock<DispatchRetained<DispatchQueue>> = OnceLock::new();
+    let c = match c {
+        Click::Approve(_, ref q)
+        | Click::Same(_, ref q)
+        | Click::Remove(_, ref q)
+        | Click::Leave(ref q) => {
+            if !ask(q, mtm) {
+                return;
+            }
+            c
+        }
+        Click::Join(host) => match window::name_of_mac(&host, wrong.as_deref(), mtm) {
+            Some(name) => Click::Join(name),
+            None => return,
+        },
+        Click::AllowNetwork => return open_in_browser(LOCAL_NETWORK),
+        c => c,
     };
-    let done = match c {
+    let queue = ONE_BY_ONE.get_or_init(|| DispatchQueue::new("macs", DispatchQueueAttr::SERIAL));
+    queue.exec_async(move || {
+        let after = tools.link().map_or_else(
+            || {
+                let more =
+                    "Millryte is still checking a new version. Try again when it is finished.";
+                After::Note("Not now.", more.into())
+            },
+            |l| carry_out(c, l),
+        );
+        if after == After::Nothing {
+            return;
+        }
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main thread");
+            match after {
+                After::Nothing => {}
+                After::Note(says, more) => window::note(says, &more, mtm),
+                After::AskAgain(typed, why) => {
+                    about_macs(Click::Join(typed), Some(why), tools, mtm)
+                }
+            }
+        });
+    });
+}
+
+fn carry_out(c: Click, link: &Link) -> After {
+    let in_time = match c {
+        Click::Approve(ticket, _) => link.answer(ticket, true),
+        Click::Refuse(ticket) => link.answer(ticket, false),
+        Click::Same(number, _) => link.same_number(&number, true),
+        Click::NotSame(number) => link.same_number(&number, false),
+        Click::Join(name) => {
+            return match link.join(&name) {
+                Ok(()) => After::Nothing,
+                Err(e) => After::AskAgain(name, e),
+            }
+        }
+        Click::Leave(_) => {
+            return match link.leave() {
+                Ok(()) => After::Nothing,
+                Err(e) => After::Note("This Mac could not leave.", e),
+            }
+        }
         Click::LetJoin => {
             link.let_join();
             true
@@ -259,50 +326,24 @@ fn about_macs(c: Click, tools: &Arc<Supervisor>, mtm: MainThreadMarker) {
             link.stop_letting();
             true
         }
-        Click::Approve(ticket, q) => !ask(&q, mtm) || link.answer(ticket, true),
-        Click::Refuse(ticket) => link.answer(ticket, false),
-        Click::Same(number, q) => !ask(&q, mtm) || link.same_number(&number, true),
-        Click::NotSame(number) => link.same_number(&number, false),
         Click::StopJoining => {
             link.stop_joining();
             true
         }
-        Click::Remove(id, q) => {
-            if ask(&q, mtm) {
-                link.remove(&id);
-            }
-            true
-        }
-        Click::Leave(q) => {
-            if ask(&q, mtm) {
-                if let Err(e) = link.leave() {
-                    window::note("This Mac could not leave.", &e, mtm);
-                }
-            }
-            true
-        }
-        Click::Join(host) => {
-            let mut typed = host;
-            let mut wrong = None;
-            while let Some(name) = window::name_of_mac(&typed, wrong.as_deref(), mtm) {
-                match link.join(&name) {
-                    Ok(()) => break,
-                    Err(e) => (typed, wrong) = (name, Some(e)),
-                }
-            }
+        Click::Remove(id, _) => {
+            link.remove(&id);
             true
         }
         Click::Seen => {
             link.seen();
             true
         }
-        Click::AllowNetwork => {
-            open_in_browser(LOCAL_NETWORK);
-            true
-        }
+        Click::AllowNetwork => true,
     };
-    if !done {
-        window::note("Too late.", millryte::link::words::GONE, mtm);
+    if in_time {
+        After::Nothing
+    } else {
+        After::Note("Too late.", words::GONE.into())
     }
 }
 
@@ -322,7 +363,12 @@ fn act(a: Action, i: &Inside) {
         Action::Macs(c) => {
             // As for `Decide`.
             DispatchQueue::main().exec_async(move || {
-                about_macs(c, &tools, MainThreadMarker::new().expect("main thread"));
+                about_macs(
+                    c,
+                    None,
+                    tools,
+                    MainThreadMarker::new().expect("main thread"),
+                );
             });
         }
         Action::Licences => {
@@ -651,6 +697,34 @@ mod tests {
         assert_eq!(it.title().to_string(), format!("Floor\n{long}"));
         assert_eq!(height(""), alone);
         assert_eq!(it.title().to_string(), "Floor");
+    }
+
+    #[test]
+    fn a_click_that_comes_late_says_so_and_a_name_that_is_wrong_is_asked_for_again() {
+        use millryte::link::{Pace, With};
+        let dir = tempfile::tempdir().unwrap();
+        let link = Link::start(With {
+            home: dir.path().into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(Default::default),
+        });
+        let q = || crate::macs::to_approve("Laptop", "338 963", false);
+        let late = After::Note("Too late.", words::GONE.into());
+        for c in [
+            Click::Approve(7, q()),
+            Click::Refuse(7),
+            Click::Same("338 963".into(), q()),
+            Click::NotSame("338 963".into()),
+        ] {
+            assert_eq!(carry_out(c.clone(), &link), late, "{c:?}");
+        }
+        let again = carry_out(Click::Join("my mac".into()), &link);
+        assert!(matches!(again, After::AskAgain(n, _) if n == "my mac"));
+        assert_eq!(carry_out(Click::Seen, &link), After::Nothing);
     }
 
     /// Not a test: pictures of what the menu holds about other Macs, for a person to look at. Nothing is shown on the screen, so macOS's

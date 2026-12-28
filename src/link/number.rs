@@ -6,7 +6,7 @@
 //! in a million for each attempt. **An attempt counts from the moment before this Mac's value is sent** (`Window::attempt`), because
 //! from there on the other end knows the number and could hang up on every one that it does not like.
 
-use iroh::EndpointId;
+use super::net::Id;
 use sha2::{Digest, Sha256};
 
 pub type Value = [u8; 32];
@@ -18,7 +18,7 @@ pub fn random() -> Value {
     v
 }
 
-fn hash(what: &str, joining: &EndpointId, records: &EndpointId, values: &[&Value]) -> Value {
+fn hash(what: &str, joining: &Id, records: &Id, values: &[&Value]) -> Value {
     let mut h = Sha256::new();
     // Every part has a fixed length but this one, and it ends with a zero.
     h.update(what);
@@ -30,17 +30,12 @@ fn hash(what: &str, joining: &EndpointId, records: &EndpointId, values: &[&Value
 }
 
 /// What the joining Mac sends first.
-pub fn commitment(joining: &EndpointId, records: &EndpointId, value: &Value) -> Value {
+pub fn commitment(joining: &Id, records: &Id, value: &Value) -> Value {
     hash("millryte-join-1 commitment", joining, records, &[value])
 }
 
 /// Six digits, in two groups.
-pub fn number(
-    joining: &EndpointId,
-    records: &EndpointId,
-    of_joining: &Value,
-    of_records: &Value,
-) -> String {
+pub fn number(joining: &Id, records: &Id, of_joining: &Value, of_records: &Value) -> String {
     let all = [of_joining, of_records];
     let h = hash("millryte-join-1 number", joining, records, &all);
     let n = u64::from_be_bytes(h[..8].try_into().unwrap_or_default()) % 1_000_000;
@@ -50,10 +45,10 @@ pub fn number(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroh::SecretKey;
+    use crate::link::net::Key;
 
-    fn id() -> EndpointId {
-        SecretKey::generate().public()
+    fn id() -> Id {
+        Key::generate().public()
     }
 
     #[test]

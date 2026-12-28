@@ -1,0 +1,1006 @@
+//! The one check of part 3: whatever another Mac wants to have run here goes through [`Check::call`].
+//!
+//! **Only this file can make an [`Allowed`]**, and what starts a tool for another Mac takes nothing else. So there is no second way in,
+//! and the words that were checked are the words that the tool gets.
+
+use super::list::{How, Lists, Takes, Unlisted};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// The longest line, part 1.
+pub const LINE: usize = 1 << 20;
+/// The longest that a call may wait for its start. An agent has given up by then.
+const START_WITHIN: u64 = 60;
+
+/// The words for programs, part 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Code {
+    NotAllowed,
+    NotApproved,
+    SignOff,
+    Updating,
+    Moving,
+    File,
+    TooLarge,
+    UnknownKind,
+    Malformed,
+    Unavailable,
+}
+
+/// Nothing was done, and the text says so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Refused {
+    pub code: Code,
+    pub text: String,
+}
+
+impl Refused {
+    pub fn new(code: Code, why: impl std::fmt::Display) -> Refused {
+        let text = format!("{why}. Nothing was done.");
+        Refused { code, text }
+    }
+
+    pub fn line(&self) -> String {
+        json!({ "refused": self }).to_string()
+    }
+}
+
+/// What the user has approved about another Mac.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mac {
+    pub name: String,
+    pub sign_off: bool,
+}
+
+/// The approved Macs. The link has them.
+pub trait Approved {
+    /// Runs `f` only if this Mac is approved, and as one step with that: it cannot be removed before `f` has ended.
+    fn while_approved<T>(&self, id: &str, f: impl FnOnce(&Mac) -> T) -> Option<T>;
+}
+
+#[derive(Deserialize)]
+struct Call {
+    number: String,
+    kind: String,
+    tool: String,
+    command: Option<String>,
+    args: Option<Vec<Vec<Value>>>,
+    arguments: Option<Value>,
+    stdin: Option<usize>,
+    start_within: u64,
+    from: From,
+    #[serde(default)]
+    files: Vec<Value>,
+}
+
+/// What the other Mac says about its agent. A claim. If it names a Mac, that is not even read.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+struct From {
+    project: Option<String>,
+    workspace: Option<String>,
+    session: Option<String>,
+    #[serde(default)]
+    agent: Agent,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+struct Agent {
+    floor: Option<String>,
+    rulebook: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum What {
+    /// The words for the tool, made anew.
+    Command(Vec<String>),
+    AgentTool {
+        name: String,
+        arguments: Value,
+    },
+}
+
+/// A call that may be run, once.
+#[derive(Debug)]
+pub struct Allowed {
+    mac: String,
+    number: String,
+    tool: &'static str,
+    what: What,
+    waits: bool,
+    start_within: u64,
+    caller: String,
+}
+
+impl Allowed {
+    pub fn mac(&self) -> &str {
+        &self.mac
+    }
+    pub fn number(&self) -> &str {
+        &self.number
+    }
+    pub fn tool(&self) -> &'static str {
+        self.tool
+    }
+    pub fn what(&self) -> &What {
+        &self.what
+    }
+    /// It is one of the commands of part 8, which are ended when nobody listens any more.
+    pub fn waits(&self) -> bool {
+        self.waits
+    }
+    /// In seconds, from when the line arrived.
+    pub fn start_within(&self) -> u64 {
+        self.start_within
+    }
+    /// For `MILLRYTE_CALLER`, part 2.
+    pub fn caller(&self) -> &str {
+        &self.caller
+    }
+}
+
+pub struct Check<'a, A> {
+    pub lists: &'a Lists,
+    /// The id of this Mac, from `mac.json`.
+    pub me: &'a str,
+    pub macs: &'a A,
+}
+
+fn malformed(why: impl std::fmt::Display) -> Refused {
+    Refused::new(Code::Malformed, why)
+}
+
+fn not_approved() -> Refused {
+    Refused::new(Code::NotApproved, "This Mac is not approved there any more")
+}
+
+/// Something that the other Mac wrote, for a message: only if it could be the name of something.
+fn named(s: &str) -> &str {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b" -_.[]".contains(&b);
+    if s.len() <= 80 && s.bytes().all(plain) {
+        s
+    } else {
+        "…"
+    }
+}
+
+impl<A: Approved> Check<'_, A> {
+    /// `mac` is the key that the connection has proved. `note` writes the number down, in one step with the last look at that key. A
+    /// call that it refuses is not run.
+    pub fn call(
+        &self,
+        mac: &str,
+        line: &[u8],
+        note: impl FnOnce(&Allowed) -> Result<(), Refused>,
+    ) -> Result<Allowed, Refused> {
+        // A tool refuses an id of another form, and one of this Mac in a call that was not made here. So no such object is made.
+        if !is_id(self.me) {
+            return Err(Refused::new(Code::Unavailable, "This Mac has no id"));
+        }
+        if !is_id(mac) || mac == self.me {
+            return Err(not_approved());
+        }
+
+        // 1. Before anything that it says is read.
+        self.macs
+            .while_approved(mac, |_| ())
+            .ok_or_else(not_approved)?;
+
+        // 2. It can be read, and all of it is on the list.
+        let call = read(line)?;
+        let tool = super::list::tool_named(&call.tool)
+            .ok_or_else(|| Refused::new(Code::NotAllowed, "There is no such tool"))?;
+        let (what, waits) = match call.kind.as_str() {
+            "command" => self.command(tool, &call)?,
+            "tool" => (self.agent_tool(tool, &call)?, false),
+            // 3. Which of them need a Mac that may sign off is checked here, too: DEV-1998.
+            "page" => {
+                let why = "Pages cannot be changed from another Mac yet";
+                return Err(Refused::new(Code::NotAllowed, why));
+            }
+            _ => {
+                return Err(Refused::new(
+                    Code::UnknownKind,
+                    "This kind of call is not known here",
+                ))
+            }
+        };
+
+        // 4. The files, once they can come: DEV-1996.
+        if !call.files.is_empty() || call.stdin.is_some() {
+            return Err(no_files());
+        }
+
+        // 5. and 6. The name and the right to sign off are those of this moment.
+        let noted = self.macs.while_approved(mac, |approved| {
+            let allowed = Allowed {
+                caller: caller(mac, approved, &call),
+                mac: mac.into(),
+                number: call.number,
+                tool,
+                what,
+                waits,
+                start_within: call.start_within.min(START_WITHIN),
+            };
+            note(&allowed).map(|()| allowed)
+        });
+        noted.ok_or_else(not_approved)?
+    }
+
+    /// The words for the tool, and whether it waits.
+    fn command(&self, tool: &'static str, call: &Call) -> Result<(What, bool), Refused> {
+        let (Some(words), Some(args), None) = (&call.command, &call.args, &call.arguments) else {
+            return Err(malformed("The call is not one of a command"));
+        };
+        let not_allowed = |what: &str| {
+            let why = format!(
+                "`{tool} {}` cannot be {what} from another Mac",
+                named(words)
+            );
+            Refused::new(Code::NotAllowed, why)
+        };
+        let listed = self.lists.command(tool, words);
+        let Some(c) = listed.filter(|c| c.how != How::Here) else {
+            return Err(not_allowed("run"));
+        };
+        let mut options = vec![];
+        let mut values = vec![];
+        let mut waits = false;
+        for arg in args {
+            let (name, value) = match arg.as_slice() {
+                [Value::String(name)] => (name, None),
+                [Value::String(name), value] => (name, Some(value)),
+                _ => return Err(malformed("An argument cannot be read")),
+            };
+            let text = |v: &Value| match v {
+                Value::String(s) if !s.contains('\0') => Ok(s.clone()),
+                _ => Err(malformed(format!(
+                    "The value of {} is no text",
+                    named(name)
+                ))),
+            };
+            if name.is_empty() {
+                values.push(text(
+                    value.ok_or_else(|| malformed("An argument is empty"))?,
+                )?);
+                continue;
+            }
+            match (c.options.get(name), value) {
+                (None, _) => return Err(not_allowed(&format!("used with {}", named(name)))),
+                (Some(Takes::Nothing), None) => options.push(name.clone()),
+                (Some(Takes::Text), Some(v)) => options.push(format!("{name}={}", text(v)?)),
+                // As text it would be a path on this Mac, and the tool would open it.
+                (Some(Takes::File { .. } | Takes::Folder(_) | Takes::Out(_)), Some(_)) => {
+                    return Err(no_files())
+                }
+                (Some(_), _) => {
+                    let why = format!("{} has a value too many, or none", named(name));
+                    return Err(malformed(why));
+                }
+            }
+            waits |= c.waits.as_ref() == Some(name);
+        }
+        // Left out, the tool would do what is not on the list, or write into a folder that nobody looks at.
+        for (name, takes) in &c.options {
+            match takes {
+                Takes::File { needed: true, .. } => {
+                    return Err(not_allowed(&format!("run without {name}")))
+                }
+                Takes::Out(_) => return Err(no_files()),
+                _ => {}
+            }
+        }
+        if !(c.values.0..=c.values.1).contains(&values.len()) {
+            let why = format!("`{tool} {words}` has too many values, or too few");
+            return Err(malformed(why));
+        }
+        let mut all: Vec<String> = words.split(' ').map(Into::into).collect();
+        all.extend(options);
+        if !values.is_empty() {
+            // From here on nothing is an option, whatever it looks like.
+            all.push("--".into());
+            all.extend(values);
+        }
+        Ok((What::Command(all), waits))
+    }
+
+    fn agent_tool(&self, tool: &'static str, call: &Call) -> Result<What, Refused> {
+        let (Some(name), None) = (&call.command, &call.args) else {
+            return Err(malformed("The call is not one of an agent tool"));
+        };
+        let arguments = call.arguments.clone().unwrap_or_else(|| json!({}));
+        if !arguments.is_object() {
+            return Err(malformed("The arguments are not an object"));
+        }
+        let not_allowed = |why| Refused::new(Code::NotAllowed, why);
+        match self.lists.agent_tool(tool, name, &arguments) {
+            Ok(()) => Ok(What::AgentTool {
+                name: name.clone(),
+                arguments,
+            }),
+            Err(Unlisted::Tool) => {
+                let why = format!("Millryte has no tool {} for agents", named(name));
+                Err(not_allowed(why))
+            }
+            Err(Unlisted::Argument(a)) => {
+                let a = named(&a);
+                Err(not_allowed(format!(
+                    "{name} cannot be used with this {a} from another Mac"
+                )))
+            }
+        }
+    }
+}
+
+fn is_hex(s: &str, long: usize) -> bool {
+    s.len() == long && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A Mac's public key.
+fn is_id(s: &str) -> bool {
+    is_hex(s, 64)
+}
+
+fn no_files() -> Refused {
+    let why = "Files cannot be sent to another Mac yet, or written from there";
+    Refused::new(Code::File, why)
+}
+
+fn read(line: &[u8]) -> Result<Call, Refused> {
+    if line.len() > LINE {
+        return Err(Refused::new(Code::TooLarge, "The call is too large"));
+    }
+    let cannot = |_| malformed("The call cannot be read");
+    let mut line: Value = serde_json::from_slice(line).map_err(cannot)?;
+    // The kind is the only field at the top.
+    let call = match line.as_object_mut() {
+        Some(top) if top.len() == 1 => top.remove("call"),
+        _ => return Err(malformed("The call cannot be read")),
+    };
+    let call = call.ok_or_else(|| {
+        Refused::new(Code::UnknownKind, "This kind of exchange is not known here")
+    })?;
+    let call: Call = serde_json::from_value(call).map_err(cannot)?;
+    if !is_hex(&call.number, 32) {
+        return Err(malformed("The number of the call cannot be read"));
+    }
+    look_like_names(&call.from)?;
+    Ok(call)
+}
+
+/// Part 3. These names are shown in terminals and on pages, and Allele's session is found by how its id begins. So each has to look like
+/// one. What is refused is said without the name itself, which could do in a terminal what it is refused for.
+fn look_like_names(from: &From) -> Result<(), Refused> {
+    // Also those that turn the direction of the text round, or end a line.
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    for (what, name) in [
+        ("project", &from.project),
+        ("workspace", &from.workspace),
+        ("session", &from.session),
+        ("name for the Floor", &from.agent.floor),
+        ("name for the rulebook", &from.agent.rulebook),
+    ] {
+        // An empty one is as if it was not there.
+        let Some(name) = name.as_deref().filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        let begins_well = name.starts_with(|c: char| c.is_ascii_alphanumeric());
+        let of_an_id = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+        let rule = if name.len() > 255 {
+            "is longer than 255 bytes"
+        } else if name.contains(hidden) {
+            "has a character that cannot be shown"
+        } else if what == "project" && (name.contains('/') || name == "." || name == "..") {
+            "is a path and not the name of a folder"
+        } else if what == "session" && name.contains('/') {
+            // A tool's store can have one between the Mac and the session. This would then be another Mac's agent.
+            "has a \"/\""
+        } else if what == "workspace"
+            && !(begins_well && (8..=64).contains(&name.len()) && name.bytes().all(of_an_id))
+        {
+            "is not 8 to 64 letters, digits and \"-\", beginning with a letter or digit"
+        } else {
+            continue;
+        };
+        return Err(malformed(format!("The {what} of this agent {rule}")));
+    }
+    Ok(())
+}
+
+/// Part 2. Whatever came that calls itself this is gone by now: only the fields of [`From`] were read.
+fn caller(mac: &str, approved: &Mac, call: &Call) -> String {
+    // An empty name would make all agents that have one the same agent.
+    let some = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
+    let from = &call.from;
+    json!({
+        "format": 1,
+        "mac": mac,
+        "mac_name": approved.name,
+        "here": false,
+        "project": some(&from.project),
+        "workspace": some(&from.workspace),
+        "session": some(&from.session),
+        "agent": { "floor": some(&from.agent.floor), "rulebook": some(&from.agent.rulebook) },
+        "sign_off": approved.sign_off,
+        "call": call.number,
+        // From the numbers of the calls, once they are kept.
+        "lost": [],
+    })
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    const LAPTOP: &str = "3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a";
+    const TOWER: &str = "c01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01d";
+    const NUMBER: &str = "7f3a9c0e5b1d4e2f8a6b0c9d1e2f3a4b";
+
+    /// The approved Macs, which can change between two looks.
+    struct Macs {
+        mac: RefCell<Option<Mac>>,
+        looks: Cell<usize>,
+        /// Before this look, that is what the user makes of it.
+        then: Option<(usize, Option<Mac>)>,
+    }
+
+    fn mac(name: &str, sign_off: bool) -> Option<Mac> {
+        let name = name.into();
+        Some(Mac { name, sign_off })
+    }
+
+    fn macs() -> Macs {
+        Macs {
+            mac: RefCell::new(mac("Laptop", false)),
+            looks: Cell::new(0),
+            then: None,
+        }
+    }
+
+    impl Approved for Macs {
+        fn while_approved<T>(&self, id: &str, f: impl FnOnce(&Mac) -> T) -> Option<T> {
+            self.looks.set(self.looks.get() + 1);
+            if let Some((_, mac)) = self.then.as_ref().filter(|t| t.0 == self.looks.get()) {
+                *self.mac.borrow_mut() = mac.clone();
+            }
+            let mac = self.mac.borrow();
+            mac.as_ref().filter(|_| id == LAPTOP).map(f)
+        }
+    }
+
+    fn command(tool: &str, words: &str, args: Value) -> Value {
+        json!({ "number": NUMBER, "kind": "command", "tool": tool, "command": words, "args": args, "stdin": null,
+            "start_within": 41, "from": { "project": "bakery", "workspace": "9f2c1a7b", "session": null,
+            "agent": { "floor": null, "rulebook": null } }, "files": [] })
+    }
+
+    fn agent_tool(tool: &str, name: &str, arguments: Value) -> Value {
+        let mut c = command(tool, name, json!(null));
+        c["kind"] = json!("tool");
+        c["arguments"] = arguments;
+        c
+    }
+
+    /// With a joined Mac that checks nothing. The number may be noted only for what is let through.
+    fn ask_with(macs: &Macs, mac: &str, line: &[u8]) -> Result<Allowed, Refused> {
+        let check = Check {
+            lists: Lists::built_in(),
+            me: TOWER,
+            macs,
+        };
+        let noted = Cell::new(0);
+        let said = check.call(mac, line, |_| {
+            noted.set(noted.get() + 1);
+            Ok(())
+        });
+        assert_eq!(noted.get(), usize::from(said.is_ok()));
+        said
+    }
+
+    fn ask(call: Value) -> Result<Allowed, Refused> {
+        ask_with(
+            &macs(),
+            LAPTOP,
+            json!({ "call": call }).to_string().as_bytes(),
+        )
+    }
+
+    fn words(call: Value) -> Vec<String> {
+        match ask(call).unwrap().what {
+            What::Command(words) => words,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[track_caller]
+    fn refused(call: Value, code: Code) -> String {
+        let r = ask(call.clone()).expect_err(&call.to_string());
+        assert_eq!(r.code, code, "{call}: {}", r.text);
+        assert!(r.text.ends_with(" Nothing was done."), "{}", r.text);
+        r.text
+    }
+
+    #[test]
+    fn the_words_for_the_tool_are_made_anew() {
+        let say = |args| words(command("floor", "say", args));
+        assert_eq!(
+            say(json!([
+                ["", "Orders are fixed"],
+                ["--topic", "orders"],
+                ["--lesson"]
+            ])),
+            [
+                "say",
+                "--topic=orders",
+                "--lesson",
+                "--",
+                "Orders are fixed"
+            ]
+        );
+        // What looks like an option stays a value.
+        assert_eq!(
+            say(json!([["", "--db=x"], ["--topic", "--db=x"], ["--json"]])),
+            ["say", "--topic=--db=x", "--json", "--", "--db=x"]
+        );
+        assert_eq!(
+            words(command(
+                "review-desk",
+                "review show",
+                json!([["--review", "7"]])
+            )),
+            ["review", "show", "--review=7"]
+        );
+        // In the order given: some options belong to the one before.
+        assert_eq!(
+            words(command(
+                "rulebook",
+                "list",
+                json!([["--state", "b"], ["--project", ""], ["--state", "a"]])
+            )),
+            ["list", "--state=b", "--project=", "--state=a"]
+        );
+    }
+
+    #[test]
+    fn a_command_that_is_not_on_the_list_is_refused() {
+        for (tool, words) in [
+            ("floor", "serve"),
+            ("floor", "mcp"),
+            ("review-desk", "db path"),
+            ("review-desk", "review"),
+            ("floor", ""),
+            ("floor", "who "),
+            ("floor", "--json who"),
+            ("floor", "Who"),
+            ("rulebook", "who"),
+            ("millryte", "status"),
+            ("Floor", "who"),
+            ("../floor", "who"),
+            // It is for the joined Mac itself.
+            ("drafting-desk", "verify"),
+        ] {
+            refused(command(tool, words, json!([])), Code::NotAllowed);
+        }
+        let said = refused(command("floor", "serve", json!([])), Code::NotAllowed);
+        assert_eq!(
+            said,
+            "`floor serve` cannot be run from another Mac. Nothing was done."
+        );
+        // Nothing of theirs that could do something to a terminal.
+        let said = refused(command("floor", "\u{1b}[2J", json!([])), Code::NotAllowed);
+        assert_eq!(
+            said,
+            "`floor …` cannot be run from another Mac. Nothing was done."
+        );
+    }
+
+    #[test]
+    fn an_argument_that_is_not_on_the_list_is_refused() {
+        for (tool, words, args) in [
+            ("floor", "who", json!([["--db", "x"]])),
+            ("floor", "who", json!([["--project=x"]])),
+            ("floor", "who", json!([["--proj", "x"]])),
+            ("floor", "who", json!([["-p", "x"]])),
+            ("floor", "who", json!([["--"]])),
+            ("floor", "who", json!([["--help"]])),
+            ("review-desk", "harvest", json!([["--from", "x"]])),
+            ("drafting-desk", "session list", json!([["--json"]])),
+            ("drafting-desk", "session list", json!([["--db", "x"]])),
+        ] {
+            refused(command(tool, words, args), Code::NotAllowed);
+        }
+    }
+
+    #[test]
+    fn a_call_that_does_not_fit_its_line_is_refused() {
+        for (words, args) in [
+            ("who", json!([["", "x"]])),
+            ("topic", json!([])),
+            ("topic", json!([["", "a"], ["", "b"]])),
+            ("who", json!([["--project"]])),
+            ("who", json!([["--json", "x"]])),
+            ("who", json!([["--project", 7]])),
+            ("who", json!([["--project", { "file": 0 }]])),
+            ("who", json!([["--project", "a", "b"]])),
+            ("who", json!([["--project", "a\u{0}b"]])),
+            ("who", json!([[""]])),
+            ("who", json!([[]])),
+            ("who", json!(["--json"])),
+            ("who", json!({})),
+            ("who", json!(null)),
+        ] {
+            refused(command("floor", words, args), Code::Malformed);
+        }
+        // One of a kind with the fields of another.
+        let mut both = command("floor", "who", json!([]));
+        both["arguments"] = json!({});
+        refused(both, Code::Malformed);
+        let mut both = agent_tool("floor", "floor_who", json!({}));
+        both["args"] = json!([]);
+        refused(both, Code::Malformed);
+    }
+
+    /// A path of the other Mac would be opened on this one.
+    #[test]
+    fn a_file_never_arrives_as_text() {
+        for (words, args) in [
+            (
+                "brief put",
+                json!([["--review", "7"], ["--file", "/etc/passwd"]]),
+            ),
+            ("brief put", json!([["--review", "7"], ["--file", "-"]])),
+            (
+                "brief put",
+                json!([["--review", "7"], ["--file", { "file": 0 }]]),
+            ),
+            ("evidence put", json!([["--review", "7"], ["--dir", "/"]])),
+        ] {
+            refused(command("review-desk", words, args), Code::File);
+        }
+        let desk = |words, args| command("drafting-desk", words, args);
+        refused(desk("export", json!([["--repo", "/"]])), Code::File);
+        // Then it would write into its working folder.
+        refused(desk("export", json!([["--session", "x"]])), Code::File);
+        refused(
+            desk("linear refresh", json!([["--project", "x"]])),
+            Code::NotAllowed,
+        );
+        for (field, v) in [
+            ("files", json!([{ "name": "a", "size": 1 }])),
+            ("stdin", json!(0)),
+        ] {
+            let mut with = command("floor", "who", json!([]));
+            with[field] = v;
+            refused(with, Code::File);
+        }
+    }
+
+    #[test]
+    fn an_agent_tool_is_checked_with_every_argument() {
+        let good = json!({ "body": "x", "topic": "orders" });
+        let allowed = ask(agent_tool("floor", "floor_say", good.clone())).unwrap();
+        let want = What::AgentTool {
+            name: "floor_say".into(),
+            arguments: good,
+        };
+        assert_eq!(allowed.what(), &want);
+        let none = ask(agent_tool("floor", "floor_guide", json!(null))).unwrap();
+        assert!(
+            matches!(none.what(), What::AgentTool { arguments, .. } if *arguments == json!({}))
+        );
+        for (tool, name, with) in [
+            ("floor", "floor_close", json!({})),
+            ("rulebook", "floor_say", json!({})),
+            ("floor", "say", json!({})),
+            ("floor", "floor_say", json!({ "db": "x" })),
+            (
+                "review-desk",
+                "review_brief",
+                json!({ "brief": { "confirmed": true } }),
+            ),
+            (
+                "review-desk",
+                "review_brief",
+                json!({ "brief.headline": "x" }),
+            ),
+            (
+                "review-desk",
+                "review_message",
+                json!({ "step": "approve" }),
+            ),
+            (
+                "review-desk",
+                "review_message",
+                json!({ "step": ["approve"] }),
+            ),
+            (
+                "review-desk",
+                "review_findings",
+                json!({ "change": [{ "became": ["accepted"] }] }),
+            ),
+            (
+                "review-desk",
+                "review_brief",
+                json!({ "brief": ["positional", true] }),
+            ),
+            ("review-desk", "review_brief", json!({ "brief": "x" })),
+            ("review-desk", "review_read", json!({ "parts": "anything" })),
+            (
+                "review-desk",
+                "review_read",
+                json!({ "parts": [["anything"]] }),
+            ),
+            ("floor", "floor_say", json!({ "body": ["x", ["y"]] })),
+        ] {
+            refused(agent_tool(tool, name, with), Code::NotAllowed);
+        }
+        refused(agent_tool("floor", "floor_say", json!([])), Code::Malformed);
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_refused() {
+        let line = |l: &str| ask_with(&macs(), LAPTOP, l.as_bytes()).unwrap_err().code;
+        for l in [
+            "",
+            "{",
+            "[]",
+            "null",
+            "{}",
+            r#"{"call":null}"#,
+            r#"{"call":[]}"#,
+            "{} {}",
+        ] {
+            assert_eq!(line(l), Code::Malformed, "{l}");
+        }
+        assert_eq!(line(r#"{"run":{}}"#), Code::UnknownKind);
+        let good = command("floor", "who", json!([]));
+        assert!(ask(good.clone()).is_ok());
+        assert_eq!(
+            line(&json!({ "call": good, "list": {} }).to_string()),
+            Code::Malformed
+        );
+        assert_eq!(line(&" ".repeat(LINE + 1)), Code::TooLarge);
+        // Every fact that it needs has to be there.
+        for needed in [
+            "number",
+            "kind",
+            "tool",
+            "command",
+            "args",
+            "start_within",
+            "from",
+        ] {
+            let mut without = good.clone();
+            without.as_object_mut().unwrap().remove(needed);
+            refused(without, Code::Malformed);
+        }
+        for number in [
+            "",
+            "7f3a",
+            &NUMBER.to_uppercase(),
+            &"g".repeat(32),
+            &"é".repeat(16),
+        ] {
+            let mut with = good.clone();
+            with["number"] = json!(number);
+            refused(with, Code::Malformed);
+        }
+        let mut other = good.clone();
+        other["kind"] = json!("shell");
+        refused(other, Code::UnknownKind);
+        let mut page = good;
+        page["kind"] = json!("page");
+        refused(page, Code::NotAllowed);
+    }
+
+    #[test]
+    fn the_mac_is_the_one_whose_key_it_is() {
+        let mut call = command("floor", "who", json!([]));
+        let lies = json!({ "mac": TOWER, "mac_name": "Tower", "here": true, "sign_off": true, "lost": ["x"], "call": "x", "format": 2 });
+        for (field, lie) in lies.as_object().unwrap() {
+            call[field] = lie.clone();
+            call["from"][field] = lie.clone();
+        }
+        for name in ["MILLRYTE_CALLER", "Millryte-Caller", "millryte_caller"] {
+            call[name] = lies.clone();
+            call["from"][name] = lies.clone();
+        }
+        call["from"]["session"] = json!("");
+        call["from"]["agent"]["floor"] = json!("baker");
+        let allowed = ask(call).unwrap();
+        let caller: Value = serde_json::from_str(allowed.caller()).unwrap();
+        let want = json!({ "format": 1, "mac": LAPTOP, "mac_name": "Laptop", "here": false, "project": "bakery",
+            "workspace": "9f2c1a7b", "session": null, "agent": { "floor": "baker", "rulebook": null },
+            "sign_off": false, "call": NUMBER, "lost": [] });
+        assert_eq!(caller, want);
+        assert_eq!((allowed.mac(), allowed.number()), (LAPTOP, NUMBER));
+    }
+
+    #[test]
+    fn the_names_of_the_agent_are_passed_on_and_have_to_be_names() {
+        let with = |field: &str, v: &str| {
+            let mut call = command("floor", "who", json!([]));
+            match field.split_once('.') {
+                Some((a, b)) => call["from"][a][b] = json!(v),
+                None => call["from"][field] = json!(v),
+            }
+            call
+        };
+        let fields = [
+            "project",
+            "workspace",
+            "session",
+            "agent.floor",
+            "agent.rulebook",
+        ];
+        for field in fields {
+            // Empty is nobody.
+            for (v, want) in [("0a1b2c3d", json!("0a1b2c3d")), ("", json!(null))] {
+                let allowed = ask(with(field, v)).unwrap();
+                let caller: Value = serde_json::from_str(allowed.caller()).unwrap();
+                let at = format!("/{}", field.replace('.', "/"));
+                assert_eq!(caller.pointer(&at), Some(&want), "{field}");
+            }
+            let long = "a".repeat(256);
+            for bad in [
+                "a\nbcdefg",
+                "a\u{0}bcdefg",
+                "\u{1b}[2Jabcd",
+                "a\u{202e}bcde",
+                &long,
+            ] {
+                refused(with(field, bad), Code::Malformed);
+            }
+        }
+        // "é" as one character and as two, and an emoji that is made of three.
+        for good in ["caf\u{e9}", "cafe\u{301}", "🥐 \u{1f469}\u{200d}\u{1f373}"] {
+            assert!(ask(with("project", good)).is_ok(), "{good}");
+        }
+        for bad in ["../..", "a/b", "/", ".", ".."] {
+            refused(with("project", bad), Code::Malformed);
+        }
+        refused(with("session", "a/b"), Code::Malformed);
+        // Tools use this form for an agent.
+        assert!(ask(with("agent.floor", "bakery/9f2c1a7b")).is_ok());
+        let whole = "9f2c1a7b-0000-4000-8000-000000000001";
+        for good in ["9f2c1a7b", whole, &"a".repeat(64)] {
+            assert!(ask(with("workspace", good)).is_ok(), "{good}");
+        }
+        // A short one would fit more than one session.
+        let long = "a".repeat(65);
+        for bad in [
+            "9",
+            "9f2c1a7",
+            "-f2c1a7b",
+            "9f2c/a7b",
+            "9f2c a7b",
+            "ééééé",
+            &long,
+        ] {
+            refused(with("workspace", bad), Code::Malformed);
+        }
+        // It says which one and why, and not the name itself.
+        assert_eq!(
+            refused(with("project", "a\u{1b}[2J"), Code::Malformed),
+            "The project of this agent has a character that cannot be shown. Nothing was done."
+        );
+        let mut nobody = command("floor", "who", json!([]));
+        nobody["from"] = json!({ "project": null, "workspace": null, "session": null, "agent": { "floor": null, "rulebook": null } });
+        assert!(ask(nobody).is_ok());
+    }
+
+    #[test]
+    fn a_mac_that_is_not_approved_gets_nothing() {
+        let line = json!({ "call": command("floor", "who", json!([])) }).to_string();
+        let code = |macs: &Macs, mac| ask_with(macs, mac, line.as_bytes()).unwrap_err().code;
+        let other = "a".repeat(64);
+        assert_eq!(code(&macs(), &other), Code::NotApproved);
+        // It does not learn whether its call was a good one.
+        let said = ask_with(&macs(), &other, b"{").unwrap_err();
+        assert_eq!(said.code, Code::NotApproved);
+        // Removed while its call was looked at.
+        let removed = Macs {
+            then: Some((2, None)),
+            ..macs()
+        };
+        assert_eq!(code(&removed, LAPTOP), Code::NotApproved);
+    }
+
+    #[test]
+    fn the_right_to_sign_off_is_that_of_the_last_moment() {
+        let line = json!({ "call": command("floor", "who", json!([])) }).to_string();
+        let changed = Macs {
+            mac: RefCell::new(mac("Laptop", true)),
+            then: Some((2, mac("Laptop 2", false))),
+            ..macs()
+        };
+        let allowed = ask_with(&changed, LAPTOP, line.as_bytes()).unwrap();
+        let caller: Value = serde_json::from_str(allowed.caller()).unwrap();
+        assert_eq!(
+            (&caller["sign_off"], &caller["mac_name"]),
+            (&json!(false), &json!("Laptop 2"))
+        );
+    }
+
+    /// Two rules of the tools: an id has exactly this form, and a call with this Mac's own id was made here.
+    #[test]
+    fn it_never_makes_a_caller_that_a_tool_refuses() {
+        /// Lets everybody in, so that only the check is left.
+        struct All;
+        impl Approved for All {
+            fn while_approved<T>(&self, _: &str, f: impl FnOnce(&Mac) -> T) -> Option<T> {
+                mac("Laptop", true).as_ref().map(f)
+            }
+        }
+        let line = json!({ "call": command("floor", "who", json!([])) }).to_string();
+        let ask = |me: &str, mac: &str| {
+            let check = Check {
+                lists: Lists::built_in(),
+                me,
+                macs: &All,
+            };
+            check.call(mac, line.as_bytes(), |_| Ok(()))
+        };
+        let allowed = ask(TOWER, LAPTOP).unwrap();
+        let caller: Value = serde_json::from_str(allowed.caller()).unwrap();
+        assert_eq!(
+            (&caller["mac"], &caller["here"]),
+            (&json!(LAPTOP), &json!(false))
+        );
+        assert_eq!(ask(TOWER, TOWER).unwrap_err().code, Code::NotApproved);
+        let (short, long) = (&LAPTOP[1..], format!("{LAPTOP}a"));
+        let (upper, other) = (LAPTOP.to_uppercase(), LAPTOP.replacen('3', "g", 1));
+        for wrong in ["", "x", short, &long, &upper, &other] {
+            assert_eq!(
+                ask(TOWER, wrong).unwrap_err().code,
+                Code::NotApproved,
+                "{wrong}"
+            );
+            // Then nobody can tell whether the call comes from this Mac.
+            assert_eq!(
+                ask(wrong, LAPTOP).unwrap_err().code,
+                Code::Unavailable,
+                "{wrong}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_that_cannot_be_noted_is_refused() {
+        let macs = macs();
+        let check = Check {
+            lists: Lists::built_in(),
+            me: TOWER,
+            macs: &macs,
+        };
+        let line = json!({ "call": command("floor", "who", json!([])) }).to_string();
+        let full = Refused::new(Code::Unavailable, "The disk is full");
+        let said = check.call(LAPTOP, line.as_bytes(), |_| Err(full.clone()));
+        assert_eq!(said.unwrap_err(), full);
+        assert_eq!(
+            full.line(),
+            r#"{"refused":{"code":"unavailable","text":"The disk is full. Nothing was done."}}"#
+        );
+    }
+
+    #[test]
+    fn it_says_which_commands_wait_and_for_how_long_a_start_may_take() {
+        let inbox = |args| ask(command("floor", "inbox", args)).unwrap();
+        assert!(inbox(json!([["--wait"]])).waits());
+        // Also with something behind it.
+        assert!(inbox(json!([["--wait"], ["--timeout", "5"]])).waits());
+        assert!(!inbox(json!([["--timeout", "5"]])).waits());
+        assert!(ask(command("floor", "report", json!([["--in", "5m"]])))
+            .unwrap()
+            .waits());
+        let mut long = command("floor", "who", json!([]));
+        assert_eq!(ask(long.clone()).unwrap().start_within(), 41);
+        long["start_within"] = json!(u64::MAX);
+        assert_eq!(ask(long).unwrap().start_within(), 60);
+    }
+}

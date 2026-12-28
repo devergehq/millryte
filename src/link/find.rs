@@ -67,6 +67,8 @@ extern "C" {
 
 const IPV4: u32 = 1;
 const MORE_COMING: u32 = 1;
+/// kDNSServiceFlagsForceMulticast: ask the home network, and never a DNS server, whatever this network makes of `.local`.
+const ONLY_HERE: u32 = 0x400;
 const POLICY_DENIED: i32 = -65570;
 
 #[derive(Default)]
@@ -102,13 +104,19 @@ extern "C" fn heard(
 }
 
 /// Waits for the answer, up to `limit`. Not on a thread that others need.
-pub fn look(host: &str, limit: Duration) -> Result<Vec<Ipv4Addr>, NotFound> {
+/// Only addresses that are `near` count.
+pub fn look(
+    host: &str,
+    limit: Duration,
+    near: fn(Ipv4Addr) -> bool,
+) -> Result<Vec<Ipv4Addr>, NotFound> {
     let name = CString::new(host).map_err(|_| NotFound::Nobody)?;
     let mut h = Heard::default();
     let mut sd = std::ptr::null_mut();
     let to = (&raw mut h).cast();
     // SAFETY: `h` outlives `sd`, which is given back below. The callback runs only in DNSServiceProcessResult, on this thread.
-    let begun = unsafe { DNSServiceGetAddrInfo(&mut sd, 0, 0, IPV4, name.as_ptr(), heard, to) };
+    let begun =
+        unsafe { DNSServiceGetAddrInfo(&mut sd, ONLY_HERE, 0, IPV4, name.as_ptr(), heard, to) };
     if begun != 0 {
         return Err(if begun == POLICY_DENIED {
             NotFound::NotAllowed
@@ -137,7 +145,7 @@ pub fn look(host: &str, limit: Duration) -> Result<Vec<Ipv4Addr>, NotFound> {
         }
     }
     unsafe { DNSServiceRefDeallocate(sd) };
-    h.at.retain(|a| at_home(*a));
+    h.at.retain(|a| near(*a));
     match (h.denied, h.at.is_empty()) {
         (true, _) => Err(NotFound::NotAllowed),
         (_, true) => Err(NotFound::Nobody),
@@ -215,8 +223,10 @@ mod tests {
     /// This name never leaves the Mac, so macOS has nothing to ask the user about.
     #[test]
     fn macos_answers_for_a_name() {
-        let at = look("localhost", Duration::from_secs(10)).unwrap();
+        let at = look("localhost", Duration::from_secs(10), at_home).unwrap();
         assert_eq!(at, [Ipv4Addr::LOCALHOST]);
+        let none = look("localhost", Duration::from_secs(10), |_| false);
+        assert_eq!(none, Err(NotFound::Nobody));
         assert!(!my_name().is_empty());
     }
 }
