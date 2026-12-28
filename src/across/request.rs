@@ -11,6 +11,9 @@ pub type Header = (String, String);
 /// What a `page` may be. Everything else changes something, and is a call.
 pub const READS: [&str; 2] = ["GET", "HEAD"];
 
+/// What a call of kind `page` may be.
+pub const CHANGES: [&str; 4] = ["POST", "PUT", "PATCH", "DELETE"];
+
 /// The most that the first line and all headers may take together. The tools take no more either.
 pub const HEAD: usize = 64 << 10;
 
@@ -80,6 +83,11 @@ impl Asked {
         self.method
     }
 
+    /// What is held against the fixed list: all before the `?`.
+    pub fn compared(&self) -> &str {
+        compared(&self.path)
+    }
+
     /// The first line and all headers, for the tool at `host`. `body` is the size of the one that has really come.
     pub fn head(&self, host: &str, caller: &str, body: Option<usize>) -> String {
         let mut all = format!("{} {} HTTP/1.1\r\nHost: {host}\r\n", self.method, self.path);
@@ -113,7 +121,6 @@ pub fn is_ours(name: &str) -> bool {
     OURS.contains(&name.as_str()) || name.starts_with("proxy-")
 }
 
-/// What is held against the fixed list: all before the `?`.
 fn compared(path: &str) -> &str {
     path.split('?').next().unwrap_or_default()
 }

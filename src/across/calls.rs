@@ -72,6 +72,8 @@ pub enum Became {
     /// It waits for its start, or runs.
     Running,
     Ended(Ended),
+    /// The tool has answered a change on a page, with this status. Nothing else is kept of what it said.
+    Answered(u16),
     /// It never arrived, and will not be run any more.
     Never,
     /// It may have been done.
@@ -285,7 +287,7 @@ impl Calls {
         let key = (call.mac(), call.number());
         let in_doubt = all.not_written.contains_key(&(key.0.into(), key.1.into()));
         let t = all.db.transaction().map_err(cannot)?;
-        if let Some(known) = sum_of(&t, key).map_err(cannot)? {
+        if let Some(known) = had(&t, key).map_err(cannot)? {
             drop(t);
             return Err(all.known_call(call, known));
         }
@@ -335,21 +337,34 @@ impl Calls {
     /// What `note` says to a call whose number is known. It writes nothing.
     pub fn known(&self, call: &Allowed) -> Result<Option<No>, No> {
         let all = self.lock();
-        let sum = sum_of(&all.db, (call.mac(), call.number())).map_err(cannot)?;
-        Ok(sum.map(|sum| all.known_call(call, sum)))
+        let known = had(&all.db, (call.mac(), call.number())).map_err(cannot)?;
+        Ok(known.map(|known| all.known_call(call, known)))
+    }
+
+    /// A change on a page is about to be said to its tool, with the update lock held. **After an error not a byte of it may be.** The tool runs
+    /// already, and does not belong to the call.
+    pub(super) fn begins(&self, call: &Allowed) -> Result<(), Refused> {
+        self.starts(call, None)
     }
 
     /// Its tool is there and has not begun, with the update lock held. **After an error it must not begin.**
     pub fn started(&self, call: &Allowed, p: &Process) -> Result<(), Refused> {
+        self.starts(call, Some(p))
+    }
+
+    fn starts(&self, call: &Allowed, p: Option<&Process>) -> Result<(), Refused> {
         let mut all = self.lock();
         let changed = all.db.execute(
             "UPDATE calls SET state = 'started', pid = ?3, began = ?4, program = ?5 WHERE mac = ?1 AND number = ?2 AND state = 'arrived'",
-            params![call.mac(), call.number(), p.pid, p.began, p.program],
+            params![call.mac(), call.number(), p.map(|p| p.pid), p.map(|p| p.began), p.map(|p| &p.program)],
         );
         let why = match changed {
             Ok(1) => {
-                let key = (call.mac().into(), call.number().into());
-                all.says.insert(key, Says::default());
+                // What a page is answered is kept nowhere.
+                if p.is_some() {
+                    let key = (call.mac().into(), call.number().into());
+                    all.says.insert(key, Says::default());
+                }
                 return Ok(());
             }
             Ok(_) => "The call is not one that waits for its start".into(),
@@ -449,6 +464,11 @@ impl Calls {
         if sweep {
             self.tell(&key, self.sweep(false));
         }
+    }
+
+    /// The tool has answered a change on a page. **Only the status is written down:** all else could hold a sign-in.
+    pub(super) fn answered(&self, call: &Allowed, status: u16) {
+        self.end(call, Became::Answered(status), [&[], &[]]);
     }
 
     /// The piece `n` of one output of a kept answer. `None` behind the last one, and also if it was taken out meanwhile: whoever gives it out
@@ -702,13 +722,17 @@ fn cannot(e: rusqlite::Error) -> No {
     No::Refused(Refused::new(Code::Unavailable, why))
 }
 
-/// The sum of a number that is known. `Some(None)` if it never had a call.
-fn sum_of(db: &Connection, key: (&str, &str)) -> rusqlite::Result<Option<Option<String>>> {
-    db.query_row(
-        "SELECT sum FROM calls WHERE mac = ?1 AND number = ?2",
-        key,
-        |r| r.get(0),
-    )
+/// What a call is known by: its tool, its name as in the list, and its sum. A change on a page has no sum.
+type Known = (String, String, Option<String>);
+
+/// The call of a number that is known. `Some(None)` if it never had one.
+fn had(db: &Connection, key: (&str, &str)) -> rusqlite::Result<Option<Option<Known>>> {
+    let one = "SELECT tool, command, sum FROM calls WHERE mac = ?1 AND number = ?2";
+    db.query_row(one, key, |r| {
+        let tool: Option<String> = r.get(0)?;
+        tool.map(|tool| Ok((tool, r.get(1)?, r.get(2)?)))
+            .transpose()
+    })
     .optional()
 }
 
@@ -757,13 +781,14 @@ fn open(at: &Path, now: i64) -> Result<(Connection, i64), Box<dyn std::error::Er
                 id INTEGER PRIMARY KEY,
                 mac TEXT NOT NULL, number TEXT NOT NULL,
                 tool TEXT, command TEXT,
-                sum TEXT,               -- SHA-256 of what is run. Never the arguments themselves
+                sum TEXT,               -- SHA-256 of what is run. Never the arguments themselves. NULL for a change on a page
                 at INTEGER NOT NULL, ended INTEGER,
                 state TEXT NOT NULL CHECK (state IN ('arrived', 'started', 'ended', 'never', 'unknown', 'stopped')),
                 why TEXT, agent TEXT,
                 waits INTEGER NOT NULL DEFAULT 0,
                 pid INTEGER, began INTEGER, program TEXT,       -- its tool, until that is gone
                 reads INTEGER NOT NULL DEFAULT 0,       -- it marks messages as read
+                -- `exit` is the status for a change on a page
                 unwanted INTEGER NOT NULL DEFAULT 0, got INTEGER NOT NULL DEFAULT 0, exit INTEGER, out_size INTEGER, err_size INTEGER,
                 lost TEXT CHECK (lost IN ('large', 'room')),    -- why what it said was never kept
                 kept INTEGER NOT NULL DEFAULT 0,        -- `said` has what it said
@@ -963,9 +988,14 @@ impl Inner {
     ) -> rusqlite::Result<usize> {
         let (state, why, ended) = match became {
             Became::Ended(e) => ("ended", None, Some(e)),
+            Became::Answered(_) => ("ended", None, None),
             Became::Stopped(why) => ("stopped", Some(why), None),
             Became::Never => ("never", None, None),
             _ => ("unknown", None, None),
+        };
+        let exit = match became {
+            Became::Answered(status) => Some(i32::from(*status)),
+            _ => ended.map(|e| e.exit),
         };
         let kept = ended.filter(|e| e.output == Output::Kept);
         let t = self.db.unchecked_transaction()?;
@@ -978,7 +1008,7 @@ impl Inner {
                 state,
                 now,
                 why,
-                ended.map(|e| e.exit),
+                exit,
                 ended.and_then(|e| word(e.output)),
                 kept.is_some(),
                 ended.map(|e| e.sizes.0),
@@ -1019,8 +1049,9 @@ impl Inner {
     }
 
     /// The answer to a call whose number was there before.
-    fn known_call(&self, call: &Allowed, sum: Option<String>) -> No {
-        if sum.is_some_and(|s| s != call.sum()) {
+    fn known_call(&self, call: &Allowed, known: Option<Known>) -> No {
+        let this = || (call.tool().into(), call.name().into(), call.sum());
+        if known.is_some_and(|known| known != this()) {
             let why = "This number belongs to another call";
             return No::Refused(Refused::new(Code::Malformed, why));
         }
@@ -1041,13 +1072,15 @@ impl Inner {
         }
         self.db
             .query_row(
-                "SELECT state, exit, lost, kept, why, out_size, err_size FROM calls WHERE mac = ?1 AND number = ?2",
+                "SELECT state, exit, lost, kept, why, out_size, err_size, sum IS NULL FROM calls WHERE mac = ?1 AND number = ?2",
                 (mac, number),
                 |r| {
                     Ok(match r.get::<_, String>(0)?.as_str() {
                         "arrived" | "started" => Became::Running,
                         "never" => Became::Never,
                         "stopped" => Became::Stopped(r.get(4)?),
+                        // Of what it is, only a change on a page has no sum.
+                        "ended" if r.get(7)? => Became::Answered(r.get(1)?),
                         "ended" => Became::Ended(Ended {
                             exit: r.get(1)?,
                             sizes: (r.get(5)?, r.get(6)?),

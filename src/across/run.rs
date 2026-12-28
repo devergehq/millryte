@@ -196,6 +196,35 @@ impl Runner {
         done
     }
 
+    /// A change on a page that was noted. It is for a server that runs already, so `says` does the rest, with the shared lock held. That has to
+    /// call what it is given **directly before the first byte goes to the tool**, may say nothing after an error of it, and gives an error itself
+    /// only if the tool has got nothing. What came of it is for `says` to write down.
+    pub(super) fn change<T>(
+        &self,
+        call: &Allowed,
+        came: i64,
+        says: impl FnOnce(&dyn Fn() -> Result<(), Refused>) -> Result<T, Refused>,
+    ) -> Result<T, Refused> {
+        let key = key(call);
+        // In one step with the look whether anybody still waits: after a `stop` it begins no more.
+        let begins = || {
+            let now = self.now();
+            may_start(&now, &key)?;
+            self.calls.begins(call)
+        };
+        let done = self.wait(call, &key, came).and_then(|(lock, _)| {
+            let done = says(&begins);
+            drop(lock);
+            done
+        });
+        if done.is_err() {
+            self.calls.given_up(call);
+        }
+        self.now().all.remove(&key);
+        self.news.notify_all();
+        done
+    }
+
     /// An error means that no tool has got the call.
     fn start(&self, call: &Allowed, key: &Key, came: i64) -> Result<(), Refused> {
         let name = call.tool();
@@ -209,6 +238,7 @@ impl Runner {
                 let until = until(call, came);
                 self.agent_tool(call, key, tool, (name, arguments), &env, (lock, until))
             }
+            What::Page(..) => Err(unavailable("A change on a page starts no program")),
         }
     }
 
@@ -218,15 +248,7 @@ impl Runner {
         let lock = Lock::open(&self.home).map_err(cannot)?;
         let until = until(call, came);
         loop {
-            {
-                let now = self.now();
-                if let Some(why) = &now.closed {
-                    return Err(why.clone());
-                }
-                if now.all.get(key).is_some_and(|r| r.unwanted.is_some()) {
-                    return Err(unavailable("Nobody waits for this call any more"));
-                }
-            }
+            may_start(&self.now(), key)?;
             if steady() >= until {
                 return Err(updating());
             }
@@ -587,6 +609,17 @@ fn end_what_is_left(tools: &BTreeMap<String, Tool>, calls: &Calls) -> Option<Vec
     Some(left)
 }
 
+/// Or why this call is not started any more.
+fn may_start(now: &Now, key: &Key) -> Result<(), Refused> {
+    if let Some(why) = &now.closed {
+        return Err(why.clone());
+    }
+    if now.all.get(key).is_some_and(|r| r.unwanted.is_some()) {
+        return Err(unavailable("Nobody waits for this call any more"));
+    }
+    Ok(())
+}
+
 fn stop_one(run: &mut Run, why: &str) -> bool {
     if run.waits {
         run.stop.get_or_insert_with(|| (why.into(), Instant::now()));
@@ -871,7 +904,7 @@ pub(super) mod tests {
     }
 
     /// As at a start of the app, also for a folder that had one before.
-    fn runner_in(dir: &Path) -> Runner {
+    pub(in crate::across) fn runner_in(dir: &Path) -> Runner {
         let home = dir.join("home");
         std::fs::create_dir_all(&home).unwrap();
         let calls = Arc::new(Calls::open(&home).unwrap());

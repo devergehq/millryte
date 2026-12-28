@@ -23,7 +23,7 @@ const SHORT: usize = 64 << 10;
 const LARGE: usize = 8;
 /// What one call may take here once it is read, and all calls of one Mac that run. A line of small parts takes a hundred times its size.
 const READ: usize = 4 * LINE;
-const HELD: usize = 32 * LINE;
+pub(super) const HELD: usize = 32 * LINE;
 /// Until the end of a call, whenever that is.
 const TO_THE_END: Duration = Duration::from_secs(365 * 24 * 3600);
 
@@ -36,7 +36,7 @@ pub struct Records<A> {
     /// Streams with a long line, by their Mac.
     large: Mutex<BTreeMap<String, usize>>,
     /// Bytes that calls take, by their Mac.
-    held: Mutex<BTreeMap<String, usize>>,
+    pub(super) held: Mutex<BTreeMap<String, usize>>,
     pub(super) pages: Pages,
 }
 
@@ -153,6 +153,9 @@ fn whole() -> bool {
 /// A line, and what follows it: both outputs of the kept answer to this number, of so many bytes.
 type Answer = (Value, Option<(String, (i64, i64))>);
 
+/// A stream whose first line was read. What follows that can be in here already, so **nobody reads the stream itself any more**.
+pub(super) type Reader = BufReader<Box<dyn Stream>>;
+
 impl<A: Approved + Sync> Records<A> {
     pub fn new(runner: impl Into<Arc<Runner>>, macs: A, me: String) -> Records<A> {
         Records {
@@ -178,11 +181,11 @@ impl<A: Approved + Sync> Records<A> {
     }
 
     /// Answers one stream of this connection, of which nothing was read yet. **A call runs to its end whatever becomes of the stream.**
-    pub fn serve(&self, mac: &str, connection: u64, mut stream: Box<dyn Stream>) {
+    pub fn serve(&self, mac: &str, connection: u64, stream: Box<dyn Stream>) {
         let came = steady();
         let mut line = vec![];
-        let mut from = BufReader::new(&mut stream);
-        let mut read = from
+        let mut stream = Reader::new(stream);
+        let mut read = stream
             .by_ref()
             .take(SHORT as u64)
             .read_until(b'\n', &mut line);
@@ -195,23 +198,13 @@ impl<A: Approved + Sync> Records<A> {
         if place.is_some() {
             // One more than it may be, to see that it is longer.
             let most = (LINE + 2 - SHORT) as u64;
-            read = from.take(most).read_until(b'\n', &mut line);
+            read = stream.by_ref().take(most).read_until(b'\n', &mut line);
         }
         if read.is_err() || line.is_empty() {
             return;
         }
         let whole = line.pop_if(|b| *b == b'\n').is_some();
-        let mut send = |(line, rest): Answer| {
-            let mut write = || {
-                stream.write_all(format!("{line}\n").as_bytes())?;
-                if let Some((number, sizes)) = &rest {
-                    self.pass_on(mac, number, *sizes, &mut stream)?;
-                }
-                stream.finish()
-            };
-            // The other Mac asks again by the number.
-            let _ = write();
-        };
+        let mut send = |answer| self.send(mac, &mut stream, answer);
         if long && place.is_none() {
             let why = "Too many long calls of this Mac are there at the moment. Try again later";
             return send((
@@ -233,13 +226,32 @@ impl<A: Approved + Sync> Records<A> {
         }
         // Only its kind is looked at here. The check reads a call itself.
         match check::kind(&line) {
-            Some(kind) if kind == "page" => self.page(mac, connection, line, &mut *stream),
+            Some(kind) if kind == "page" => {
+                self.page(mac, connection, line, &mut **stream.get_mut())
+            }
             Some(kind) if kind != "call" => {
                 let said = self.other(mac, &kind, line, connection);
                 send(said.unwrap_or_else(|r| (json!({ "refused": r }), None)));
             }
+            // Before anything else sees it: what it says and what follows it can hold a sign-in, and is written into no file.
+            _ if check::changes_a_page(&line) => {
+                self.change(mac, line, (came, connection), &mut stream)
+            }
             _ => self.call(mac, line, (came, connection), send),
         }
+    }
+
+    pub(super) fn send(&self, mac: &str, stream: &mut Reader, (line, rest): Answer) {
+        let to = stream.get_mut();
+        let mut write = || {
+            to.write_all(format!("{line}\n").as_bytes())?;
+            if let Some((number, sizes)) = &rest {
+                self.pass_on(mac, number, *sizes, to)?;
+            }
+            to.finish()
+        };
+        // The other Mac asks again by the number.
+        let _ = write();
     }
 
     /// Piece by piece from the store, so that many who ask for one large answer and read it slowly take little room here. An error if it is
@@ -267,7 +279,7 @@ impl<A: Approved + Sync> Records<A> {
     }
 
     /// With `confirm` if the other Mac is to say that this one has arrived, however small it is. It always does so for some: part 8.
-    fn answer(&self, mac: &str, number: &str, became: Became) -> Answer {
+    pub(super) fn answer(&self, mac: &str, number: &str, became: Became) -> Answer {
         let (mut line, rest) = answer(number, became);
         // If the store cannot say, one exchange too many does no harm.
         if rest.is_some() && self.runner.calls.half_full(mac).unwrap_or(true) {
@@ -487,6 +499,11 @@ fn answer(number: &str, became: Became) -> Answer {
         Became::Never => "never",
         Became::Unknown => "unknown",
         Became::TooOld => "too_old",
+        // It has no `exit`, or somebody could take it for a command.
+        Became::Answered(status) => {
+            line["status"] = json!(status);
+            "ended"
+        }
         Became::Stopped(why) => {
             line["text"] = json!(why);
             "stopped"
