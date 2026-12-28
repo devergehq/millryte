@@ -698,8 +698,9 @@ fn clean(db: &mut Connection, now: i64) -> rusqlite::Result<()> {
         [now - RESULT],
     )?;
     t.execute(
-        // Not one whose tool may still run: see `left`.
-        "DELETE FROM calls WHERE at <= ?1 AND state NOT IN ('arrived', 'started') AND pid IS NULL",
+        // Not one whose tool may still run: see `left`. Nor one that still has pieces: see `sweep`.
+        "DELETE FROM calls WHERE at <= ?1 AND state NOT IN ('arrived', 'started') AND pid IS NULL
+         AND NOT kept AND NOT EXISTS (SELECT 1 FROM said WHERE call = id)",
         [now - NUMBER],
     )?;
     t.execute(
@@ -749,7 +750,6 @@ fn open(at: &Path, now: i64) -> Result<(Connection, i64), Box<dyn std::error::Er
                 UNIQUE (mac, number));
              -- Standard output (0) and standard error (1) in pieces, of a call that is kept, or that runs. Any others are on their way out.
              CREATE TABLE said (call INTEGER NOT NULL, out INTEGER NOT NULL, n INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (call, out, n));
-             CREATE TRIGGER forgotten AFTER DELETE ON calls BEGIN DELETE FROM said WHERE call = old.id; END;
              CREATE INDEX lost ON calls (mac, agent, tool) WHERE reads AND NOT got;
              CREATE INDEX kept ON calls (mac, got, ended, out_size, err_size) WHERE kept;
              CREATE INDEX tools ON calls (pid) WHERE pid IS NOT NULL;
@@ -1340,9 +1340,31 @@ mod tests {
         );
         assert_eq!(piece(DESK, (0, 0)), None);
         assert_eq!(c.said(LAPTOP, &number(1)), [&out[..], &err].concat());
-        // The number goes before its answer if the command ran for weeks.
-        c.lock().db.execute("DELETE FROM calls", []).unwrap();
+    }
+
+    /// Its number is too old when it ends. The answer is there for as long as any other.
+    #[test]
+    fn the_answer_of_a_command_that_ran_for_weeks_is_kept_like_any_other() {
+        let p = Place::new();
+        let c = p.open();
+        for (n, said) in [(1, "done"), (2, "")] {
+            let a = send(&c, LAPTOP, n, "a").unwrap();
+            c.started(&a, &no_tool()).unwrap();
+            c.lock().db.execute("UPDATE calls SET at = 0", []).unwrap();
+            ends(&c, &a, 0, said.as_bytes(), b"");
+        }
+        let numbers = || {
+            let n = "SELECT count(*) FROM calls";
+            c.lock().db.query_row(n, [], |r| r.get::<_, i64>(0))
+        };
+        c.tick().unwrap();
+        assert_eq!(kept(&c, LAPTOP, [1, 2]), [true, true]);
+        assert_eq!(c.said(LAPTOP, &number(1)), b"done");
+        p.run(&c, RESULT);
         assert_eq!(pieces(&c), 0);
+        // What was said goes first, and the number a minute later.
+        p.run(&c, MINUTE);
+        assert_eq!(numbers(), Ok(0));
     }
 
     const PAGE: i64 = PIECE as i64;
@@ -1387,6 +1409,24 @@ mod tests {
         c.tick().unwrap();
         assert_eq!(pieces(&c), 0);
         assert!(!has(&on_the_disk(&p), b"Kuchen"));
+    }
+
+    /// Its number is as old as numbers get, too. It goes only after what was said, or nothing would lead to that any more.
+    #[test]
+    fn what_was_left_behind_goes_also_after_a_very_long_time() {
+        let p = Place::new();
+        let c = p.open();
+        let a = runs(&c, LAPTOP, 1, 3, "Kuchen");
+        c.gone(&no_tool()).unwrap();
+        drop((c, a));
+        p.pass(NUMBER + MINUTE);
+        let c = p.open();
+        assert_eq!(pieces(&c), 3);
+        c.tick().unwrap();
+        assert_eq!(pieces(&c), 0);
+        let numbers = "SELECT count(*) FROM calls";
+        let numbers = c.lock().db.query_row(numbers, [], |r| r.get(0));
+        assert_eq!(numbers, Ok(0));
     }
 
     /// In one step, the log would need as much room as all that goes.
