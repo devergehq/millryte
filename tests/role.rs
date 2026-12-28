@@ -437,6 +437,15 @@ fn if_leaving_cannot_be_saved_the_records_are_set_aside_again_at_once() {
     let old = own.set_aside(Instant::now() + S(60), &|| true, &mut write);
     assert_eq!(old.unwrap().unwrap().waits, None);
     assert!(own.now().unwrap().1, "all are aside");
+    assert!(own.now().unwrap().0.is_as_counted());
+    // As after a kill, before the first try to finish it: one is not aside, and nobody has said so.
+    use std::os::unix::fs::PermissionsExt;
+    let place = w.dir.path().join("floor");
+    let may = |m| std::fs::set_permissions(&place, PermissionsExt::from_mode(m)).unwrap();
+    may(0o700);
+    let (old, done) = own.now().unwrap();
+    assert!(!done && !old.is_as_counted() && !old.is_unfinished());
+    may(0o500);
     let store = w.dir.path().join("floor/store.db");
     let mut were_back = false;
     let mut write = || {
@@ -449,6 +458,11 @@ fn if_leaving_cannot_be_saved_the_records_are_set_aside_again_at_once() {
     assert!(!store.exists());
     // The same Millryte has set them aside.
     assert!(!w.home().join("backups").exists());
+    // One that joined before anything was set aside: no folder is named.
+    b.more.remove("old_records");
+    keep::save(w.home(), &b).unwrap();
+    let (old, done) = own.now().unwrap();
+    assert!(!done && !old.is_as_counted());
     w.is_clean();
 }
 

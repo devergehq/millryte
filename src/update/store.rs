@@ -717,7 +717,7 @@ fn second(at: libc::time_t) -> String {
     String::from_utf8_lossy(&text[..n]).into_owned()
 }
 
-/// What `now` has written, in seconds since 1970. `None` if it is not a time, such as one in month 13, or the one of a Mac without a clock.
+/// What `now` has written, in seconds since 1970. `None` if it is not a time, such as one in month 13.
 pub(crate) fn seconds(now: &str) -> Option<u64> {
     let (s, _) = now.split_once('.')?;
     let part = |from: usize, to: usize| s.get(from..to)?.parse::<i32>().ok();
@@ -727,7 +727,7 @@ pub(crate) fn seconds(now: &str) -> Option<u64> {
     (tm.tm_min, tm.tm_sec) = (part(11, 13)?, part(13, 15)?);
     // It makes a day in January of month 13, so the way back has to give the same.
     let at = unsafe { libc::timegm(&mut tm) };
-    (at > 0 && second(at) == s).then_some(at as u64)
+    (at >= 0 && second(at) == s).then_some(at as u64)
 }
 
 /// Delete a folder that a program which is just ending may still be writing in.
@@ -768,8 +768,6 @@ mod tests {
             "2026+228T144959.633Z",
             "20261228 144959.633Z",
             "20261228T14495é.633Z",
-            // What `now` gives if this Mac's clock is before 1970.
-            "19700101T000000.000Z",
         ] {
             assert_eq!(seconds(no), None, "{no}");
         }

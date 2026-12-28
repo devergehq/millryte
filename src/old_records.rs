@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 
 const FORMAT: u32 = 1;
 const ABOUT: &str = "about.json";
+/// 1 December 2026, in seconds since 1970. No Millryte could join a Mac before that.
+const NO_MILLRYTE_BEFORE: u64 = 1_796_083_200;
 /// The only file in a placeholder.
 const NOTE: &str = "Where these records are.txt";
 /// What SQLite can have beside a store, and what belongs to the records. `-shm` does not: it is made anew.
@@ -77,9 +79,10 @@ pub struct About {
 }
 
 impl About {
-    /// When they were set aside, in seconds since 1970. `None`: it does not say.
+    /// When they were set aside, in seconds since 1970. `None`: it does not say, or this Mac's clock was wrong then or is wrong now.
     pub fn set_aside(&self) -> Option<u64> {
-        store::seconds(&self.made)
+        let now = store::seconds(&store::now())?;
+        store::seconds(&self.made).filter(|at| (NO_MILLRYTE_BEFORE..=now).contains(at))
     }
 }
 
@@ -98,12 +101,20 @@ pub struct Old {
     /// nobody knows.
     #[serde(default)]
     pub set_aside: Option<u64>,
+    /// Not all are, as after the app was killed in the middle of it, and the first try to finish it has not ended yet.
+    #[serde(default)]
+    pub not_yet: bool,
 }
 
 impl Old {
     /// They are not all in one place.
     pub fn is_unfinished(&self) -> bool {
         self.waits.is_some() || self.not_left.is_some()
+    }
+
+    /// They are all set aside, and they were the same then as when they were counted.
+    pub fn is_as_counted(&self) -> bool {
+        !self.is_unfinished() && !self.not_yet && self.differs.is_empty()
     }
 }
 
@@ -742,6 +753,32 @@ fn way(p: &Place, archive: &Path, had: bool) -> Result<Way> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_that_cannot_be_is_not_known() {
+        let set_aside = |made: &str| {
+            let a = About {
+                format: FORMAT,
+                made: made.into(),
+                millryte: None,
+                finished: true,
+                tools: vec![],
+            };
+            a.set_aside()
+        };
+        assert_eq!(set_aside("20261228T144959.633Z"), Some(1_798_469_399));
+        assert_eq!(set_aside("20261201T000000.000Z"), Some(NO_MILLRYTE_BEFORE));
+        assert!(set_aside(&store::now()).is_some());
+        for no in [
+            "19700101T000000.000Z",
+            "19700101T000500.000Z",
+            "20261130T235959.999Z",
+            "20990101T000000.000Z",
+            "yesterday",
+        ] {
+            assert_eq!(set_aside(no), None, "{no}");
+        }
+    }
 
     #[test]
     fn a_full_disk_is_named_with_what_it_needs() {
