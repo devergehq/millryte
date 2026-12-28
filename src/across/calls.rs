@@ -8,6 +8,7 @@
 
 use super::check::{Allowed, Code, Refused};
 use super::left::Process;
+use super::list::READS;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -33,16 +34,6 @@ const NOTED: i64 = 10_000;
 /// stays for its [`RESULT`], and if there are too many of them, no more calls are taken. In a week of real use all answers of one Mac
 /// together were 18 MB, and the largest one 1.6 MB.
 const KEPT: (i64, i64) = (512 << 20, 2 << 30);
-
-/// What marks messages as read, and whether it asks for an inbox: part 8. Commands and agent tools.
-const READS: [(&str, &str, bool); 6] = [
-    ("floor", "inbox", true),
-    ("floor", "read", false),
-    ("floor", "floor_inbox", true),
-    ("floor", "floor_read", false),
-    ("drafting-desk", "inbox", true),
-    ("drafting-desk", "drafting_inbox", true),
-];
 
 /// The app writes down once a minute that it runs. After a longer pause nobody knows what is missing.
 const PAUSE: i64 = 5 * MINUTE;
@@ -454,16 +445,34 @@ impl Calls {
     /// The answer to an `ask`. `age` is how many seconds ago the number was made, by a clock that goes on during sleep. With `wait`, a call
     /// that runs is waited for, for that long.
     pub fn became(&self, mac: &str, number: &str, age: Option<u64>, wait: Duration) -> Became {
+        self.became_while(mac, number, age, wait, || true)
+    }
+
+    /// The same, and it waits only while somebody `listens`. That is asked at each `look_again`, with the lock of the store held.
+    pub fn became_while(
+        &self,
+        mac: &str,
+        number: &str,
+        age: Option<u64>,
+        wait: Duration,
+        listens: impl Fn() -> bool,
+    ) -> Became {
         let until = Instant::now() + wait;
         let mut all = self.lock();
         loop {
             let became = all.ask(mac, number, age, (self.clock)());
             let left = until.saturating_duration_since(Instant::now());
-            if became != Became::Running || left.is_zero() {
+            if became != Became::Running || left.is_zero() || !listens() {
                 return became;
             }
             all = self.news.wait_timeout(all, left).unwrap().0;
         }
+    }
+
+    /// Those that wait see whether anybody still listens. The lock is taken, so that none misses it between its look and its wait.
+    pub fn look_again(&self) {
+        drop(self.lock());
+        self.news.notify_all();
     }
 }
 

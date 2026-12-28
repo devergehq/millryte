@@ -4,9 +4,8 @@
 //! and `broke` when it has ended, also for one that was replaced, and limit how many streams one connection has open.
 
 use super::check::Refused;
-use std::borrow::Borrow;
-use std::io::{Error, ErrorKind, Read, Result, Write};
-use std::os::fd::AsRawFd;
+pub use super::socket::Socket;
+use std::io::{Read, Result, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -26,38 +25,16 @@ pub trait Road: Send + Sync {
     fn open(&self) -> std::result::Result<Box<dyn Stream>, Refused>;
 }
 
-/// A socket on this Mac. **Read one only through this.** When the other side closes only its own direction, macOS sometimes does not wake one
-/// that waits in `read`, and it waits for good: about 40 times in 100,000. One that waits in `poll` is always woken.
-pub struct Socket<T>(pub T);
-
-impl<T: Borrow<UnixStream>> Read for Socket<T> {
-    fn read(&mut self, to: &mut [u8]) -> Result<usize> {
-        let mut c: &UnixStream = self.0.borrow();
-        let wait = match c.read_timeout()? {
-            Some(t) => i32::try_from(t.as_millis()).unwrap_or(i32::MAX).max(1),
-            None => -1,
-        };
-        let mut p = libc::pollfd {
-            fd: c.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        match unsafe { libc::poll(&mut p, 1, wait) } {
-            0 => Err(ErrorKind::WouldBlock.into()),
-            // Interrupted, too. Whoever reads tries again.
-            n if n < 0 => Err(Error::last_os_error()),
-            _ => c.read(to),
-        }
-    }
-}
-
-impl<T: Borrow<UnixStream>> Write for Socket<T> {
-    fn write(&mut self, all: &[u8]) -> Result<usize> {
-        self.0.borrow().write(all)
-    }
-    fn flush(&mut self) -> Result<()> {
-        Ok(())
-    }
+/// The Mac with the records, as the link sees it. **Each may be called on any thread, and none with a lock of the link held.**
+pub trait Answers: Send + Sync {
+    /// There is a new connection, with a number that is never used again. Before its first stream.
+    fn connected(&self, connection: u64);
+    /// Answers one stream, of which nothing was read yet, on a thread of its own. `mac` is the key that the connection has proved.
+    fn serve(&self, mac: &str, connection: u64, stream: Box<dyn Stream>);
+    /// It has ended, also if a new one has taken its place. Some of its streams may still be served.
+    fn broke(&self, connection: u64);
+    /// This Mac is not approved any more.
+    fn removed(&self, mac: &str);
 }
 
 impl Stream for Socket<UnixStream> {
@@ -73,6 +50,7 @@ impl Stream for Socket<UnixStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::ErrorKind;
     use std::net::Shutdown;
 
     /// With a plain `read` this fails after a few thousand.

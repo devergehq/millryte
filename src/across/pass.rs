@@ -6,6 +6,7 @@
 use super::calls::steady;
 use super::check::{Refused, LINE};
 use super::link::{Road, Socket};
+use crate::link::speaks::{self, fits, Fit, SPEAKS};
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::json;
@@ -32,6 +33,23 @@ const TELL: Duration = Duration::from_secs(150);
 
 /// The line to say, and whether the two fit. Given what the other one said.
 pub type Hello = dyn Fn(&str) -> (String, bool) + Send + Sync;
+
+/// The [`Hello`] of this app: a launcher or an agent's connection can be a release older or newer.
+pub fn hello(theirs: &str) -> (String, bool) {
+    #[derive(Deserialize)]
+    struct Line {
+        hello: speaks::Hello,
+    }
+    let ours = speaks::Hello {
+        speaks: SPEAKS,
+        millryte: crate::version(),
+        tools: Default::default(),
+        host: None,
+    };
+    let theirs = serde_json::from_str::<Line>(theirs).ok();
+    let fit = theirs.is_some_and(|t| matches!(fits(SPEAKS, t.hello.speaks), Fit::Fits(_)));
+    (json!({ "hello": ours }).to_string(), fit)
+}
 
 /// Answers at `calls.sock` from now on. The caller must be the only app in this folder.
 pub fn serve(home: &Path, hello: Arc<Hello>, road: Arc<dyn Road>) -> Result<()> {

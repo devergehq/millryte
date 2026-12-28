@@ -1,18 +1,17 @@
 //! What two Macs say to each other before the first call. One line of JSON at a time.
 
+pub use super::speaks::*;
 use quinn::{RecvStream, SendStream, VarInt};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 /// For a Mac that wants to be let in. It leads to a number on two screens, and to nothing else.
 pub const JOIN: &[u8] = b"millryte-join";
 /// For a Mac that is approved. No version in either: Macs that do not fit have to be able to say so.
 pub const LINK: &[u8] = b"millryte-link";
 
-/// A line of the joining step, and the hello of the link.
+/// A line of the joining step.
 pub const SHORT: usize = 4 << 10;
-pub const HELLO: usize = 16 << 10;
 
 /// Why a connection was closed. The numbers are part of the agreement: a new reason gets a new number.
 pub mod why {
@@ -36,55 +35,6 @@ pub mod why {
 
 pub fn code(n: u32) -> VarInt {
     VarInt::from_u32(n)
-}
-
-/// Which versions of the agreement between Macs a Millryte can follow: `link` is the newest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Speaks {
-    // Missing is 0, and 0 fits nobody.
-    #[serde(default)]
-    pub link: u32,
-    #[serde(default)]
-    pub oldest: u32,
-}
-
-pub const SPEAKS: Speaks = Speaks { link: 1, oldest: 1 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fit {
-    /// Both use this one.
-    Fits(u32),
-    UpdateThis,
-    UpdateOther,
-    /// What the other one said makes no sense, so nobody knows which one is too old.
-    Unknown,
-}
-
-/// The one rule, for joining and for the link, on both Macs.
-pub fn fits(mine: Speaks, theirs: Speaks) -> Fit {
-    if theirs.oldest == 0 || theirs.oldest > theirs.link {
-        Fit::Unknown
-    } else if mine.link < theirs.oldest {
-        Fit::UpdateThis
-    } else if theirs.link < mine.oldest {
-        Fit::UpdateOther
-    } else {
-        Fit::Fits(mine.link.min(theirs.link))
-    }
-}
-
-/// The first line on an approved connection, in both directions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Hello {
-    #[serde(flatten)]
-    pub speaks: Speaks,
-    pub millryte: String,
-    /// For messages to people, and never for a decision.
-    #[serde(default)]
-    pub tools: BTreeMap<String, String>,
-    /// Only from the Mac with the records: its name on the network now.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
