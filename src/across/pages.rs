@@ -597,12 +597,13 @@ mod tests {
         let (tell, closed) = channel();
         let wait = Mutex::new(wait);
         let (floor, _asked) = tool(move |c| {
+            // Not later: macOS refuses it once the other side has closed.
+            c.set_read_timeout(Some(LONG / 2)).unwrap();
             let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
             write!(c, "{head}6\r\nfirst\n\r\n").unwrap();
             let _ = wait.lock().unwrap().recv_timeout(LONG);
             // Only this shows that the reader is gone. After it the tool is silent for good.
             let _ = c.write_all(b"7\r\nsecond\n\r\n");
-            c.set_read_timeout(Some(LONG / 2)).unwrap();
             let n = c.read(&mut [0; 1]);
             let _ = tell
                 .send(matches!(n, Ok(0)) || n.is_err_and(|e| e.kind() != ErrorKind::WouldBlock));
