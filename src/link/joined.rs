@@ -277,12 +277,13 @@ async fn with(
         (NotJoined::Cut, Some(why::WRONG)) => NotJoined::Wrong,
         (e, _) => {
             let n = match &e {
-                NotJoined::Refused => why::REFUSED,
-                NotJoined::Versions(_) => why::VERSIONS,
-                NotJoined::Wrong => why::WRONG,
-                _ => why::DONE,
+                NotJoined::Versions(_) => code(why::VERSIONS),
+                NotJoined::Wrong => code(why::WRONG),
+                // The user has given up, or it took too long. The other user can have approved this Mac at that very moment, so the
+                // other one has to hear that it is not joined.
+                _ => goodbye(&i.lock(), &hex(id.as_bytes())),
             };
-            conn.close(code(n), b"");
+            conn.close(n, b"");
             e
         }
     })?;

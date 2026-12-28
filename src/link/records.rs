@@ -464,8 +464,10 @@ async fn asked(i: &Arc<Inner>, conn: &Connection) -> Result<(), u32> {
         }
     }
     i.approve(ticket)?;
-    wire::send(&mut to, &Line::Approved).await.map_err(cut)?;
-    let _ = to.finish();
+    // This fails if the other end has just gone. Whether it has left is looked at all the same: the Mac is on the list by now.
+    if wire::send(&mut to, &Line::Approved).await.is_ok() {
+        let _ = to.finish();
+    }
     // The other end closes it, once it has saved that.
     let _ = timeout(line, conn.closed()).await;
     if left(conn) {

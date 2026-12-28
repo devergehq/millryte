@@ -555,6 +555,109 @@ fn a_yes_to_the_number_can_be_taken_back_until_the_other_mac_has_approved() {
     assert!(hub.now().macs.is_empty() && mac.link.status().is_none());
 }
 
+/// How this Mac gives up a join after the user has said that the numbers are the same.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GivesUp {
+    AnotherNumber,
+    StopJoining,
+    TimeIsUp,
+}
+
+/// Laptop gives up at the moment when `hub` approves it: first a little before, and later with each round. It is on its way to join, and
+/// nobody has answered yet. Whether it has joined all the same.
+fn gives_up_while_it_is_approved(mac: &Mac, hub: &Mac, how: GivesUp, round: u32) -> bool {
+    let q = hub.question();
+    mac.number();
+    let shown = Instant::now();
+    mac.same(true);
+    let said = std::thread::scope(|t| {
+        if how == GivesUp::TimeIsUp {
+            // It counts from the moment when the number was shown there.
+            let end = shown + mac.pace.people + Duration::from_millis(2) * round;
+            let before = Duration::from_millis(15);
+            std::thread::sleep(end.saturating_duration_since(Instant::now() + before));
+            hub.link.answer(q.ticket, true);
+            return None;
+        }
+        t.spawn(|| hub.link.answer(q.ticket, true));
+        // Saving and the way over the network take a few milliseconds.
+        std::thread::sleep(Duration::from_micros(700) * round);
+        Some(match how {
+            GivesUp::AnotherNumber => mac.link.same_number(&q.number, false),
+            _ => mac.link.stop_joining(),
+        })
+    });
+    becomes("it does not end", || {
+        let now = mac.link.status().and_then(|s| s.joining);
+        matches!(now, None | Some(Joining::Failed { .. }))
+    });
+    // What is still on its way arrives.
+    std::thread::sleep(Duration::from_millis(300));
+    let to = mac.link.status().and_then(|s| s.joined);
+    let joined = to.is_some_and(|j| j.name == hub.name && j.host == hub.at());
+    match said {
+        Some(Answered::Already(name)) => assert!(joined && name == hub.name, "{how:?} {round}"),
+        // Before, it can have been joined to this very Mac.
+        Some(Answered::InTime) => {}
+        Some(Answered::Over) => panic!("{how:?} {round}: over"),
+        None => {}
+    }
+    joined
+}
+
+fn each_way(rounds: u32, f: impl Fn(GivesUp, u32, Pace) + Sync) {
+    let short = Pace {
+        people: Duration::from_secs(3),
+        ..PACE
+    };
+    std::thread::scope(|t| {
+        let f = &f;
+        t.spawn(move || (0..rounds).for_each(|n| f(GivesUp::AnotherNumber, n, PACE)));
+        t.spawn(move || (0..rounds).for_each(|n| f(GivesUp::StopJoining, n, PACE)));
+        t.spawn(move || (0..rounds.min(4)).for_each(|n| f(GivesUp::TimeIsUp, n, short)));
+    });
+}
+
+/// Whoever comes first, both Macs have to agree in the end.
+#[test]
+fn giving_up_at_the_moment_of_the_approval_leaves_both_macs_agreed() {
+    each_way(12, |how, round, pace| {
+        let (hub, mac) = (Mac::new("Studio"), Mac::with("Laptop", pace));
+        hub.link.let_join();
+        mac.link.join(&hub.at()).unwrap();
+        let joined = gives_up_while_it_is_approved(&mac, &hub, how, round);
+        let on = hub.link.status().is_some_and(|s| !s.macs.is_empty());
+        assert_eq!(on, joined, "{how:?} {round}");
+    });
+}
+
+/// It is still joined by its old entry, so the other Mac must not take it off the list.
+#[test]
+fn giving_up_a_second_join_to_the_same_mac_keeps_the_first() {
+    each_way(4, |how, round, pace| {
+        let (mut hub, mac) = (Mac::new("Studio"), Mac::with("Laptop", pace));
+        mac.joins(&hub);
+        joins_while_the_old_link_comes_back(&mut hub, &mac, None);
+        gives_up_while_it_is_approved(&mac, &hub, how, round);
+        assert_eq!(hub.now().macs.len(), 1, "{how:?} {round}");
+        mac.state(LinkState::Connected);
+    });
+}
+
+#[test]
+fn giving_up_a_join_to_another_mac_keeps_the_link_to_the_first() {
+    each_way(4, |how, round, pace| {
+        let (mut old, new) = (Mac::new("Studio"), Mac::new("Mini"));
+        let mac = Mac::with("Laptop", pace);
+        mac.joins(&old);
+        joins_while_the_old_link_comes_back(&mut old, &mac, Some(&new));
+        let joined = gives_up_while_it_is_approved(&mac, &new, how, round);
+        let has = |m: &Mac| m.link.status().is_some_and(|s| !s.macs.is_empty());
+        assert_eq!((has(&new), has(&old)), (joined, !joined), "{how:?} {round}");
+        mac.state(LinkState::Connected);
+    });
+}
+
 /// Without a limit, somebody in the middle could begin again and again until the number is the one on the other screen, and hang up
 /// before anything is seen here.
 #[test]
