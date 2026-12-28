@@ -472,7 +472,7 @@ impl Link {
 
     /// Reads what is kept, and takes up from there. In normal mode that is nothing at all.
     pub fn start(with: With) -> Link {
-        let mode = match keep::load(&with.home, &(with.name)()) {
+        let mode = match keep::load(&with.home, &with.name) {
             Ok(Found::Nothing) => Mode::Normal,
             Ok(Found::Good(b, k)) => Mode::Known(b, k),
             Ok(Found::JoinAgain(b)) => Mode::JoinAgain(b),
@@ -647,6 +647,10 @@ impl Inner {
 
     /// The name in `mac.json` stands on what this Mac's agents write, so it follows the one in System Settings.
     fn called(&self, s: &mut State) {
+        // In normal mode macOS is not even asked.
+        if !matches!(s.mode, Mode::Known(..)) {
+            return;
+        }
         let name = (self.with.name)();
         if matches!(&s.mode, Mode::Known(b, _) if b.name != name) {
             if let Err(e) = s.keep(self, |b| b.name = name) {
@@ -936,5 +940,22 @@ mod tests {
         lets(known(), &id);
         link.shut_down();
         assert_eq!(link.0.lock().lets(&id), Lets::NotNow);
+    }
+
+    #[test]
+    fn a_mac_on_its_own_is_not_even_asked_for_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = Link::start(With {
+            home: dir.path().into(),
+            real: true,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| panic!("nobody is to hear it")),
+            tools: Box::new(|| panic!("nobody is to hear them")),
+        });
+        assert_eq!(link.status(), None);
+        link.shut_down();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

@@ -235,8 +235,8 @@ fn named(at: PathBuf) -> impl Fn(Error) -> Error {
 }
 
 /// An error means: nobody knows whether this Mac has joined another. Then nothing may be opened, and nothing taken as normal.
-/// `name` is what this Mac is called now, for a list that is begun anew.
-pub fn load(home: &Path, name: &str) -> Result<Found> {
+/// `name` says what this Mac is called now. It is asked only for a list that is begun anew.
+pub fn load(home: &Path, name: &dyn Fn() -> String) -> Result<Found> {
     let Some(b) = book(home).map_err(named(file(home)))? else {
         return Ok(Found::Nothing);
     };
@@ -251,7 +251,7 @@ pub fn load(home: &Path, name: &str) -> Result<Found> {
             crate::tell!("millryte: the list of Macs belongs to another Mac or another key. It is kept as {}", aside.display());
             write(&aside, &serde_json::to_vec_pretty(&b)?)?;
             let k = new_key(home).map_err(named(key_file(home)))?;
-            let mut mine = fresh(&k, name);
+            let mut mine = fresh(&k, &name());
             mine.more = b.more;
             save(home, &mine)?;
             Ok(Found::Good(Box::new(mine), k))
@@ -302,7 +302,7 @@ mod tests {
     }
 
     fn good(h: &Path) -> (Book, Key) {
-        match load(h, "Now").unwrap() {
+        match load(h, &|| "Now".into()).unwrap() {
             Found::Good(b, k) => (*b, k),
             _ => panic!("not good"),
         }
@@ -343,7 +343,10 @@ mod tests {
     #[test]
     fn both_files_are_for_this_user_only_and_come_back_the_same() {
         let h = home();
-        assert!(matches!(load(h.path(), "Now").unwrap(), Found::Nothing));
+        assert!(matches!(
+            load(h.path(), &|| "Now".into()).unwrap(),
+            Found::Nothing
+        ));
         let (mut b, k) = begin(h.path(), "This").unwrap();
         assert!(!file(h.path()).exists(), "nothing has come of it yet");
         b.macs.push(mac());
@@ -384,12 +387,12 @@ mod tests {
             text(&half),
         ] {
             write(&file(h.path()), wrong.as_bytes()).unwrap();
-            assert!(load(h.path(), "Now").is_err(), "{wrong}");
+            assert!(load(h.path(), &|| "Now".into()).is_err(), "{wrong}");
         }
         write(&file(h.path()), normal.as_bytes()).unwrap();
         good(h.path());
         write(&key_file(h.path()), b"{\"key\":\"secret").unwrap();
-        let Err(e) = load(h.path(), "Now") else {
+        let Err(e) = load(h.path(), &|| "Now".into()) else {
             panic!()
         };
         assert_eq!(e.to_string(), "mac.key: it is damaged");
@@ -403,12 +406,12 @@ mod tests {
         let open = |p: &Path, m| std::fs::set_permissions(p, PermissionsExt::from_mode(m)).unwrap();
         for at in [file(h.path()), key_file(h.path())] {
             open(&at, 0o644);
-            assert!(load(h.path(), "Now").is_err());
+            assert!(load(h.path(), &|| "Now".into()).is_err());
             open(&at, 0o600);
             let real = h.path().join("elsewhere");
             std::fs::rename(&at, &real).unwrap();
             symlink(&real, &at).unwrap();
-            assert!(load(h.path(), "Now").is_err(), "through a link");
+            assert!(load(h.path(), &|| "Now".into()).is_err(), "through a link");
             std::fs::rename(&real, &at).unwrap();
         }
         good(h.path());
@@ -451,11 +454,11 @@ mod tests {
         good(h.path());
         from_another_mac(h.path());
         assert!(
-            matches!(load(h.path(), "Now").unwrap(), Found::JoinAgain(b) if b.role == Role::Joined)
+            matches!(load(h.path(), &|| "Now".into()).unwrap(), Found::JoinAgain(b) if b.role == Role::Joined)
         );
         std::fs::remove_file(key_file(h.path())).unwrap();
         assert!(matches!(
-            load(h.path(), "Now").unwrap(),
+            load(h.path(), &|| "Now".into()).unwrap(),
             Found::JoinAgain(_)
         ));
     }
@@ -476,7 +479,7 @@ mod tests {
         let (mut b, _) = begin(h.path(), "Mac").unwrap();
         b.macs = vec![mac()];
         save(h.path(), &b).unwrap();
-        assert!(load(h.path(), "Mac").is_ok());
+        assert!(load(h.path(), &|| "Mac".into()).is_ok());
         let text: Value = serde_json::from_slice(&std::fs::read(file(h.path())).unwrap()).unwrap();
         for id in [&text["id"], &text["macs"][0]["id"]] {
             let id = id.as_str().unwrap();
@@ -487,7 +490,7 @@ mod tests {
         for wrong in [b.id.clone(), good.to_uppercase(), good[1..].into()] {
             b.macs[0].id = wrong;
             save(h.path(), &b).unwrap();
-            assert!(load(h.path(), "Mac").is_err());
+            assert!(load(h.path(), &|| "Mac".into()).is_err());
         }
     }
 }
