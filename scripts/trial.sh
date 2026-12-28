@@ -5,7 +5,8 @@
 #   scripts/trial.sh build <empty folder>          with the real tools: make it, check it and pack it. Starts no app
 #   scripts/trial.sh build --asks <empty folder>   a second, small one with stand-ins: only for macOS's question about the local network
 #
-# On each Mac, unpack that with `ditto -x -k <name>.zip /Users/Shared`. Millryte's repository is not needed there. `trial.sh` is then in
+# On each Mac, unpack that with `ditto -x -k <name>.zip /Users/Shared`. **The folder must not be there before**: ditto would put the new
+# files among the old ones. `check` and `show` refuse that. Millryte's repository is not needed there. `trial.sh` is then in
 # the folder of the trial:
 #
 #   trial.sh check             is it whole, does it name only what is its own, and is each tool kept in? Starts no app
@@ -15,7 +16,8 @@
 #   trial.sh watch             writes what the menu says to watch.log, with the time, whenever it changes. Until `end`
 #   trial.sh end               stop it, remove it and the folder, and say whether anything is left
 #
-# **The real tools cannot get at the user's own records.** scripts/trial-tool.c stands in the place of each and shuts it in before it starts.
+# **The real tools cannot get at the user's own records.** scripts/trial-tool.c is linked into each and shuts it in
+# before its first line, also when somebody starts the file by hand.
 #
 # `end` takes the logs away as well. It leaves what macOS itself has kept: the answer about the local network, and the firewall's.
 # For another trial raise the number in ID and NAME, so that macOS takes it for an app that it does not know yet.
@@ -27,12 +29,15 @@ LINK=47342 # What a test copy takes when nothing is set.
 PLACE=/Users/Shared # The same path on every Mac, whatever its user is called. The table and the tools have it built in.
 PATIENCE=20 # Seconds for one answer of macOS or of the app.
 TOOLS=(drafting-desk review-desk floor rulebook)
+# The app and its command get none of this terminal's settings: MILLRYTE_HOME would lead them to another Millryte.
+CLEAN=(env -i HOME="${HOME:-}" PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8)
 TITLES=("Drafting Desk" "Review Desk" "Floor" "Rulebook")
 STORES=(.drafting-desk/desk.db .review-desk/review-desk.db .floor/floor.db .rulebook/rulebook.db)
 VARIABLES=(DRAFTING_DESK_DB REVIEW_DESK_DB FLOOR_DB RULEBOOK_DB)
 # The real tools of this trial, from their shared branches.
 COMMITS=(b21416dcbdee62fb9c3d03e028a32b42bb089b28 0fc2dd1576d21a0a2d6ab616df4919d5d0c2c13d
   779903b71526050d20e16ecefda67b46a48acc78 f47e87e7de521c4d4315127a717dfb9b4ea7d9a8)
+PACKAGES=(drafting-desk-cli review-desk floor rulebook)
 BRANCHES=(several-macs several-macs several-macs work/several-macs)
 REAL=au.com.deverge.millryte
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
@@ -90,7 +95,7 @@ ours() {
 no_mark() { local all; all="$(xattr -r "$1" 2>/dev/null)" || return 1; [[ "$all" != *com.apple.quarantine* ]]; }
 
 whole() { # <folder>
-  local app="$1/Millryte.app" r
+  local app="$1/Millryte.app" r t
   r="$app/Contents/Resources/millryte.json"
   that "the table names only this trial's own folder, ports and programs" own_table "$r"
   that "the app has the same table built in" built_in "$app/Contents/MacOS/Millryte" "$r"
@@ -98,23 +103,36 @@ whole() { # <folder>
   that "the signature is whole, for everything inside" signed "$app"
   that "it is signed by Deverge, for this trial" ours "$app"
   that "it has no mark of a download" no_mark "$1"
+  for t in "${TOOLS[@]}"; do that "$t shuts itself in" walled "$app/Contents/Helpers/$t"; done
 }
 
-# Each tool says so itself, after it has tried to get out: see scripts/trial-tool.c. With a real tool in its place, or anything else, this fails.
+# Wherever it lies: while the trial's own folder is not there yet, it refuses to start. A tool without the wall does not know the question.
+walled() { # <program>
+  local said; said="$(within $PATIENCE "${CLEAN[@]}" "$1" --kept-in 2>&1)"
+  [[ "$said" == "${1##*/} is kept in $PLACE/$NAME" || "$said" == "${1##*/}: this is a trial, and its folder is not there. It was not started." ]]
+}
+# Each tool says so itself, after it has tried to get out: see scripts/trial-tool.c.
 kept_in() { # <tool>
   [[ "$(within $PATIENCE "$APP/Contents/Helpers/$1" --kept-in 2>&1)" == "$1 is kept in $DIR" ]]
 }
 only_mine() { [[ "$(stat -f '%u %Lp' "$DIR")" == "$(id -u) 700" ]]; }
+# Until the first `show`, nothing may be in the folder but what was unpacked. `shown` names the build that was shown.
+unmixed() {
+  [[ -s "$DIR/build" ]] || return 1
+  if [[ -e "$DIR/shown" ]]; then cmp -s "$DIR/build" "$DIR/shown"; return; fi
+  [[ "$(cd "$DIR" && find . -mindepth 1 -maxdepth 1 ! -name .DS_Store | LC_ALL=C sort | xargs)" == "./Millryte.app ./build ./tmp ./trial ./trial.sh" ]]
+}
 ready() {
   local t
   whole "$DIR"
+  that "it was unpacked into a folder of its own, with nothing old in it" unmixed
   that "only this user can open its folder" only_mine
   for t in "${TOOLS[@]}"; do that "$t can reach nothing outside of it" kept_in "$t"; done
 }
 
 # The commits are on shared branches and not on the main ones, so scripts/build-tools.sh does not take them. No dashboards: this trial
 # shows no page.
-real_tools() { # <where to put them>
+real_tools() { # <where to put them> <what keeps them in>
   local i t rust src
   WORK="$(new_folder)" || return 1
   trap 'rm -rf -- "${WORK:?}"' EXIT
@@ -126,7 +144,8 @@ real_tools() { # <where to put them>
     mkdir -p "$src" && git init -q --template= "$src" \
       && GIT_TERMINAL_PROMPT=0 git -C "$src" fetch -q --no-tags "https://github.com/devergehq/$t.git" "${BRANCHES[i]}" \
       && git -C "$src" merge-base --is-ancestor "${COMMITS[i]}" FETCH_HEAD && git -C "$src" checkout -q --detach "${COMMITS[i]}" \
-      && (cd "$src" && clean "$WORK" "$rust" CARGO_BUILD_JOBS=4 cargo build -q --release --locked --bin "$t" --target-dir "$WORK/target/$t") \
+      && (cd "$src" && clean "$WORK" "$rust" CARGO_BUILD_JOBS=4 cargo rustc -q --release --locked -p "${PACKAGES[i]}" --bin "$t" \
+        --target-dir "$WORK/target/$t" -- -C link-arg="$2") \
       && cp "$WORK/target/$t/release/$t" "$1/$t" || return 1
   done
 }
@@ -143,26 +162,23 @@ build() { # [--asks] <empty folder>
   [[ -f "$root/scripts/bundle-mac.sh" ]] || fail "build needs Millryte's repository"
   [[ -d "${1:-}" && -z "$(ls -A "$1")" ]] || fail "build needs a folder that is empty"
   out="$(cd "$1" && pwd -P)" && pack="$out/$NAME"
-  mkdir -p "$pack/tools" "$pack/tmp" "$out/tools" && chmod 700 "$pack" || exit 1
+  mkdir -p "$pack/tmp" "$out/tools" && chmod 700 "$pack" || exit 1
   table > "$out/table.json"
-  local t says
+  local t wall="$out/wall.o"
+  cc -c -Wall -Werror -DDIR="\"$PLACE/$NAME\"" -o "$wall" "$root/scripts/trial-tool.c" || fail "what keeps the tools in cannot be built"
   if [[ -n "$asks" ]]; then
-    cargo build -q --release --manifest-path "$root/Cargo.toml" --bin stand-in || fail "the stand-in cannot be built"
-    for t in "${TOOLS[@]}"; do cp "${CARGO_TARGET_DIR:-$root/target}/release/stand-in" "$pack/tools/$t" || exit 1; done
+    cargo rustc -q --release --manifest-path "$root/Cargo.toml" --bin stand-in -- -C link-arg="$wall" || fail "the stand-in cannot be built"
+    for t in "${TOOLS[@]}"; do cp "${CARGO_TARGET_DIR:-$root/target}/release/stand-in" "$out/tools/$t" || exit 1; done
   else
     # shellcheck source=scripts/release-lib.sh
     . "$root/scripts/release-lib.sh"
-    real_tools "$pack/tools" || fail "the tools cannot be built"
+    real_tools "$out/tools" "$wall" || fail "the tools cannot be built"
   fi
-  for t in "${TOOLS[@]}"; do
-    says="$(env -i HOME="$out/tools" PATH=/usr/bin:/bin MILLRYTE_SAFE_MODE=1 "$pack/tools/$t" --version < /dev/null)" || fail "$t does not say its version"
-    cc -Wall -Werror -DTOOL="\"$t\"" -DSAYS="\"$says\"" -DDIR="\"$PLACE/$NAME\"" -o "$out/tools/$t" "$root/scripts/trial-tool.c" \
-      || fail "what keeps $t in cannot be built"
-  done
   # A release build has no hooks for tests in it.
   PROFILE=release "$root/scripts/bundle-mac.sh" --test "$ID" "$out/table.json" "$out/tools" "$pack" || fail "the app cannot be built"
   sed -e "s/^ID=.*/ID=$ID/" -e "s/^NAME=.*/NAME=$NAME/" "$root/scripts/trial.sh" > "$pack/trial.sh" && chmod 755 "$pack/trial.sh" || exit 1
   echo "$ID" > "$pack/trial"
+  uuidgen > "$pack/build" || exit 1
   whole "$pack"
   # And once more as the other Mac gets it.
   (cd "$out" && ditto -c -k --sequesterRsrc --keepParent "$NAME" "$NAME.zip") && mkdir "$out/unpacked" \
@@ -205,7 +221,8 @@ ask_lsof() { # <the line that has to be there> <arguments...>
 }
 
 # The trial's programs: by the whole path of the file, and not by a name or by words in the command line. `ps` gives no folder for the app
-# that macOS has started, and for such ones `lsof` is asked which file they run.
+# that macOS has started, and for such ones `lsof` is asked which file they run. Whoever starts a program under a made-up name from this
+# folder is ended with it: nobody does that by accident.
 look_mine() {
   local at all code pid state comm me="" ask=$$ found="" line
   at="$(cd "$DIR" && pwd -P)" || fail "$DIR cannot be opened"
@@ -253,13 +270,14 @@ facts() {
   else echo "      launchctl could not say whether the installed Millryte runs"; fi
 }
 
-runs() { [[ "$(within 10 "$APP/Contents/Helpers/millryte" status 2>/dev/null)" == *"TEST COPY"* ]]; }
+runs() { [[ "$(within 10 "${CLEAN[@]}" "$APP/Contents/Helpers/millryte" status 2>/dev/null)" == *"TEST COPY"* ]]; }
 show() {
   is_ours || fail "$DIR is not there, or not this trial's"
   facts; ready
   if no_job; then look_ports; that "nobody uses its ports" test -z "$FOUND"; fi
   [[ $BAD == 0 ]] || fail "not started"
-  within 60 "$APP/Contents/MacOS/Millryte" || fail "macOS did not start it. Run \`end\` before you try again"
+  cp "$DIR/build" "$DIR/shown" || exit 1
+  within 60 "${CLEAN[@]}" "$APP/Contents/MacOS/Millryte" || fail "macOS did not start it. Run \`end\` before you try again"
   that "it runs, and says that it is a test copy" soon 25 runs
   exit $BAD
 }
@@ -269,7 +287,7 @@ run() { # <tool or millryte> <argument...>
   local t="$1"; shift
   [[ " ${TOOLS[*]} millryte " == *" $t "* ]] || fail "there is no command $t in this trial"
   # `millryte call` is the launcher's. Everything else of it is the app's own.
-  if [[ "$t" == millryte && "${1:-}" != call ]]; then exec "$APP/Contents/Helpers/millryte" "$@"; fi
+  if [[ "$t" == millryte && "${1:-}" != call ]]; then exec "${CLEAN[@]}" "$APP/Contents/Helpers/millryte" "$@"; fi
   mkdir -p "$DIR/bin" && ln -sfn ../.millryte/launcher "$DIR/bin/$t" || exit 1
   cd "$DIR" && exec env -i HOME="$DIR" PATH="$DIR/bin:/usr/bin:/bin" LANG=en_US.UTF-8 CLAUDE_CODE_SESSION_ID="${TRIAL_AS:-trial}" "$DIR/bin/$t" "$@"
 }
@@ -288,7 +306,7 @@ watch() {
   local now before=""
   exec >> "$DIR/watch.log" 2>&1
   while is_ours && [[ -x "$APP/Contents/Helpers/millryte" ]]; do
-    now="$(within 10 "$APP/Contents/Helpers/millryte" status 2>&1)"
+    now="$(within 10 "${CLEAN[@]}" "$APP/Contents/Helpers/millryte" status 2>&1)"
     if [[ "$now" != "$before" ]]; then printf '%s\n%s\n\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$now"; before="$now"; fi
     sleep 1
   done
@@ -314,7 +332,7 @@ end() {
   look_job; look_mine; look_ports
   # Each step on its own, because the trial can have stopped anywhere.
   if [[ -x "$APP/Contents/MacOS/Millryte" ]]; then
-    within $PATIENCE "$APP/Contents/MacOS/Millryte" --unregister; code=$?
+    within $PATIENCE "${CLEAN[@]}" "$APP/Contents/MacOS/Millryte" --unregister; code=$?
     if [[ $code == 124 ]]; then echo "      the app gave no answer in $PATIENCE seconds, so its login item is removed without it"
     elif [[ $code != 0 ]]; then echo "      the app could not remove its login item, so that is done without it"; fi
     [[ $code != 0 ]] || soon 20 no_job
