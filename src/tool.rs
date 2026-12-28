@@ -3,6 +3,7 @@
 //! Everything that happens arrives as a message, and every wait is a time in `Phase`, so there is one place where
 //! the tool's state changes.
 
+use crate::across::front::{Front, Names};
 use crate::config::{Timing, ToolConfig};
 use crate::health::{self, Health};
 use crate::link::keep;
@@ -34,6 +35,8 @@ pub enum Msg {
     /// show meanwhile. The sender hears back once there is no process.
     Hold(&'static str, Sender<()>),
     Release,
+    /// `mac.json` has just changed. After a join without leaving first, no `Hold` came before this.
+    Role,
     /// Whether the tool accepts changes, from now on and after every start.
     Changes(bool),
     /// The custom host name to run with, or none.
@@ -161,6 +164,8 @@ pub struct Runner {
     pub changes: bool,
     /// The custom host name to begin with.
     pub hostname: Option<String>,
+    /// Shows the pages of the other Mac while this one has joined it.
+    pub front: Arc<Front>,
 }
 
 struct Machine {
@@ -190,7 +195,7 @@ struct Machine {
     /// The app's last line in the tool's log, so that a port that stays taken is not written every 10 seconds.
     logged: RefCell<String>,
     /// The Mac with the records, while this one has joined it. The tool does not run then.
-    elsewhere: Option<String>,
+    elsewhere: Option<keep::Away>,
 }
 
 impl Runner {
@@ -228,6 +233,10 @@ impl Runner {
                 }
                 Some(Msg::Release) => {
                     m.release();
+                    false
+                }
+                Some(Msg::Role) => {
+                    m.role_changed();
                     false
                 }
                 Some(Msg::Changes(yes)) => {
@@ -398,11 +407,25 @@ impl Machine {
         }
     }
 
+    /// Its port shows the pages of the Mac that this one has joined now. One that is held still looks when it is released, and every other
+    /// one at its next start.
+    fn role_changed(&mut self) {
+        if matches!(self.phase, Phase::Down) && self.is_elsewhere() {
+            self.launch();
+        }
+    }
+
     fn rename(&mut self, hostname: Option<String>) {
         if self.hostname != hostname {
             self.hostname = hostname;
             if matches!(self.phase, Phase::Up(_)) {
                 self.stop(Then::Start);
+            } else if self.elsewhere.is_some() {
+                self.placeholder = None;
+                self.not_running();
+                if self.is_elsewhere() {
+                    self.shared(|s| s.status.hostname = self.hostname.clone());
+                }
             }
         }
     }
@@ -490,14 +513,30 @@ impl Machine {
 
     fn not_running(&mut self) {
         if let (Some(l), None) = (&self.ports, &self.placeholder) {
-            let title = &self.r.tool.title;
-            let says = match &self.elsewhere {
-                Some(mac) => format!(
-                    "This Mac has joined {mac}, and {title} uses the records there. Open {title} on that Mac.\n"
-                ),
-                None => format!("{title} is not running. Start it from the Millryte menu.\n"),
+            let t = &self.r.tool;
+            let answers = match &self.elsewhere {
+                Some(away) => {
+                    let (home, joining) = (self.r.home.clone(), away.joining.clone());
+                    let still = move || keep::still(&home, &joining);
+                    Placeholder::with(
+                        l,
+                        self.r.front.serves(Names {
+                            tool: t.name.clone(),
+                            title: t.title.clone(),
+                            port: t.port,
+                            hostname: self.hostname.clone(),
+                            mac: away.to.clone(),
+                            cookies: format!("millryte-{}-", away.joining),
+                            still: Box::new(still),
+                        }),
+                    )
+                }
+                None => {
+                    let says = "is not running. Start it from the Millryte menu.";
+                    Placeholder::start(l, format!("{} {says}\n", t.title))
+                }
             };
-            match Placeholder::start(l, says) {
+            match answers {
                 Ok(p) => self.placeholder = Some(p),
                 Err(e) => crate::tell!(
                     "millryte: {}: cannot answer on its port: {e}",
@@ -512,19 +551,22 @@ impl Machine {
     }
 
     /// `to`: the Mac that this one has joined, as `mac.json` says. Then no tool starts (A12 of the agreement between two Macs), and its
-    /// port says why.
-    fn stays_down(&mut self, to: Option<String>) -> bool {
+    /// port shows the pages of that Mac.
+    fn stays_down(&mut self, to: Option<keep::Away>) -> bool {
         if self.elsewhere != to {
             self.elsewhere = to;
             self.placeholder = None;
             self.not_running();
         }
-        let Some(mac) = &self.elsewhere else {
+        let Some(away) = &self.elsewhere else {
             return false;
         };
-        let what = format!("Uses the records on {mac}");
+        let what = format!("Uses the records on {}", away.to);
         self.phase = Phase::Down;
-        self.set(State::Elsewhere, &what, None);
+        // The menu opens the page by its custom name.
+        self.set_and(State::Elsewhere, &what, None, |s| {
+            s.status.hostname = self.hostname.clone();
+        });
         true
     }
 
@@ -546,7 +588,7 @@ impl Machine {
         }
         // Only so that nothing is asked of the login shell for it. A file that cannot be read now says nothing, and `launch_with` decides.
         if let Ok(away) = keep::away(&self.r.home) {
-            if self.stays_down(away.map(|a| a.to)) {
+            if self.stays_down(away) {
                 return;
             }
         }
@@ -924,6 +966,7 @@ mod tests {
         let mut m = Machine::new(Runner {
             changes: true,
             hostname: Some(NAME.into()),
+            front: Arc::default(),
             shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
             tool,
             timing: Timing::default(),
@@ -987,6 +1030,7 @@ mod tests {
             let mut m = Machine::new(Runner {
                 changes: true,
                 hostname: None,
+                front: Arc::default(),
                 shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
                 tool,
                 timing: Timing::default(),
@@ -1025,6 +1069,7 @@ mod tests {
         let mut m = Machine::new(Runner {
             changes: true,
             hostname: None,
+            front: Arc::default(),
             shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
             tool,
             timing: Timing {
@@ -1068,6 +1113,7 @@ mod tests {
         let mut m = Machine::new(Runner {
             changes: true,
             hostname: None,
+            front: Arc::default(),
             shared: Arc::new(Mutex::new(Shared::new(&tool, d.path()))),
             tool,
             timing: Timing::default(),
@@ -1091,6 +1137,62 @@ mod tests {
         spawn::signal(pid, libc::SIGKILL);
         let told = told.expect("a write to a full pipe waits");
         assert!(told > 0 && told < 10_000, "{told}");
+    }
+
+    #[test]
+    fn on_a_joined_mac_the_port_answers_for_the_other_one_by_the_names_of_now() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("logs")).unwrap();
+        keep::has_joined(d.path(), "one");
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let tool: ToolConfig = serde_json::from_value(serde_json::json!({
+            "name": "floor", "title": "Floor", "port": port, "program": "/bin/cat"
+        }))
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = Arc::new(Mutex::new(Shared::new(&tool, d.path())));
+        let mut m = Machine::new(Runner {
+            changes: true,
+            hostname: Some("old.example.test".into()),
+            front: Arc::default(),
+            shared: shared.clone(),
+            tool,
+            timing: Timing::default(),
+            home: d.path().into(),
+            helper: "/no/such/helper".into(),
+            tx,
+            rx,
+        });
+        m.ports = Some(ports::tests::hold_again(port));
+        // No link leads anywhere here, so whoever may ask is told to wait.
+        let says = |host: &str| {
+            use std::io::Read;
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(c, "GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+            let mut all = String::new();
+            c.read_to_string(&mut all).unwrap();
+            all
+        };
+        let waits = |host: &str| says(host).contains("Millryte is still starting");
+        let name = || {
+            let s = shared.lock().unwrap();
+            (s.status.state, s.status.hostname.clone())
+        };
+        let own = format!("floor.localhost:{port}");
+        m.not_running();
+        assert!(says(&own).contains("Floor is not running. Start it from the Millryte menu."));
+        m.launch();
+        assert!(waits(&own) && waits("old.example.test"));
+        assert_eq!(name(), (State::Elsewhere, Some("old.example.test".into())));
+        m.rename(Some("new.example.test".into()));
+        assert!(waits(&own) && waits("new.example.test"));
+        assert!(says("old.example.test").starts_with("HTTP/1.1 403 "));
+        assert_eq!(name(), (State::Elsewhere, Some("new.example.test".into())));
+        // It has left. Until the tool runs, its port says what it says on any Mac.
+        assert!(!m.stays_down(None));
+        assert!(says(&own).contains("Floor is not running. Start it from the Millryte menu."));
     }
 
     #[test]

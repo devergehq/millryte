@@ -362,7 +362,7 @@ that can be seconds. A call of another Mac is written down without that lock, so
 ### Old records
 
 A Mac that joins another one uses the records there. **Its own are set aside, untouched, and come back when it leaves.** No tool runs on it
-meanwhile: the menu says "Uses the records on Studio", and a tool's port answers with 503 and the same in words.
+meanwhile: the menu says "Uses the records on Studio", and at a tool's port Millryte itself shows the pages of that Mac (`src/across/front.rs`).
 
 They are in `~/.millryte/old-records/<time>/`, a folder for each tool, with everything that was in it. `about.json` beside them has how many rows
 each table had, and the size and checksum of each store. `mac.json` names the folder.
@@ -786,4 +786,4 @@ The tests in `together::` are about `millryte mcp`, which a launcher up to 0.13.
 Putting the commands on PATH.
 
 Using the tools of another Mac, as [mac-agreement.md](mac-agreement.md) describes it. What passes calls on and answers them is in `src/across/`, and the
-link carries it. The Mac with the records gives out the tools' pages to read (`pages.rs`) and makes changes on them (`change.rs`), and nobody asks for either yet. What is missing: files, the pages on a joined Mac, and notices.
+link carries it. The Mac with the records gives out the tools' pages to read (`pages.rs`) and makes changes on them (`change.rs`), and a joined Mac shows them at the usual addresses (`front.rs`). What is missing: signing in to them from the menu, and notices.

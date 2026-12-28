@@ -6,7 +6,7 @@ This is version **1** of the link.
 
 - **The Mac with the records** has the four stores. **A joined Mac** has none in use, and passes every call on.
 - *Must* means a test fails without it. The design says why; `D-` and `R-` numbers point there.
-- It is the text that the app and the tools are built from. Not built yet: files that come back (DEV-1996), notices (DEV-1997), of the pages (DEV-1998) everything on the joined Mac, and moving the records (DEV-2006).
+- It is the text that the app and the tools are built from. Not built yet: files that come back (DEV-1996), notices (DEV-1997), signing in to a page from the menu (DEV-1998), and moving the records (DEV-2006).
 - A Mac that never joined another one is in **normal mode**. For it, [nothing changes](#10-normal-mode).
 
 | Part | The answer in one line |
@@ -257,7 +257,7 @@ On a joined Mac, Millryte holds the tools' usual ports, on that Mac only, and pa
 
 - **It checks `Host` and `Origin` itself**, by [the table](tool-agreement.md#1-ports-and-names) and with its own names. On the other side
   `Host` becomes the tool's `address`, and `Origin`, if there was one, too. In answers, that address becomes the one the browser asked.
-  So a [custom name](custom-hosts.md) needs to be known on its own Mac only.
+  So a [custom name](custom-hosts.md) needs to be known on its own Mac only. What else it asks of a request is [below](#what-the-joined-mac-lets-through).
 - **`GET` and `HEAD` are `page` exchanges.** They have no number, and their answer has no limit in size or time, so live parts of a page stay open.
 - **Everything else is a call**, with a number, of kind `page`. If the answer got lost, the joined Mac [asks](#after-a-break), and the page gets `502` with a text: "This was done. Load the page again", or "It is not known whether this was done. Load the page again and look".
   [What the status says](#a-change-on-a-page) decides which.
@@ -287,6 +287,46 @@ A Millryte from before this field never sends it, and one that does not know it 
 A Mac that falls asleep, or a link that breaks without a word, says no such thing. **After 15 seconds without a sign of life the connection ends**, and all its pages with it.
 
 *Test.* Open as many pages of a silent tool as one Mac may, and give them up: the next page is answered. Leave in the middle of the answer to a change: the tool can finish it. A tool that says nothing more after half of a page. A Mac that vanishes without a word. `HEAD` with a length, without one and with 0.
+
+#### What the joined Mac lets through
+
+The address in the browser is the same before joining, while joined and after leaving. So the joined Mac decides by its own lists, and never by what the other one says.
+
+**Another website in the user's browser can neither read nor change anything.** Beside `Host` and `Origin`, it looks at the headers with which a browser says where a request comes from:
+
+| Request | Passed on |
+|---|---|
+| `GET` or `HEAD` with an `Origin` | Only if it is the page's own |
+| With `Sec-Fetch-Site` | `same-origin` and `none`. Any other only for a `GET` that opens a page in a tab: `Sec-Fetch-Mode: navigate` with `Sec-Fetch-Dest: document`. That is a link |
+| A change | Only with the page's own `Origin`, and never from another site |
+| `Sec-Fetch-Dest: serviceworker` | Never. It would stay in the browser at this address after leaving |
+| `localhost` or a number in place of the name | `GET` and `HEAD` are led to the tool's address. Anything else gets `403` |
+
+| | On the list. Everything else is left out |
+|---|---|
+| Headers of a request | `Origin`, `Accept`, `Accept-Language`, `Content-Type`, `X-Rulebook-Unlock`, and of `Cookie` what the next part says |
+| Headers of an answer | `Content-Type`, `Content-Security-Policy`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Retry-After`, `Location` and `Set-Cookie`. Millryte adds `Cache-Control: no-store` and `Cross-Origin-Resource-Policy: same-origin` |
+
+- **`Location` leads to the same tool only**, as a path or with the tool's `address`. An answer that leads anywhere else is not shown.
+- **The cookies of the other Mac have a name of their own here**: `millryte-<16 characters>-` before the name that the tool gave. The characters are others with another Mac, and after leaving. Joining the same Mac again without leaving keeps them. Only cookies with that beginning are passed on, without it.
+  So a sign-in from before joining never goes to the other Mac, and after leaving no tool here takes that Mac's for its own.
+- A cookie is given to the browser only with `HttpOnly`, `SameSite=Strict` and `Path=/`. Beside those it may have `Max-Age`, `Expires` and `Secure`. With anything else, such as `Domain`, it is left out.
+  **It ends with the browser**, whatever life it asks for: `Max-Age` and `Expires` are not passed on. One that takes a cookie away still does.
+- **Before each stream is written to, `mac.json` is read again**: whether this Mac is joined, and still by the same joining.
+- **A Mac can join another one without leaving first**, while its own cannot be reached. The four ports then show that one's pages at once. What was under way is not said to it, and a change
+  whose answer was still missing gets `unknown`.
+- At most 24 pages of one tool are open at once, and 64 of all four. So two tools leave room for the others, and three may not.
+- While the other Mac still has to be told of 64 changes that the browser has given up, no further change is sent.
+
+| `Millryte-Says` | For the page's own script, on an answer that Millryte itself gives |
+|---|---|
+| `unreachable` | Nothing was read. Try again |
+| `not_done` | Nothing was done |
+| `done` | It was done, and the answer got lost |
+| `unknown` | It is not known whether it was done |
+| `no_right` | This Mac may not sign off |
+
+*Test.* Each row of the tables. A cookie from before joining, one of the other Mac, and one of an earlier joining. Join and leave while a page is open.
 
 #### A change on a page
 
