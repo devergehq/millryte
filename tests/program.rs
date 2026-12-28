@@ -229,7 +229,7 @@ struct World {
     /// Free again after everything above has ended.
     _place: Place,
     /// A program that has a store open.
-    _open: Option<rusqlite::Connection>,
+    _open: Mutex<Option<rusqlite::Connection>>,
 }
 
 /// What this Mac is to others.
@@ -268,7 +268,7 @@ impl World {
             port,
             dir,
             _place: place,
-            _open: None,
+            _open: Mutex::default(),
         };
         // Nothing in it belongs to one test only: `~` is the folder of the test.
         let table = |words: &str| {
@@ -296,7 +296,7 @@ impl World {
             let c = rusqlite::Connection::open(w.root().join("floor/floor.db")).unwrap();
             c.query_row("SELECT count(*) FROM notes", [], |_| Ok(()))
                 .unwrap();
-            w._open = Some(c);
+            w._open = Mutex::new(Some(c));
         }
         let (old, new) = (table("store=1"), table(words));
         known_bundle(&w.place(), "1.2.0", &old);
@@ -1055,7 +1055,7 @@ fn real_tools_go_forward_and_back_and_everything_signed_off_stays() {
             port: free(),
             dir,
             _place: Place::take(),
-            _open: None,
+            _open: Mutex::default(),
         };
         let (user, root) = (w.root().join("user"), w.root());
         std::fs::create_dir_all(&user).unwrap();
@@ -1324,6 +1324,8 @@ fn an_update_of_a_mac_that_has_joined_leaves_its_own_records_alone() {
         w.soon("they are set aside", S(30), || {
             about().contains(r#""finished": true"#)
         });
+        // It had joined before anything was set aside, and can have been updated since. So leaving makes a backup.
+        assert!(about().contains(r#""millryte": null"#), "{}", about());
         let stores = || {
             ["floor", "rulebook"]
                 .map(|t| std::fs::read(at.join(t).join(format!("{t}.db"))).unwrap())

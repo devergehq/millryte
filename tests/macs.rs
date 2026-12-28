@@ -890,16 +890,16 @@ fn a_tool_that_does_not_start_after_leaving_says_where_the_backup_is_until_it_ha
     mac.ends();
     mac.was_updated();
     let fails = [("STAND_IN", "exit=78")];
-    let refused = |mac: &Mac| {
-        mac.until("a tool is not refused", |s| {
+    let all_are = |mac: &Mac, state: &str| {
+        mac.until(state, |s| {
             let all = s["tools"].as_array();
-            all.is_some_and(|a| a.iter().all(|t| t["state"] == "refused"))
+            all.is_some_and(|a| a.iter().all(|t| t["state"] == state))
         })
     };
     mac.child = run_with(mac.dir.path(), mac.link, &fails);
     mac.state("connected");
     mac.leaves();
-    let now = refused(&mac);
+    let now = all_are(&mac, "refused");
     let backup = mac.backup();
     for (t, of) in TOOLS.iter().zip(now["tools"].as_array().unwrap()) {
         let why = of["reason"].as_str().unwrap();
@@ -912,6 +912,14 @@ fn a_tool_that_does_not_start_after_leaving_says_where_the_backup_is_until_it_ha
     let text = mac.command(&["status"]).1;
     assert!(text.contains(&backup.display().to_string()), "{text}");
 
+    // Another way not to start.
+    mac.ends();
+    mac.child = run_with(mac.dir.path(), mac.link, &[("STAND_IN", "crash=0")]);
+    let now = all_are(&mac, "gave_up");
+    let why = now["tools"][2]["reason"].as_str().unwrap();
+    let at = backup.join("floor.db").display().to_string();
+    assert!(why.contains("crashing") && why.contains(&at), "{why}");
+
     // A later version works. After that, the backup is not what helps.
     mac.ends();
     mac.child = run(mac.dir.path(), mac.link);
@@ -920,7 +928,7 @@ fn a_tool_that_does_not_start_after_leaving_says_where_the_backup_is_until_it_ha
     mac.has_run_since(&backup);
     mac.ends();
     mac.child = run_with(mac.dir.path(), mac.link, &fails);
-    let now = refused(&mac);
+    let now = all_are(&mac, "refused");
     let why = now["tools"][0]["reason"].as_str().unwrap();
     assert!(!why.contains("backup"), "{why}");
 }
