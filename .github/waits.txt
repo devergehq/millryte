@@ -47,10 +47,11 @@ docs/tool-agreement.md
 # And which tools agents get
 resources/agent-tools.txt
 
-# What may come from another Mac
+# Which other Macs get in, and what may come from them
 docs/mac-agreement.md
 resources/mac-commands.txt
 src/across/
+src/link/
 
 # 6. This list, which is in .github/, and what reads it
 scripts/waits.pl
