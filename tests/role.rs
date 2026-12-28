@@ -5,6 +5,7 @@ mod budget;
 use budget::Budget;
 use millryte::config::{Config, Timing, ToolConfig};
 use millryte::link::{find, keep};
+use millryte::own::{Own, Records};
 use millryte::role;
 use millryte::status::State;
 use millryte::supervisor::{Act, Supervisor};
@@ -15,6 +16,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const S: fn(u64) -> Duration = Duration::from_secs;
@@ -40,7 +42,8 @@ fn soon(what: &str, mut f: impl FnMut() -> bool) {
 
 struct World {
     // Before the folder, which they write to.
-    tools: Supervisor,
+    tools: Arc<Supervisor>,
+    config: Config,
     dir: tempfile::TempDir,
     _budget: Budget,
 }
@@ -69,9 +72,10 @@ impl World {
             real: false,
             helper: env!("CARGO_BIN_EXE_millryte").into(),
         };
-        let tools = Supervisor::start(&config, Timing::default()).unwrap();
+        let tools = Arc::new(Supervisor::start(&config, Timing::default()).unwrap());
         let w = World {
             tools,
+            config,
             dir,
             _budget: budget,
         };
@@ -372,10 +376,24 @@ fn a_copied_list_has_its_new_id_before_any_tool_starts() {
     unsafe { libc::kill(app.id() as i32, libc::SIGTERM) };
     app.wait().unwrap();
     let now = keep::this_mac(&home).unwrap().unwrap();
-    assert_ne!(now.0, old.id);
-    assert_eq!(now.1, find::my_name());
+    assert_ne!(now.id, old.id);
+    assert_eq!(now.name, find::my_name());
     for t in TOOLS {
         let ids: Vec<_> = lines(t).iter().map(|l| l["mac"]["id"].clone()).collect();
-        assert_eq!(ids, [now.0.as_str()], "{t}");
+        assert_eq!(ids, [now.id.as_str()], "{t}");
     }
+}
+
+/// The app tries again and again to set the rest aside, and the user can leave just before such a try.
+#[test]
+fn a_try_that_nobody_wants_any_more_stops_no_tool() {
+    let w = World::new("");
+    let own = Records::of(&w.config, &w.tools);
+    let before = w.pids();
+    let mut write = |_: &str| -> bool { panic!("it writes") };
+    let done = own.set_aside(Instant::now() + S(60), &|| false, &mut write);
+    assert_eq!(done, Ok(None));
+    assert_eq!(w.pids(), before);
+    assert!(!w.home().join("old-records").exists());
+    w.is_clean();
 }

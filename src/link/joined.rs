@@ -97,9 +97,18 @@ impl Link {
     pub fn join(&self, typed: &str) -> Result<(), String> {
         let i = &self.0;
         let there = i.there(typed)?;
+        // Before the other Mac is asked anything, and without the lock: it can take a while.
+        let first = !i.lock().is_joined();
+        if let Some(own) = i.with.own.as_ref().filter(|_| first) {
+            own.check().map_err(|e| words::own_records(&e))?;
+        }
         let mut s = i.lock();
         let s = &mut *s;
-        let busy = matches!(&s.joining, Some(j) if !matches!(j, Joining::Failed { .. }));
+        if !s.is_joined() && s.book().is_some_and(|b| !b.macs.is_empty()) {
+            return Err(words::KEEPS_RECORDS.into());
+        }
+        let busy =
+            s.leaving || matches!(&s.joining, Some(j) if !matches!(j, Joining::Failed { .. }));
         // Joined already: only one that does not get in any more may join again. One that cannot reach the other Mac may have been
         // removed there.
         let stuck = matches!(
@@ -148,7 +157,9 @@ impl Link {
         let (name, number) = match s.joining.clone() {
             Some(Joining::Compare { name, number }) if number == compared => (name, number),
             // The user has said yes before, and takes it back.
-            Some(Joining::Waiting { number, .. }) if number == compared && !yes => {
+            Some(Joining::Waiting { number, .. } | Joining::SettingAside { number, .. })
+                if number == compared && !yes =>
+            {
                 s.stop_joining();
                 return Answered::InTime;
             }
@@ -176,21 +187,60 @@ impl Link {
         Answered::InTime
     }
 
-    /// Back to normal mode, with this Mac's own records. The other Mac is told if it can be reached.
+    /// Back to normal mode, with this Mac's own records. The other Mac is told if it can be reached. It returns when that is done, and the
+    /// tools stop meanwhile, so it can take most of a minute. After an error this Mac is joined as before.
     pub fn leave(&self) -> Result<(), String> {
         let i = &self.0;
+        {
+            let mut s = i.lock();
+            if s.role() != Role::Joined || s.leaving {
+                return Ok(());
+            }
+            s.leaving = true;
+        }
+        let mut done = Ok(());
+        let mut write = || {
+            done = i.own_records_again();
+            done.is_ok()
+        };
+        let held = match &i.with.own {
+            Some(own) => own.put_back(&mut write),
+            None => {
+                write();
+                Ok(())
+            }
+        };
         let mut s = i.lock();
+        s.leaving = false;
+        let left = held.and(done);
+        if let (Err(why), true) = (&left, s.is_joined()) {
+            let now = i.with.own.as_ref().and_then(|o| o.now());
+            if now.is_some_and(|(_, done)| !done) {
+                i.repair(&mut s);
+                s.old.get_or_insert_default().not_left = Some(why.clone());
+            }
+        }
+        left
+    }
+}
+
+impl Inner {
+    fn own_records_again(self: &Arc<Self>) -> Result<(), String> {
+        let mut s = self.lock();
         let s = &mut *s;
         if s.role() != Role::Joined {
-            return Ok(());
+            // The app is ending.
+            return Err("this Mac's settings cannot be used now".into());
         }
         let more = s.book().map(|b| b.more.clone()).unwrap_or_default();
         // The same key as before, unless that one is gone.
-        let begun = i.on_disk(s, || keep::begin(&i.with.home, &(i.with.name)()));
+        let begun = self.on_disk(s, || keep::begin(&self.with.home, &(self.with.name)()));
         let (mut b, k) = begun.map_err(|e| e.to_string())?;
         b.more = more;
-        i.take_role(s, b, k).map_err(|e| e.to_string())?;
-        i.settle(s);
+        b.no_archive();
+        self.take_role(s, b, k).map_err(|e| e.to_string())?;
+        s.old = None;
+        self.settle(s);
         Ok(())
     }
 }
@@ -393,7 +443,7 @@ async fn with(
     };
     // Before the lock and before anything is written: it can take a while. The other Mac has this one on its list by now and does not wait
     // for ever, so what comes too late counts as a no.
-    let by = Instant::now() + i.with.pace.ready();
+    let by = Instant::now() + i.with.pace.aside;
     let ready = match timeout(i.with.pace.ready(), i.before_joining()).await {
         Ok(Ok(ready)) => ready,
         Ok(Err(why)) => {
@@ -405,14 +455,16 @@ async fn with(
             return Err(NotJoined::NotSaved(words::NOT_READY.into()));
         }
     };
-    let done = joined(i, (no, by), &conn, records, key);
+    // The tools stop now, which can take most of two minutes. The link has two threads.
+    let done = super::aside(|| joined(i, (no, by), &conn, records, key));
     if let (Ok(()), Some(r)) = (&done, ready) {
         r.joined();
     }
     done
 }
 
-/// Both users have said yes: this Mac takes the other one's records for its own, unless the user has given up meanwhile. Not after `by`.
+/// Both users have said yes: this Mac takes the other one's records for its own, unless the user has given up meanwhile. Its own records
+/// are counted before that and set aside after it. Not after `by`.
 pub(super) fn joined(
     i: &Arc<Inner>,
     (no, by): (u64, Instant),
@@ -420,40 +472,99 @@ pub(super) fn joined(
     records: Records,
     key: Key,
 ) -> Result<(), NotJoined> {
-    {
+    let to = records.id.clone();
+    let first = {
         let mut s = i.lock();
-        let s = &mut *s;
-        if s.joins != no || s.joining.is_none() {
-            // Given up in the last moment. The other one takes it off its list again.
-            conn.close(goodbye(s, &records.id), b"");
-            return Err(NotJoined::Refused);
+        let first = !s.is_joined();
+        if let (true, true, Some(Joining::Waiting { name, number })) =
+            (first && i.with.own.is_some(), s.joins == no, &s.joining)
+        {
+            let (name, number) = (name.clone(), number.clone());
+            s.joining = Some(Joining::SettingAside { name, number });
         }
-        if Instant::now() > by {
-            conn.close(goodbye(s, &records.id), b"");
-            return Err(NotJoined::NotSaved(words::NOT_READY.into()));
+        first
+    };
+    let mut done = None;
+    let mut write = |archive: Option<&str>| {
+        let r = write_joined(i, (no, by), records.clone(), &key, archive);
+        if r.is_ok() {
+            // At once: the other Mac waits for it, and the rest is about this one alone.
+            conn.close(code(why::DONE), b"");
         }
-        let with = records.id.clone();
-        // Also said here, or the other Mac would keep this one on its list.
-        let not_saved = |s: &State, e: std::io::Error| {
-            conn.close(goodbye(s, &with), b"");
-            NotJoined::NotSaved(e.to_string())
-        };
-        let mut b = match s.book() {
-            Some(b) => b.clone(),
-            None => {
-                let begun = i.on_disk(s, || keep::begin(&i.with.home, &(i.with.name)()));
-                begun.map_err(|e| not_saved(s, e))?.0
+        done.insert(r).is_ok()
+    };
+    let held = match &i.with.own {
+        // One that is joined already has set them aside before.
+        Some(own) if first => own.set_aside(by, &|| true, &mut |name| write(Some(name))),
+        _ => {
+            write(None);
+            Ok(None)
+        }
+    };
+    let done = match (done, &held) {
+        (Some(done), _) => done,
+        (None, Err(why)) => Err(NotJoined::OwnRecords(why.clone())),
+        // `mac.json` says already that this Mac has joined one, and the app did not know it.
+        (None, Ok(_)) => Err(NotJoined::NotSaved("mac.json was changed meanwhile".into())),
+    };
+    let mut s = i.lock();
+    match done {
+        Err(e) => {
+            // Also said here, or the other Mac would keep this one on its list.
+            conn.close(goodbye(&s, &to), b"");
+            Err(e)
+        }
+        Ok(()) => {
+            if let (Ok(Some(old)), true) = (held, s.is_joined()) {
+                s.old = Some(old);
+                i.repair(&mut s);
             }
-        };
-        b.id = hex(key.public().as_bytes());
-        b.name = (i.with.name)();
-        b.role = Role::Joined;
-        b.macs.clear();
-        b.records = Some(records);
-        i.take_role(s, b, key).map_err(|e| not_saved(s, e))?;
-        i.settle(s);
+            Ok(())
+        }
     }
-    conn.close(code(why::DONE), b"");
+}
+
+/// The step that decides. `archive` is the folder for this Mac's own records.
+pub(super) fn write_joined(
+    i: &Arc<Inner>,
+    (no, by): (u64, Instant),
+    records: Records,
+    key: &Key,
+    archive: Option<&str>,
+) -> Result<(), NotJoined> {
+    let mut s = i.lock();
+    let s = &mut *s;
+    if s.joins != no || s.joining.is_none() {
+        // Given up in the last moment. The other one takes it off its list again.
+        return Err(NotJoined::Refused);
+    }
+    if Instant::now() > by {
+        // Nobody waits for calls any more by now. What has taken the time is the counting, if there was any.
+        return Err(match archive {
+            Some(_) => NotJoined::OwnRecords(words::TOO_LONG.into()),
+            None => NotJoined::NotSaved(words::NOT_READY.into()),
+        });
+    }
+    let not_saved = |e: std::io::Error| NotJoined::NotSaved(e.to_string());
+    let mut b = match s.book() {
+        Some(b) => b.clone(),
+        None => {
+            let begun = i.on_disk(s, || keep::begin(&i.with.home, &(i.with.name)()));
+            begun.map_err(not_saved)?.0
+        }
+    };
+    if b.role == Role::Records && !b.macs.is_empty() {
+        return Err(NotJoined::OwnRecords(words::KEEPS_RECORDS.into()));
+    }
+    b.id = hex(key.public().as_bytes());
+    b.name = (i.with.name)();
+    b.role = Role::Joined;
+    b.records = Some(records);
+    if let Some(name) = archive {
+        b.set_archive(name);
+    }
+    i.take_role(s, b, key.clone()).map_err(not_saved)?;
+    i.settle(s);
     Ok(())
 }
 
@@ -747,6 +858,7 @@ mod tests {
     ) -> (Result<(), NotJoined>, u64, usize, Vec<NotJoined>) {
         let dir = tempfile::tempdir().unwrap();
         let link = Link::start(With {
+            own: None,
             home: dir.path().into(),
             real: false,
             port: 0,

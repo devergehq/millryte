@@ -194,11 +194,16 @@ fn all(a: &Attempt) -> Result<All, CalledOff> {
     // Everything that can be known without running anything comes first.
     let mut found = vec![];
     let mut bytes = 0;
+    // On a Mac that has joined another one, no tool runs and no store is changed. Its own records are set aside, or are about to be, and no
+    // backup may ever be put into their old place.
+    let away = crate::link::keep::away(&a.now.home)
+        .map_err(|e| CalledOff::Later(sentence(&e.to_string())))?
+        .is_some();
     for new in &a.new.tools {
         let now = a.now.tools.iter().find(|t| t.name == new.name);
         let place = now.unwrap_or(new).store_path();
         let place = place.map_err(|e| CalledOff::Later(format!("{}: {e}", new.title)))?;
-        let there = place.exists();
+        let there = !away && place.exists();
         if there {
             let about = store::about(&place).map_err(|e| not_now(new, e))?;
             bytes += about.1;

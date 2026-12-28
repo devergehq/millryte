@@ -76,6 +76,40 @@ pub struct Book {
     pub more: Map<String, Value>,
 }
 
+/// The name of the folder with this Mac's own records, while it has joined another one: see `old_records`.
+const ARCHIVE: &str = "old_records";
+
+impl Book {
+    pub fn archive(&self) -> Option<&str> {
+        self.more.get(ARCHIVE)?.as_str()
+    }
+
+    pub(super) fn set_archive(&mut self, name: &str) {
+        self.more.insert(ARCHIVE.into(), name.into());
+    }
+
+    pub(super) fn no_archive(&mut self) {
+        self.more.remove(ARCHIVE);
+    }
+}
+
+/// The Mac that this one has joined, and where its own records are meanwhile.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Away {
+    pub to: String,
+    /// `None`: nobody has set them aside yet.
+    pub archive: Option<String>,
+}
+
+/// What the file says at this moment. `None`: this Mac uses its own records.
+pub fn away(home: &Path) -> Result<Option<Away>> {
+    let b = book(home).map_err(named(file(home)))?;
+    Ok(b.filter(|b| b.role == Role::Joined).map(|b| Away {
+        archive: b.archive().map(Into::into),
+        to: b.records.map(|r| r.name).unwrap_or_default(),
+    }))
+}
+
 /// What a start finds.
 // There is one of it at a time.
 #[allow(clippy::large_enum_variant)]
@@ -273,12 +307,21 @@ pub fn load(home: &Path, name: &dyn Fn() -> String) -> Result<Found> {
     }
 }
 
-/// This Mac as `mac.json` has it now: its id and its name. For the start line of a tool, which is made anew each time (A8 of the
+/// This Mac as `mac.json` has it now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThisMac {
+    pub id: String,
+    pub name: String,
+    /// The name of the Mac that it has joined.
+    pub joined: Option<String>,
+}
+
+/// This Mac as `mac.json` has it now. For the start line of a tool, which is made anew each time (A8 of the
 /// agreement between two Macs). `None` in normal mode.
 ///
 /// **Never the id of another Mac.** `load` gives a copied list a new one, and that can fail. A row with the wrong id keeps it for ever.
 /// `InvalidData` means that the files themselves are wrong. Any other error can pass.
-pub fn this_mac(home: &Path) -> Result<Option<(String, String)>> {
+pub fn this_mac(home: &Path) -> Result<Option<ThisMac>> {
     let Some(b) = book(home).map_err(named(file(home)))? else {
         return Ok(None);
     };
@@ -291,7 +334,12 @@ pub fn this_mac(home: &Path) -> Result<Option<(String, String)>> {
         };
         return Err(named(file(home))(bad(why)));
     }
-    Ok(Some((b.id, b.name)))
+    let to = || b.records.map(|r| r.name).unwrap_or_default();
+    Ok(Some(ThisMac {
+        joined: (b.role == Role::Joined).then(to),
+        id: b.id,
+        name: b.name,
+    }))
 }
 
 /// Whether the file says exactly this.
@@ -529,7 +577,14 @@ mod tests {
             assert_eq!(this_mac(h.path()).unwrap(), None);
             let (b, _) = begin(h.path(), "Old").unwrap();
             save(h.path(), &b).unwrap();
-            let old = Some((b.id.clone(), "Old".into()));
+            let mac = |id: &str, name: &str| {
+                Some(ThisMac {
+                    id: id.into(),
+                    name: name.into(),
+                    joined: None,
+                })
+            };
+            let old = mac(&b.id, "Old");
             assert_eq!(this_mac(h.path()).unwrap(), old);
             from_another_mac(h.path());
             assert!(wrong(h.path()).contains("from another Mac"));
@@ -540,12 +595,13 @@ mod tests {
             std::fs::remove_dir(&stuck).unwrap();
             let (now, _) = good(h.path());
             assert_ne!(now.id, b.id);
-            assert_eq!(this_mac(h.path()).unwrap(), Some((now.id, "Now".into())));
+            assert_eq!(this_mac(h.path()).unwrap(), mac(&now.id, "Now"));
         }
         let h = home();
         let (b, _) = begin(h.path(), "Old").unwrap();
         save(h.path(), &joined(&b)).unwrap();
-        assert!(this_mac(h.path()).unwrap().is_some());
+        let to = joined(&b).records.unwrap().name;
+        assert_eq!(this_mac(h.path()).unwrap().unwrap().joined, Some(to));
         write(&key_file(h.path()), b"{").unwrap();
         assert_eq!(wrong(h.path()), "mac.key: it is damaged");
         std::fs::remove_file(key_file(h.path())).unwrap();

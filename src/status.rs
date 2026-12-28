@@ -121,6 +121,8 @@ pub enum State {
     PortTaken,
     /// Its program is not in the app.
     Missing,
+    /// This Mac has joined another one and uses the records there, so the tool does not run here.
+    Elsewhere,
 }
 
 impl State {

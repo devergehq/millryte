@@ -6,6 +6,7 @@
 use crate::config::{Timing, ToolConfig};
 use crate::health::{self, Health};
 use crate::link::keep;
+use crate::old_records;
 use crate::ports::{self, Listeners, Placeholder};
 use crate::spawn::{self, Exit, Program};
 use crate::status::{State, ToolStatus};
@@ -186,6 +187,8 @@ struct Machine {
     put_off: bool,
     /// The app's last line in the tool's log, so that a port that stays taken is not written every 10 seconds.
     logged: RefCell<String>,
+    /// The Mac with the records, while this one has joined it. The tool does not run then.
+    elsewhere: Option<String>,
 }
 
 impl Runner {
@@ -286,6 +289,7 @@ impl Machine {
             still: None,
             put_off: false,
             logged: RefCell::default(),
+            elsewhere: None,
         }
     }
 
@@ -321,6 +325,9 @@ impl Machine {
     }
 
     fn act(&mut self, a: Act) {
+        if self.is_elsewhere() {
+            return;
+        }
         self.wanted = a != Act::Stop;
         if a != Act::Stop {
             // The user asks for it, so it gets its five tries again.
@@ -365,6 +372,7 @@ impl Machine {
             Phase::Up(_) => self.stop(Then::Start),
             // Puts the start off, and says so.
             Phase::Shell | Phase::Wait(_) => self.launch(),
+            Phase::Down if self.is_elsewhere() => self.launch(),
             // One that is stopping gets there when it has ended. The app keeps its port, or keeps trying for it.
             Phase::Stopping { .. } | Phase::Port { .. } | Phase::Down => {}
         }
@@ -479,7 +487,14 @@ impl Machine {
 
     fn not_running(&mut self) {
         if let (Some(l), None) = (&self.ports, &self.placeholder) {
-            match Placeholder::start(l, &self.r.tool.title) {
+            let title = &self.r.tool.title;
+            let says = match &self.elsewhere {
+                Some(mac) => format!(
+                    "This Mac has joined {mac}, and {title} uses the records there. Open {title} on that Mac.\n"
+                ),
+                None => format!("{title} is not running. Start it from the Millryte menu.\n"),
+            };
+            match Placeholder::start(l, says) {
                 Ok(p) => self.placeholder = Some(p),
                 Err(e) => crate::tell!(
                     "millryte: {}: cannot answer on its port: {e}",
@@ -487,6 +502,27 @@ impl Machine {
                 ),
             }
         }
+    }
+
+    fn is_elsewhere(&self) -> bool {
+        self.r.shared.lock().unwrap().status.state == State::Elsewhere
+    }
+
+    /// `to`: the Mac that this one has joined, as `mac.json` says. Then no tool starts (A12 of the agreement between two Macs), and its
+    /// port says why.
+    fn stays_down(&mut self, to: Option<String>) -> bool {
+        if self.elsewhere != to {
+            self.elsewhere = to;
+            self.placeholder = None;
+            self.not_running();
+        }
+        let Some(mac) = &self.elsewhere else {
+            return false;
+        };
+        let what = format!("Uses the records on {mac}");
+        self.phase = Phase::Down;
+        self.set(State::Elsewhere, &what, None);
+        true
     }
 
     // ------------------------------------------------------------ the process
@@ -504,6 +540,12 @@ impl Machine {
                 next: now,
             };
             return self.set(State::Starting, "Starting", None);
+        }
+        // Only so that nothing is asked of the login shell for it. A file that cannot be read now says nothing, and `launch_with` decides.
+        if let Ok(away) = keep::away(&self.r.home) {
+            if self.stays_down(away.map(|a| a.to)) {
+                return;
+            }
         }
         if !self.r.tool.program.is_file() {
             self.phase = Phase::Down;
@@ -529,6 +571,14 @@ impl Machine {
             // Too many open files, for example. That passes, and it is tried again as after any other start that failed.
             Err(e) => return self.crashed(format!("it could not be started: {e}")),
         };
+        // From the same read as the id. Nothing starts on an answer from before.
+        if self.stays_down(mac.as_ref().and_then(|m| m.joined.clone())) {
+            return;
+        }
+        if let Some(why) = old_records::left_behind(&self.r.home, &self.r.tool) {
+            self.phase = Phase::Down;
+            return self.set(State::Refused, "Will not start", Some(why));
+        }
         self.placeholder = None;
         self.run += 1;
         match self.start(path, mac) {
@@ -546,7 +596,7 @@ impl Machine {
         }
     }
 
-    fn start(&self, path: &str, mac: Option<(String, String)>) -> Result<Child> {
+    fn start(&self, path: &str, mac: Option<keep::ThisMac>) -> Result<Child> {
         let (t, Some(ports)) = (&self.r.tool, &self.ports) else {
             return Err(std::io::ErrorKind::NotConnected.into());
         };
@@ -577,8 +627,8 @@ impl Machine {
             "hostname": self.hostname, "changes": self.r.changes, "end_sign_ins": false,
         });
         // Not there at all in normal mode.
-        if let Some((id, name)) = mac {
-            line["mac"] = serde_json::json!({ "id": id, "name": name });
+        if let Some(m) = mac {
+            line["mac"] = serde_json::json!({ "id": m.id, "name": m.name });
         }
         // If it has ended already this fails, and the news of its end says why.
         let _ = write.write_all(format!("{line}\n").as_bytes());

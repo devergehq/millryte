@@ -9,7 +9,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -46,7 +46,13 @@ impl Mac {
     fn new() -> Mac {
         let dir = tempfile::tempdir_in(budget::short()).unwrap();
         let at = |p: &str| dir.path().join(p);
-        for d in [".millryte", "bin", "M.app/Contents/Helpers", "place"] {
+        for d in [
+            ".millryte",
+            "bin",
+            "M.app/Contents/Helpers",
+            "place",
+            "data",
+        ] {
             std::fs::create_dir_all(at(d)).unwrap();
         }
         // As the app of a bundle does it.
@@ -68,7 +74,9 @@ impl Mac {
         let tool_port = free();
         let table = json!({ "identifier": "test", "home": at(".millryte"), "tools": [
             { "name": "floor", "title": "Floor", "port": tool_port, "program": program,
-              "env": { "PLACE": at("place"), "SERVES": env!("CARGO_BIN_EXE_stand-in"),
+              // Set aside when this Mac joins another one.
+              "store": { "variable": "STAND_IN_DB", "path": at("data/store.db") },
+              "env": { "STAND_IN_DB": at("data/store.db"), "PLACE": at("place"), "SERVES": env!("CARGO_BIN_EXE_stand-in"),
                 "PLAYS": concat!(env!("CARGO_MANIFEST_DIR"), "/tests/far/tool.sh") } }] });
         std::fs::write(at("table.json"), table.to_string()).unwrap();
         let mut m = Mac {
@@ -97,8 +105,9 @@ impl Mac {
                 .env("MILLRYTE_TEST_KILLED", self.at("killed"));
         }
         self.app = Some(c.spawn().unwrap());
-        self.until("the tool does not run", |s| {
-            s["tools"][0]["state"] == "running"
+        self.until("the tool is not as it has to be", |s| {
+            let joined = s["link"]["joined"].is_object();
+            s["tools"][0]["state"] == if joined { "elsewhere" } else { "running" }
         });
     }
 
@@ -239,6 +248,8 @@ impl Drop for Mac {
             }
             let _ = app.wait();
         }
+        // What stands in the place of its records can only be read, and could not be deleted.
+        let _ = std::fs::set_permissions(self.at("data"), PermissionsExt::from_mode(0o700));
         let end = Instant::now() + Duration::from_secs(15);
         while !self.left().is_empty() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(50));

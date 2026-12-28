@@ -8,12 +8,14 @@ use millryte::link::{
     find, keep, words, Answered, Asking, Joining, Link, LinkState, LinkStatus, NotJoined, Pace,
     Still, Update, With,
 };
+use millryte::old_records::Old;
+use millryte::own::Own;
 use quinn::{Connection, SendStream};
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -24,6 +26,8 @@ const PACE: Pace = Pace {
     window: Duration::from_secs(60),
     people: Duration::from_secs(30),
     line: Duration::from_secs(5),
+    aside: Duration::from_secs(20),
+    waits: Duration::from_secs(30),
     look: Duration::from_secs(5),
     look_on: Duration::from_secs(20),
     silence: Duration::from_secs(15),
@@ -205,7 +209,20 @@ fn start_all(
     still: Still,
     desk: Option<Desk>,
 ) -> Link {
-    Link::start(With {
+    Link::start(with(home, port, name, pace, near, still, desk))
+}
+
+fn with(
+    home: &Path,
+    port: u16,
+    name: &str,
+    pace: Pace,
+    near: fn(Ipv4Addr) -> bool,
+    still: Still,
+    desk: Option<Desk>,
+) -> With {
+    With {
+        own: None,
         near,
         home: home.into(),
         real: false,
@@ -218,7 +235,7 @@ fn start_all(
         tools: Box::new(|| [("floor".to_owned(), "1.0.0".to_owned())].into()),
         calls: desk.map(|d| Box::new(d) as _),
         still,
-    })
+    }
 }
 
 fn taken(port: u16) -> bool {
@@ -1047,6 +1064,116 @@ fn a_mac_that_leaves_is_normal_again_and_off_the_list() {
     assert_eq!(mac.id(), id, "the same Mac as before");
 }
 
+/// This Mac's own records, played by a few words.
+#[derive(Default)]
+struct Moves {
+    aside: AtomicBool,
+    /// Some are back, and the others are not.
+    half: AtomicBool,
+    /// Leaving stops halfway.
+    fails: AtomicBool,
+    /// Whoever sets them aside stands still.
+    stands: AtomicBool,
+    standing: AtomicBool,
+    /// What each try has heard when it asked whether it is still wanted.
+    wanted: Mutex<Vec<bool>>,
+}
+
+struct Played(Arc<Moves>);
+
+impl Own for Played {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_aside(
+        &self,
+        _: Instant,
+        wanted: &dyn Fn() -> bool,
+        write: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Option<Old>, String> {
+        let m = &self.0;
+        while m.stands.load(SeqCst) {
+            m.standing.store(true, SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        m.standing.store(false, SeqCst);
+        let w = wanted();
+        m.wanted.lock().unwrap().push(w);
+        if !w || (!m.aside.load(SeqCst) && !write("20261229-101500")) {
+            return Ok(None);
+        }
+        m.aside.store(true, SeqCst);
+        m.half.store(false, SeqCst);
+        Ok(Some(Old::default()))
+    }
+
+    fn put_back(&self, write: &mut dyn FnMut() -> bool) -> Result<(), String> {
+        let m = &self.0;
+        if m.fails.load(SeqCst) {
+            m.half.store(true, SeqCst);
+            return Err("Floor could not be put back".into());
+        }
+        if write() {
+            m.aside.store(false, SeqCst);
+            m.half.store(false, SeqCst);
+        }
+        Ok(())
+    }
+
+    fn now(&self) -> Option<(Old, bool)> {
+        let aside = self.0.aside.load(SeqCst);
+        aside.then(|| (Old::default(), !self.0.half.load(SeqCst)))
+    }
+
+    fn tidy(&self) {}
+}
+
+/// Review of DEV-1994: the menu looked as if nothing had happened, and nobody tried again before the next start.
+#[test]
+fn leaving_that_stops_halfway_is_said_and_the_rest_is_set_aside_again_unless_the_mac_has_left() {
+    let (hub, mut mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    let m = Arc::new(Moves::default());
+    mac.link.shut_down();
+    let (home, near) = (mac.dir.path(), find::at_home as fn(Ipv4Addr) -> bool);
+    let mut w = with(home, mac.port, mac.name, PACE, near, at_once(), None);
+    w.own = Some(Box::new(Played(m.clone())));
+    mac.link = Link::start(w);
+    mac.joins(&hub);
+    assert_eq!(*m.wanted.lock().unwrap(), [true]);
+    let says = || {
+        let old = mac.now().old.unwrap_or_default();
+        words::old(&old).join(" ")
+    };
+
+    m.fails.store(true, SeqCst);
+    m.stands.store(true, SeqCst);
+    let why = mac.link.leave().unwrap_err();
+    let text = says();
+    assert!(
+        text.contains("Leaving is not finished") && text.contains(&why),
+        "{text}"
+    );
+    assert!(mac.now().needs_attention());
+    m.stands.store(false, SeqCst);
+    becomes("it is still said", || says().is_empty());
+    assert!(!m.half.load(SeqCst), "nobody has set the rest aside");
+    assert_eq!(*m.wanted.lock().unwrap(), [true, true]);
+    mac.state(LinkState::Connected);
+
+    // The next try is under way when the user leaves after all.
+    m.stands.store(true, SeqCst);
+    mac.link.leave().unwrap_err();
+    becomes("nobody tries", || m.standing.load(SeqCst));
+    m.fails.store(false, SeqCst);
+    mac.link.leave().unwrap();
+    assert_eq!(mac.link.status(), None);
+    m.stands.store(false, SeqCst);
+    let tries = || m.wanted.lock().unwrap().clone();
+    becomes("it has not asked", || tries() == [true, true, false]);
+    assert!(!m.aside.load(SeqCst));
+}
+
 #[test]
 fn after_sleep_it_connects_afresh_and_does_not_wait_for_the_old_connection_to_end() {
     // Longer than the test: only waking up can end the old one.
@@ -1660,6 +1787,7 @@ fn a_mac_that_is_still_on_the_list_joins_again_and_is_there_once() {
     use std::os::unix::fs::PermissionsExt;
     let quick = Pace {
         line: Duration::from_secs(2),
+        waits: Duration::from_secs(2),
         ..PACE
     };
     let hub = Mac::with("Studio", quick);
@@ -1667,6 +1795,7 @@ fn a_mac_that_is_still_on_the_list_joins_again_and_is_there_once() {
     // Its name is asked for between the last look at the clock and saving.
     let slow = Arc::new(AtomicBool::new(false));
     let link = Link::start(With {
+        own: None,
         near: find::at_home,
         home: dir.path().into(),
         real: false,
@@ -1734,6 +1863,10 @@ fn a_mac_that_stays_joined_after_a_join_that_failed_stays_on_the_list() {
     mac.number();
     let closed =
         |m| std::fs::set_permissions(mac.dir.path(), PermissionsExt::from_mode(m)).unwrap();
+    // Something else is in the file, so it has to be written.
+    let at = mac.dir.path().join("mac.json");
+    let text = std::fs::read_to_string(&at).unwrap();
+    std::fs::write(&at, text.replacen('{', "{\"later\": 1,", 1)).unwrap();
     closed(0o500);
     hub.link.answer(q.ticket, true);
     mac.same(true);
@@ -1904,4 +2037,43 @@ fn while_the_tools_stop_for_the_first_mac_both_users_can_still_say_no() {
     other.joins(&h);
     assert_eq!(h.now().macs.len(), 2);
     assert!(begins.try_recv().is_err());
+}
+
+/// The file says it already, so the next start would, too. A failure to write the same once more is none.
+#[test]
+fn what_the_file_says_already_counts_as_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    mac.joins(&hub);
+    joins_while_the_old_link_comes_back(&mut hub, &mac, None);
+    let q = hub.question();
+    mac.number();
+    let closed =
+        |m| std::fs::set_permissions(mac.dir.path(), PermissionsExt::from_mode(m)).unwrap();
+    closed(0o500);
+    hub.link.answer(q.ticket, true);
+    mac.same(true);
+    mac.until("still joining", |s| s.joining.is_none().then_some(()));
+    closed(0o700);
+    mac.state(LinkState::Connected);
+    assert_eq!(hub.now().macs.len(), 1);
+}
+
+/// Its records are the ones that others use, so they cannot be set aside.
+#[test]
+fn a_mac_that_others_have_joined_does_not_join_one_itself() {
+    let (hub, mac, new) = (
+        Mac::new("Studio"),
+        Mac::new("Laptop"),
+        Mac::new("New Studio"),
+    );
+    mac.joins(&hub);
+    new.link.let_join();
+    let why = hub.link.join(&new.at()).unwrap_err();
+    assert!(why.contains("keeps the records of others"), "{why}");
+    assert!(hub.now().joining.is_none() && new.now().asking.is_empty());
+    mac.state(LinkState::Connected);
+    // Once they are gone, it can.
+    hub.link.remove(&hub.now().macs[0].id);
+    hub.joins(&new);
 }
