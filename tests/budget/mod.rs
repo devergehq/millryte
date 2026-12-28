@@ -92,14 +92,31 @@ impl Drop for Budget {
     }
 }
 
+/// The homes whose `GoesOn` is gone. A test can fail before its other thread is at the pipe, and then none may be made any more: that
+/// thread would wait for ever, and the test with it.
+#[allow(dead_code)]
+static GONE_ON: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 /// From here on whoever writes the journal waits, until a `GoesOn` is dropped. For a look at what is so just before that: opening a pipe
 /// to write waits until somebody reads it.
 #[allow(dead_code)]
 pub fn the_journal_waits(home: &std::path::Path) {
     use std::os::unix::ffi::OsStrExt;
+    let gone_on = GONE_ON.lock().unwrap_or_else(|e| e.into_inner());
+    if gone_on.iter().any(|h| h == home) {
+        return;
+    }
     let at = home.join("journal.new");
     let at = std::ffi::CString::new(at.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(at.as_ptr(), 0o600) }, 0);
+}
+
+/// Whether the pipe is there. An ordinary `journal.new` is there for a moment at each write.
+#[allow(dead_code)]
+pub fn the_journal_is_stuck(home: &std::path::Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let at = std::fs::symlink_metadata(home.join("journal.new"));
+    at.is_ok_and(|m| m.file_type().is_fifo())
 }
 
 #[allow(dead_code)]
@@ -109,13 +126,17 @@ impl Drop for GoesOn<'_> {
     /// Also when a test fails, or that thread would wait for ever. The write that has waited fails, and the next one works.
     fn drop(&mut self) {
         use std::os::unix::fs::OpenOptionsExt;
+        let mut gone_on = GONE_ON.lock().unwrap_or_else(|e| e.into_inner());
+        gone_on.push(self.0.into());
         // Away first: a pipe must never take the journal's place.
         let away = self.0.join("journal.pipe");
-        if std::fs::rename(self.0.join("journal.new"), &away).is_ok() {
+        if the_journal_is_stuck(self.0)
+            && std::fs::rename(self.0.join("journal.new"), &away).is_ok()
+        {
             let mut read = std::fs::File::options();
             let pipe = read.read(true).custom_flags(libc::O_NONBLOCK).open(&away);
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            drop(pipe);
+            // Open for good: closed again, it could be missed by a thread that wakes late.
+            std::mem::forget(pipe);
         }
     }
 }

@@ -1332,7 +1332,7 @@ fn an_update_that_is_called_off_lets_the_tools_go_before_anybody_else_can_hold_t
                 .unwrap()
         });
         // It has stopped them, and then the time is up.
-        soon("they stop", || home.join("journal.new").exists());
+        soon("they stop", || budget::the_journal_is_stuck(&home));
         w.all_run(&s);
         assert_eq!(journal::commands(&home), journal::Commands::Wait);
         assert!(!holds.is_finished());
