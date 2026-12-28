@@ -503,12 +503,13 @@ mod tests {
 
     /// The other Mac takes a stop and never answers it. Only then the call says more than fits in between.
     struct Deaf {
-        says: Mutex<std::sync::mpsc::Sender<&'static str>>,
+        says: Mutex<std::sync::mpsc::Sender<String>>,
         stops: Arc<Mutex<Vec<UnixStream>>>,
     }
 
     impl Road for Deaf {
         fn open(&self) -> std::result::Result<Box<dyn Stream>, Refused> {
+            use ErrorKind::{BrokenPipe, NotConnected, WouldBlock};
             let (ours, theirs) = UnixStream::pair().unwrap();
             let (says, stops) = (self.says.lock().unwrap().clone(), self.stops.clone());
             std::thread::spawn(move || {
@@ -518,7 +519,7 @@ mod tests {
                     stops.lock().unwrap().push(theirs);
                     return;
                 }
-                says.send("came").unwrap();
+                says.send("came".to_owned()).unwrap();
                 let start = Instant::now();
                 while stops.lock().unwrap().is_empty() && start.elapsed() < SAYS {
                     std::thread::sleep(Duration::from_millis(5));
@@ -527,8 +528,11 @@ mod tests {
                 theirs.set_write_timeout(limit).unwrap();
                 let all = &mut std::io::repeat(b'a').take(8 << 20);
                 let _ = says.send(match std::io::copy(all, &mut &theirs) {
-                    Err(e) if e.kind() == ErrorKind::BrokenPipe => "given back",
-                    _ => "kept",
+                    // The second one if it is closed in the middle of a write.
+                    Err(e) if matches!(e.kind(), BrokenPipe | NotConnected) => "given back".into(),
+                    Err(e) if e.kind() == WouldBlock => "kept, and nobody reads".into(),
+                    Ok(n) => format!("kept, and {n} bytes went through"),
+                    Err(e) => format!("not known: {:?}, {e}", e.kind()),
                 });
             });
             Ok(Box::new(Socket(ours)))
