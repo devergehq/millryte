@@ -9,21 +9,27 @@ use super::{
 };
 use quinn::Connection;
 use std::net::{SocketAddr, SocketAddrV4};
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{watch, Notify};
 use tokio::time::{sleep, timeout};
 
-/// For macOS to find a name on the network.
-const FIND: Duration = Duration::from_secs(5);
-
 /// The other Mac as the user entered it.
 #[derive(Debug, Clone)]
 struct There {
     host: String,
     port: u16,
+}
+
+/// Ends a search when nobody waits for it any more.
+struct Over(Arc<AtomicBool>);
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        self.0.store(true, SeqCst);
+    }
 }
 
 impl Inner {
@@ -53,8 +59,11 @@ impl Inner {
         }
         .to_owned();
         let near = self.with.near;
-        let look = tokio::task::spawn_blocking(move || find::look(&host, FIND, near));
-        let at = look.await.unwrap_or(Err(find::NotFound::Nobody))?;
+        let limit = self.with.pace.look;
+        let over = Over(Arc::default());
+        let is_over = over.0.clone();
+        let look = tokio::task::spawn_blocking(move || find::look(&host, limit, near, &is_over));
+        let at = look.await.unwrap_or(Err(find::NotFound::Nobody(0)))?;
         let to = |a| SocketAddr::V4(SocketAddrV4::new(a, t.port));
         Ok(at.into_iter().map(to).collect())
     }
@@ -119,6 +128,7 @@ impl Link {
         s.put_away();
         s.joining = Some(Joining::Looking {
             host: there.host.clone(),
+            so_far: None,
         });
         let (tx, same) = watch::channel(None);
         s.same = Some(tx);
@@ -185,9 +195,16 @@ impl Link {
     }
 }
 
+/// For the log: what came of each step while a Mac joins, and when. Never a name or an address.
+fn note(began: Instant, what: std::fmt::Arguments) {
+    let now = crate::tool::clock();
+    let after = began.elapsed().as_secs_f32();
+    crate::tell!("millryte: joining, {now}, after {after:.1} s: {what}");
+}
+
 /// The other Mac's key, from itself. Not to be trusted before two people have compared the number.
-async fn greeting(at: &[SocketAddr]) -> Result<(Id, SocketAddr), NotJoined> {
-    let mut why = NotJoined::Nobody;
+async fn greeting(at: &[SocketAddr], began: Instant) -> Result<(Id, SocketAddr), NotJoined> {
+    let mut why = NotJoined::NoAnswer;
     for a in at {
         let mut there = false;
         let ask = async {
@@ -197,7 +214,19 @@ async fn greeting(at: &[SocketAddr]) -> Result<(Id, SocketAddr), NotJoined> {
             (&mut c).take(200).read_to_end(&mut text).await?;
             std::io::Result::Ok(text)
         };
-        match timeout(Duration::from_secs(3), ask).await {
+        let said = timeout(Duration::from_secs(3), ask).await;
+        match &said {
+            Ok(Ok(text)) => note(began, format_args!("connection: {} bytes", text.len())),
+            Ok(Err(e)) => note(
+                began,
+                format_args!("connection: macOS error {}", e.raw_os_error().unwrap_or(0)),
+            ),
+            Err(_) => note(
+                began,
+                format_args!("connection: no answer in 3 s, connected: {there}"),
+            ),
+        }
+        match said {
             Ok(Ok(text)) if !text.is_empty() => {
                 let g: Option<Greeting> = serde_json::from_slice(&text).ok();
                 let id = g.and_then(|g| wire::unhex(&g.millryte));
@@ -217,25 +246,91 @@ async fn greeting(at: &[SocketAddr]) -> Result<(Id, SocketAddr), NotJoined> {
     Err(why)
 }
 
+/// Finds the other Mac and gets its key. While it is not there, it tries again for a while, **because macOS may still be asking the user
+/// about the local network**. Until the answer, macOS says nothing, or says no before the user has, and it can do so to the search and to the
+/// connection. After a yes, the next try gets through.
+async fn reach<F, G>(
+    i: &Inner,
+    no: u64,
+    host: &str,
+    find: impl Fn() -> F,
+    greet: impl Fn(Vec<SocketAddr>) -> G,
+) -> Result<(Id, SocketAddr), NotJoined>
+where
+    F: std::future::Future<Output = Result<Vec<SocketAddr>, find::NotFound>>,
+    G: std::future::Future<Output = Result<(Id, SocketAddr), NotJoined>>,
+{
+    let once = || async {
+        let at = find().await.map_err(|e| match e {
+            find::NotFound::NotAllowed => NotJoined::NotAllowed,
+            find::NotFound::Nobody(_) => NotJoined::Nobody,
+        })?;
+        for _ in 0..16 {
+            match greet(at.clone()).await {
+                // The other user may have clicked just now, and its port takes a moment.
+                Err(NotJoined::NotLetting) => sleep(Duration::from_millis(500)).await,
+                other => return other,
+            }
+        }
+        greet(at).await
+    };
+    let pace = i.with.pace;
+    let until = tokio::time::Instant::now() + pace.look_on;
+    loop {
+        let next = tokio::time::Instant::now() + pace.look;
+        let why = match once().await {
+            Err(e @ (NotJoined::Nobody | NotJoined::NoAnswer | NotJoined::NotAllowed)) => e,
+            other => return other,
+        };
+        let looking = Joining::Looking {
+            host: host.into(),
+            so_far: Some(why.clone()),
+        };
+        if !i.joining(no, looking) {
+            return Err(NotJoined::Refused);
+        }
+        // One that comes back at once is not asked again at once.
+        tokio::time::sleep_until(next.min(until)).await;
+        if tokio::time::Instant::now() >= until {
+            return Err(why);
+        }
+    }
+}
+
 async fn join(
     i: &Arc<Inner>,
     no: u64,
     there: There,
     key: Key,
-    same: watch::Receiver<Option<bool>>,
+    mut same: watch::Receiver<Option<bool>>,
 ) -> Result<(), NotJoined> {
-    let at = i.find(&there).await.map_err(|e| match e {
-        find::NotFound::Nobody => NotJoined::Nobody,
-        find::NotFound::NotAllowed => NotJoined::NotAllowed,
-    })?;
-    let mut tries = 0;
-    let (id, at) = loop {
-        match greeting(&at).await {
-            // The other user may have clicked just now, and its port takes a moment.
-            Err(NotJoined::NotLetting) if tries < 16 => tries += 1,
-            other => break other?,
-        }
-        sleep(Duration::from_millis(500)).await;
+    let began = Instant::now();
+    let search = reach(
+        i,
+        no,
+        &there.host,
+        || async {
+            let r = i.find(&there).await;
+            match &r {
+                Ok(at) => note(began, format_args!("search: {} addresses", at.len())),
+                Err(find::NotFound::NotAllowed) => {
+                    note(began, format_args!("search: macOS does not allow it"));
+                }
+                Err(find::NotFound::Nobody(e)) => {
+                    note(
+                        began,
+                        format_args!("search: nothing found, macOS error {e}"),
+                    );
+                }
+            }
+            r
+        },
+        |at| async move { greeting(&at, began).await },
+    );
+    let (id, at) = tokio::select! {
+        found = search => found?,
+        // The user has given up. Nothing is sent on this before there is a number.
+        _ = same.changed() => return Err(NotJoined::Refused),
     };
     if id == key.public() {
         return Err(NotJoined::Itself);
@@ -544,7 +639,7 @@ async fn once(i: &Arc<Inner>, ep: &Endpoint, r: &Records, stop: &Arc<Notify>) ->
     let mut at = match i.find(&there).await {
         Ok(at) => at,
         Err(find::NotFound::NotAllowed) => return no(LinkState::NotAllowed),
-        Err(find::NotFound::Nobody) => vec![],
+        Err(find::NotFound::Nobody(_)) => vec![],
     };
     // Its name may be another one now. Whoever answers there has to have its key.
     if let Some(last) = r.last.filter(|l| !at.contains(l) && in_reach(l)) {
@@ -625,5 +720,148 @@ async fn say_hello(i: &Inner, conn: &Connection) -> Result<wire::Hello, Cut> {
     match Lines::new(from, wire::HELLO).next().await? {
         Line::Hello(h) => Ok(h),
         _ => Err(Cut),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Pace, With};
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    const HOST: &str = "studio.local";
+
+    /// What the stand-in for macOS and the other Mac does with one step.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Does {
+        Works,
+        Silent,
+        /// At once.
+        No,
+    }
+    use Does::{No, Silent, Works};
+
+    /// A join up to the other Mac's key, with the real waits, on a clock that jumps. `does` gets the seconds since it began, and says what
+    /// the search and the connection do then. Gives what came of it, after how many seconds and searches, and each reason in the menu.
+    fn reached(
+        does: impl Fn(u64) -> (Does, Does),
+    ) -> (Result<(), NotJoined>, u64, usize, Vec<NotJoined>) {
+        let dir = tempfile::tempdir().unwrap();
+        let link = Link::start(With {
+            home: dir.path().into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(Default::default),
+            calls: None,
+            still: Box::new(|write| {
+                write();
+                Ok(())
+            }),
+        });
+        link.0.lock().joining = Some(Joining::Looking {
+            host: HOST.into(),
+            so_far: None,
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let looks = AtomicUsize::new(0);
+        let said = std::cell::RefCell::new(vec![]);
+        let hear = || {
+            if let Some(Joining::Looking {
+                so_far: Some(w), ..
+            }) = &link.0.lock().joining
+            {
+                if said.borrow().last() != Some(w) {
+                    said.borrow_mut().push(w.clone());
+                }
+            }
+        };
+        let at: SocketAddr = "192.168.1.20:47341".parse().unwrap();
+        let key = Key::generate().public();
+        let (end, after) = rt.block_on(async {
+            let began = tokio::time::Instant::now();
+            let now = || does(began.elapsed().as_secs());
+            let find = || async {
+                assert!(looks.fetch_add(1, SeqCst) < 100, "it does not wait");
+                hear();
+                match now().0 {
+                    Works => return Ok(vec![at]),
+                    Silent => sleep(link.0.with.pace.look).await,
+                    No => return Err(find::NotFound::NotAllowed),
+                }
+                Err(find::NotFound::Nobody(0))
+            };
+            let greet = |to: Vec<SocketAddr>| async move {
+                assert_eq!(to, [at]);
+                match now().1 {
+                    Works => return Ok((key, at)),
+                    Silent => sleep(Duration::from_secs(3)).await,
+                    No => {}
+                }
+                Err(NotJoined::NoAnswer)
+            };
+            let end = reach(&link.0, 0, HOST, find, greet).await;
+            (end.map(|_| ()), began.elapsed().as_secs())
+        });
+        hear();
+        (end, after, looks.load(SeqCst), said.into_inner())
+    }
+
+    /// Before the user has answered, macOS can hold back the search or the connection, and can say so or not.
+    #[test]
+    fn a_yes_to_macos_leads_on_however_late_and_wherever_it_stood_in_the_way() {
+        for (before, why) in [
+            ((Silent, Silent), NotJoined::Nobody),
+            ((No, No), NotJoined::NotAllowed),
+            ((Works, Silent), NotJoined::NoAnswer),
+            ((Works, No), NotJoined::NoAnswer),
+        ] {
+            for (yes, found) in [(3, 5), (5, 5), (40, 40), (113, 115)] {
+                let r = reached(|s| if s >= yes { (Works, Works) } else { before });
+                let (end, after, _, said) = r;
+                assert_eq!((end, after), (Ok(()), found), "{why:?}, yes after {yes}");
+                assert_eq!(said, std::slice::from_ref(&why), "yes after {yes}");
+            }
+            let r = reached(|_| before);
+            assert_eq!((r.0, r.1, r.2), (Err(why.clone()), 120, 24));
+        }
+    }
+
+    /// macOS first says nothing, and the user then says no.
+    #[test]
+    fn a_no_to_macos_is_said_at_once_and_a_later_yes_still_counts() {
+        let (end, after, _, said) = reached(|s| match s {
+            0..20 => (Silent, Silent),
+            20..60 => (No, No),
+            _ => (Works, Works),
+        });
+        assert_eq!((end, after), (Ok(()), 60));
+        assert_eq!(said, [NotJoined::Nobody, NotJoined::NotAllowed]);
+    }
+
+    /// The user can have allowed it since, and the name be wrong. So the last word is the one that names both reasons.
+    #[test]
+    fn a_no_and_then_silence_does_not_claim_that_macos_still_says_no() {
+        let (end, after, _, said) = reached(|s| match s {
+            0..20 => (No, No),
+            _ => (Silent, Silent),
+        });
+        assert_eq!((end, after), (Err(NotJoined::Nobody), 120));
+        assert_eq!(said, [NotJoined::NotAllowed, NotJoined::Nobody]);
+        let why = NotJoined::Nobody;
+        let (_, text) = words::joining(&Joining::Failed {
+            host: HOST.into(),
+            why,
+        });
+        assert!(
+            text.contains("Check the name") && text.contains(words::ALLOW),
+            "{text}"
+        );
     }
 }

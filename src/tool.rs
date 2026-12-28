@@ -783,7 +783,7 @@ impl Machine {
 }
 
 /// The local time, such as `2026-12-22 22:14:05`.
-fn clock() -> String {
+pub(crate) fn clock() -> String {
     let mut text = [0u8; 32];
     let n = unsafe {
         let now = libc::time(std::ptr::null_mut());

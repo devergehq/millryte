@@ -4,12 +4,13 @@ use objc2::rc::Retained;
 use objc2_foundation::NSString;
 use std::ffi::{c_char, c_void, CString};
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotFound {
-    /// Nobody answers to this name.
-    Nobody,
+    /// Nobody answers to this name. With the number that macOS gave as the reason, or 0 when it said nothing.
+    Nobody(i32),
     /// macOS does not let Millryte look at the local network.
     NotAllowed,
 }
@@ -75,6 +76,7 @@ const POLICY_DENIED: i32 = -65570;
 struct Heard {
     at: Vec<Ipv4Addr>,
     denied: bool,
+    error: i32,
     done: bool,
 }
 
@@ -91,6 +93,7 @@ extern "C" fn heard(
     // SAFETY: `look` passes a `Heard` that lives until after the last call of this.
     let h = unsafe { &mut *context.cast::<Heard>() };
     h.denied |= error == POLICY_DENIED;
+    h.error = error;
     if error == 0 && !address.is_null() {
         // SAFETY: with no error, dns_sd gives a whole address of the family that it names.
         unsafe {
@@ -103,14 +106,18 @@ extern "C" fn heard(
     h.done = h.denied || !h.at.is_empty() && flags & MORE_COMING == 0;
 }
 
-/// Waits for the answer, up to `limit`. Not on a thread that others need.
+/// How long a search that nobody waits for any more goes on at most.
+const ENDS: Duration = Duration::from_millis(200);
+
+/// Waits for the answer, up to `limit`, or until `over`. Not on a thread that others need.
 /// Only addresses that are `near` count.
 pub fn look(
     host: &str,
     limit: Duration,
     near: fn(Ipv4Addr) -> bool,
+    over: &AtomicBool,
 ) -> Result<Vec<Ipv4Addr>, NotFound> {
-    let name = CString::new(host).map_err(|_| NotFound::Nobody)?;
+    let name = CString::new(host).map_err(|_| NotFound::Nobody(0))?;
     let mut h = Heard::default();
     let mut sd = std::ptr::null_mut();
     let to = (&raw mut h).cast();
@@ -121,7 +128,7 @@ pub fn look(
         return Err(if begun == POLICY_DENIED {
             NotFound::NotAllowed
         } else {
-            NotFound::Nobody
+            NotFound::Nobody(begun)
         });
     }
     let until = Instant::now() + limit;
@@ -131,16 +138,16 @@ pub fn look(
             break;
         }
         let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || over.load(SeqCst) {
+            break;
+        }
         let mut p = libc::pollfd {
             fd: unsafe { DNSServiceRefSockFD(sd) },
             events: libc::POLLIN,
             revents: 0,
         };
-        let ready = unsafe { libc::poll(&mut p, 1, left.as_millis() as i32) };
-        if ready == 0 || ready > 0 && unsafe { DNSServiceProcessResult(sd) } != 0 {
-            break;
-        }
-        if left.is_zero() {
+        let ready = unsafe { libc::poll(&mut p, 1, left.min(ENDS).as_millis() as i32 + 1) };
+        if ready > 0 && unsafe { DNSServiceProcessResult(sd) } != 0 {
             break;
         }
     }
@@ -148,7 +155,7 @@ pub fn look(
     h.at.retain(|a| near(*a));
     match (h.denied, h.at.is_empty()) {
         (true, _) => Err(NotFound::NotAllowed),
-        (_, true) => Err(NotFound::Nobody),
+        (_, true) => Err(NotFound::Nobody(h.error)),
         _ => Ok(h.at),
     }
 }
@@ -223,10 +230,18 @@ mod tests {
     /// This name never leaves the Mac, so macOS has nothing to ask the user about.
     #[test]
     fn macos_answers_for_a_name() {
-        let at = look("localhost", Duration::from_secs(10), at_home).unwrap();
+        let go = AtomicBool::new(false);
+        let at = look("localhost", Duration::from_secs(10), at_home, &go).unwrap();
         assert_eq!(at, [Ipv4Addr::LOCALHOST]);
-        let none = look("localhost", Duration::from_secs(10), |_| false);
-        assert_eq!(none, Err(NotFound::Nobody));
+        let none = look("localhost", Duration::from_secs(10), |_| false, &go);
+        assert_eq!(none, Err(NotFound::Nobody(0)));
+        let over = look(
+            "localhost",
+            Duration::from_secs(10),
+            at_home,
+            &AtomicBool::new(true),
+        );
+        assert_eq!(over, Err(NotFound::Nobody(0)), "nobody waits for it");
         assert!(!my_name().is_empty());
     }
 }
