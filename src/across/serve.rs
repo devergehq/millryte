@@ -904,7 +904,18 @@ pub(super) mod tests {
         assert_eq!(p.ask(call.clone()).0["answer"]["state"], "ended");
         call["call"]["kind"] = json!("nothing");
         assert_eq!(p.ask(call).0["answer"]["state"], "ended");
-        let full = Share::of(&p.records.held, LAPTOP, HELD, HELD).unwrap();
+        // The room of the call before is given back only when its answer has gone.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let full = loop {
+            if let Some(full) = Share::of(&p.records.held, LAPTOP, HELD, HELD) {
+                break full;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "the room is never given back"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
         assert_eq!(said(1, "text")["answer"]["state"], "ended");
         assert_eq!(said(3, "text")["refused"]["code"], "unavailable");
         drop(full);
