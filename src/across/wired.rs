@@ -9,7 +9,7 @@ use super::side::{Is, Side};
 use crate::config::Config;
 use crate::link::keep::{self, Role};
 use crate::link::Handle;
-use crate::status::State;
+use crate::status::{State, ToolStatus};
 use crate::supervisor::Supervisor;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
@@ -31,23 +31,26 @@ struct Pages(Weak<Supervisor>);
 
 impl Site for Pages {
     fn at(&self, tool: &str) -> Result<At, Refused> {
-        let no = |why| Refused::new(Code::Unavailable, why);
         let t = self.0.upgrade().and_then(|s| s.tool(tool));
-        let t = t.ok_or_else(|| no(format!("{tool} is not in Millryte there")))?;
-        // While it runs, the app has its port. At any other time that could be somebody else's.
-        if t.state != State::Running {
-            let why = format!("{} does not run there at the moment", t.title);
-            return Err(no(why));
-        }
-        let host = t.address.strip_prefix("http://");
-        let at = host.and_then(|host| {
-            Some(At {
-                port: host.rsplit_once(':')?.1.parse().ok()?,
-                host: host.into(),
-            })
-        });
-        at.ok_or_else(|| no(format!("{} has no address there", t.title)))
+        let why = || format!("{tool} is not in Millryte there");
+        where_is(&t.ok_or_else(|| Refused::new(Code::Unavailable, why()))?)
     }
+}
+
+/// While a tool runs, the app has its port. At any other time that could be somebody else's.
+fn where_is(t: &ToolStatus) -> Result<At, Refused> {
+    let no = |why| Refused::new(Code::Unavailable, format!("{} {why}", t.title));
+    if t.state != State::Running {
+        return Err(no("does not run there at the moment"));
+    }
+    let host = t.address.strip_prefix("http://");
+    let at = host.and_then(|host| {
+        Some(At {
+            port: host.rsplit_once(':')?.1.parse().ok()?,
+            host: host.into(),
+        })
+    });
+    at.ok_or_else(|| no("has no address there"))
 }
 
 impl Wired {
@@ -120,5 +123,38 @@ impl Calls for Wired {
     }
     fn ending(&self) {
         self.side.ending()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_tool_is_asked_for_a_page_only_while_it_runs() {
+        let tool = |state: &str| -> ToolStatus {
+            serde_json::from_value(json!({ "name": "floor", "title": "Floor", "address": "http://floor.localhost:4777",
+                "state": state, "summary": "", "reason": null, "note": null, "needs_attention": false, "pid": null,
+                "version": null, "last_use": null, "unsent": false, "stand_in": false, "log": "" }))
+            .unwrap()
+        };
+        let at = where_is(&tool("running")).unwrap();
+        assert_eq!((&*at.host, at.port), ("floor.localhost:4777", 4777));
+        for state in [
+            "starting",
+            "stopping",
+            "stopped",
+            "restarting",
+            "gave_up",
+            "refused",
+            "port_taken",
+            "missing",
+            "elsewhere",
+        ] {
+            let said = where_is(&tool(state)).err().expect(state);
+            let why = "Floor does not run there at the moment. Nothing was done.";
+            assert_eq!((said.code, &*said.text), (Code::Unavailable, why));
+        }
     }
 }

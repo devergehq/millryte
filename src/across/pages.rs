@@ -345,9 +345,8 @@ mod tests {
                         _ => break,
                     }
                 }
-                if tell.send(String::from_utf8(all).unwrap()).is_err() {
-                    return;
-                }
+                // Not every test wants to know.
+                let _ = tell.send(String::from_utf8(all).unwrap());
                 says(&mut c);
             }
         });
@@ -404,6 +403,7 @@ mod tests {
         ] {
             let p = Place::showing(says(Box::leak(format!("HTTP/1.1 {says_it}").into_boxed_str())).0);
             let (said, came) = p.ask(get(method, "/"));
+            assert!(said["answer"].is_object(), "{says_it}: {said}");
             assert_eq!(said["answer"]["stdout"], json!(size), "{says_it}");
             let status: u16 = says_it[..3].parse().unwrap();
             assert_eq!(said["answer"]["status"], status, "{says_it}");
@@ -426,8 +426,13 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
         ] {
-            let p = Place::showing(says(bad).0);
+            let (floor, asked) = says(bad);
+            let p = Place::showing(floor);
             let (said, body) = p.ask(get("GET", "/"));
+            assert!(
+                asked.recv_timeout(LONG).is_ok(),
+                "{bad:?}: it was not asked"
+            );
             let why = "The answer of floor cannot be read there. Nothing was done.";
             assert_eq!(
                 said,

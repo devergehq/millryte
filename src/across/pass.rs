@@ -829,8 +829,9 @@ mod tests {
         for kind in ["ask", "stop", "got"] {
             assert_eq!(send(&json!({ kind: of(1) }).to_string()), Value::Null);
         }
-        assert_eq!(send(&json!({ "list": {} }).to_string()), Value::Null);
-        assert_eq!((link.opened(), p.starts()), (5, 1));
+        assert_eq!((link.opened(), p.starts()), (4, 1));
+        // Not sent: its answer would start the servers of the tools.
+        assert_eq!(for_agents(br#"{"list":{}}"#), Ok(()));
     }
 
     #[test]
