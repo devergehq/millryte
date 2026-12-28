@@ -1933,6 +1933,12 @@ fn a_file_is_opened_only_where_the_list_of_this_app_has_it_whatever_the_other_li
             "review-desk",
             &[&put[..], &["--dir", "run"]].concat(),
         ),
+        // Standard input, where this app only takes a file.
+        (
+            "write drafting-desk figure add --session= --png=<-".into(),
+            "drafting-desk",
+            &["figure", "add", "--session", "a", "--png", "-"],
+        ),
         // A command that this app does not have.
         (
             "write review-desk evidence burn --file=<".into(),
@@ -1946,7 +1952,8 @@ fn a_file_is_opened_only_where_the_list_of_this_app_has_it_whatever_the_other_li
         let s = said(t.command(tool, args).spawn().unwrap());
         // The other Mac had a new list, and with that one the command is an ordinary one.
         let calls = t.link.numbers("call").len();
-        assert_eq!(calls, usize::from(s.code != Some(77)), "{list}: {s:?}");
+        let refused = matches!(s.code, Some(64 | 77));
+        assert_eq!(calls, usize::from(!refused), "{list}: {s:?}");
         assert_eq!(t.starts() - before, calls, "{list}: {s:?}");
         let line = String::from_utf8(t.link.said.lock().unwrap().clone()).unwrap();
         for name in [".env", "private.txt", "\"name\":\"page\""] {

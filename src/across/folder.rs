@@ -502,12 +502,15 @@ mod tests {
             let first = s.spawn(|| bring("m", 10, &mut Waits(&ten[..10], &wait)));
             // Nine of ten are written, so one is still to come.
             wait.wait();
-            assert_eq!(f.all.lock().unwrap().to_come, 1);
-            let no = bring("other", 16, &mut &ten[..]).unwrap_err();
-            assert!(no.text.contains("too full"), "{no:?}");
-            drop(bring("other", 10, &mut &ten[..]).unwrap());
+            let to_come = f.all.lock().unwrap().to_come;
+            let too_many = bring("other", 16, &mut &ten[..]).map(drop);
+            let fits = bring("other", 10, &mut &ten[..]).map(drop);
+            // Looked at only once the first can end, or a test that fails would hang.
             wait.wait();
             drop(first.join().unwrap().unwrap());
+            assert_eq!(to_come, 1);
+            assert!(too_many.unwrap_err().text.contains("too full"));
+            fits.unwrap();
         });
         // Before a byte of it has arrived, all of it counts.
         let all = files(&[("0/a", 10)]);
