@@ -321,13 +321,13 @@ fn pass_on(
     let (say, hear) = says::<Option<Vec<u8>>>(AHEAD);
     thread::scope(|s| {
         // `None` once all of it is there. Cut off, it just ends.
-        let reads = move || {
+        let ahead = move || {
             let whole = body.pass(&mut from, |b| say.send(Some(b.to_vec())));
             if whole.is_ok() {
                 let _ = say.send(None);
             }
         };
-        thread::Builder::new().spawn_scoped(s, reads)?;
+        thread::Builder::new().spawn_scoped(s, ahead)?;
         let mut write = || -> Io<()> {
             to.write_all(head.as_bytes())?;
             let next = |to: &mut dyn Stream| match reads {
@@ -690,7 +690,7 @@ mod tests {
             thread::park_timeout(LONG);
             start.elapsed() < LONG / 2
         };
-        let (say, hear) = says(1);
+        let (say, hear) = super::says(1);
         say.send(1).unwrap();
         assert!(woken(), "by a piece");
         assert_eq!(hear.try_recv(), Ok(1));
