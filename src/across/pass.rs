@@ -132,6 +132,8 @@ fn one(c: UnixStream, hello: &Hello, road: &dyn Road) -> Option<()> {
         let _ = pass(&mut far, |b| {
             (&c).write_all(b).inspect_err(|_| there = false)
         });
+        // What it holds unread counts for all streams of this Mac, and telling the other one below can take minutes.
+        drop(far);
         done.store(there && !is_gone(&c, 0), SeqCst);
         // This wakes the thread above, too. Not `Both`, which macOS refuses once the program has closed its direction.
         let _ = c.shutdown(Shutdown::Write);
