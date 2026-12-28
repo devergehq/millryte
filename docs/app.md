@@ -387,7 +387,7 @@ scripts/check-launchd.sh
 ```
 
 **`scripts/test.sh` runs the same tests as `cargo test`, several files side by side.** Their folders are on a disk in memory, because an
-update forces each step onto the disk, and a Mac does only a few hundred of those in a second. GitHub runs `cargo test` on a real disk.
+update forces each step onto the disk, and a Mac does only a few hundred of those in a second. GitHub tests on a real disk.
 The tests and the check scripts put their temporary folders where `TMPDIR` says, and remove them at the end. What tests share stays in
 Cargo's `target`, and so does what they said in the last run of `scripts/test.sh`, in `target/test-logs`: one run at a time in a checkout.
 `scripts/show-update.sh` has its folder in the home folder until `end`, because macOS lets no app in `/tmp` send a notification.
@@ -400,6 +400,11 @@ administrator's password if the folder is on such a drive, and wait for ever. If
 looks for scripts and tests that mount in another way.
 `TMPDIR` must be short, because macOS allows 103 bytes for the path of a socket. If it is too long, the tests that need one say so.
 
+**On GitHub, the same tests are divided over three Macs** by `scripts/test-part.sh`, because most of their time is waiting. In each part one
+file runs after the other. A new file or test is in the part "rest" by itself. If that part gets too slow, name the file in another one, at
+the top of the script. A name that is gone stops the run. A fourth Mac checks the release scripts, and the lint runs on Linux. All our repositories share the few
+Macs that GitHub gives us, so a fifth would mostly wait. There is no cache: it would save about ten seconds in a build of 40.
+
 While you work, `scripts/test.sh --changed` runs only what your changes can affect, and says what it left out.
 
 What keeps the tests quick, and has to stay so in new ones:
@@ -409,7 +414,7 @@ What keeps the tests quick, and has to stay so in new ones:
   each test gets links to them. Never write into a program in a test app: replace the file.
 - Cases of one test run side by side with `each`.
 
-`check-release.sh` needs Node and pnpm. With `SIGN_ID=<fingerprint of the certificate>` it also checks the packing.
+`check-release.sh` needs Node and pnpm. `check-release.sh tools` and `check-release.sh app` are its two halves, which GitHub runs at once. With `SIGN_ID=<fingerprint of the certificate>` it also checks the packing.
 The one with `--test links` has macOS run the app's link code under different signatures, with nothing on the screen. The last one signs a
 test app with an identifier of its own, has macOS run it, kills it, quits it, opens it again, changes it and removes it.
 Both need a "Developer ID Application" certificate, so they do not run in CI. With one,

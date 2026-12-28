@@ -1201,6 +1201,40 @@ fn a_line_of_the_list_shows_every_argument() {
     }
 }
 
+/// A line of the list as the tool itself shows it, and the arguments in it that name a file or a folder. The tool's schema cannot say that.
+fn marks(line: &str) -> (String, Vec<String>) {
+    let mut paths = vec![];
+    let plain = line.split(' ').map(|part| match part.split_once('=') {
+        Some((name, sign)) if sign.starts_with(['<', '>']) => {
+            paths.push(part.to_owned());
+            name
+        }
+        _ => part,
+    });
+    let plain: Vec<_> = plain.collect();
+    (plain.join(" "), paths)
+}
+
+/// A lost mark would pass every other test, and a call from another Mac could then name a file on this one. A new argument that takes a
+/// path belongs here and on the list.
+#[test]
+fn the_list_marks_each_argument_that_names_a_file() {
+    let list = include_str!("../resources/agent-tools.txt");
+    let lines = list.lines().filter(|l| !l.starts_with('#'));
+    let all: Vec<String> = lines
+        .flat_map(|l| {
+            let tool = l.split(' ').next().unwrap_or_default().to_owned();
+            marks(l).1.into_iter().map(move |p| format!("{tool} {p}"))
+        })
+        .collect();
+    let want = [
+        "drafting_add figures[].png=<",
+        "drafting_export repo=>docs/desk/*",
+        "drafting_export verify=<*",
+    ];
+    assert_eq!(all, want);
+}
+
 /// The folder is from scripts/real-tools.sh. Made-up homes, and no store of the user's.
 #[test]
 #[ignore = "needs the real tools, see docs/app.md"]
@@ -1238,6 +1272,7 @@ fn real_tools_offer_what_is_on_the_list_and_nothing_else() {
         assert!(answer["nextCursor"].is_null(), "{tool}: all in one answer");
         let tools = answer["tools"].as_array().unwrap();
         let offered: Vec<String> = tools.iter().map(line).collect();
+        let ours: Vec<String> = ours.into_iter().map(|l| marks(l).0).collect();
         assert_eq!(offered, ours, "{tool}");
         for t in tools {
             // Codex shortens what is longer.
