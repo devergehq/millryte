@@ -35,6 +35,7 @@ pub mod wire;
 pub mod words;
 
 use crate::across::link::{Answers, Calls};
+use crate::across::wired::Wired;
 use crate::config::Config;
 use crate::role;
 use crate::supervisor::Supervisor;
@@ -539,8 +540,13 @@ struct Inner {
     running: AtomicUsize,
     /// The Mac has woken up.
     woke: Notify,
-    /// The app is ending.
+    /// The app is ending. The role stays, and nobody is let in any more. The connections are still there for the last answers, and a Mac
+    /// can still be removed.
+    quits: AtomicBool,
+    /// Nothing is served any more, and the connections are closed.
     ended: AtomicBool,
+    /// Held by `shut_down`, so that a second one waits for the first.
+    shutting: Mutex<()>,
     /// Goes up when the role changes.
     roles: Arc<AtomicU64>,
     /// With the number from `roles` that it is for.
@@ -550,6 +556,8 @@ struct Inner {
     connections: AtomicU64,
     /// Streams that are being answered.
     served: Arc<Places<String>>,
+    /// Their answers, until they have arrived.
+    sending: Arc<AtomicUsize>,
 }
 
 /// The link of this app. The menu holds one.
@@ -584,7 +592,7 @@ impl Link {
                 let all = all.unwrap_or_default().into_iter();
                 all.filter_map(|t| Some((t.name, t.version?))).collect()
             }),
-            calls: None,
+            calls: Some(Box::new(Wired::of(config))),
         })
     }
 
@@ -630,12 +638,15 @@ impl Link {
             runtime: OnceLock::new(),
             running: AtomicUsize::new(0),
             woke: Notify::new(),
+            quits: AtomicBool::new(false),
             ended: AtomicBool::new(false),
+            shutting: Mutex::default(),
             roles: Arc::default(),
             answers: Mutex::new(None),
             news: Mutex::new(None),
             connections: AtomicU64::new(1),
             served: Places::new(streams::SERVED, streams::OF_ONE),
+            sending: Arc::default(),
         }));
         {
             let mut s = link.0.lock();
@@ -681,11 +692,22 @@ impl Link {
         Some(f(&mac))
     }
 
-    /// Ends everything that this link has open, and says goodbye. For the end of the app: the others then know at once.
+    /// For the end of the app. First the calls of the other Macs end and their answers go out, for seven seconds at most. Then everything
+    /// that this link has open is closed, within a second. In normal mode there is only the second step.
     pub fn shut_down(&self) {
+        let _one = self.0.shutting.lock().unwrap();
         let mut s = self.0.lock();
-        let first = !self.0.ended.swap(true, SeqCst);
-        let had_others = !matches!(s.mode, Mode::Normal);
+        let first = !self.0.quits.swap(true, SeqCst);
+        if first && !matches!(s.mode, Mode::Normal) {
+            // Whoever is joining here, or is about to be let in, hears that at once.
+            s.stop_joining();
+            s.stop_letting();
+            self.0.settle(&mut s);
+            drop(s);
+            self.0.end_calls();
+            s = self.0.lock();
+        }
+        self.0.ended.store(true, SeqCst);
         let stops = [
             s.stop_listening.take(),
             s.stop_greeting.take(),
@@ -709,9 +731,6 @@ impl Link {
             };
             r.block_on(async { tokio::time::timeout(Duration::from_secs(1), all_gone).await })
                 .ok();
-        }
-        if first && had_others {
-            self.0.end_calls();
         }
     }
 
@@ -778,6 +797,9 @@ impl Inner {
     /// **The only place where this Mac's role changes**: it has joined another one, or uses its own records again. On the disk first, and
     /// nothing has changed if that fails. DEV-1994 puts around this what the tools need: they are stopped, and the update waits.
     fn take_role(self: &Arc<Self>, s: &mut State, b: Book, key: Key) -> std::io::Result<()> {
+        if self.quits.load(SeqCst) {
+            return Err(std::io::Error::other("Millryte is ending"));
+        }
         self.on_disk(s, || keep::save(&self.with.home, &b))?;
         // Joined to the same Mac again: it has just approved this one, so nobody leaves.
         let same = |r: &keep::Records| b.records.as_ref().is_some_and(|n| n.id == r.id);

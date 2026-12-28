@@ -3,28 +3,74 @@
 //! The link calls [`Records::serve`] on a thread of its own for each stream, with the key that the connection has proved.
 
 use super::calls::{steady, Became, No};
-use super::check::{is_number, Approved, Check, Code, Refused, LINE};
+use super::check::{self, is_number, not_approved, Approved, Check, Code, Line, Refused, LINE};
 use super::link::{Answers, Stream};
 use super::list::Lists;
 use super::run::Runner;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Read};
-use std::sync::Mutex;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// A command that waits is ended when nobody has asked for it for so long after a break, in milliseconds.
 const ALONE: i64 = 120_000;
+/// So much of a line any stream may bring. Nearly every line ends before that.
+const SHORT: usize = 64 << 10;
+/// How many streams of one Mac may bring more at once. Otherwise all that it can have would hold half a gigabyte here.
+const LARGE: usize = 8;
+/// What one call may take here once it is read, and all calls of one Mac that run. A line of small parts takes a hundred times its size.
+const READ: usize = 4 * LINE;
+const HELD: usize = 32 * LINE;
 /// Until the end of a call, whenever that is.
 const TO_THE_END: Duration = Duration::from_secs(365 * 24 * 3600);
 
 pub struct Records<A> {
-    pub runner: Runner,
+    pub runner: Arc<Runner>,
     pub macs: A,
     /// The id of this Mac, from `mac.json`.
     pub me: String,
     listeners: Mutex<Listeners>,
+    /// Streams with a long line, by their Mac.
+    large: Mutex<BTreeMap<String, usize>>,
+    /// Bytes that calls take, by their Mac.
+    held: Mutex<BTreeMap<String, usize>>,
+}
+
+/// So much of what one Mac may have here at once: places for a long line, or bytes. Given back when it is dropped, at the end of the call.
+struct Share<'a> {
+    of_all: &'a Mutex<BTreeMap<String, usize>>,
+    mac: &'a str,
+    n: usize,
+}
+
+impl<'a> Share<'a> {
+    fn of(
+        of_all: &'a Mutex<BTreeMap<String, usize>>,
+        mac: &'a str,
+        n: usize,
+        most: usize,
+    ) -> Option<Share<'a>> {
+        let mut now = of_all.lock().unwrap();
+        let has = now.get(mac).copied().unwrap_or_default();
+        (has + n <= most).then(|| {
+            now.insert(mac.into(), has + n);
+            Share { of_all, mac, n }
+        })
+    }
+}
+
+impl Drop for Share<'_> {
+    fn drop(&mut self) {
+        let mut now = self.of_all.lock().unwrap();
+        if let Some(has) = now.get_mut(self.mac) {
+            *has -= self.n;
+            if *has == 0 {
+                now.remove(self.mac);
+            }
+        }
+    }
 }
 
 /// Who still hears the end of a call. A stream does until its connection breaks, and nothing says so to the thread that waits here. So the
@@ -95,16 +141,18 @@ struct Of {
     number: String,
 }
 
-/// A line, and what follows it.
-type Answer = (Value, Vec<Vec<u8>>);
+/// A line, and what follows it: the kept answer to this number, of so many bytes.
+type Answer = (Value, Option<(String, i64)>);
 
 impl<A: Approved + Sync> Records<A> {
-    pub fn new(runner: Runner, macs: A, me: String) -> Records<A> {
+    pub fn new(runner: impl Into<Arc<Runner>>, macs: A, me: String) -> Records<A> {
         Records {
-            runner,
+            runner: runner.into(),
             macs,
             me,
             listeners: Mutex::default(),
+            large: Mutex::default(),
+            held: Mutex::default(),
         }
     }
 
@@ -112,11 +160,22 @@ impl<A: Approved + Sync> Records<A> {
     pub fn serve(&self, mac: &str, connection: u64, mut stream: Box<dyn Stream>) {
         let came = steady();
         let mut line = vec![];
-        // One more than it may be, to see that it is longer.
-        let most = LINE as u64 + 2;
-        let read = BufReader::new(&mut stream)
-            .take(most)
+        let mut from = BufReader::new(&mut stream);
+        let mut read = from
+            .by_ref()
+            .take(SHORT as u64)
             .read_until(b'\n', &mut line);
+        let long = line.len() == SHORT && !line.ends_with(b"\n");
+        let place = if long {
+            Share::of(&self.large, mac, 1, LARGE)
+        } else {
+            None
+        };
+        if place.is_some() {
+            // One more than it may be, to see that it is longer.
+            let most = (LINE + 2 - SHORT) as u64;
+            read = from.take(most).read_until(b'\n', &mut line);
+        }
         if read.is_err() || line.is_empty() {
             return;
         }
@@ -124,28 +183,63 @@ impl<A: Approved + Sync> Records<A> {
         let mut send = |(line, rest): Answer| {
             let mut write = || {
                 stream.write_all(format!("{line}\n").as_bytes())?;
-                rest.iter().try_for_each(|r| stream.write_all(r))?;
+                if let Some((number, bytes)) = &rest {
+                    self.pass_on(mac, number, *bytes, &mut stream)?;
+                }
                 stream.finish()
             };
             // The other Mac asks again by the number.
             let _ = write();
         };
+        if long && place.is_none() {
+            let why = "Too many long calls of this Mac are there at the moment. Try again later";
+            return send((
+                json!({ "refused": Refused::new(Code::Unavailable, why) }),
+                None,
+            ));
+        }
         if !whole && line.len() <= LINE {
             // Cut off on its way. Nobody reads an answer.
             return;
         }
-        // Only its kind is looked at here. The check reads a call itself.
-        let kind = serde_json::from_slice::<BTreeMap<String, Value>>(&line).ok();
-        let kind = kind
-            .filter(|k| k.len() == 1)
-            .and_then(|mut k| k.pop_first());
-        match kind {
-            Some((kind, with)) if kind != "call" => {
-                let said = self.other(mac, &kind, with, connection);
-                send(said.unwrap_or_else(|r| (json!({ "refused": r }), vec![])));
-            }
-            _ => self.call(mac, &line, (came, connection), send),
+        if !self.runner.gives_answers() {
+            // Also over a connection from before. What is left in the store is on its way out.
+            let why = "That Mac does not keep the records any more";
+            return send((
+                json!({ "refused": Refused::new(Code::NotApproved, why) }),
+                None,
+            ));
         }
+        // Only its kind is looked at here. The check reads a call itself.
+        match check::kind(&line) {
+            Some(kind) if kind != "call" => {
+                let said = self.other(mac, &kind, line, connection);
+                send(said.unwrap_or_else(|r| (json!({ "refused": r }), None)));
+            }
+            _ => self.call(mac, line, (came, connection), send),
+        }
+    }
+
+    /// Piece by piece from the store, so that many who ask for one large answer and read it slowly take little room here. An error if it is
+    /// not all there any more. Then the stream is not finished, and the other Mac sees that something is missing and asks again.
+    fn pass_on(
+        &self,
+        mac: &str,
+        number: &str,
+        mut bytes: i64,
+        to: &mut impl Write,
+    ) -> std::io::Result<()> {
+        let mut n = 0;
+        while bytes > 0 {
+            let piece = self.runner.calls.piece(mac, number, n);
+            let piece = piece.map_err(std::io::Error::other)?;
+            // This Mac can join another one meanwhile.
+            let piece = piece.filter(|_| self.runner.gives_answers());
+            let piece = piece.ok_or(std::io::ErrorKind::NotFound)?;
+            to.write_all(&piece)?;
+            (n, bytes) = (n + 1, bytes - piece.len() as i64);
+        }
+        Ok(())
     }
 
     fn listeners(&self) -> std::sync::MutexGuard<'_, Listeners> {
@@ -155,17 +249,38 @@ impl<A: Approved + Sync> Records<A> {
     fn call(
         &self,
         mac: &str,
-        line: &[u8],
+        line: Vec<u8>,
         (came, connection): (i64, u64),
         mut send: impl FnMut(Answer),
     ) {
+        let refused = |r: Refused| (json!({ "refused": r }), None);
+        // The check looks again, and as one step with noting the call. A Mac that is not approved hears nothing else.
+        if self.macs.while_approved(mac, |_| ()).is_none() {
+            return send(refused(not_approved()));
+        }
+        // Before anything is made of it. Without a weight it goes no further.
+        let takes = match check::weight(&line) {
+            Ok(takes) => takes,
+            Err(r) => return send(refused(r)),
+        };
+        if takes > READ {
+            let why = "The call has too many small parts, and is too large with them";
+            return send(refused(Refused::new(Code::TooLarge, why)));
+        }
+        let Some(_held) = Share::of(&self.held, mac, takes, HELD) else {
+            let why =
+                "The calls of this Mac that run there are too large together. Try again later";
+            return send(refused(Refused::new(Code::Unavailable, why)));
+        };
         let check = Check {
             lists: Lists::built_in(),
             me: &self.me,
             macs: &self.macs,
         };
-        let refused = |r: Refused| (json!({ "refused": r }), vec![]);
-        let call = match check.call(mac, line, |a| self.runner.note(a)) {
+        let call = check.call(mac, &line, |a| self.runner.note(a));
+        // It can run for hours.
+        drop(line);
+        let call = match call {
             Ok(call) => call,
             Err(No::Refused(r)) => return send(refused(r)),
             // As if it had asked.
@@ -198,20 +313,22 @@ impl<A: Approved + Sync> Records<A> {
         &self,
         mac: &str,
         kind: &str,
-        with: Value,
+        line: Vec<u8>,
         connection: u64,
     ) -> Result<Answer, Refused> {
         self.macs
             .while_approved(mac, |_| ())
-            .ok_or_else(super::check::not_approved)?;
+            .ok_or_else(not_approved)?;
         let calls = &self.runner.calls;
         let cannot = |e| {
             let why = format!("This cannot be written down there: {e}");
             Refused::new(Code::Unavailable, why)
         };
-        let line = match kind {
+        let said = match kind {
             "ask" => {
-                let ask: Ask = read(with)?;
+                let ask: Ask = read(&line)?;
+                // It can wait for hours.
+                drop(line);
                 number(&ask.number)?;
                 let wait = if ask.wait { TO_THE_END } else { Duration::ZERO };
                 let call = (mac.into(), ask.number.clone());
@@ -228,7 +345,7 @@ impl<A: Approved + Sync> Records<A> {
                 return Ok(answer(&ask.number, became));
             }
             "stop" => {
-                let of: Ask = read(with)?;
+                let of: Ask = read(&line)?;
                 number(&of.number)?;
                 // It can overtake its call, which has a stream of its own. This notes a number that is not known, so that it never runs.
                 calls.became(mac, &of.number, of.age, Duration::ZERO);
@@ -237,7 +354,7 @@ impl<A: Approved + Sync> Records<A> {
                 json!({ "stopped": self.runner.stop(mac, &of.number, why) })
             }
             "got" => {
-                let of: Of = read(with)?;
+                let of: Of = read(&line)?;
                 number(&of.number)?;
                 calls.got(mac, &of.number).map_err(cannot)?;
                 json!({ "got": true })
@@ -253,7 +370,7 @@ impl<A: Approved + Sync> Records<A> {
                 return Err(Refused::new(Code::UnknownKind, why));
             }
         };
-        Ok((line, vec![]))
+        Ok((said, None))
     }
 
     /// Said by the link before the first stream of a connection. Each has a number of its own, and a Mac can have more than one: the new
@@ -309,8 +426,9 @@ impl<A: Approved + Send + Sync> Answers for Records<A> {
     }
 }
 
-fn read<T: serde::de::DeserializeOwned>(with: Value) -> Result<T, Refused> {
-    serde_json::from_value(with)
+fn read<T: serde::de::DeserializeOwned>(line: &[u8]) -> Result<T, Refused> {
+    serde_json::from_slice::<Line<T>>(line)
+        .map(|Line(_, with)| with)
         .map_err(|_| Refused::new(Code::Malformed, "The question cannot be read"))
 }
 
@@ -324,7 +442,7 @@ fn number(n: &str) -> Result<(), Refused> {
 /// Part 1, and the states of part 5.
 fn answer(number: &str, became: Became) -> Answer {
     let mut line = json!({ "number": number });
-    let mut rest = vec![];
+    let mut rest = None;
     let state = match became {
         Became::Running => "running",
         Became::Never => "never",
@@ -338,11 +456,11 @@ fn answer(number: &str, became: Became) -> Answer {
             line["exit"] = json!(e.exit);
             line["files"] = json!([]);
             (line["stdout"], line["stderr"]) = (json!(e.sizes.0), json!(e.sizes.1));
-            match e.said {
-                Some((out, err)) => rest = vec![out, err],
-                None if e.too_large => line["too_large"] = json!(true),
+            match (e.kept, e.too_large) {
+                (true, _) => rest = Some((number.into(), e.sizes.0 + e.sizes.1)),
+                (_, true) => line["too_large"] = json!(true),
                 // Too old to be kept. The sizes alone would announce bytes that do not come.
-                None => line["gone"] = json!(true),
+                _ => line["gone"] = json!(true),
             }
             "ended"
         }
@@ -357,17 +475,16 @@ pub(super) mod tests {
     use super::super::link::Socket;
     use super::super::run::tests::{in_time, runner};
     use super::*;
-    use std::io::Write;
     use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
     use std::time::Instant;
 
     pub(in crate::across) const LAPTOP: &str =
         "3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a";
     const DESK: &str = "d35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35c";
-    const TOWER: &str = "c01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01d";
+    pub(in crate::across) const TOWER: &str =
+        "c01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01d";
 
-    pub(in crate::across) struct Macs(Mutex<Vec<&'static str>>);
+    pub(in crate::across) struct Macs(pub(in crate::across) Mutex<Vec<&'static str>>);
     impl Approved for Macs {
         fn while_approved<T>(&self, id: &str, f: impl FnOnce(&Mac) -> T) -> Option<T> {
             let all = self.0.lock().unwrap();
@@ -631,6 +748,98 @@ pub(super) mod tests {
         drop(first);
     }
 
+    #[test]
+    fn only_a_few_long_lines_of_a_mac_are_held_at_once() {
+        let p = Place::new();
+        let long = |n| say(n, &format!("echo ok # {}", "a".repeat(SHORT * 2)));
+        let held: Vec<_> = (0..LARGE)
+            .map(|_| {
+                let mut s = p.open(LAPTOP);
+                s.write_all(&vec![b' '; SHORT + 1]).unwrap();
+                s
+            })
+            .collect();
+        let taken = || p.records.large.lock().unwrap().get(LAPTOP).copied();
+        p.wait(|| taken() == Some(LARGE));
+        assert_eq!(p.refused(long(1)), "unavailable");
+        assert_eq!(taken(), Some(LARGE), "a refused one takes no place");
+        assert_eq!(p.starts(), 0);
+        assert_eq!(p.ask(say(2, "echo short")).1, "short\n");
+        assert_eq!(p.ask_as(DESK, long(1)).1, "ok\n", "each Mac has its own");
+        drop(held);
+        p.wait(|| taken().is_none());
+        assert_eq!(p.ask(long(1)).1, "ok\n");
+        p.wait(|| taken().is_none());
+    }
+
+    /// Read into values it takes about a hundred times as much. Said before anything of it is made or run.
+    #[test]
+    fn a_short_line_of_many_small_parts_is_too_large() {
+        let p = Place::new();
+        let parts = vec![json!({ "": 0 }); 6000];
+        for of in ["args", "arguments"] {
+            let mut call = say(1, "echo a");
+            call["call"][of] = json!(parts);
+            assert!(call.to_string().len() < SHORT);
+            assert_eq!(p.refused(call), "too_large", "{of}");
+        }
+        // What nobody reads weighs nothing.
+        let mut call = say(1, "echo a");
+        call["call"]["more"] = json!(parts);
+        assert_eq!(p.ask(call).1, "a\n");
+        assert_eq!(p.starts(), 1);
+    }
+
+    #[test]
+    fn the_calls_of_one_mac_take_only_so_much_together() {
+        let p = Place::new();
+        let held = || p.records.held.lock().unwrap().get(LAPTOP).copied();
+        let mut s = p.open(LAPTOP);
+        let call = say(
+            1,
+            "echo x > runs; while [ ! -e go ] && kill -0 $PPID; do sleep 0.02; done",
+        );
+        s.write_all(format!("{call}\n").as_bytes()).unwrap();
+        p.until("runs");
+        let one = held().expect("it is counted while it runs");
+        assert!(one > call.to_string().len());
+        let others = Share::of(&p.records.held, LAPTOP, HELD - one - 10, HELD).unwrap();
+        assert_eq!(p.refused(say(2, "echo a")), "unavailable");
+        assert_eq!(p.starts(), 1);
+        assert_eq!(
+            p.ask_as(DESK, say(2, "echo a")).1,
+            "a\n",
+            "each Mac has its own"
+        );
+        drop(others);
+        assert_eq!(p.ask(say(2, "echo a")).1, "a\n");
+        p.write("go", "");
+        p.wait(|| held().is_none());
+    }
+
+    #[test]
+    fn an_answer_of_many_pieces_arrives_as_it_was() {
+        let p = Place::new();
+        let (_, all) = p.ask(say(1, "head -c 200000 /dev/zero | tr '\\0' a; echo b >&2"));
+        assert!(all == "a".repeat(200_000) + "b\n", "{}", all.len());
+    }
+
+    /// The stream is not finished then, and the other Mac asks again.
+    #[test]
+    fn an_answer_that_goes_while_it_is_given_out_does_not_pass_for_a_whole_one() {
+        let p = Place::new();
+        p.ask(say(1, "echo a"));
+        let gives = |bytes| {
+            let mut all = vec![];
+            let done = p.records.pass_on(LAPTOP, &number_of(1), bytes, &mut all);
+            (done.is_ok(), all)
+        };
+        assert_eq!(gives(2), (true, b"a\n".to_vec()));
+        assert_eq!(gives(3), (false, b"a\n".to_vec()));
+        p.records.runner.give_answers(false);
+        assert_eq!(gives(2), (false, vec![]));
+    }
+
     /// With a thread left behind at each break, a few of them would fill the link, and nobody could ask any more.
     #[test]
     fn an_ask_ends_with_its_connection_and_its_command_does_not() {
@@ -834,17 +1043,14 @@ pub(super) mod tests {
             Became::Ended(super::super::calls::Ended {
                 exit: 0,
                 sizes: (7, 1),
-                said: None,
+                kept: false,
                 too_large,
             })
         };
         let (line, rest) = answer("1", ended(true));
-        assert_eq!(
-            (&line["answer"]["too_large"], rest.len()),
-            (&json!(true), 0)
-        );
+        assert_eq!((&line["answer"]["too_large"], rest), (&json!(true), None));
         let (line, rest) = answer("1", ended(false));
-        assert_eq!((&line["answer"]["gone"], rest.len()), (&json!(true), 0));
+        assert_eq!((&line["answer"]["gone"], rest), (&json!(true), None));
         assert_eq!(answer("1", Became::TooOld).0["answer"]["state"], "too_old");
     }
 }

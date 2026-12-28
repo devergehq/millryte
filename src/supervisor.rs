@@ -413,15 +413,16 @@ impl Supervisor {
     }
 
     /// Call off an update that is going on, stop every tool, all at the same time, and wait until they have ended: at
-    /// most 7 seconds and a little. The process must end after this: an update's own thread stands still from here.
+    /// most 7 seconds and a little. Meanwhile the calls of other Macs end, which takes 8 at most. With what `update::ended` needs after
+    /// that, it stays under the 15 seconds that macOS gives the app. The process must end after this: an update's own thread stands still from here.
     pub fn quit(&self) {
         update::quitting(&self.home);
-        // The other Macs hear at once that this one is gone.
-        if let Some(l) = self.link.get() {
-            l.shut_down();
-        }
         for t in &self.tools {
             let _ = t.tx.send(Msg::Quit);
+        }
+        // At the same time as the tools: one after the other would take too long.
+        if let Some(l) = self.link.get() {
+            l.shut_down();
         }
         for t in &self.tools {
             if let Some(h) = t.thread.lock().unwrap().take() {
@@ -429,5 +430,87 @@ impl Supervisor {
             }
         }
         update::ended(&self.home);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::across::link::{Answers, Calls};
+    use crate::link::{keep, Handle, Pace, With};
+    use std::sync::mpsc::Receiver;
+
+    const LONG: Duration = Duration::from_secs(5);
+
+    /// The calls of other Macs. They are over once the tools have been told to stop.
+    struct Ends(Sender<()>, Mutex<Receiver<()>>, Sender<bool>);
+
+    impl Calls for Ends {
+        fn answers(&self, _: &Handle) -> std::result::Result<Arc<dyn Answers>, String> {
+            Err("Nobody asks".into())
+        }
+        fn role_changed(&self, _: &Handle) {}
+        fn before_joining(&self) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn ending(&self) {
+            let _ = self.0.send(());
+            let told = self.1.lock().unwrap().recv_timeout(LONG).is_ok();
+            let _ = self.2.send(told);
+        }
+    }
+
+    /// Each waits for the other, so it does not matter how fast this Mac is. One after the other they would take longer than macOS gives.
+    #[test]
+    fn at_the_end_tools_and_calls_of_other_macs_stop_at_the_same_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = ToolConfig {
+            name: "floor".into(),
+            title: "Floor".into(),
+            port: 0,
+            program: "/usr/bin/true".into(),
+            version: None,
+            store: None,
+            env: Default::default(),
+        };
+        let config = Config {
+            identifier: "test".into(),
+            home: dir.path().into(),
+            tools: vec![tool],
+            real: false,
+            helper: "/usr/bin/true".into(),
+        };
+        let mut s = Supervisor::idle(&config, Notice::default());
+
+        let (calls_end, calls_do) = channel();
+        let (tools_end, tools_do) = channel();
+        let (says, said) = channel();
+        let (tx, orders) = channel();
+        let of_tool = says.clone();
+        s.tools[0].tx = tx;
+        s.tools[0].thread = Mutex::new(Some(std::thread::spawn(move || {
+            let told = matches!(orders.recv_timeout(LONG * 3), Ok(Msg::Quit));
+            let _ = tools_end.send(());
+            let _ = of_tool.send(told && calls_do.recv_timeout(LONG).is_ok());
+        })));
+        // A Mac with a list. One without has no calls to wait for.
+        let (list, _) = keep::begin(dir.path(), "Mac").unwrap();
+        keep::save(dir.path(), &list).unwrap();
+        s.on_link(Link::start(With {
+            home: dir.path().into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(Default::default),
+            still: Box::new(|write| {
+                write();
+                Ok(())
+            }),
+            calls: Some(Box::new(Ends(calls_end, Mutex::new(tools_do), says))),
+        }));
+        s.quit();
+        assert_eq!([said.recv(), said.recv()], [Ok(true), Ok(true)]);
     }
 }

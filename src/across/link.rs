@@ -40,7 +40,7 @@ pub trait Answers: Send + Sync {
 }
 
 /// What the link tells whoever sends calls and answers them. **None of it is called with a lock of the link held or on one of its threads,
-/// and none on a Mac that never joined another one or let one in.** Each can wait, but nothing else is said meanwhile.
+/// and none on a Mac that never joined another one or let one in, but for `before_joining`.** Each can wait, but nothing else is said meanwhile.
 pub trait Calls: Send + Sync {
     /// Whoever answers calls here. Asked for at the start if a Mac is approved, otherwise when the first one connects, and again after
     /// `role_changed`. After an error every call is refused with this text, and the next connection asks again.
@@ -49,12 +49,14 @@ pub trait Calls: Send + Sync {
     /// although it had said yes, or had said nothing in time.
     fn role_changed(&self, link: &Handle);
     /// This Mac is about to join another one, and after that nothing may run on its own records. With an error it does not join, and the
-    /// user sees the text. **Whoever gives the error goes on answering calls by itself:** no `role_changed` follows. Only for one that has
-    /// given `answers`. The other Mac waits for this one, so it has seven seconds. After them this Mac does not join, whatever is said then,
+    /// user sees the text. **Whoever gives the error goes on answering calls by itself:** no `role_changed` follows. Said also
+    /// if nobody has asked for `answers` since the app began. The other Mac waits for this one, so it has seven seconds. After them this Mac does not join, whatever is said then,
     /// and `role_changed` follows once this has returned.
     fn before_joining(&self) -> std::result::Result<(), String>;
-    /// The app ends. No new stream is served any more, and the connections are gone or about to be. It waits for this, for six seconds at most. `answers` is not asked for any more, but
-    /// can still run.
+    /// The app ends. **The connections are still there, and new streams are still served**: from here on every call has to be refused, and an
+    /// `ask` still has its answer. It waits for this, for six seconds at most, and then for another one until the answers have arrived.
+    /// Nothing else is asked for any more, but it can still run, and `removed` can still come. **Whoever hears this stays closed, whatever
+    /// comes after it:** something else can have been on its way at that moment.
     fn ending(&self);
 }
 

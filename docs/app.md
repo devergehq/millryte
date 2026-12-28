@@ -209,7 +209,27 @@ the link to the app, and notices a command that was replaced. Nothing puts the c
 - If the app hangs after it has taken a call, that looks the same as a command that runs long, and the launcher waits on.
 - It takes in `asks.rs`, `list.rs`, `socket.rs` and `speaks.rs` of the library as files, too, so that each rule is written once. By `asks.rs` it refuses a
   call that is too long, and leaves out a name that the other Mac would refuse.
-- `tests/far.rs` has both Macs in two folders, and a link between them that breaks where a test wants it to.
+- `tests/far.rs` has both Macs in two folders, and a link between them that breaks where a test wants it to. `tests/across.rs` has two whole apps
+  and the real link, and kills an app at each step.
+
+**What the app does for it** is in `src/across/`. `wired.rs` gives it to the link, and on a Mac without `mac.json` it makes no file, no socket and no thread.
+
+| When | What |
+|---|---|
+| This Mac keeps records, and another one is on its list or connects | It opens `calls.db`, ends what an app before it has left waiting, and answers |
+| This Mac has joined another one | It answers its own agents at `calls.sock`, and passes on what they say |
+| This Mac is about to join another one | No call runs any more, also none that an app before this one had started and that went on when that one was killed. If one goes on after five seconds, it does not join. Nothing is removed |
+| The new role is in `mac.json` | The kept answers are removed, now and at each start, until it has worked. The numbers of the calls stay |
+| The app ends | No new call is taken. What waits is ended, and the others get five seconds. Their answers go out, for a second at most, and only then the connections are closed. The tools stop at the same time |
+
+**What one approved Mac can make this one hold** is limited in `serve.rs`, also for a Mac that keeps to no agreement: 512 streams, each
+with a line of 64 KB, 8 of them with one of 1 MB, 32 MB for calls once they are read, and 64 KB of an answer for each stream. A call is
+weighed before anything is made of it, and one that cannot be weighed is refused. An answer is in `calls.db` in pieces of that size and is
+never read as a whole. `tests/memory.rs` measures it.
+
+Two things come on top. The link holds up to 64 MB for each connection that has arrived and that nobody has read yet (`UNREAD_IN_ALL` in
+`src/link/net.rs`), and about 10 MB that is sent and not confirmed yet, which is what `quinn` allows by itself. A Mac has one connection: a
+new one closes the one before. And there is what the running commands have said so far.
 
 ### An agent's connection
 
@@ -698,4 +718,4 @@ The tests in `together::` are about `millryte mcp`, which a launcher up to 0.13.
 Putting the commands on PATH.
 
 Using the tools of another Mac, as [mac-agreement.md](mac-agreement.md) describes it. What passes calls on and answers them is in `src/across/`, and the
-launcher uses it on a joined Mac, but the app starts none of it yet: the link has no streams for calls. Files and changes on pages are missing, too.
+link carries it. What is missing: files, reading and changing pages, and notices.

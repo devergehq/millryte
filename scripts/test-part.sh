@@ -13,7 +13,7 @@ PARTS="update helper rest"
 takes() {
   case "$1" in
     update) echo program:killed_at_every_step_it_ends_whole update ;;
-    helper) echo helper mcp launcher far tools ;;
+    helper) echo helper mcp launcher far across tools ;;
     rest) ;;
     *) return 1 ;;
   esac
