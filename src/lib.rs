@@ -1,6 +1,7 @@
 //! The part of Millryte that has no menu: it holds the ports, runs the tools, watches them, and answers the
 //! `millryte` command. How it treats a tool is written in docs/tool-agreement.md; "part 1" and so on point there.
 
+pub mod across;
 pub mod app;
 pub mod commands;
 pub mod config;
