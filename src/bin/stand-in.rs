@@ -168,6 +168,8 @@ fn main() {
         end(64, "stand-in: I do not know this version of the agreement");
     }
     let text = |k: &str| start[k].as_str().map(str::to_owned);
+    // For tests, in the log beside the one for errors: each start line, which has no secret.
+    millryte::answer!("{}", line.trim());
     let address = text("address").unwrap_or_default();
     let host = address
         .strip_prefix("http://")

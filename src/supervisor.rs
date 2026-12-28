@@ -95,11 +95,11 @@ impl Supervisor {
         }
     }
 
-    /// Stop every tool for an update, and start none until `release`. False when one has not ended after `limit`.
-    pub fn hold(&self, limit: Duration) -> bool {
+    /// Stop every tool, and start none until `release`. `why` is shown with each. False when one has not ended after `limit`.
+    pub fn hold(&self, limit: Duration, why: &'static str) -> bool {
         let (tx, still) = channel();
         for t in &self.tools {
-            let _ = t.tx.send(Msg::Hold(tx.clone()));
+            let _ = t.tx.send(Msg::Hold(why, tx.clone()));
         }
         let until = Instant::now() + limit;
         self.tools.iter().all(|_| {

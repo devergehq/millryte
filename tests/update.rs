@@ -1307,6 +1307,44 @@ fn a_command_that_runs_on_calls_it_off_and_the_tools_start_again() {
     s.quit();
 }
 
+/// With the journal clear, a change of this Mac's role can hold the tools at once. A word to let them go that comes after that would end
+/// its hold.
+#[test]
+fn an_update_that_is_called_off_lets_the_tools_go_before_anybody_else_can_hold_them() {
+    let mut w = World::new("store=2");
+    w.patience.hold = S(1);
+    let s = w.supervisor();
+    let home = w.now.home.clone();
+    let command = Lock::open(&home).unwrap();
+    assert!(command.try_shared());
+    let tried = w.try_it().unwrap();
+    let step = |at: &str| {
+        if at == "tools stopped" {
+            budget::the_journal_waits(&home);
+        }
+    };
+    let l = Looker::with_records(&w.helper, &w.records);
+    std::thread::scope(|t| {
+        let goes_on = budget::GoesOn(&home);
+        let holds = t.spawn(|| {
+            hold(tried, &home, &s, &l, &w.patience, &step)
+                .err()
+                .unwrap()
+        });
+        // It has stopped them, and then the time is up.
+        soon("they stop", || budget::the_journal_is_stuck(&home));
+        w.all_run(&s);
+        assert_eq!(journal::commands(&home), journal::Commands::Wait);
+        assert!(!holds.is_finished());
+        drop(goes_on);
+        let e = holds.join().unwrap().to_string();
+        assert!(e.contains("A command was still running"), "{e}");
+    });
+    drop(command);
+    w.is_clean();
+    s.quit();
+}
+
 // ---------------------------------------------------------------- the whole app, killed
 
 struct App {

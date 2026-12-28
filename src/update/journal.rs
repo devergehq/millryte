@@ -76,6 +76,11 @@ impl Journal {
         }
     }
 
+    /// Everything is held for a change of this Mac's role, and not for an update: those have an id.
+    fn is_role(&self) -> bool {
+        self.state == State::Holding && self.update.is_none()
+    }
+
     fn commands_wait(&self) -> bool {
         match self.state {
             State::None | State::Trying | State::Done => false,
@@ -170,6 +175,10 @@ pub(super) fn end(home: &Path) -> Result<()> {
     }
 }
 
+fn busy(why: &str) -> Error {
+    Error::new(ErrorKind::ResourceBusy, why)
+}
+
 fn new_id() -> String {
     let mut b = [0u8; 8];
     unsafe { libc::arc4random_buf(b.as_mut_ptr().cast(), b.len()) };
@@ -184,6 +193,8 @@ fn new_id() -> String {
 pub struct Pen {
     home: PathBuf,
     owner: Owner,
+    /// What this one has begun: the id of the update, or none for a change of the role, and the number of swaps then.
+    mine: Mutex<Option<(Option<String>, u64)>>,
 }
 
 impl Pen {
@@ -192,6 +203,7 @@ impl Pen {
         let pen = Pen {
             home: home.into(),
             owner: me,
+            mine: Mutex::new(None),
         };
         pen.read()?;
         Ok(pen)
@@ -223,23 +235,59 @@ impl Pen {
     }
 
     fn change(&self, f: impl FnOnce(&mut Journal)) -> Result<()> {
+        self.change_if(|j| {
+            f(j);
+            Ok(())
+        })
+    }
+
+    /// Nothing is written if `f` gives an error.
+    fn change_if(&self, f: impl FnOnce(&mut Journal) -> Result<()>) -> Result<()> {
         before_the_end(&self.home, || {
             let mut j = self.read()?;
-            f(&mut j);
+            f(&mut j)?;
             write(&self.home, &j)
         })
     }
 
-    /// The first write of an update. Returns its id.
+    /// The first write of an update. Returns its id. Refused while this Mac's role changes.
     pub fn begin(&self, from: &str, to: &str) -> Result<String> {
         let id = new_id();
-        self.change(|j| {
+        self.change_if(|j| {
+            if j.is_role() {
+                return Err(busy("this Mac is just being set up for other Macs"));
+            }
             j.state = State::Trying;
             j.update = Some(id.clone());
             (j.from, j.to) = (Some(from.into()), Some(to.into()));
             j.stores = vec![];
+            self.begins(j);
+            Ok(())
         })?;
         Ok(id)
+    }
+
+    /// The first write of a change of this Mac's role, and the only one before its end: commands wait from here on. Refused while an
+    /// update is open, also one that is only being tried. Looking and writing are one step, so the two can never both begin.
+    ///
+    /// `swaps` goes up here and not at the end. A command that waits for something then ends at its next look, whatever happens
+    /// after this. If nothing comes of the change, it is only started once more.
+    pub fn begin_role(&self, stores: &[Change]) -> Result<()> {
+        self.change_if(|j| {
+            if j.state != State::None {
+                return Err(busy("an update is not finished yet"));
+            }
+            j.state = State::Holding;
+            j.stores = stores.to_vec();
+            j.swaps += 1;
+            self.begins(j);
+            Ok(())
+        })
+    }
+
+    /// Before it is written: an error does not mean that it was not.
+    fn begins(&self, j: &Journal) {
+        *self.mine.lock().unwrap() = Some((j.update.clone(), j.swaps));
     }
 
     /// From here on commands wait, if a store changes. Written before the lock is asked for, or new commands would keep
@@ -290,6 +338,23 @@ impl Pen {
     /// The end of an update. The file stays, and so does the number of swaps.
     pub fn clear(&self) -> Result<()> {
         self.change(|j| *j = Journal::none(j.swaps))
+    }
+
+    /// Clear what this pen has begun, and nothing else. After an error the file can say `none` already, and by the next try somebody else
+    /// can have begun something.
+    pub fn clear_mine(&self) -> Result<()> {
+        let Some((update, swaps)) = self.mine.lock().unwrap().clone() else {
+            return Ok(());
+        };
+        before_the_end(&self.home, || {
+            let j = self.read()?;
+            // An update has an id of its own. A change of the role has none, and raises `swaps`.
+            let mine = j.update == update && (update.is_some() || j.swaps == swaps);
+            if j.state == State::None || !mine {
+                return Ok(());
+            }
+            write(&self.home, &Journal::none(j.swaps))
+        })
     }
 
     /// Clear what an earlier app left. Nothing if it says something else by now: then a new update has begun.
@@ -374,6 +439,46 @@ mod tests {
         std::fs::create_dir(d.path().join("journal.new")).unwrap();
         assert!(app.sign_over().is_err());
         assert_eq!(read(d.path()).unwrap().owner, Owner::App);
+    }
+
+    #[test]
+    fn a_late_clear_leaves_what_somebody_else_has_begun() {
+        let d = tempfile::tempdir().unwrap();
+        let pen = || Pen::take(d.path(), Owner::App).unwrap();
+        let now = || read(d.path()).unwrap();
+        let begin: [fn(&Pen); 2] = [
+            |p| drop(p.begin("1", "2").unwrap()),
+            |p| p.begin_role(&one()).unwrap(),
+        ];
+        for first in begin {
+            for second in begin {
+                let (a, b) = (pen(), pen());
+                first(&a);
+                // It is cleared, and the disk says that it is not.
+                FAILS.set(1);
+                assert!(a.clear_mine().is_err());
+                assert_eq!(now().state, State::None);
+                second(&b);
+                let theirs = now();
+                a.clear_mine().unwrap();
+                assert_eq!(now(), theirs);
+                b.clear_mine().unwrap();
+                assert_eq!(now().state, State::None);
+            }
+        }
+        // Refused: it has begun nothing, so nothing of it is there to clear.
+        let (a, b) = (pen(), pen());
+        a.begin_role(&one()).unwrap();
+        assert!(b.begin_role(&one()).is_err() && b.begin("1", "2").is_err());
+        b.clear_mine().unwrap();
+        assert!(now().is_role());
+        a.clear_mine().unwrap();
+        // Written, although it ended with an error.
+        FAILS.set(1);
+        assert!(a.begin_role(&one()).is_err());
+        assert!(now().is_role());
+        a.clear_mine().unwrap();
+        assert_eq!(now().state, State::None);
     }
 
     #[test]
