@@ -232,11 +232,12 @@ struct World {
 impl World {
     /// `words` are the stand-in's, for `floor` in the new version. `kill` is where a program is killed.
     fn new(words: &str, kill: &str) -> World {
-        World::with(words, kill, 0)
+        World::with(words, kill, 0, 0)
     }
 
-    /// The new app takes `slow` milliseconds before it does anything. If it does, every wait is as in a release.
-    fn with(words: &str, kill: &str, slow: u64) -> World {
+    /// The new app takes `slow` milliseconds before it does anything. If it does, every wait is as in a release. A look of the
+    /// helper that finds everything well takes `look` milliseconds longer.
+    fn with(words: &str, kill: &str, slow: u64, look: u64) -> World {
         let dir = tempfile::Builder::new()
             .prefix("m")
             .tempdir_in(budget::short())
@@ -285,8 +286,10 @@ impl World {
         script("pmset", text, &pmset);
         w.table = old;
         let (user, killed) = (w.root(), w.root().join("killed"));
+        let look = look.to_string();
         let env = [
             ("MILLRYTE_TEST_FAST", "1"),
+            ("MILLRYTE_TEST_SLOW_LOOK", look.as_str()),
             ("MILLRYTE_TEST_KILL", kill),
             ("MILLRYTE_TEST_KILLED", killed.to_str().unwrap()),
             ("MILLRYTE_TEST_PMSET", pmset.to_str().unwrap()),
@@ -526,6 +529,42 @@ fn a_good_version_stays_and_a_bad_one_is_taken_back_while_an_agent_writes() {
             });
         }
     });
+}
+
+/// Between two looks that are more than a second apart, a tool can crash and be started again. These times are chosen so that a
+/// look always finds it running.
+#[test]
+fn a_version_that_keeps_crashing_is_taken_back_also_when_the_looks_are_slow() {
+    let words = [BAD, "store=1,outside,crash=300"];
+    let all: Vec<_> = [1100, 1600]
+        .into_iter()
+        .flat_map(|look| words.map(|w| (look, w)))
+        .collect();
+    each(PLACES, &all, |&(look, words)| {
+        let w = World::with(words, "", 0, look);
+        let written = w.while_an_agent_writes(|| {
+            w.go();
+            w.soon("a result", S(60), || w.report().is_some());
+            w.soon("it is over", S(60), || over(&w));
+        });
+        let what = format!("{words}, {look} ms");
+        w.is_whole("1.2.0", 1, written, &what);
+        let outcome = w.report().unwrap().outcome;
+        assert_eq!(outcome, Outcome::Bad, "{what}\n{}", w.log());
+    });
+}
+
+/// Two slow looks at the same processes are enough.
+#[test]
+fn a_good_version_stays_also_when_the_looks_are_slow() {
+    let w = World::with(GOOD, "", 0, 1600);
+    let written = w.while_an_agent_writes(|| {
+        w.go();
+        w.soon("a result", S(60), || w.report().is_some());
+        w.soon("it is over", S(60), || over(&w));
+    });
+    w.is_whole("1.3.0", 2, written, "slow looks");
+    assert_eq!(w.report().unwrap().outcome, Outcome::Worked, "{}", w.log());
 }
 
 #[test]
@@ -774,7 +813,7 @@ fn without_a_helper(words: &str, step: &str, lost: Lost) {
 
 #[test]
 fn an_app_that_needs_half_a_minute_to_start_is_not_a_bad_one() {
-    let w = World::with(GOOD, "", 30_000);
+    let w = World::with(GOOD, "", 30_000, 0);
     let begun = Instant::now();
     let written = w.while_an_agent_writes(|| {
         w.go();

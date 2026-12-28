@@ -50,11 +50,16 @@ fn silent() -> Timing {
 
 /// A port that is free on both addresses now.
 fn free() -> u16 {
+    held().0
+}
+
+/// A port that this program holds on both addresses, from the moment it is chosen until the listeners are dropped.
+fn held() -> (u16, [TcpListener; 2]) {
     loop {
         let a = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = a.local_addr().unwrap().port();
-        if TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_ok() {
-            return port;
+        if let Ok(b) = TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+            return (port, [a, b]);
         }
     }
 }
@@ -85,11 +90,10 @@ impl Run {
     ) -> Run {
         let budget = Budget::take(1);
         let dir = tempfile::tempdir().unwrap();
-        let port = free();
         let mut t = ToolConfig {
             name: "floor".into(),
             title: "Floor".into(),
-            port,
+            port: free(),
             program: env!("CARGO_BIN_EXE_stand-in").into(),
             version: None,
             store: None,
@@ -102,6 +106,7 @@ impl Run {
             ]),
         };
         change(&mut t);
+        let port = t.port;
         let config = Config {
             identifier: "test".into(),
             home: dir.path().into(),
@@ -430,10 +435,8 @@ fn a_tool_that_will_not_stop_is_killed() {
 
 #[test]
 fn a_taken_port_is_named_and_taken_back_when_it_is_free() {
-    let other = std::cell::RefCell::new(None);
-    let r = Run::new("", quick(), |t| {
-        *other.borrow_mut() = Some(TcpListener::bind((Ipv6Addr::LOCALHOST, t.port)).unwrap());
-    });
+    let (port, other) = held();
+    let r = Run::new("", quick(), |t| t.port = port);
     std::thread::sleep(MS(200));
     assert_eq!(r.now().state, State::Starting, "not worth a word yet");
     let t = r.until(State::PortTaken);
@@ -449,7 +452,7 @@ fn a_taken_port_is_named_and_taken_back_when_it_is_free() {
         "{}",
         t.summary
     );
-    other.borrow_mut().take();
+    drop(other);
     r.until(State::Running);
 }
 
@@ -464,10 +467,8 @@ fn a_helper_that_never_answers_holds_nothing_up() {
     );
     std::fs::write(&helper, body).unwrap();
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let other = std::cell::RefCell::new(None);
-    let take = |t: &mut ToolConfig| {
-        *other.borrow_mut() = Some(TcpListener::bind((Ipv6Addr::LOCALHOST, t.port)).unwrap());
-    };
+    let (port, other) = held();
+    let take = |t: &mut ToolConfig| t.port = port;
 
     // While the helper is silent, the tool's thread still does what it is asked.
     let r = Run::helped(helper.clone(), false, "", quick(), take);
@@ -494,7 +495,7 @@ fn a_helper_that_never_answers_holds_nothing_up() {
     let t = r.until(State::PortTaken);
     let want = format!("Port {} is used by another program, trying again", r.port);
     assert_eq!(t.summary, want);
-    other.borrow_mut().take();
+    drop(other);
     r.until(State::Running);
 }
 
