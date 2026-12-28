@@ -6,8 +6,8 @@
 use super::asks::wrong_with;
 pub use super::asks::LINE;
 use super::folder::Folder;
-use super::list::{How, Lists, Takes, Unlisted};
-use super::request::{announces_a_body, Asked, Header, READS};
+use super::list::{How, Lists, Page, Takes, Unlisted};
+use super::request::{announces_a_body, Asked, Header, CHANGES, READS};
 use serde::de::{Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
@@ -16,6 +16,10 @@ use std::path::{Path, PathBuf};
 
 /// The longest that a call may wait for its start. An agent has given up by then.
 const START_WITHIN: u64 = 60;
+/// The most that the line of a page, or of a change on one, may take. The tools take no more either.
+pub(super) const PAGE: usize = 64 << 10;
+/// The largest body of a change on a page. None of the tools takes more.
+pub(super) const BODY: u64 = 4 << 20;
 /// The files of one call: how many bytes together, and how many files.
 const FILES: (u64, usize) = (64 << 20, 1000);
 /// The folders that these are in.
@@ -296,6 +300,17 @@ pub(super) fn kind(line: &[u8]) -> Option<String> {
     Some(line.0)
 }
 
+/// Whether a call is a change on a page. If that cannot be read, it is none, and the check of a call says what is wrong.
+pub(super) fn changes_a_page(line: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Kind {
+        kind: String,
+    }
+    #[derive(Deserialize)]
+    struct Named(#[serde(deserialize_with = "object")] Kind);
+    serde_json::from_slice::<Line<Named>>(line).is_ok_and(|l| l.1 .0.kind == "page")
+}
+
 /// What the other Mac says about its agent. A claim. If it names a Mac, that is not even read.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 struct From {
@@ -320,6 +335,24 @@ pub enum What {
         name: String,
         arguments: Value,
     },
+    /// The last is whether it is a sign-off.
+    Page(Asked, Body, bool),
+}
+
+/// What a page sends along with a change. It can hold a passphrase, so **it is in memory only**, and in no message.
+#[derive(Clone, PartialEq)]
+pub struct Body(Vec<u8>);
+
+impl Body {
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Body {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Body")
+    }
 }
 
 /// A call that may be run, once.
@@ -334,8 +367,8 @@ pub struct Allowed {
     start_within: u64,
     agent: Option<String>,
     caller: String,
-    sum: String,
-    folder: Folder,
+    sum: Option<String>,
+    folder: Option<Folder>,
     stdin: Option<PathBuf>,
 }
 
@@ -349,7 +382,7 @@ impl Allowed {
     pub fn tool(&self) -> &'static str {
         self.tool
     }
-    /// The words of a command as in the list, or the name of an agent tool.
+    /// The words of a command as in the list, the name of an agent tool, or the method and path of a change on a page **as in the list**.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -369,15 +402,17 @@ impl Allowed {
         self.agent.as_deref()
     }
     /// The SHA-256 of what is to be run, with the names, times and contents of its files. Another one under the same number is another call.
-    pub fn sum(&self) -> &str {
-        &self.sum
+    ///
+    /// **None for a change on a page:** a short passphrase could be guessed from it.
+    pub fn sum(&self) -> Option<&str> {
+        self.sum.as_deref()
     }
-    /// The tool works there. It goes when this does.
-    pub fn folder(&self) -> &Path {
-        self.folder.at()
+    /// The tool works there. It goes when this does. **None for a change on a page:** nothing of it may be in a file.
+    pub fn folder(&self) -> Option<&Path> {
+        self.folder.as_ref().map(Folder::at)
     }
-    pub fn folder_name(&self) -> &str {
-        self.folder.name()
+    pub fn folder_name(&self) -> Option<&str> {
+        self.folder.as_ref().map(Folder::name)
     }
     /// The file that is standard input.
     pub fn stdin(&self) -> Option<&Path> {
@@ -390,7 +425,7 @@ impl Allowed {
 }
 
 /// See [`Allowed::sum`]. In the words are the paths inside the folder of the call: that one has another name each time.
-fn sum(tool: &str, what: &What, all: &Incoming, sums: &[String]) -> String {
+fn sum(tool: &str, what: &What, all: &Incoming, sums: &[String]) -> Option<String> {
     // As JSON, or two calls with their words divided in another way would be the same.
     let all = match what {
         What::Command(words) if all.files.is_empty() => {
@@ -402,9 +437,10 @@ fn sum(tool: &str, what: &What, all: &Incoming, sums: &[String]) -> String {
         What::AgentTool { name, arguments } => {
             serde_json::to_string(&(tool, "tool", name, arguments))
         }
+        What::Page(..) => return None,
     };
     let all = all.expect("it is only texts and values");
-    crate::update::release::sha256_of(all.as_bytes()).expect("it is in memory")
+    Some(crate::update::release::sha256_of(all.as_bytes()).expect("it is in memory"))
 }
 
 /// A page that may be read. Nothing else is asked of a tool for another Mac that only wants to read.
@@ -429,7 +465,7 @@ impl Reading {
 }
 
 #[derive(Deserialize)]
-struct Page {
+struct Reads {
     tool: String,
     method: String,
     path: String,
@@ -438,11 +474,60 @@ struct Page {
     files: Vec<IgnoredAny>,
 }
 
+/// A change on a page that is on the list. Its body has not come yet, so **nothing may be done with it** but to give it to
+/// [`Check::changed`].
+#[derive(Debug, Clone)]
+pub struct Change {
+    number: String,
+    asked: Asked,
+    listed: &'static Page,
+    start_within: u64,
+    size: usize,
+}
+
+impl Change {
+    /// Of the body, in bytes.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+    pub fn number(&self) -> &str {
+        &self.number
+    }
+    pub fn tool(&self) -> &'static str {
+        self.listed.tool
+    }
+    /// As [`Allowed::name`].
+    pub fn name(&self) -> String {
+        format!("{} {}", self.listed.method, self.listed.path)
+    }
+    pub fn start_within(&self) -> u64 {
+        self.start_within
+    }
+}
+
+/// As a call of kind `page` has it. **`from` is not read:** the browser has asked, and no agent.
+#[derive(Deserialize)]
+struct Changes {
+    number: String,
+    tool: String,
+    method: String,
+    path: String,
+    headers: Vec<Header>,
+    start_within: u64,
+    #[serde(default)]
+    files: Vec<Named>,
+    // Those of the other kinds.
+    command: Option<IgnoredAny>,
+    args: Option<IgnoredAny>,
+    arguments: Option<IgnoredAny>,
+    stdin: Option<IgnoredAny>,
+}
+
 /// The call, its tool, what is to be run, whether that waits, and what comes along.
 type Looked = (Call, &'static str, What, bool, Incoming);
 
 pub struct Check<'a, A> {
-    pub lists: &'a Lists,
+    pub lists: &'static Lists,
     /// The id of this Mac, from `mac.json`.
     pub me: &'a str,
     pub macs: &'a A,
@@ -505,7 +590,7 @@ impl<A: Approved> Check<'_, A> {
                 start_within: incoming.start_within,
                 sum,
                 stdin: incoming.stdin.map(|f| folder.at().join(f)),
-                folder,
+                folder: Some(folder),
             };
             let lost = note(&allowed)?;
             allowed.caller = caller(mac, approved, &call.from, Some(&call.number), &lost);
@@ -518,7 +603,7 @@ impl<A: Approved> Check<'_, A> {
     pub fn page(&self, mac: &str, line: &[u8]) -> Result<Reading, Refused> {
         self.known(mac)?;
         #[derive(Deserialize)]
-        struct Named(#[serde(deserialize_with = "object")] Page);
+        struct Named(#[serde(deserialize_with = "object")] Reads);
         let Line(_, Named(page)) = serde_json::from_slice::<Line<Named>>(line)
             .map_err(|_| malformed("The request for a page cannot be read"))?;
         let tool = tool_named(&page.tool)?;
@@ -534,6 +619,113 @@ impl<A: Approved> Check<'_, A> {
             asked,
             caller: caller.ok_or_else(not_approved)?,
         })
+    }
+
+    /// A change on a page, before its body has come: steps 1 to 4, as far as they do not need that.
+    pub fn change(&self, mac: &str, line: &[u8]) -> Result<Change, Refused> {
+        self.known(mac)?;
+        if line.len() > PAGE {
+            return Err(Refused::new(
+                Code::TooLarge,
+                "The request of this page is too large",
+            ));
+        }
+        #[derive(Deserialize)]
+        struct Named(#[serde(deserialize_with = "object")] Changes);
+        let unreadable = |_| malformed("The change on a page cannot be read");
+        let Line(_, Named(call)) =
+            serde_json::from_slice::<Line<Named>>(line).map_err(unreadable)?;
+        if !is_number(&call.number) {
+            return Err(malformed("The number of the call cannot be read"));
+        }
+        let others = [&call.command, &call.args, &call.arguments, &call.stdin];
+        if others.iter().any(|o| o.is_some()) || call.files.len() > 1 {
+            return Err(malformed("The call is not one of a page"));
+        }
+        let tool = tool_named(&call.tool)?;
+        let asked =
+            Asked::of(&CHANGES, &call.method, call.path, call.headers).map_err(malformed)?;
+        let listed = self.lists.page(tool, asked.method(), asked.compared());
+        let listed = listed.ok_or_else(|| {
+            let why = format!("This change on the page of {tool} cannot be made from another Mac");
+            Refused::new(Code::NotAllowed, why)
+        })?;
+        let size = call.files.first().map_or(0, |f| f.0.size);
+        if size > BODY {
+            let why = "What this page sends is too large: at most 4 MB";
+            return Err(Refused::new(Code::TooLarge, why));
+        }
+        Ok(Change {
+            number: call.number,
+            asked,
+            listed,
+            start_within: call.start_within.min(START_WITHIN),
+            size: size as usize,
+        })
+    }
+
+    /// Whether its body is worth the way. The looks that count are the one of [`Check::changed`] and the last one, [`Check::still`].
+    pub fn may_come(&self, mac: &str, change: &Change) -> Result<(), Refused> {
+        if !change.listed.sign_off {
+            return Ok(());
+        }
+        let may = self.macs.while_approved(mac, may_sign_off);
+        may.unwrap_or_else(|| Err(not_approved()))
+    }
+
+    /// One step with the start of a change that was noted: it can have waited for an update, and its Mac or the right can be gone by now.
+    pub fn still<T>(
+        &self,
+        call: &Allowed,
+        starts: impl FnOnce() -> Result<T, Refused>,
+    ) -> Result<T, Refused> {
+        let started = self.macs.while_approved(&call.mac, |approved| {
+            if matches!(call.what, What::Page(_, _, true)) {
+                may_sign_off(approved)?;
+            }
+            starts()
+        });
+        started.unwrap_or_else(|| Err(not_approved()))
+    }
+
+    /// The same change once its body is here, and its number is noted with the look. `note` as in [`Check::call`].
+    pub fn changed<No: std::convert::From<Refused>>(
+        &self,
+        mac: &str,
+        change: Change,
+        body: Vec<u8>,
+        note: impl FnOnce(&Allowed) -> Result<Vec<String>, No>,
+    ) -> Result<Allowed, No> {
+        if body.len() != change.size {
+            return Err(malformed("What this page sends did not arrive whole").into());
+        }
+        let decides = match &change.listed.unless {
+            Some(field) => says(&body, field)?,
+            None => change.listed.sign_off,
+        };
+        let noted = self.macs.while_approved(mac, |approved| {
+            // The right can have been taken away while the body was on its way.
+            if decides {
+                may_sign_off(approved)?;
+            }
+            let allowed = Allowed {
+                mac: mac.into(),
+                caller: caller(mac, approved, &From::default(), Some(&change.number), &[]),
+                tool: change.tool(),
+                name: change.name(),
+                number: change.number,
+                what: What::Page(change.asked, Body(body), decides),
+                waits: false,
+                start_within: change.start_within,
+                agent: None,
+                sum: None,
+                folder: None,
+                stdin: None,
+            };
+            note(&allowed)?;
+            Ok(allowed)
+        });
+        noted.unwrap_or_else(|| Err(not_approved().into()))
     }
 
     /// Step 1, before anything that it says is read.
@@ -571,9 +763,9 @@ impl<A: Approved> Check<'_, A> {
                 }
                 (self.agent_tool(tool, &mut call)?, false)
             }
-            // 3. Which of them need a Mac that may sign off is checked here, too: DEV-1998.
+            // Only by [`Check::change`], which reads nothing of it into a message or a file.
             "page" => {
-                let why = "Pages cannot be changed from another Mac yet";
+                let why = "A change on a page cannot be made in this way";
                 return Err(Refused::new(Code::NotAllowed, why));
             }
             _ => {
@@ -731,6 +923,89 @@ impl<A: Approved> Check<'_, A> {
 fn tool_named(name: &str) -> Result<&'static str, Refused> {
     super::list::tool_named(name)
         .ok_or_else(|| Refused::new(Code::NotAllowed, "There is no such tool"))
+}
+
+fn may_sign_off(approved: &Mac) -> Result<(), Refused> {
+    if approved.sign_off {
+        return Ok(());
+    }
+    let why = format!(
+        "{} may not sign off. You can allow that in Millryte on the Mac with the records",
+        approved.name
+    );
+    Err(Refused::new(Code::SignOff, why))
+}
+
+/// Whether this JSON has the field, with anything but `false`. An error if it is no object or has it twice: the tool could read it
+/// differently.
+fn says(body: &[u8], field: &str) -> Result<bool, Refused> {
+    /// Whether it is anything but `false`. Nothing of it is kept.
+    struct Is(bool);
+    impl<'de> Deserialize<'de> for Is {
+        fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Is, D::Error> {
+            struct Looks;
+            impl<'de> Visitor<'de> for Looks {
+                type Value = Is;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("anything")
+                }
+                fn visit_bool<E>(self, b: bool) -> Result<Is, E> {
+                    Ok(Is(b))
+                }
+                fn visit_unit<E>(self) -> Result<Is, E> {
+                    Ok(Is(true))
+                }
+                fn visit_i64<E>(self, _: i64) -> Result<Is, E> {
+                    Ok(Is(true))
+                }
+                fn visit_u64<E>(self, _: u64) -> Result<Is, E> {
+                    Ok(Is(true))
+                }
+                fn visit_f64<E>(self, _: f64) -> Result<Is, E> {
+                    Ok(Is(true))
+                }
+                fn visit_str<E>(self, _: &str) -> Result<Is, E> {
+                    Ok(Is(true))
+                }
+                fn visit_seq<S: SeqAccess<'de>>(self, mut all: S) -> Result<Is, S::Error> {
+                    while all.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(Is(true))
+                }
+                fn visit_map<M: MapAccess<'de>>(self, mut all: M) -> Result<Is, M::Error> {
+                    while all.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(Is(true))
+                }
+            }
+            from.deserialize_any(Looks)
+        }
+    }
+    struct Has<'a>(&'a str);
+    impl<'de> Visitor<'de> for Has<'_> {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut all: M) -> Result<bool, M::Error> {
+            let mut found = None;
+            while let Some(name) = all.next_key::<String>()? {
+                if name != self.0 {
+                    all.next_value::<IgnoredAny>()?;
+                } else if found.replace(all.next_value::<Is>()?.0).is_some() {
+                    return Err(M::Error::custom("it is there twice"));
+                }
+            }
+            Ok(found.unwrap_or(false))
+        }
+    }
+    let read = |text: &str| {
+        let mut from = serde_json::Deserializer::from_str(text);
+        let has = from.deserialize_map(Has(field))?;
+        from.end().map(|()| has)
+    };
+    let text = std::str::from_utf8(body).ok();
+    text.and_then(|t| read(t).ok()).ok_or_else(|| {
+        malformed("What this page sends is not one JSON object, or has something twice")
+    })
 }
 
 fn is_hex(s: &str, long: usize) -> bool {
@@ -1309,7 +1584,7 @@ mod tests {
     fn a_file_becomes_a_path_in_the_folder_of_the_call() {
         let call = evidence(json!([file("a b.json", 1), file("shots/a.png", 2)]));
         let allowed = ask(call).unwrap();
-        let at = allowed.folder().to_str().unwrap().to_string();
+        let at = allowed.folder().unwrap().to_str().unwrap().to_string();
         let What::Command(words) = allowed.what() else {
             panic!()
         };
@@ -1330,7 +1605,10 @@ mod tests {
         let mut call = with("review-desk", "brief put", args, json!([file("stdin", 1)]));
         call["stdin"] = json!(0);
         let allowed = ask(call).unwrap();
-        assert_eq!(allowed.stdin(), Some(&*allowed.folder().join("1/stdin")));
+        assert_eq!(
+            allowed.stdin(),
+            Some(&*allowed.folder().unwrap().join("1/stdin"))
+        );
         assert!(
             matches!(allowed.what(), What::Command(w) if w[..] == ["brief", "put", "--review=7", "--file=-"])
         );
@@ -1469,7 +1747,7 @@ mod tests {
             let until = crate::across::calls::steady() + 20_000;
             let bring = |all: &Incoming| folders.bring(LAPTOP, all, &mut bytes, until);
             let said = check.call(LAPTOP, line.as_bytes(), bring, |_| Ok::<_, Refused>(vec![]));
-            said.unwrap().sum().to_string()
+            said.unwrap().sum().unwrap().to_string()
         };
         let call = |name, modified| {
             let mut c = evidence(json!([file("a", 1), file(name, 1)]));
@@ -1613,6 +1891,165 @@ mod tests {
         let mut page = good;
         page["kind"] = json!("page");
         refused(page, Code::NotAllowed);
+    }
+
+    fn on_page(call: &Value) -> Result<Change, Refused> {
+        let macs = macs();
+        let check = Check {
+            lists: Lists::built_in(),
+            me: TOWER,
+            macs: &macs,
+        };
+        check.change(LAPTOP, json!({ "call": call }).to_string().as_bytes())
+    }
+
+    fn a_change() -> Value {
+        json!({ "number": NUMBER, "kind": "page", "tool": "floor", "method": "POST", "path": "/close", "headers": [],
+            "start_within": 20, "files": [] })
+    }
+
+    #[test]
+    fn a_change_that_is_not_as_agreed_is_refused() {
+        let good = a_change();
+        assert_eq!(on_page(&good).unwrap().size(), 0);
+        let mut long = good.clone();
+        long["start_within"] = json!(u64::MAX);
+        assert_eq!(on_page(&long).unwrap().start_within(), 60);
+        for needed in [
+            "number",
+            "tool",
+            "method",
+            "path",
+            "headers",
+            "start_within",
+        ] {
+            let mut without = good.clone();
+            without.as_object_mut().unwrap().remove(needed);
+            assert_eq!(
+                on_page(&without).unwrap_err().code,
+                Code::Malformed,
+                "{needed}"
+            );
+        }
+        let body = json!({ "name": "", "size": 1, "modified": 0 });
+        for (field, bad) in [
+            ("number", json!(NUMBER.to_uppercase())),
+            ("method", json!("post")),
+            ("method", json!("GET")),
+            ("method", json!("POST /decide HTTP/1.1\r\nA: b")),
+            ("path", json!("//close")),
+            ("path", json!("/close\r\nA: b")),
+            ("path", json!("/a/../close")),
+            ("headers", json!([["a", "b\r\nc: d"]])),
+            ("command", json!("say")),
+            ("args", json!([])),
+            ("arguments", json!({})),
+            ("stdin", json!(0)),
+            ("files", json!([body, body])),
+            ("files", json!([["", 1, 0]])),
+            ("files", json!([{ "name": "", "size": 1 }])),
+            ("files", json!([{ "name": "", "size": -1, "modified": 0 }])),
+        ] {
+            let mut with = good.clone();
+            with[field] = bad.clone();
+            let code = on_page(&with).unwrap_err().code;
+            assert_eq!(code, Code::Malformed, "{field}: {bad}");
+        }
+        for (field, bad, code) in [
+            ("path", json!("/new"), Code::NotAllowed),
+            ("method", json!("PUT"), Code::NotAllowed),
+            (
+                "path",
+                json!(format!("/close?{}", "a".repeat(PAGE))),
+                Code::TooLarge,
+            ),
+        ] {
+            let mut with = good.clone();
+            with[field] = bad;
+            assert_eq!(on_page(&with).unwrap_err().code, code, "{field}");
+        }
+        // What it says can hold a sign-in, and the refusal is shown.
+        for field in [
+            "number",
+            "method",
+            "path",
+            "headers",
+            "start_within",
+            "files",
+        ] {
+            let mut with = good.clone();
+            with[field] = json!("marked-word");
+            let said = format!("{:?}", on_page(&with).unwrap_err());
+            assert!(!said.contains("marked-word"), "{field}: {said}");
+        }
+        // What stands after the `?` is not compared, and nobody needs a `from`.
+        let mut with = good;
+        with["path"] = json!("/close?a=/../b");
+        with["from"] = json!([]);
+        on_page(&with).unwrap();
+    }
+
+    #[test]
+    fn a_message_stands_if_its_body_says_so_in_any_way() {
+        for (body, want) in [
+            (r#"{}"#, Ok(false)),
+            (r#"{"stands":false}"#, Ok(false)),
+            (r#"{"a":{"stands":true},"b":["stands",true]}"#, Ok(false)),
+            (r#"{"Stands":true}"#, Ok(false)),
+            (r#"{"stands":true}"#, Ok(true)),
+            (r#" {"text":"a","st\u0061nds" : true} "#, Ok(true)),
+            (r#"{"stands":null}"#, Ok(true)),
+            (r#"{"stands":0}"#, Ok(true)),
+            (r#"{"stands":-1}"#, Ok(true)),
+            (r#"{"stands":0.5}"#, Ok(true)),
+            (r#"{"stands":"false"}"#, Ok(true)),
+            (r#"{"stands":"f\u0061lse"}"#, Ok(true)),
+            (r#"{"stands":[false]}"#, Ok(true)),
+            (r#"{"stands":{"a":false}}"#, Ok(true)),
+            (r#"{"stands":false,"stands":false}"#, Err(())),
+            (r#"{"stands":false,"st\u0061nds":true}"#, Err(())),
+            (r#"{"stands":false} {"stands":true}"#, Err(())),
+            (r#"[{"stands":true}]"#, Err(())),
+            (r#""stands""#, Err(())),
+            ("stands=true", Err(())),
+            ("", Err(())),
+        ] {
+            let says = says(body.as_bytes(), "stands").map_err(|r| {
+                assert_eq!(r.code, Code::Malformed);
+            });
+            assert_eq!(says, want, "{body}");
+        }
+        assert!(says(b"{\"a\":\"\xff\"}", "stands").is_err());
+    }
+
+    #[test]
+    fn a_change_shows_nothing_of_what_the_page_sends() {
+        let mut call = a_change();
+        call["path"] = json!("/close?a=marked-word");
+        call["headers"] = json!([["cookie", "marked-word"]]);
+        call["files"] = json!([{ "name": "marked-word", "size": 11, "modified": 0 }]);
+        let macs = macs();
+        let check = Check {
+            lists: Lists::built_in(),
+            me: TOWER,
+            macs: &macs,
+        };
+        let change = on_page(&call).unwrap();
+        let shown = format!("{change:?}");
+        let note = |_: &Allowed| Ok::<_, Refused>(vec![]);
+        let allowed = check
+            .changed(LAPTOP, change, b"marked-word".to_vec(), note)
+            .unwrap();
+        assert_eq!((allowed.name(), allowed.sum()), ("POST /close", None));
+        assert_eq!((allowed.folder(), allowed.folder_name()), (None, None));
+        for shown in [shown, format!("{allowed:?}")] {
+            assert!(
+                !shown.contains("marked-word") && !shown.contains("109, 97"),
+                "{shown}"
+            );
+        }
+        let less = check.changed(LAPTOP, on_page(&call).unwrap(), b"marked".to_vec(), note);
+        assert_eq!(less.unwrap_err().code, Code::Malformed);
     }
 
     #[test]
