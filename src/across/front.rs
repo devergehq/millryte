@@ -384,7 +384,7 @@ impl Front {
         let (head, body) = shown.ok_or_else(|| {
             let (title, mac) = (&names.title, &names.mac);
             let why = format!("{mac} gave an answer for {title} that cannot be shown here. Try again. If that does not help, update Millryte on both Macs.");
-            No::new(502, None, why)
+            No::new(502, Some("unreachable"), why)
         })?;
         if says(c, &head, b"").is_ok() && passes(&mut from, c, body, r.old) == Err(End::Cut) {
             cuts(c);
@@ -1669,6 +1669,7 @@ mod tests {
             h.far().answers(line.clone(), "");
             let said = rest(c);
             assert_eq!(status(&said), "502", "{line}");
+            assert_eq!(of(&said, "millryte-says"), ["unreachable"], "{line}");
             assert_eq!(
                 body(&said),
                 "Tower gave an answer for Floor that cannot be shown here. Try again. If that does not help, update Millryte on both Macs.\n"
