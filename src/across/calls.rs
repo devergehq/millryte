@@ -999,6 +999,20 @@ mod tests {
     }
 
     #[test]
+    fn with_too_many_in_all_the_mac_with_the_most_gives_way() {
+        let p = Place::new();
+        let c = p.open();
+        c.lock().kept = (1000, 130);
+        // The oldest of all is the other Mac's.
+        answered(&p, &c, DESK, 1, true);
+        for (n, got) in [(1, true), (2, true), (3, false)] {
+            answered(&p, &c, LAPTOP, n, got);
+        }
+        assert_eq!(kept(&c, LAPTOP, [1, 2, 3]), [false, true, true]);
+        assert_eq!(kept(&c, DESK, [1]), [true]);
+    }
+
+    #[test]
     fn with_too_many_answers_that_nobody_got_no_more_calls_are_taken() {
         let p = Place::new();
         let c = p.open();
