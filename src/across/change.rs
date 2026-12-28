@@ -18,9 +18,6 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// So long a body may take, in milliseconds, if its call has no time left to start.
-const LATE: i64 = 30_000;
-
 /// What a status says about a change whose answer got lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Came {
@@ -103,7 +100,7 @@ impl<A: Approved + Sync> Records<A> {
             return known(no);
         }
         let again = change.clone();
-        let (call, _held) = match self.arrives(mac, change, weight, came, stream) {
+        let (call, _held) = match self.arrives(mac, change, weight, stream) {
             Ok(Some(it)) => it,
             Ok(None) => return Ok(Made::Cut),
             // The same number can have come over another stream meanwhile.
@@ -114,9 +111,11 @@ impl<A: Approved + Sync> Records<A> {
             Err(no) => return known(no),
         };
         step("arrived");
+        // As for a command with files: it has its time to start from when they are there.
+        let ready = if again.size() > 0 { steady() } else { came };
         let page = self
             .runner
-            .change(&call, came, |begins| self.ask_tool(&call, begins))?;
+            .change(&call, ready, |begins| self.ask_tool(&call, begins))?;
         Ok(match page {
             Some(page) => Made::Answered(number, page),
             None => Made::Known(number, Became::Unknown),
@@ -138,7 +137,6 @@ impl<A: Approved + Sync> Records<A> {
         mac: &'a str,
         change: Change,
         weight: usize,
-        came: i64,
         stream: &mut Reader,
     ) -> Result<Option<(Allowed, Share<'a>)>, No> {
         let refused = |code, why: &str| No::Refused(Refused::new(code, why));
@@ -150,10 +148,7 @@ impl<A: Approved + Sync> Records<A> {
                 "The calls of this Mac that run there are too large together. Try again later";
             refused(Code::Unavailable, why)
         })?;
-        let until = came + change.start_within() as i64 * 1000;
-        let now = steady();
-        // One without time is refused later, with the reason that counts.
-        let until = if now < until { until } else { now + LATE };
+        let until = Instant::now() + self.pages.bodies;
         let mut body = vec![0; change.size()];
         let mut has = 0;
         while has < body.len() {
@@ -162,8 +157,8 @@ impl<A: Approved + Sync> Records<A> {
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 _ => return Ok(None),
             }
-            // With each piece: one that sends a byte now and then holds room here. And later it would be told that an update is the reason.
-            if steady() >= until {
+            // With each piece, or one that sends a byte now and then would hold its room for hours.
+            if Instant::now() >= until {
                 let why = "What this page sends took too long to arrive";
                 return Err(refused(Code::Unavailable, why));
             }
@@ -595,6 +590,14 @@ mod tests {
         s.write_all(format!("{}\n{CLOSE}", close(1)).as_bytes())
             .unwrap();
         made.recv_timeout(LONG).unwrap();
+        // No update begins while the tool has it.
+        let lock = Lock::open(&p.records.runner.home).unwrap();
+        let Err(lock) = lock.try_alone() else {
+            panic!("an update can begin")
+        };
+        // And nothing of it is below `calls`, where the files of a command are.
+        let folders = std::fs::read_dir(p.dir.path().join("home/calls"));
+        assert_eq!(folders.map_or(0, |all| all.count()), 0);
         // The same one a second time, while the first is with the tool.
         assert_eq!(p.say(&close(1), CLOSE).0["answer"]["state"], "running");
         let stop = json!({ "stop": { "number": number_of(1), "age": 1 } });
@@ -606,6 +609,17 @@ mod tests {
         let known = json!({ "number": number_of(1), "state": "ended", "status": 200 });
         assert_eq!(p.asks(1), known);
         assert!(made.try_recv().is_err());
+        assert!(lock.try_alone().is_ok());
+    }
+
+    /// Of those that run, one Mac may have 50.
+    #[test]
+    fn a_change_that_is_over_takes_no_place() {
+        let (port, _made) = answers(DONE);
+        let p = Place::new(port);
+        for n in 1..=60 {
+            assert_eq!(p.say(&close(n), CLOSE).1, "hello", "{n}");
+        }
     }
 
     #[test]
@@ -832,27 +846,31 @@ mod tests {
     }
 
     #[test]
-    fn a_body_that_comes_too_late_is_not_called_an_update() {
+    fn a_body_has_a_time_of_its_own_and_not_more() {
         let (port, made) = answers(DONE);
-        let p = Place::new(port);
+        let mut p = Place::new(port);
+        let pages = &mut Arc::get_mut(&mut p.records).unwrap().pages;
+        assert_eq!(pages.bodies, Duration::from_secs(120));
+        pages.bodies = Duration::from_secs(3);
+        // Its time to start counts from when the body is there.
         let mut line = close(1);
         line["call"]["start_within"] = json!(1);
         let mut s = p.open();
         writeln!(s, "{line}").unwrap();
         std::thread::sleep(Duration::from_millis(1200));
         s.write_all(CLOSE.as_bytes()).unwrap();
-        let why = "What this page sends took too long to arrive. Nothing was done.";
-        let late = json!({ "refused": { "code": "unavailable", "text": why } });
-        assert_eq!(line_of(s), late);
+        assert_eq!(line_of(s)["answer"]["status"], 200);
+        made.recv_timeout(LONG).unwrap();
 
         // Byte by byte, and nobody waits for all of them.
-        let mut line = change(2, "floor", "/close", &"x".repeat(100));
-        line["call"]["start_within"] = json!(1);
+        let why = "What this page sends took too long to arrive. Nothing was done.";
+        let late = json!({ "refused": { "code": "unavailable", "text": why } });
+        let line = change(2, "floor", "/close", &"x".repeat(200));
         let mut s = p.open();
         writeln!(s, "{line}").unwrap();
         let mut slow = s.try_clone().unwrap();
         std::thread::spawn(move || {
-            for _ in 0..50 {
+            for _ in 0..100 {
                 std::thread::sleep(Duration::from_millis(100));
                 if slow.write_all(b"x").is_err() {
                     return;

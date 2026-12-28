@@ -132,7 +132,7 @@ after one at most 64 MB together. A call that is larger is refused. [An answer t
 | `tool`, `command` | One of the four, and the words of a line of the fixed list |
 | `args` | In the order given. `["--name","value"]`, `["--flag"]`, or `["","value"]` for one without a name |
 | `stdin` | The number of a file in `files` when an argument is `-`, otherwise `null`. Its `name` is `stdin` |
-| `start_within` | How many seconds the call may still wait before its tool starts, counted from when the line arrives, or, for a command with files, from when they are all there: what is left of the 45 for an agent tool, of 60 for a command or a change on a page. After that it is refused with `updating` and never runs. So a call cannot start after the agent has given up on it |
+| `start_within` | How many seconds the call may still wait before its tool starts, counted from when the line arrives, or, for a command with files and a change on a page with a body, from when they are all there: what is left of the 45 for an agent tool, of 60 for a command or a change on a page. After that it is refused with `updating` and never runs. So a call cannot start after the agent has given up on it |
 | `from` | What the agent's folder and environment say. **A claim**, and there is no field for the Mac. [Its names have to look like names](#the-names-in-from) |
 | `files` | What follows the line, in this order: name, size in bytes, and when it was last changed, in Unix seconds |
 
@@ -268,7 +268,7 @@ It is made once, or not at all, as any call. The tool runs already, so what take
 - **What the page sends and what it is answered is in memory only**, never in a file, a log or a message, and neither is a hash of it. It can hold a passphrase, and an agent there could read a file. `calls.db` has the line of the list and the status.
 - So **the answer is given once**. Whoever asks later, or sends the same number again, gets `state` and `status`, without `headers` and `stdout`, and no bytes follow. There is no `exit`.
 - **A number that is known gets its answer before anything else is looked at**, the right to sign off and the room too: it can have been made, and a refusal says that nothing was done.
-- Its body has to arrive within `start_within`, too. Otherwise it is refused as `unavailable`, also while the rest is still on its way: one that sends a byte now and then would hold room there.
+- Its body has 2 minutes for all of it, and 30 seconds from one byte to the next. After 2 minutes it is refused as `unavailable`, also while the rest is still on its way: one that sends a byte now and then would hold room there.
 - A `stop` keeps one that has not started from starting. One that its tool has goes to its end.
 - A tool that has not answered after 2 minutes: `unknown`. The same for an answer that [breaks a rule](#what-a-page-request-may-say): the tool can have made the change by then, whatever status it gives.
 
@@ -973,6 +973,7 @@ These numbers are a first choice. Nobody has measured them between two real Macs
 | The files of one call, or of one answer | 64 MB together, and 1,000 files | DEV-1996 |
 | The files of all calls of one Mac at once | 512 MB | DEV-1996 |
 | Until files that are on their way are given up | 30 seconds without a byte, 15 minutes for all | DEV-1996 |
+| Until what a page sends with a change is given up | 30 seconds without a byte, 2 minutes for all. 4 MB at 0.6 Mbit/s take about one | DEV-1998 |
 | The answer to a notice, and the first new try | 60 seconds, 5 seconds | DEV-1997 |
 
 The 45 seconds for an agent tool are not among them. They come from [the MCP process](tool-agreement.md#the-mcp-process).

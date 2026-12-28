@@ -30,6 +30,9 @@ const TAKES: Duration = Duration::from_secs(30);
 const LOOK: Duration = Duration::from_secs(5);
 /// Until a tool has answered a change. After that nobody knows, and an update need not wait any longer.
 const ANSWERS: Duration = Duration::from_secs(120);
+/// Until all of what a page sends with a change is there. 4 MB at 0.6 Mbit/s take about one minute. **It is not what ends one that stands
+/// still:** the link gives up on a read after 30 seconds. It is for one that sends a byte now and then, and holds room here.
+const BODIES: Duration = Duration::from_secs(120);
 
 /// Where a tool answers.
 pub struct At {
@@ -58,6 +61,7 @@ pub(super) struct Pages {
     open: Mutex<Open>,
     /// Shorter in tests.
     pub(super) answers: Duration,
+    pub(super) bodies: Duration,
 }
 
 impl Default for Pages {
@@ -67,6 +71,7 @@ impl Default for Pages {
             places: Mutex::default(),
             open: Mutex::default(),
             answers: ANSWERS,
+            bodies: BODIES,
         }
     }
 }

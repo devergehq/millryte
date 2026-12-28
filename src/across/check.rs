@@ -425,7 +425,7 @@ impl Allowed {
 }
 
 /// See [`Allowed::sum`]. In the words are the paths inside the folder of the call: that one has another name each time.
-fn sum(tool: &str, what: &What, all: &Incoming, sums: &[String]) -> String {
+fn sum(tool: &str, what: &What, all: &Incoming, sums: &[String]) -> Option<String> {
     // As JSON, or two calls with their words divided in another way would be the same.
     let all = match what {
         What::Command(words) if all.files.is_empty() => {
@@ -437,9 +437,10 @@ fn sum(tool: &str, what: &What, all: &Incoming, sums: &[String]) -> String {
         What::AgentTool { name, arguments } => {
             serde_json::to_string(&(tool, "tool", name, arguments))
         }
+        What::Page(..) => return None,
     };
     let all = all.expect("it is only texts and values");
-    crate::update::release::sha256_of(all.as_bytes()).expect("it is in memory")
+    Some(crate::update::release::sha256_of(all.as_bytes()).expect("it is in memory"))
 }
 
 /// A page that may be read. Nothing else is asked of a tool for another Mac that only wants to read.
@@ -587,7 +588,7 @@ impl<A: Approved> Check<'_, A> {
                 what,
                 waits,
                 start_within: incoming.start_within,
-                sum: Some(sum),
+                sum,
                 stdin: incoming.stdin.map(|f| folder.at().join(f)),
                 folder: Some(folder),
             };
@@ -1966,6 +1967,20 @@ mod tests {
             let mut with = good.clone();
             with[field] = bad;
             assert_eq!(on_page(&with).unwrap_err().code, code, "{field}");
+        }
+        // What it says can hold a sign-in, and the refusal is shown.
+        for field in [
+            "number",
+            "method",
+            "path",
+            "headers",
+            "start_within",
+            "files",
+        ] {
+            let mut with = good.clone();
+            with[field] = json!("marked-word");
+            let said = format!("{:?}", on_page(&with).unwrap_err());
+            assert!(!said.contains("marked-word"), "{field}: {said}");
         }
         // What stands after the `?` is not compared, and nobody needs a `from`.
         let mut with = good;
