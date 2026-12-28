@@ -1148,7 +1148,7 @@ fn a_long_search_that_is_given_up_ends_and_the_next_join_is_the_only_one() {
     assert_eq!((now.macs.len(), now.asking.len()), (1, 0), "{now:#?}");
 }
 
-/// An attempt that is given up, at whatever moment, says nothing about the next one.
+/// An attempt that is given up, at whatever moment, says nothing any more: neither while nobody joins nor over the next attempt.
 #[test]
 fn joins_that_are_given_up_again_and_again_leave_nothing_behind() {
     static NEAR: AtomicBool = AtomicBool::new(false);
@@ -1161,14 +1161,21 @@ fn joins_that_are_given_up_again_and_again_leave_nothing_behind() {
     mac.link = start_near(mac.dir.path(), mac.port, "Laptop", pace, |_| {
         NEAR.load(SeqCst)
     });
+    let joining = || mac.link.status().and_then(|s| s.joining);
+    // Never the same one twice in a row, so that it shows who has written.
+    let names = [hub.at(), format!("localhost:{}", free())];
     for round in 0..400 {
-        mac.link.join(&hub.at()).unwrap();
+        let name = &names[round % 2];
+        mac.link.join(name).unwrap();
         // Up to 20 ms, another time in each round.
-        std::thread::sleep(Duration::from_micros(round * 97 % 20_000));
+        std::thread::sleep(Duration::from_micros(round as u64 * 97 % 20_000));
+        let now = joining();
+        let mine = matches!(&now, Some(Joining::Looking { host, .. }) if host == name);
+        assert!(mine, "round {round}, {name}: {now:?}");
         mac.link.stop_joining();
-        for _ in 0..3 {
-            let now = mac.link.status().and_then(|s| s.joining);
-            assert_eq!(now, None, "round {round}");
+        // After every second one, the next begins at once.
+        for _ in 0..round % 2 * 3 {
+            assert_eq!(joining(), None, "round {round}");
             std::thread::sleep(Duration::from_micros(500));
         }
     }
