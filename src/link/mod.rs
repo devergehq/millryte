@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::Duration;
 use tokio::sync::{watch, Notify};
 
@@ -333,13 +333,62 @@ impl State {
         matches!(&self.mode, Mode::Known(b, _) if b.role == Role::Records && b.macs.iter().any(|m| m.id == id))
     }
 
+    fn shown(&self) -> Option<LinkStatus> {
+        let s = self;
+        if matches!(s.mode, Mode::Normal) && s.joining.is_none() && s.wrong.is_none() {
+            return None;
+        }
+        let wrong = match &s.mode {
+            Mode::Broken(why) => Some(words::broken(why)),
+            _ => s.wrong.clone().or(s.port_wrong.clone()),
+        };
+        let mut now_is = LinkStatus {
+            listens: s.listens(),
+            wrong,
+            joining: s.joining.clone(),
+            asking: s.asking.iter().map(|a| a.shown.clone()).collect(),
+            ..LinkStatus::default()
+        };
+        now_is.letting = s.window.as_ref().map(|w| {
+            let left = w.until.saturating_sub(now()).as_secs().div_ceil(60);
+            (left, find::my_host().unwrap_or_default())
+        });
+        if let Some(b) = s.book() {
+            now_is.macs = b
+                .macs
+                .iter()
+                .map(|m| {
+                    let open = s.open.get(&m.id);
+                    Approved {
+                        id: m.id.clone(),
+                        name: m.name.clone(),
+                        connected: open.is_some_and(|o| o.said_hello && o.fits.is_none()),
+                        sign_off: m.sign_off,
+                        versions: open.and_then(|o| o.fits),
+                    }
+                })
+                .collect();
+            now_is.joined = b.records.as_ref().map(|r| Joined {
+                name: r.name.clone(),
+                host: r.host.clone(),
+                state: match s.mode {
+                    Mode::JoinAgain(_) => LinkState::JoinAgain,
+                    _ => s.link,
+                },
+            });
+        }
+        let quiet = LinkStatus::default();
+        // Once joined by somebody, and by nobody any more: that is normal again.
+        (now_is != quiet).then_some(now_is)
+    }
+
+    fn is_free(&self) -> bool {
+        self.role() == Role::Records && !matches!(self.mode, Mode::Broken(_))
+    }
+
     /// Change what is kept. Nothing has changed if it cannot be saved.
-    fn keep(
-        &mut self,
-        home: &std::path::Path,
-        change: impl FnOnce(&mut Book),
-    ) -> std::io::Result<()> {
-        let Mode::Known(b, _) = &mut self.mode else {
+    fn keep(&mut self, i: &Inner, change: impl FnOnce(&mut Book)) -> std::io::Result<()> {
+        let Mode::Known(b, _) = &self.mode else {
             return Err(std::io::Error::other("this Mac's settings cannot be used"));
         };
         let mut new = b.clone();
@@ -347,15 +396,35 @@ impl State {
         if new.role != b.role {
             return Err(std::io::Error::other("only `take_role` changes the role"));
         }
-        keep::save(home, &new)?;
-        *b = new;
+        i.on_disk(self, || keep::save(&i.with.home, &new))?;
+        if let Mode::Known(b, _) = &mut self.mode {
+            *b = new;
+        }
         Ok(())
+    }
+}
+
+/// What was so when saving began.
+struct Before {
+    shown: Option<LinkStatus>,
+    is_free: bool,
+}
+
+/// For what can take seconds: a busy disk, or the lock of somebody who waits for it. The link has two threads, and what else they do
+/// goes on meanwhile.
+fn aside<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor::MultiThread};
+    match Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
     }
 }
 
 struct Inner {
     with: With,
     state: Mutex<State>,
+    /// Only while something is written to the disk.
+    before: Mutex<Option<Before>>,
     /// Only once something needs the network.
     runtime: OnceLock<tokio::runtime::Runtime>,
     /// Tasks that hold a socket.
@@ -427,6 +496,7 @@ impl Link {
                 port_wrong: None,
                 wrong: None,
             }),
+            before: Mutex::new(None),
             runtime: OnceLock::new(),
             running: AtomicUsize::new(0),
             woke: Notify::new(),
@@ -439,59 +509,14 @@ impl Link {
         link
     }
 
+    /// Never waits for the disk: see `Inner::on_disk`.
     pub fn status(&self) -> Option<LinkStatus> {
-        let s = self.0.lock();
-        if matches!(s.mode, Mode::Normal) && s.joining.is_none() && s.wrong.is_none() {
-            return None;
-        }
-        let wrong = match &s.mode {
-            Mode::Broken(why) => Some(words::broken(why)),
-            _ => s.wrong.clone().or(s.port_wrong.clone()),
-        };
-        let mut now_is = LinkStatus {
-            listens: s.listens(),
-            wrong,
-            joining: s.joining.clone(),
-            asking: s.asking.iter().map(|a| a.shown.clone()).collect(),
-            ..LinkStatus::default()
-        };
-        now_is.letting = s.window.as_ref().map(|w| {
-            let left = w.until.saturating_sub(now()).as_secs().div_ceil(60);
-            (left, find::my_host().unwrap_or_default())
-        });
-        if let Some(b) = s.book() {
-            now_is.macs = b
-                .macs
-                .iter()
-                .map(|m| {
-                    let open = s.open.get(&m.id);
-                    Approved {
-                        id: m.id.clone(),
-                        name: m.name.clone(),
-                        connected: open.is_some_and(|o| o.said_hello && o.fits.is_none()),
-                        sign_off: m.sign_off,
-                        versions: open.and_then(|o| o.fits),
-                    }
-                })
-                .collect();
-            now_is.joined = b.records.as_ref().map(|r| Joined {
-                name: r.name.clone(),
-                host: r.host.clone(),
-                state: match s.mode {
-                    Mode::JoinAgain(_) => LinkState::JoinAgain,
-                    _ => s.link,
-                },
-            });
-        }
-        let quiet = LinkStatus::default();
-        // Once joined by somebody, and by nobody any more: that is normal again.
-        (now_is != quiet).then_some(now_is)
+        self.0.look(State::shown, |b| b.shown.clone())
     }
 
     /// Whether this Mac may let others in or join one now. The menu offers it only then.
     pub fn is_free(&self) -> bool {
-        let s = self.0.lock();
-        s.role() == Role::Records && !matches!(s.mode, Mode::Broken(_))
+        self.0.look(State::is_free, |b| b.is_free)
     }
 
     /// Runs `f` only if this Mac is still approved, and as one step with that: it cannot be removed before `f` has ended. `f` gets its
@@ -554,19 +579,57 @@ impl Drop for Inner {
 
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap()
+        match self.state.try_lock() {
+            Ok(s) => s,
+            Err(_) => aside(|| self.state.lock().unwrap()),
+        }
+    }
+
+    /// Everything that is written with the lock held goes through here. The lock stays, so that checking and writing are one step, and
+    /// `look` answers meanwhile.
+    fn on_disk<T>(&self, s: &State, write: impl FnOnce() -> T) -> T {
+        *self.before.lock().unwrap() = Some(Before {
+            shown: s.shown(),
+            is_free: s.is_free(),
+        });
+        let done = write();
+        *self.before.lock().unwrap() = None;
+        done
+    }
+
+    /// What is so now, or while something is being saved, what was so when that began. The menu stands still if this waits for the disk.
+    fn look<T>(&self, now: impl Fn(&State) -> T, before: impl Fn(&Before) -> T) -> T {
+        loop {
+            match self.state.try_lock() {
+                Ok(s) => return now(&s),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Poisoned(_)) => return now(&self.lock()),
+            }
+            if let Some(b) = &*self.before.lock().unwrap() {
+                return before(b);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// **The only place where this Mac's role changes**: it has joined another one, or uses its own records again. On the disk first, and
     /// nothing has changed if that fails. DEV-1994 puts around this what the tools need: they are stopped, and the update waits.
     fn take_role(self: &Arc<Self>, s: &mut State, b: Book, key: SecretKey) -> std::io::Result<()> {
-        keep::save(&self.with.home, &b)?;
+        self.on_disk(s, || keep::save(&self.with.home, &b))?;
+        // Joined to the same Mac again: it has just approved this one, so nobody leaves.
+        let same = |r: &keep::Records| b.records.as_ref().is_some_and(|n| n.id == r.id);
+        let stays = s.book().and_then(|b| b.records.as_ref()).is_some_and(same);
+        let why = if stays {
+            wire::why::DONE
+        } else {
+            wire::why::LEFT
+        };
         s.mode = Mode::Known(Box::new(b), key);
         s.joining = None;
         s.same = None;
         // Said before the task that holds it ends: that one says only that it is done, and the other Mac would keep this one on its list.
         if let Some(c) = s.up.take() {
-            c.close(wire::code(wire::why::LEFT), b"left");
+            c.close(wire::code(why), b"");
         }
         // What kept it connected to the one before.
         if let Some(old) = s.stop_link.take() {
@@ -579,7 +642,7 @@ impl Inner {
     fn called(&self, s: &mut State) {
         let name = (self.with.name)();
         if matches!(&s.mode, Mode::Known(b, _) if b.name != name) {
-            if let Err(e) = s.keep(&self.with.home, |b| b.name = name) {
+            if let Err(e) = s.keep(self, |b| b.name = name) {
                 crate::tell!("millryte: this Mac's new name is not saved: {e}");
             }
         }
@@ -727,7 +790,7 @@ async fn each_second(link: std::sync::Weak<Inner>) {
             s.window = None;
         }
         s.asking.retain(|a| a.until > time.all);
-        if s.unsaved && s.keep(&i.with.home, |_| {}).is_ok() {
+        if s.unsaved && s.keep(&i, |_| {}).is_ok() {
             s.unsaved = false;
             s.wrong = None;
         }
@@ -754,11 +817,65 @@ mod tests {
         let mut s = link.0.lock();
         let (b, k) = keep::begin(dir.path(), "Mac").unwrap();
         s.mode = Mode::Known(Box::new(b), k);
-        s.keep(dir.path(), |b| b.name = "New".into()).unwrap();
-        assert!(s.keep(dir.path(), |b| b.role = Role::Joined).is_err());
+        s.keep(&link.0, |b| b.name = "New".into()).unwrap();
+        assert!(s.keep(&link.0, |b| b.role = Role::Joined).is_err());
         assert_eq!(s.role(), Role::Records);
         let kept: Book =
             serde_json::from_slice(&std::fs::read(keep::file(dir.path())).unwrap()).unwrap();
         assert_eq!((kept.role, kept.name.as_str()), (Role::Records, "New"));
+    }
+
+    /// Saving can take seconds. `status` and the greeting go on, also with more tasks waiting for the lock than the link has threads.
+    #[test]
+    fn nothing_but_a_change_waits_for_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let link = Link::start(With {
+            home: dir.path().into(),
+            real: false,
+            port,
+            pace: Pace::default(),
+            near: |_| true,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(BTreeMap::new),
+        });
+        link.let_join();
+        let greeting = || {
+            let mut text = String::new();
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            std::io::Read::read_to_string(&mut c, &mut text).ok()?;
+            Some(text)
+        };
+        while greeting().is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let was = link.status();
+        let (end, wait) = std::sync::mpsc::channel::<()>();
+        let (begun, begins) = std::sync::mpsc::channel();
+        let saving = link.clone();
+        let saves = std::thread::spawn(move || {
+            let s = saving.0.lock();
+            saving.0.on_disk(&s, || {
+                begun.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(20));
+            });
+        });
+        begins.recv().unwrap();
+        for _ in 0..4 {
+            let i = link.0.clone();
+            link.0.spawn(async move { drop(i.lock()) });
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let t = std::time::Instant::now();
+        assert_eq!(link.status(), was);
+        assert!(link.is_free());
+        assert!(greeting().is_some_and(|g| g.contains("millryte")));
+        assert!(t.elapsed() < Duration::from_secs(5), "it has waited");
+        end.send(()).unwrap();
+        saves.join().unwrap();
+        link.shut_down();
     }
 }

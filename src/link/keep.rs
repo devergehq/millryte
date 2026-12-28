@@ -169,13 +169,7 @@ fn write(at: &Path, text: &[u8]) -> Result<()> {
         std::fs::rename(&new, at)?;
         File::open(folder)?.sync_all()
     };
-    // Seconds, on a disk that is busy. The link has two threads, and what else they do goes on meanwhile.
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(done)
-        }
-        _ => done(),
-    }
+    super::aside(done)
 }
 
 #[derive(Serialize, Deserialize)]

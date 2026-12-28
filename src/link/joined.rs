@@ -2,7 +2,7 @@
 
 use super::keep::{Records, Role};
 use super::wire::{self, code, hex, why, Cut, Greeting, Line, Lines, SHORT};
-use super::{find, keep, number, Inner, Joining, Link, LinkState, Mode, NotJoined, Update};
+use super::{find, keep, number, Inner, Joining, Link, LinkState, Mode, NotJoined, State, Update};
 use iroh::endpoint::{ConnectError, ConnectingError, Connection, ConnectionError};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use std::net::{SocketAddr, SocketAddrV4};
@@ -93,7 +93,7 @@ impl Link {
         let key = match &s.mode {
             Mode::Known(_, k) => k.clone(),
             _ => {
-                keep::begin(&i.with.home, &(i.with.name)())
+                i.on_disk(s, || keep::begin(&i.with.home, &(i.with.name)()))
                     .map_err(|e| e.to_string())?
                     .1
             }
@@ -144,7 +144,8 @@ impl Link {
         }
         let more = s.book().map(|b| b.more.clone()).unwrap_or_default();
         // The same key as before, unless that one is gone.
-        let (mut b, k) = keep::begin(&i.with.home, &(i.with.name)()).map_err(|e| e.to_string())?;
+        let begun = i.on_disk(s, || keep::begin(&i.with.home, &(i.with.name)()));
+        let (mut b, k) = begun.map_err(|e| e.to_string())?;
         b.more = more;
         i.take_role(s, b, k).map_err(|e| e.to_string())?;
         i.settle(s);
@@ -272,15 +273,20 @@ async fn with(
         let s = &mut *s;
         if s.joins != no || s.joining.is_none() {
             // Given up in the last moment. The other one takes it off its list again.
-            conn.close(code(why::LEFT), b"");
+            conn.close(goodbye(s, &records.id), b"");
             return Err(NotJoined::Refused);
         }
+        let with = records.id.clone();
+        // Also said here, or the other Mac would keep this one on its list.
+        let not_saved = |s: &State, e: std::io::Error| {
+            conn.close(goodbye(s, &with), b"");
+            NotJoined::NotSaved(e.to_string())
+        };
         let mut b = match s.book() {
             Some(b) => b.clone(),
             None => {
-                keep::begin(&i.with.home, &(i.with.name)())
-                    .map_err(|e| NotJoined::NotSaved(e.to_string()))?
-                    .0
+                let begun = i.on_disk(s, || keep::begin(&i.with.home, &(i.with.name)()));
+                begun.map_err(|e| not_saved(s, e))?.0
             }
         };
         b.id = hex(key.public().as_bytes());
@@ -288,12 +294,19 @@ async fn with(
         b.role = Role::Joined;
         b.macs.clear();
         b.records = Some(records);
-        i.take_role(s, b, key)
-            .map_err(|e| NotJoined::NotSaved(e.to_string()))?;
+        i.take_role(s, b, key).map_err(|e| not_saved(s, e))?;
         i.settle(s);
     }
     conn.close(code(why::DONE), b"");
     Ok(())
+}
+
+/// For a join that ends after the other Mac has approved this one. It takes it off its list again, unless this Mac was joined to it before
+/// and still is.
+fn goodbye(s: &State, id: &str) -> iroh::endpoint::VarInt {
+    let before = s.book().and_then(|b| b.records.as_ref());
+    let still = before.is_some_and(|r| r.id == id && !r.removed);
+    code(if still { why::DONE } else { why::LEFT })
 }
 
 /// Gives the other Mac's name once both users have said yes.
@@ -393,13 +406,21 @@ pub(super) async fn stay(i: Arc<Inner>, stop: Arc<Notify>) {
     };
     tokio::select! {
         () = stop.notified() => {}
-        () = again_and_again(&i, &ep) => {}
+        () = again_and_again(&i, &ep, &stop) => {}
     }
     // Also sends what `leave` has said.
     ep.close().await;
 }
 
-async fn again_and_again(i: &Arc<Inner>, ep: &Endpoint) {
+/// Whether the task that `stop` ends is still the one that keeps this Mac connected. The user may have left the other Mac, joined another
+/// one, or the same one again, and then what this task has found out is about an entry that is gone.
+fn current(s: &State, stop: &Arc<Notify>) -> bool {
+    s.stop_link
+        .as_ref()
+        .is_some_and(|now| Arc::ptr_eq(now, stop))
+}
+
+async fn again_and_again(i: &Arc<Inner>, ep: &Endpoint, stop: &Arc<Notify>) {
     let pace = i.with.pace;
     let mut wait = pace.again;
     loop {
@@ -410,17 +431,20 @@ async fn again_and_again(i: &Arc<Inner>, ep: &Endpoint) {
         let mut end = LinkState::Removed;
         if !r.removed {
             let was;
-            (was, end) = once(i, ep, &r).await;
+            (was, end) = once(i, ep, &r, stop).await;
             if was {
                 wait = pace.again;
             }
         }
         {
             let mut s = i.lock();
+            if !current(&s, stop) {
+                return;
+            }
             s.up = None;
             s.link = end;
             if end == LinkState::Removed && !r.removed {
-                let kept = s.keep(&i.with.home, |b| {
+                let kept = s.keep(i, |b| {
                     if let Some(r) = &mut b.records {
                         r.removed = true;
                     }
@@ -447,7 +471,7 @@ async fn again_and_again(i: &Arc<Inner>, ep: &Endpoint) {
 }
 
 /// One connection, from finding the Mac to the end. Says whether it was connected, and what is so now.
-async fn once(i: &Arc<Inner>, ep: &Endpoint, r: &Records) -> (bool, LinkState) {
+async fn once(i: &Arc<Inner>, ep: &Endpoint, r: &Records, stop: &Arc<Notify>) -> (bool, LinkState) {
     let no = |s| (false, s);
     let Some(id) = wire::unhex(&r.id).and_then(|b| EndpointId::from_bytes(&b).ok()) else {
         return no(LinkState::CannotReach);
@@ -485,11 +509,7 @@ async fn once(i: &Arc<Inner>, ep: &Endpoint, r: &Records) -> (bool, LinkState) {
     }
     {
         let mut s = i.lock();
-        // The user may have left it, or joined another one.
-        if s.book()
-            .and_then(|b| b.records.as_ref())
-            .is_none_or(|now| now.id != r.id)
-        {
+        if !current(&s, stop) {
             return no(LinkState::Connecting);
         }
         s.up = Some(conn.clone());
@@ -500,7 +520,7 @@ async fn once(i: &Arc<Inner>, ep: &Endpoint, r: &Records) -> (bool, LinkState) {
         let host = host.unwrap_or_else(|| r.host.clone());
         let last = reached(&conn).or(r.last);
         if (&host, last) != (&r.host, r.last) {
-            let kept = s.keep(&i.with.home, |b| {
+            let kept = s.keep(i, |b| {
                 if let Some(r) = &mut b.records {
                     (r.host, r.last) = (host, last);
                 }

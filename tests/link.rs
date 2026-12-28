@@ -973,3 +973,80 @@ fn a_mac_that_says_nothing_at_first_is_asked_again() {
     hub.link.let_join();
     assert_eq!(hub.question().number, mac.number());
 }
+
+/// Laptop cannot reach Studio, and its user begins to join a Mac: `to`, or Studio again. Studio is back before both have said yes.
+fn joins_while_the_old_link_comes_back(hub: &mut Mac, mac: &Mac, to: Option<&Mac>) {
+    hub.link.shut_down();
+    mac.state(LinkState::CannotReach);
+    if let Some(to) = to {
+        to.link.let_join();
+    }
+    // Studio is not there yet, so this waits for it. Once connected, no join could begin.
+    mac.link.join(&to.unwrap_or(hub).at()).unwrap();
+    hub.restart();
+    if to.is_none() {
+        hub.link.let_join();
+    }
+    mac.state(LinkState::Connected);
+}
+
+#[test]
+fn joining_the_same_mac_again_while_the_old_link_comes_back_keeps_it_joined() {
+    let (mut hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    mac.joins(&hub);
+    joins_while_the_old_link_comes_back(&mut hub, &mac, None);
+    let (q, n) = (hub.question(), mac.number());
+    assert_eq!(q.number, n);
+    hub.link.answer(q.ticket, true);
+    mac.link.same_number(true);
+    mac.until("still joining", |s| s.joining.is_none().then_some(()));
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        assert_eq!(hub.now().macs.len(), 1, "taken off the list");
+        assert_ne!(mac.now().joined.unwrap().state, LinkState::Removed);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    mac.state(LinkState::Connected);
+}
+
+#[test]
+fn joining_another_mac_says_goodbye_to_the_one_before() {
+    let (mut hub, mac, new) = (
+        Mac::new("Studio"),
+        Mac::new("Laptop"),
+        Mac::new("New Studio"),
+    );
+    mac.joins(&hub);
+    joins_while_the_old_link_comes_back(&mut hub, &mac, Some(&new));
+    new.link.answer(new.question().ticket, true);
+    mac.link.same_number(true);
+    new.until("not on the list", |s| s.macs.first().map(|_| ()));
+    becomes("still on the list of the one before", || {
+        hub.link.status().is_none()
+    });
+    assert_eq!(mac.now().joined.unwrap().name, "New Studio");
+}
+
+#[test]
+fn a_join_that_cannot_be_saved_here_is_none_there_either() {
+    use std::os::unix::fs::PermissionsExt;
+    let (hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    hub.link.let_join();
+    mac.link.join(&hub.at()).unwrap();
+    let q = hub.question();
+    mac.number();
+    let closed =
+        |m| std::fs::set_permissions(mac.dir.path(), PermissionsExt::from_mode(m)).unwrap();
+    closed(0o500);
+    hub.link.answer(q.ticket, true);
+    mac.link.same_number(true);
+    mac.until("no word", |s| match &s.joining {
+        Some(Joining::Failed { why, .. }) => {
+            assert!(matches!(why, NotJoined::NotSaved(_)), "{why:?}");
+            Some(())
+        }
+        _ => None,
+    });
+    closed(0o700);
+    becomes("still on the list", || hub.link.status().is_none());
+}

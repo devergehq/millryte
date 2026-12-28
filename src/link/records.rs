@@ -62,7 +62,7 @@ impl Link {
         s.wrong = None;
         i.called(s);
         if matches!(s.mode, Mode::Normal) {
-            match keep::begin(&i.with.home, &(i.with.name)()) {
+            match i.on_disk(s, || keep::begin(&i.with.home, &(i.with.name)())) {
                 Ok((b, k)) => s.mode = Mode::Known(Box::new(b), k),
                 Err(e) => s.wrong = Some(words::not_begun(&e.to_string())),
             }
@@ -127,7 +127,8 @@ impl Link {
             o.conn.close(code(why::REMOVED), b"removed");
         }
         s.asking.retain(|a| a.id != id);
-        if let Err(e) = keep::save(&i.with.home, b) {
+        let new = b.clone();
+        if let Err(e) = i.on_disk(s, || keep::save(&i.with.home, &new)) {
             crate::tell!("millryte: removing a Mac was not saved: {e}");
             s.unsaved = true;
             s.wrong = Some(words::removed_not_saved(&gone.name));
@@ -248,7 +249,9 @@ pub(super) async fn greet(i: Arc<Inner>, stop: Arc<Notify>) {
                 }
             }
         };
-        i.lock().port_wrong = None;
+        if tries >= 4 {
+            i.lock().port_wrong = None;
+        }
         loop {
             match l.accept().await {
                 Ok((mut c, SocketAddr::V4(a))) if (i.with.near)(*a.ip()) => {
@@ -341,7 +344,7 @@ impl Inner {
             sign_off: false,
             more: serde_json::Map::new(),
         };
-        let saved = s.keep(&self.with.home, |b| {
+        let saved = s.keep(self, |b| {
             b.macs.retain(|m| m.id != mac.id);
             b.macs.push(mac);
         });
