@@ -91,13 +91,11 @@ pub fn to_compare(name: &str, number: &str) -> Question {
 }
 
 fn asking(a: &Asking) -> Entry {
-    let mark = if a.waits_for_other {
-        Mark::Busy
-    } else {
-        Mark::Bad
-    };
+    // The user here has said yes. Until the end they can still say no.
+    let approved = a.waits_for_other || a.adding;
+    let mark = if approved { Mark::Busy } else { Mark::Bad };
     let mut can = vec![];
-    if !a.waits_for_other {
+    if !approved {
         let q = to_approve(&a.name, &a.number, a.same_name);
         can.push(click("Approve…", Click::Approve(a.ticket, q)));
     }
@@ -296,6 +294,7 @@ pub fn examples() -> Vec<(&'static str, Option<LinkStatus>)> {
         name: "Laptop".into(),
         number: number(),
         waits_for_other: false,
+        adding: false,
         same_name: false,
     };
     let letting = LinkStatus {
@@ -319,6 +318,17 @@ pub fn examples() -> Vec<(&'static str, Option<LinkStatus>)> {
                 listens: true,
                 asking: vec![Asking {
                     waits_for_other: true,
+                    ..ask.clone()
+                }],
+                ..s()
+            }),
+        ),
+        (
+            "adding",
+            Some(LinkStatus {
+                listens: true,
+                asking: vec![Asking {
+                    adding: true,
                     ..ask
                 }],
                 ..s()
@@ -417,9 +427,14 @@ mod tests {
         };
         assert!(q.title.contains("Laptop") && q.title.contains("338 963"));
         assert!(c.contains(&Click::Refuse(7)));
-        // Approved here: it is the other user's turn, and there is nothing more to approve.
-        let c = clicks(of("approved-here").as_ref());
-        assert!(!c.iter().any(|c| matches!(c, Click::Approve(..))), "{c:?}");
+        // Approved here: it is the other user's turn, or the tools stop for a moment. There is nothing more to approve.
+        for name in ["approved-here", "adding"] {
+            let l = of(name).unwrap();
+            let c = clicks(Some(&l));
+            assert!(!c.iter().any(|c| matches!(c, Click::Approve(..))), "{c:?}");
+            assert!(c.contains(&Click::Refuse(7)), "{name}");
+            assert_eq!(first(&l)[0].mark, Some(Mark::Busy), "{name}");
+        }
     }
 
     #[test]
@@ -548,6 +563,7 @@ mod tests {
             );
             let says = match name {
                 "joined" => "Joined to Studio",
+                "adding" => "Adding Laptop",
                 "waiting-for-approval" => "Waiting for approval on Studio",
                 "cannot-reach" => "Cannot reach Studio",
                 "removed" => "Studio has removed this Mac",

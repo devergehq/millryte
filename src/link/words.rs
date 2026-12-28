@@ -115,6 +115,12 @@ pub fn approved(m: &Approved) -> String {
 }
 
 pub fn asking(a: &Asking) -> (String, String) {
+    if a.adding {
+        return (
+            format!("Adding {}…", a.name),
+            "The tools stop for a moment.".into(),
+        );
+    }
     let below = if a.waits_for_other {
         "Now confirm the number on that Mac.".into()
     } else if a.same_name {
