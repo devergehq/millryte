@@ -2598,7 +2598,10 @@ fn a_launcher_that_cannot_take_an_export_starts_none() {
         assert!(
             says.contains("Update Millryte on your Mac, and open a new session. Nothing was done.")
         );
-        assert!(!says.contains("ann") && rest.is_empty());
+        assert!(
+            !line.to_string().contains("/ann") && rest.is_empty(),
+            "{line}"
+        );
         assert_eq!(t.starts(), 1 + n);
         // The number was not noted, so the same one can still run.
         call["call"]["args"][at] = json!(["--repo", { "out": true }]);

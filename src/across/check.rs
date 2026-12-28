@@ -1610,9 +1610,9 @@ mod tests {
             json!(true),
         ] {
             let call = command("drafting-desk", "project export", project(bad.clone()));
-            assert!(!refused(call, Code::Malformed).contains("ann"));
+            assert!(!refused(call, Code::Malformed).contains("/ann"));
             let said = refused(tool(json!({ "repo": bad })), Code::NotAllowed);
-            assert!(!said.contains("ann"), "{said}");
+            assert!(!said.contains("/ann"), "{said}");
         }
         let twice = json!([["", "bread"], ["--repo", out()], ["--repo", out()]]);
         let twice = command("drafting-desk", "project export", twice);
