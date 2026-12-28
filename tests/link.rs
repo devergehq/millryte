@@ -69,7 +69,7 @@ impl Mac {
     fn with_desk(name: &'static str, pace: Pace, desk: Option<Desk>) -> Mac {
         let dir = tempfile::tempdir().unwrap();
         let port = free();
-        let link = start_with(dir.path(), port, name, pace, find::at_home, desk.clone());
+        let link = start_with(dir.path(), port, name, pace, desk.clone());
         Mac {
             link,
             dir,
@@ -84,7 +84,7 @@ impl Mac {
     fn restart(&mut self) {
         self.link.shut_down();
         let (at, desk) = (self.dir.path(), self.desk.clone());
-        self.link = start_with(at, self.port, self.name, self.pace, find::at_home, desk);
+        self.link = start_with(at, self.port, self.name, self.pace, desk);
     }
 
     fn at(&self) -> String {
@@ -179,37 +179,19 @@ fn start(home: &Path, port: u16, name: &str, pace: Pace) -> Link {
 }
 
 fn start_near(home: &Path, port: u16, name: &str, pace: Pace, near: fn(Ipv4Addr) -> bool) -> Link {
-    start_with(home, port, name, pace, near, None)
+    start_all(home, port, name, pace, near, at_once(), None)
+}
+
+fn start_with(home: &Path, port: u16, name: &str, pace: Pace, desk: Option<Desk>) -> Link {
+    start_all(home, port, name, pace, find::at_home, at_once(), desk)
 }
 
 /// There are no tools.
-fn no_tools() -> Still {
-    Box::new(|write: &mut (dyn FnMut() + Send)| {
+fn at_once() -> Still {
+    Box::new(|write| {
         write();
         Ok(())
     })
-}
-
-fn start_with(
-    home: &Path,
-    port: u16,
-    name: &str,
-    pace: Pace,
-    near: fn(Ipv4Addr) -> bool,
-    desk: Option<Desk>,
-) -> Link {
-    start_all(home, port, name, pace, near, no_tools(), desk)
-}
-
-fn start_still(
-    home: &Path,
-    port: u16,
-    name: &str,
-    pace: Pace,
-    near: fn(Ipv4Addr) -> bool,
-    still: Still,
-) -> Link {
-    start_all(home, port, name, pace, near, still, None)
 }
 
 fn start_all(
@@ -232,8 +214,8 @@ fn start_all(
             Box::new(move || n.clone())
         },
         tools: Box::new(|| [("floor".to_owned(), "1.0.0".to_owned())].into()),
-        still,
         calls: desk.map(|d| Box::new(d) as _),
+        still,
     })
 }
 
@@ -1345,6 +1327,41 @@ fn a_join_that_cannot_be_saved_here_is_none_there_either() {
     becomes("still on the list", || hub.link.status().is_none());
 }
 
+/// Its key is gone, so it joins the same Mac with a new one, and that comes to nothing. The old entry stays: nobody can say goodbye for it.
+#[test]
+fn a_new_key_that_came_to_nothing_does_not_stay_on_the_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let (hub, mut mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    mac.joins(&hub);
+    let ids = || -> Vec<String> { hub.now().macs.iter().map(|m| m.id.clone()).collect() };
+    let before = ids();
+    assert_eq!(before.len(), 1);
+
+    mac.link.shut_down();
+    std::fs::remove_file(mac.dir.path().join("mac.key")).unwrap();
+    mac.restart();
+    mac.state(LinkState::JoinAgain);
+    hub.link.let_join();
+    mac.link.join(&hub.at()).unwrap();
+    let q = hub.question();
+    mac.number();
+    let closed =
+        |m| std::fs::set_permissions(mac.dir.path(), PermissionsExt::from_mode(m)).unwrap();
+    closed(0o500);
+    hub.link.answer(q.ticket, true);
+    mac.same(true);
+    // It is saved only after the other Mac has approved it.
+    mac.until("no word", |s| match &s.joining {
+        Some(Joining::Failed { why, .. }) => {
+            assert!(matches!(why, NotJoined::NotSaved(_)), "{why:?}");
+            Some(())
+        }
+        _ => None,
+    });
+    closed(0o700);
+    becomes("the new key stays on the list", || ids() == before);
+}
+
 #[test]
 fn somebody_with_this_macs_own_key_is_no_other_mac() {
     let (hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
@@ -1511,8 +1528,8 @@ fn a_mac_that_is_still_on_the_list_joins_again_and_is_there_once() {
             })
         },
         tools: Box::new(Default::default),
-        still: no_tools(),
         calls: None,
+        still: at_once(),
     });
     let closed = |m| std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(m)).unwrap();
     let joining = || link.status().and_then(|s| s.joining);
@@ -1640,7 +1657,15 @@ fn while_the_tools_stop_for_the_first_mac_both_users_can_still_say_no() {
             let how: Result<(), String> = goes.lock().unwrap().recv().unwrap();
             how.map(|()| write())
         });
-        m.link = start_still(m.dir.path(), m.port, m.name, m.pace, find::at_home, still);
+        m.link = start_all(
+            m.dir.path(),
+            m.port,
+            m.name,
+            m.pace,
+            find::at_home,
+            still,
+            None,
+        );
         (m, begins, go)
     };
     let half = |hub: &Mac, begins: &Receiver<()>| {

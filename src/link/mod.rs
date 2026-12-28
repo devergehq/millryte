@@ -372,14 +372,16 @@ impl State {
         }
     }
 
-    /// The id of the Mac that this one is joined to, unless it was removed there.
+    /// The id of the Mac that this one is joined to, unless it was removed there. In `JoinAgain` it is joined to nobody: the other Mac knows
+    /// it by a key that is gone.
     fn joined_to(&self) -> Option<&str> {
         match &self.mode {
             Mode::Broken(_) => self.was_joined.as_deref(),
-            _ => {
-                let to = self.book()?.records.as_ref()?;
+            Mode::Known(b, _) => {
+                let to = b.records.as_ref()?;
                 (!to.removed).then_some(to.id.as_str())
             }
+            Mode::Normal | Mode::JoinAgain(_) => None,
         }
     }
 
@@ -1093,6 +1095,44 @@ mod tests {
             until: now() + Duration::from_secs(60),
             answer,
         });
+    }
+
+    /// Also while the app ends, when the mode does not say it any more.
+    #[test]
+    fn a_mac_without_its_key_is_joined_to_nobody() {
+        for has_key in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let link = Link::start(With {
+                home: dir.path().into(),
+                real: false,
+                port: 0,
+                pace: Pace::default(),
+                near: |_| false,
+                name: Box::new(|| "Mac".into()),
+                tools: Box::new(BTreeMap::new),
+                calls: None,
+                still: at_once(),
+            });
+            let (mut b, k) = keep::begin(dir.path(), "Mac").unwrap();
+            let id = wire::hex(Key::generate().public().as_bytes());
+            b.role = Role::Joined;
+            b.records = Some(keep::Records {
+                id: id.clone(),
+                name: "Studio".into(),
+                host: "localhost".into(),
+                last: None,
+                removed: false,
+                more: Default::default(),
+            });
+            link.0.lock().mode = match has_key {
+                true => Mode::Known(Box::new(b), k),
+                false => Mode::JoinAgain(Box::new(b)),
+            };
+            let to = has_key.then_some(id);
+            assert_eq!(link.0.lock().joined_to(), to.as_deref());
+            link.shut_down();
+            assert_eq!(link.0.lock().joined_to(), to.as_deref());
+        }
     }
 
     /// The list can have changed although writing it ended with an error. Taken for a no, that Mac would be let in at the next start.
