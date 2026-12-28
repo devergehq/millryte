@@ -786,4 +786,4 @@ The tests in `together::` are about `millryte mcp`, which a launcher up to 0.13.
 Putting the commands on PATH.
 
 Using the tools of another Mac, as [mac-agreement.md](mac-agreement.md) describes it. What passes calls on and answers them is in `src/across/`, and the
-link carries it. The Mac with the records gives out the tools' pages to read (`pages.rs`), and nobody asks for them yet. What is missing: files, the pages on a joined Mac, changing them, and notices.
+link carries it. The Mac with the records gives out the tools' pages to read (`pages.rs`) and makes changes on them (`change.rs`), and nobody asks for either yet. What is missing: files, the pages on a joined Mac, and notices.

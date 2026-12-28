@@ -11,6 +11,7 @@
 //! | `socket.rs` | Reads a socket so that its end is always noticed |
 //! | `request.rs` | What a request for a page may say, part 3 |
 //! | `pages.rs` | Gets a page from the tool on the Mac with the records, part 1 |
+//! | `change.rs` | Makes a change on a page there, once, parts 1 and 5 |
 //! | `serve.rs` | Answers a stream on the Mac with the records, parts 1, 5 and 8 |
 //! | `pass.rs` | On a joined Mac, passes on what its agents say at `calls.sock`, part 1 |
 //! | `side.rs` | What the app holds of it, and what a change of the role does to it |
@@ -22,6 +23,7 @@
 
 pub mod asks;
 pub mod calls;
+pub mod change;
 pub mod check;
 pub mod folder;
 pub mod left;

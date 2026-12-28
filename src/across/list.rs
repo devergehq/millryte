@@ -106,7 +106,7 @@ pub struct Command {
     pub waits: Option<String>,
 }
 
-/// A change on a page. Only read here, not yet used: DEV-1998.
+/// A change on a page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
     pub sign_off: bool,
@@ -213,6 +213,25 @@ impl Lists {
         self.commands
             .iter()
             .find(|c| c.tool == tool && c.words == words)
+    }
+
+    /// The change that a request would make. **A `{…}` stands for exactly one part of the path**, as it was sent and not decoded. `path` is
+    /// without what stands after its `?`.
+    pub fn page(&self, tool: &str, method: &str, path: &str) -> Option<&Page> {
+        let mut of = self
+            .pages
+            .iter()
+            .filter(|p| p.tool == tool && p.method == method);
+        of.find(|p| {
+            let (mut listed, mut asked) = (p.path.split('/'), path.split('/'));
+            loop {
+                match (listed.next(), asked.next()) {
+                    (None, None) => return true,
+                    (Some(l), Some(a)) if l == a || (l.starts_with('{') && !a.is_empty()) => {}
+                    _ => return false,
+                }
+            }
+        })
     }
 
     /// The names of the agent tools that belong to one of the four.
@@ -539,6 +558,49 @@ mod tests {
         assert_eq!(l.command("drafting-desk", "say").unwrap().values, (0, 1));
         let stands = l.pages.iter().filter(|p| p.unless.is_some());
         assert_eq!(stands.count(), 1);
+    }
+
+    #[test]
+    fn a_change_is_found_by_the_exact_parts_of_its_path() {
+        let l = Lists::built_in();
+        let found = |tool, method, path| l.page(tool, method, path).map(|p| p.path.as_str());
+        let one = "/api/v1/reviews/{id}";
+        assert_eq!(
+            found("review-desk", "DELETE", "/api/v1/reviews/7"),
+            Some(one)
+        );
+        assert_eq!(found("floor", "POST", "/close"), Some("/close"));
+        for (tool, method, path) in [
+            ("review-desk", "DELETE", "/api/v1/reviews/"),
+            ("review-desk", "DELETE", "/api/v1/reviews"),
+            ("review-desk", "DELETE", "/api/v1/reviews/7/"),
+            ("review-desk", "DELETE", "/api/v1/reviews/7/draft"),
+            ("review-desk", "POST", "/api/v1/reviews/7"),
+            ("floor", "DELETE", "/api/v1/reviews/7"),
+            ("floor", "POST", "/Close"),
+            ("floor", "POST", "/clos%65"),
+            ("floor", "POST", "close"),
+            ("floor", "POST", ""),
+        ] {
+            assert_eq!(found(tool, method, path), None, "{tool} {method} {path}");
+        }
+    }
+
+    /// Otherwise the first one would decide whether it is a sign-off, and the tool could take the other.
+    #[test]
+    fn no_change_is_on_two_lines() {
+        let pages = &Lists::built_in().pages;
+        for (i, a) in pages.iter().enumerate() {
+            for b in &pages[i + 1..] {
+                let (of_a, of_b) = (a.path.split('/'), b.path.split('/'));
+                let same =
+                    |(a, b): (&str, &str)| a == b || a.starts_with('{') || b.starts_with('{');
+                let both = (a.tool, &a.method) == (b.tool, &b.method)
+                    && of_a.clone().count() == of_b.clone().count()
+                    && of_a.zip(of_b).all(same);
+                assert!(!both, "{} {} and {}", a.tool, a.path, b.path);
+            }
+        }
     }
 
     /// **What a mark says is lost without a sound when the mark is.** An argument for a file would be text, and the tool would open that path

@@ -6,7 +6,7 @@ This is version **1** of the link.
 
 - **The Mac with the records** has the four stores. **A joined Mac** has none in use, and passes every call on.
 - *Must* means a test fails without it. The design says why; `D-` and `R-` numbers point there.
-- It is the text that the app and the tools are built from. Not built yet: files that come back (DEV-1996), notices (DEV-1997), of the pages (DEV-1998) everything but reading them there, and moving the records (DEV-2006).
+- It is the text that the app and the tools are built from. Not built yet: files that come back (DEV-1996), notices (DEV-1997), of the pages (DEV-1998) everything on the joined Mac, and moving the records (DEV-2006).
 - A Mac that never joined another one is in **normal mode**. For it, [nothing changes](#10-normal-mode).
 
 | Part | The answer in one line |
@@ -116,7 +116,8 @@ after one at most 64 MB together. A call that is larger is refused. [An answer t
 | One call, once it is read | 4 MB. A line of many small parts takes a hundred times its size | `too_large`, before anything is made of it |
 | All calls that run, once they are read | 32 MB | `unavailable` |
 | Pages that are being read | 96 | `unavailable` |
-| The line of a `page` | 64 KB. The tools take no more either | `too_large` |
+| The line of a `page`, or of a `call` of kind `page` | 64 KB. The tools take no more either | `too_large` |
+| What a page sends with a change | 4 MB. None of the tools takes more. While it is there it counts to the 32 MB above | `too_large` |
 
 ### The call
 
@@ -131,7 +132,7 @@ after one at most 64 MB together. A call that is larger is refused. [An answer t
 | `tool`, `command` | One of the four, and the words of a line of the fixed list |
 | `args` | In the order given. `["--name","value"]`, `["--flag"]`, or `["","value"]` for one without a name |
 | `stdin` | The number of a file in `files` when an argument is `-`, otherwise `null`. Its `name` is `stdin` |
-| `start_within` | How many seconds the call may still wait before its tool starts, counted from when the line arrives, or, for a command with files, from when they are all there: what is left of the 45 for an agent tool, of 60 for a command or a change on a page. After that it is refused with `updating` and never runs. So a call cannot start after the agent has given up on it |
+| `start_within` | How many seconds the call may still wait before its tool starts, counted from when the line arrives, or, for a command with files and a change on a page with a body, from when they are all there: what is left of the 45 for an agent tool, of 60 for a command or a change on a page. After that it is refused with `updating` and never runs. So a call cannot start after the agent has given up on it |
 | `from` | What the agent's folder and environment say. **A claim**, and there is no field for the Mac. [Its names have to look like names](#the-names-in-from) |
 | `files` | What follows the line, in this order: name, size in bytes, and when it was last changed, in Unix seconds |
 
@@ -139,7 +140,7 @@ after one at most 64 MB together. A call that is larger is refused. [An answer t
   as text, where the list has a file, is refused with `file`. In the `arguments` of an agent tool it is the same: `"png":{"file":0}`.
 - The files can be refused before they have all arrived. So whoever sends them reads the answer also when it cannot write any more.
 - For `tool`, `command` is the tool's name, such as `floor_say`, and `arguments` takes the place of `args`: the object that the session sent.
-- For `page`, `method`, `path` and `headers` take the place of `command` and `args`, and the body is file 0.
+- For `page`, `method`, `path` and `headers` take the place of `command` and `args`, and the body is file 0. Its `name` and `modified` say nothing. Without a body `files` is empty. `from` is not needed and not read: the browser has asked, and no agent.
 - **Words are taken apart on the joined Mac, by the fixed list** of the Mac with the records: `--name value` and `--name=value` are the
   same, and after `--` everything is a value. `--json` may also stand before the words of the command, as in `floor --json who`, and is sent like any other argument. A separate word that begins with `-` is no value, unless it is `-` alone. The tools read their
   arguments in the same way.
@@ -259,6 +260,7 @@ On a joined Mac, Millryte holds the tools' usual ports, on that Mac only, and pa
   So a [custom name](custom-hosts.md) needs to be known on its own Mac only.
 - **`GET` and `HEAD` are `page` exchanges.** They have no number, and their answer has no limit in size or time, so live parts of a page stay open.
 - **Everything else is a call**, with a number, of kind `page`. If the answer got lost, the joined Mac [asks](#after-a-break), and the page gets `502` with a text: "This was done. Load the page again", or "It is not known whether this was done. Load the page again and look".
+  [What the status says](#a-change-on-a-page) decides which.
   A sign-in whose answer got lost has to be done again, because the cookie is kept nowhere. The browser is never asked to send anything again.
 - While the link is down, every request gets `503` and a page that names the Mac and tries again by itself.
 
@@ -269,6 +271,32 @@ On a joined Mac, Millryte holds the tools' usual ports, on that Mac only, and pa
 
 The second line is the answer, and the body follows it. `stdout` is its size, or `null` if the tool sends it in chunks, so that only its end shows it. An answer with neither a length nor chunks is refused, but for `HEAD`, `204` and `304`, which have no body: nobody could tell its end from a break. **The Mac with the records finishes the stream only after the whole body.** So the other
 one never takes a page that was cut off for a whole one. A refusal comes in place of the answer, never after a part of it.
+
+#### A change on a page
+
+```json
+{"call":{"number":"7f3a9c0e5b1d4e2f8a6b0c9d1e2f3a4b","kind":"page","tool":"floor","method":"POST","path":"/close","headers":[["content-type","application/json"],["cookie","…"]],"start_within":60,"files":[{"name":"body","size":8,"modified":0}]}}
+{"answer":{"number":"7f3a9c0e5b1d4e2f8a6b0c9d1e2f3a4b","state":"ended","status":200,"headers":[["content-type","text/plain"]],"stdout":5}}
+```
+
+It is made once, or not at all, as any call. The tool runs already, so what takes the place of its start is the first byte of the request: `started` is on the disk before it.
+
+- **What the page sends and what it is answered is in memory only**, never in a file, a log or a message, and neither is a hash of it. It can hold a passphrase, and an agent there could read a file. `calls.db` has the line of the list and the status.
+- So **the answer is given once**. Whoever asks later, or sends the same number again, gets `state` and `status`, without `headers` and `stdout`, and no bytes follow. There is no `exit`.
+- **A number that is known gets its answer before anything else is looked at**, the right to sign off and the room too: it can have been made, and a refusal says that nothing was done.
+- Its body has 2 minutes for all of it, and 30 seconds from one byte to the next. After 2 minutes it is refused as `unavailable`, also while the rest is still on its way: one that sends a byte now and then would hold room there.
+- A `stop` keeps one that has not started from starting. One that its tool has goes to its end.
+- A tool that has not answered after 2 minutes: `unknown`. The same for an answer that [breaks a rule](#what-a-page-request-may-say): the tool can have made the change by then, whatever status it gives.
+
+If the answer got lost, the `status` says what became of it:
+
+| `status` | What the page is told |
+|---|---|
+| 200 to 299 | It was done |
+| 401, 403, 413, 415 | It was refused, and nothing was done. **A tool may give these only before it touches the record.** It may have noted the name of the calling Mac by then, which is no change that anybody asked for |
+| Any other, `400` and `409` too | It is not known whether this was done |
+
+*Test.* Kill the app at each step, and count how often the tool has made the change: once at most, and not again after the same number was sent again. A tool that writes and then answers `400`. Look for a word from the request and from the answer in every file.
 
 **Signing in from the menu.** The joined Mac sends `{"sign_in":{"tool":"floor"}}`. The other one gets a link from its tool as in
 [part 7](tool-agreement.md#7-the-sign-in-link) and answers `{"sign_in":{"fragment":"sign-in=…"}}`: only what stands after `#`. The joined
@@ -424,6 +452,8 @@ The joined Mac looks at its own copy of the list first, to save a trip and to gi
   begins with `Proxy-` or `Millryte-`. Of the last kind there are `Millryte-Caller` and `Millryte-Says`, and a later version can have more. `Content-Length` is the size of the body that really came.
 - **Every request has a connection of its own** to the tool, with `Connection: close`. Millryte reads one answer from it and closes it.
 - **A `{…}` in the list stands for exactly one part of the path**, compared before anything is decoded. What stands after `?` is not compared, and is passed on.
+- **`unless:<field>`** makes a change a sign-off if its body has this field with anything but `false`. A body that is not one JSON object, or that has the field twice, is refused: the tool could read it in another way.
+- **A sign-off needs a Mac that may sign off** when its number is noted, and again directly before the first byte goes to the tool. That is one step with the look whether the Mac is still approved. Taken away in between, it is refused with `sign_off`, and an `ask` for it says `never`. The tool hears nothing of it.
 - **The headers of an answer are held to the same two rules**, on the Mac with the records and again on the joined one, before the browser gets them. The same ones are thrown away, and an answer that breaks a rule is refused as a whole.
 - A tool is asked only while Millryte itself knows that it runs. At any other time its port could be another program's, and a request can hold a sign-in.
 
@@ -972,6 +1002,7 @@ These numbers are a first choice. Nobody has measured them between two real Macs
 | The files of one call, or of one answer | 64 MB together, and 1,000 files | DEV-1996 |
 | The files of all calls of one Mac at once | 512 MB | DEV-1996 |
 | Until files that are on their way are given up | 30 seconds without a byte, 15 minutes for all | DEV-1996 |
+| Until what a page sends with a change is given up | 30 seconds without a byte, 2 minutes for all. 4 MB at 0.6 Mbit/s take about one | DEV-1998 |
 | The answer to a notice, and the first new try | 60 seconds, 5 seconds | DEV-1997 |
 
 The 45 seconds for an agent tool are not among them. They come from [the MCP process](tool-agreement.md#the-mcp-process).
