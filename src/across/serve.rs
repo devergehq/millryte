@@ -537,6 +537,33 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_command_that_does_not_wait_runs_to_its_end_without_its_mac() {
+        let p = Place::new();
+        let mut s = p.open(LAPTOP);
+        let call = say(
+            1,
+            "echo x > runs; while [ ! -e go ] && kill -0 $PPID; do sleep 0.02; done; echo done",
+        );
+        s.write_all(format!("{call}\n").as_bytes()).unwrap();
+        p.until("runs");
+        p.records.changed(LAPTOP);
+        drop(s);
+        let later = steady() + ALONE;
+        assert_eq!(p.records.alone(later).len(), 1);
+        p.records.look_at(later);
+        // Time for a signal to arrive.
+        std::thread::sleep(Duration::from_millis(300));
+        let ask = |wait| json!({ "ask": { "number": number_of(1), "age": 1, "wait": wait } });
+        assert_eq!(p.ask(ask(false)).0["answer"]["state"], "running");
+        p.write("go", "");
+        let (line, out) = p.ask(ask(true));
+        assert_eq!(
+            (&line["answer"]["state"], &*out),
+            (&json!("ended"), "done\n")
+        );
+    }
+
+    #[test]
     fn a_stop_that_overtakes_its_call_keeps_it_from_running() {
         let p = Place::new();
         p.write("inbox", "echo a");
@@ -589,6 +616,12 @@ pub(super) mod tests {
             assert!(start.elapsed() < Duration::from_secs(20));
             std::thread::sleep(Duration::from_millis(5));
         }
+        // As long as that stream is open, somebody listens. The two minutes count from its end, and not from when it began.
+        assert_eq!(r.alone(steady() + 60 * ALONE), []);
+        let broken = steady();
+        r.changed(LAPTOP);
+        assert_eq!(r.alone(broken + ALONE - 1), []);
+        assert_eq!(r.alone(later()), one);
         // A stream from before the break that is only read now.
         let old = r.listeners().changes(LAPTOP) - 1;
         assert!(r.listeners().alone(LAPTOP, old).is_some());
