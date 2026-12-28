@@ -47,6 +47,37 @@ pub struct Records<A> {
 /// that stands still:** the link gives up on a read after 30 seconds. It is for a Mac that sends one byte now and then, and holds room here.
 const FILES: Duration = Duration::from_secs(15 * 60);
 
+/// How long one read or write may take on the link.
+const LINK: Duration = Duration::from_secs(30);
+
+/// Reads no longer than until then. The limit of the link starts anew with each read, and an agent would be gone before this Mac says no.
+struct InTime<'a> {
+    from: &'a mut Reader,
+    until: i64,
+}
+
+impl Read for InTime<'_> {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        if self.from.buffer().is_empty() {
+            let left = (self.until - steady()).max(1) as u64;
+            let left = Duration::from_millis(left).min(LINK);
+            let _ = self.from.get_mut().limit(Some(left));
+        }
+        self.from.read(to)
+    }
+}
+
+impl Drop for InTime<'_> {
+    fn drop(&mut self) {
+        let _ = self.from.get_mut().limit(Some(LINK));
+    }
+}
+
+fn too_slow_for_an_agent() -> Refused {
+    let why = "The pictures took too long to arrive, so the tool was not started. In the shell, `drafting-desk figure add --png=<file>` has more time for each";
+    Refused::new(Code::Updating, why)
+}
+
 /// A stream, with what was read from it and not looked at yet: files, or the body of a page, come right behind the line. So **nobody reads
 /// the stream itself any more**. What is written goes to it.
 pub(super) type Reader = BufReader<Box<dyn Stream>>;
@@ -211,9 +242,13 @@ impl<A: Approved + Sync> Records<A> {
         let whole = line.pop_if(|b| *b == b'\n').is_some();
         let refused = |r: Refused| (json!({ "refused": r }), None);
         if long && place.is_none() {
-            let why = "Too many long calls of this Mac are there at the moment. Try again later";
-            let no = refused(Refused::new(Code::Unavailable, why));
-            return self.send(mac, &mut stream, no);
+            // Its number was not read, so nobody knows here if it ran before.
+            let text = "Too many long calls of this Mac are there at the moment, so this one was not taken now. If it was sent before, `millryte call <number>` says what became of it. If not, try again later.";
+            let no = Refused {
+                code: Code::Unavailable,
+                text: text.into(),
+            };
+            return self.send(mac, &mut stream, refused(no));
         }
         if !whole && line.len() <= LINE {
             // Cut off on its way. Nobody reads an answer.
@@ -297,6 +332,19 @@ impl<A: Approved + Sync> Records<A> {
         self.listeners.lock().unwrap()
     }
 
+    /// **A number that is known gets its own answer, whatever is wrong with this call:** it can have run before, and then nobody may hear that
+    /// nothing was done. Files can take long to arrive, so a Mac that is not approved any more is told apart here once more.
+    pub(super) fn refuse(&self, mac: &str, line: &[u8], stream: &mut Reader, r: Refused) {
+        let approved = self.macs.while_approved(mac, |_| ());
+        let number = approved.and_then(|()| check::number_in(line));
+        let known = number.and_then(|n| Some((self.runner.calls.knows(mac, &n)?, n)));
+        let said = match known {
+            Some((became, number)) => self.answer(mac, &number, became),
+            None => (json!({ "refused": r }), None),
+        };
+        self.send(mac, stream, said);
+    }
+
     fn call(&self, mac: &str, line: Vec<u8>, (came, connection): (i64, u64), stream: &mut Reader) {
         let refused = |r: Refused| (json!({ "refused": r }), None);
         // The check looks again, and as one step with noting the call. A Mac that is not approved hears nothing else.
@@ -306,16 +354,16 @@ impl<A: Approved + Sync> Records<A> {
         // Before anything is made of it. Without a weight it goes no further.
         let takes = match check::weight(&line) {
             Ok(takes) => takes,
-            Err(r) => return self.send(mac, stream, refused(r)),
+            Err(r) => return self.refuse(mac, &line, stream, r),
         };
         if takes > READ {
             let why = "The call has too many small parts, and is too large with them";
-            return self.send(mac, stream, refused(Refused::new(Code::TooLarge, why)));
+            return self.refuse(mac, &line, stream, Refused::new(Code::TooLarge, why));
         }
         let Some(_held) = Share::of(&self.held, mac, takes, HELD) else {
             let why =
                 "The calls of this Mac that run there are too large together. Try again later";
-            return self.send(mac, stream, refused(Refused::new(Code::Unavailable, why)));
+            return self.refuse(mac, &line, stream, Refused::new(Code::Unavailable, why));
         };
         let check = Check {
             lists: Lists::built_in(),
@@ -323,38 +371,49 @@ impl<A: Approved + Sync> Records<A> {
             macs: &self.macs,
         };
         // A command with files has its time to start from when they are there. Whoever started it waits for as long as they need.
+        // An agent does not wait for its tool so long.
         let ready = Cell::new(came);
-        let known = Cell::new(None);
         let bring = |all: &Incoming| {
-            let until = steady() + FILES.as_millis() as i64;
-            let folder = self.runner.folders.bring(mac, all, stream, until);
-            let folder = folder.inspect_err(|_| {
-                // The same call can have run before, and then nobody may hear that nothing was done.
-                let became = self.runner.calls.knows(mac, &all.number);
-                known.set(became.map(|b| (all.number.clone(), b)));
-            })?;
-            if !all.files.is_empty() {
+            let folders = &self.runner.folders;
+            let agent = all.for_an_agent && !all.files.is_empty();
+            let folder = if agent {
+                let until = came + all.start_within as i64 * 1000;
+                let mut from = InTime {
+                    from: stream,
+                    until,
+                };
+                let folder = folders.bring(mac, all, &mut from, until);
+                folder.map_err(|r| match r.code {
+                    Code::Updating => too_slow_for_an_agent(),
+                    _ => r,
+                })
+            } else {
+                let until = steady() + FILES.as_millis() as i64;
+                folders.bring(mac, all, stream, until)
+            };
+            let folder = folder?;
+            if !agent && !all.files.is_empty() {
                 ready.set(steady());
             }
             Ok(folder)
         };
-        let call = check.call(mac, &line, bring, |a| self.runner.note(a));
-        // It can run for hours.
-        drop(line);
+        // Where it is noted, its number is looked up by itself.
+        let looked = Cell::new(false);
+        let call = check.call(mac, &line, bring, |a| {
+            looked.set(true);
+            self.runner.note(a)
+        });
         let call = match call {
             Ok(call) => call,
-            Err(No::Refused(r)) => {
-                let said = match known.take() {
-                    Some((number, became)) => self.answer(mac, &number, became),
-                    None => refused(r),
-                };
-                return self.send(mac, stream, said);
-            }
+            Err(No::Refused(r)) if looked.get() => return self.send(mac, stream, refused(r)),
+            Err(No::Refused(r)) => return self.refuse(mac, &line, stream, r),
             // As if it had asked.
             Err(No::Known(number, became)) => {
                 return self.send(mac, stream, self.answer(mac, &number, became))
             }
         };
+        // It can run for hours.
+        drop(line);
         let key = (mac.to_string(), call.number().to_string());
         self.listeners().runs(&key, connection);
         let ready = ready.get();
@@ -752,6 +811,135 @@ pub(super) mod tests {
         assert_eq!(p.starts(), 1);
     }
 
+    /// An agent gives up after the time that its call names, so its tool may not start later than that, and it has to hear so by then.
+    #[test]
+    fn pictures_that_come_too_slowly_for_an_agent_start_nothing() {
+        let p = Place::new();
+        // One byte now and then, and one that stands still.
+        for (n, comes) in [(1, &b"slow"[..]), (2, &b"s"[..])] {
+            let mut s = p.open(LAPTOP);
+            let call = json!({ "call": { "number": number_of(n), "kind": "tool", "tool": "drafting-desk", "command": "drafting_add",
+                "arguments": { "session": "a", "figures": [{ "png": { "file": 0 } }] }, "stdin": null, "start_within": 1,
+                "from": { "session": "a" }, "files": [{ "name": "a.png", "size": 4, "modified": 1 }] } });
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let start = std::time::Instant::now();
+            s.write_all(format!("{call}\n").as_bytes()).unwrap();
+            for b in comes {
+                std::thread::sleep(Duration::from_millis(500));
+                // It can have been refused already.
+                let _ = s.write_all(&[*b]);
+            }
+            let mut said = String::new();
+            BufReader::new(&s).read_line(&mut said).unwrap();
+            let said: Value = serde_json::from_str(&said).unwrap();
+            assert_eq!(said["refused"]["code"], "updating", "{said}");
+            let text = said["refused"]["text"].as_str().unwrap();
+            assert!(text.contains("drafting-desk figure add"), "{text}");
+            assert!(text.ends_with("Nothing was done."), "{text}");
+            assert!(start.elapsed() < LINK / 2, "{:?}", start.elapsed());
+        }
+        assert_eq!(p.starts(), 0);
+    }
+
+    /// Its time counts from when its call arrived, also after the pictures are there.
+    #[test]
+    fn a_tool_with_pictures_starts_only_while_the_agent_waits() {
+        let p = Place::with_a_desk();
+        // As while an update goes on.
+        p.write("home/journal.json", "not to be read");
+        let mut s = p.open(LAPTOP);
+        let call = json!({ "call": { "number": number_of(1), "kind": "tool", "tool": "drafting-desk", "command": "drafting_add",
+            "arguments": { "session": "a", "figures": [{ "png": { "file": 0 } }] }, "stdin": null, "start_within": 4,
+            "from": { "session": "a" }, "files": [{ "name": "a.png", "size": 4, "modified": 1 }] } });
+        let start = Instant::now();
+        s.write_all(format!("{call}\n").as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        s.write_all(b"four").unwrap();
+        let mut said = String::new();
+        BufReader::new(&s).read_line(&mut said).unwrap();
+        let said: Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(said["refused"]["code"], "updating", "{said}");
+        let text = said["refused"]["text"].as_str().unwrap();
+        assert!(!text.contains("figure add"), "they were there: {text}");
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(p.starts(), 0);
+    }
+
+    /// Or the answer would have only what was left for the pictures.
+    #[test]
+    fn after_the_pictures_the_link_has_its_usual_time() {
+        struct Limits(&'static [u8], Arc<Mutex<Vec<Duration>>>);
+        impl Read for Limits {
+            fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(to)
+            }
+        }
+        impl Write for Limits {
+            fn write(&mut self, all: &[u8]) -> std::io::Result<usize> {
+                Ok(all.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Stream for Limits {
+            fn finish(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn limit(&mut self, limit: Option<Duration>) -> std::io::Result<()> {
+                self.1.lock().unwrap().push(limit.unwrap());
+                Ok(())
+            }
+            fn gone(&mut self) -> bool {
+                false
+            }
+        }
+        let limits = Arc::default();
+        let mut from: Reader = BufReader::new(Box::new(Limits(b"four", Arc::clone(&limits))));
+        let mut in_time = InTime {
+            from: &mut from,
+            until: steady() + 2000,
+        };
+        let mut all = [0; 4];
+        in_time.read_exact(&mut all).unwrap();
+        drop(in_time);
+        let limits = limits.lock().unwrap();
+        assert!(limits[0] <= Duration::from_secs(2), "{limits:?}");
+        assert_eq!(limits.last(), Some(&LINK));
+    }
+
+    #[test]
+    fn a_mac_that_is_removed_while_its_files_arrive_hears_nothing_of_earlier_calls() {
+        let p = Place::with_a_desk();
+        let mut call = command(
+            1,
+            "brief put",
+            json!([["--review", "7"], ["--file", { "file": 0 }]]),
+        );
+        call["call"]["tool"] = json!("review-desk");
+        call["call"]["files"] = json!([{ "name": "a.md", "size": 4, "modified": 1 }]);
+        let all = p.raw(LAPTOP, format!("{call}\ntext").as_bytes());
+        assert!(all.starts_with(b"{\"answer\""));
+        let folders = || {
+            std::fs::read_dir(p.dir.path().join("home/calls"))
+                .unwrap()
+                .count()
+        };
+        p.wait(|| folders() == 0);
+        let mut s = p.open(LAPTOP);
+        s.write_all(format!("{call}\nte").as_bytes()).unwrap();
+        p.wait(|| folders() == 1);
+        p.removes_all();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut said = String::new();
+        BufReader::new(&s).read_line(&mut said).unwrap();
+        assert!(said.starts_with("{\"refused\""), "{said}");
+    }
+
     /// Whatever is in the way of its files the second time.
     #[test]
     fn a_call_that_ran_and_comes_again_never_hears_that_nothing_was_done() {
@@ -779,6 +967,22 @@ pub(super) mod tests {
         let text = no["refused"]["text"].as_str().unwrap();
         assert!(text.ends_with("Nothing was done."), "{no}");
         assert_eq!(said(2, "text")["answer"]["state"], "ended");
+        // Nor with any other refusal: one that is not on the list, one that cannot be read, or while there is no room for it.
+        let mut call = command(1, "nowhere", json!([]));
+        assert_eq!(p.ask(call.clone()).0["answer"]["state"], "ended");
+        call["call"]["kind"] = json!("nothing");
+        assert_eq!(p.ask(call).0["answer"]["state"], "ended");
+        // The one before gives its room back only after its answer.
+        p.wait(|| p.records.held.lock().unwrap().get(LAPTOP).is_none());
+        let full = Share::of(&p.records.held, LAPTOP, HELD, HELD).unwrap();
+        assert_eq!(said(1, "text")["answer"]["state"], "ended");
+        assert_eq!(said(3, "text")["refused"]["code"], "unavailable");
+        drop(full);
+        // It is another Mac's number.
+        assert_eq!(
+            p.ask_as(DESK, command(1, "nowhere", json!([]))).0["refused"]["code"],
+            "not_allowed"
+        );
         // With other contents it is another call.
         assert_eq!(said(1, "TEXT")["refused"]["code"], "malformed");
         assert_eq!(p.starts(), 2);
@@ -928,6 +1132,8 @@ pub(super) mod tests {
     fn only_a_few_long_lines_of_a_mac_are_held_at_once() {
         let p = Place::new();
         let long = |n| say(n, &format!("echo ok # {}", "a".repeat(SHORT * 2)));
+        assert_eq!(p.ask(long(3)).1, "ok\n");
+        p.wait(|| p.records.large.lock().unwrap().get(LAPTOP).is_none());
         let held: Vec<_> = (0..LARGE)
             .map(|_| {
                 let mut s = p.open(LAPTOP);
@@ -938,8 +1144,14 @@ pub(super) mod tests {
         let taken = || p.records.large.lock().unwrap().get(LAPTOP).copied();
         p.wait(|| taken() == Some(LARGE));
         assert_eq!(p.refused(long(1)), "unavailable");
+        // Also for one that ran before, and so it does not say that nothing was done.
+        let no = p.ask(long(3)).0;
+        let text = no["refused"]["text"].as_str().unwrap();
+        assert!(text.contains("was not taken now"), "{text}");
+        assert!(text.contains("`millryte call <number>`"), "{text}");
+        assert!(!text.contains("Nothing was done"), "{text}");
         assert_eq!(taken(), Some(LARGE), "a refused one takes no place");
-        assert_eq!(p.starts(), 0);
+        assert_eq!(p.starts(), 1);
         assert_eq!(p.ask(say(2, "echo short")).1, "short\n");
         assert_eq!(p.ask_as(DESK, long(1)).1, "ok\n", "each Mac has its own");
         drop(held);

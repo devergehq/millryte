@@ -188,8 +188,9 @@ impl Page {
         })
     }
 
-    /// Passes it on while it comes. `said` is what else the line of the answer has. After an error nothing was written.
-    pub(super) fn pass_on(self, mut said: Value, to: &mut dyn Stream) -> Io<()> {
+    /// Passes it on while it comes. `said` is what else the line of the answer has. After an error nothing was written. `reads`: it was only
+    /// asked for to be read, so the tool is let go of as soon as nobody waits for it. A change is the tool's to finish.
+    pub(super) fn pass_on(self, mut said: Value, to: &mut dyn Stream, reads: bool) -> Io<()> {
         said["status"] = json!(self.status);
         said["headers"] = json!(self.headers);
         said["stdout"] = json!(self.body.size());
@@ -199,7 +200,7 @@ impl Page {
         let head = format!("{}\n", json!({ "answer": said }));
         // Wakes whoever reads from it, wherever that waits.
         let wake = || drop(self.tool.shutdown(Shutdown::Both));
-        pass_on(self.from, self.body, &head, to, wake)
+        pass_on(self.from, self.body, &head, (to, reads), wake)
     }
 }
 
@@ -265,7 +266,7 @@ impl<A: Approved + Sync> Records<A> {
         })?;
         let page =
             page.map_err(|_| unavailable(&format!("The answer of {name} cannot be read there")))?;
-        page.pass_on(json!({}), to).map_err(no_thread)
+        page.pass_on(json!({}), to, true).map_err(no_thread)
     }
 }
 
@@ -308,27 +309,32 @@ fn hears<T>(hear: &Receiver<T>, to: &mut dyn Stream) -> Io<T> {
 }
 
 /// Reads ahead on a thread of its own, so that a slow link does not hold up the tool. An error only if there is no such thread, and then
-/// nothing was written. If something is missing at the end, `to` is not finished, and the other Mac sees that.
+/// nothing was written. If something is missing at the end, `to` is not finished, and the other Mac sees that. Only for one that `reads` it is
+/// looked whether the other Mac still wants it.
 fn pass_on(
     mut from: impl BufRead + Send,
     body: Body,
     head: &str,
-    to: &mut dyn Stream,
+    (to, reads): (&mut dyn Stream, bool),
     wake: impl Fn(),
 ) -> Io<()> {
     let (say, hear) = says::<Option<Vec<u8>>>(AHEAD);
     thread::scope(|s| {
         // `None` once all of it is there. Cut off, it just ends.
-        let reads = move || {
+        let ahead = move || {
             let whole = body.pass(&mut from, |b| say.send(Some(b.to_vec())));
             if whole.is_ok() {
                 let _ = say.send(None);
             }
         };
-        thread::Builder::new().spawn_scoped(s, reads)?;
+        thread::Builder::new().spawn_scoped(s, ahead)?;
         let mut write = || -> Io<()> {
             to.write_all(head.as_bytes())?;
-            while let Some(piece) = hears(&hear, to)? {
+            let next = |to: &mut dyn Stream| match reads {
+                true => hears(&hear, to),
+                false => hear.recv().map_err(|_| ErrorKind::UnexpectedEof.into()),
+            };
+            while let Some(piece) = next(to)? {
                 to.write_all(&piece)?;
             }
             to.finish()
@@ -537,6 +543,7 @@ mod tests {
             ("HEAD", "304 Not Modified\r\nContent-Length: 5\r\n\r\n", Some(0), None, ""),
             ("GET", "304 Not Modified\r\nETag: \"a\"\r\n\r\n", Some(0), None, ""),
             ("GET", "204 No Content\r\n\r\n", Some(0), None, ""),
+            ("HEAD", "204 No Content\r\nContent-Length: 5\r\n\r\n", Some(0), None, ""),
             ("GET", "200\r\nContent-Length: 0\r\n\r\n", Some(0), None, ""),
         ] {
             let p = Place::showing(says(Box::leak(format!("HTTP/1.1 {says_it}").into_boxed_str())).0);
@@ -672,6 +679,24 @@ mod tests {
         go.send(()).unwrap();
         assert_eq!(lines.next().unwrap().unwrap(), "second");
         assert!(lines.next().is_none());
+    }
+
+    /// Without that a live page would still arrive, but each piece up to a second late.
+    #[test]
+    fn whoever_waits_for_a_piece_is_woken_by_it_and_by_the_end() {
+        // Returns at once if this thread was woken since the last time.
+        let woken = || {
+            let start = Instant::now();
+            thread::park_timeout(LONG);
+            start.elapsed() < LONG / 2
+        };
+        let (say, hear) = super::says(1);
+        say.send(1).unwrap();
+        assert!(woken(), "by a piece");
+        assert_eq!(hear.try_recv(), Ok(1));
+        drop(say);
+        assert!(woken(), "by the end");
+        assert_eq!(hear.try_recv(), Err(TryRecvError::Disconnected));
     }
 
     #[test]
@@ -874,7 +899,15 @@ mod tests {
         let (go, wait) = channel();
         let from = BufReader::with_capacity(PIECE, Tool(read.clone()));
         std::thread::scope(|s| {
-            s.spawn(|| pass_on(from, Body::Of(64 << 20), "head\n", &mut Stuck(wait), || {}));
+            s.spawn(|| {
+                pass_on(
+                    from,
+                    Body::Of(64 << 20),
+                    "head\n",
+                    (&mut Stuck(wait), true),
+                    || {},
+                )
+            });
             let start = Instant::now();
             while *read.lock().unwrap() < 1 << 20 {
                 assert!(start.elapsed() < LONG, "{}", read.lock().unwrap());

@@ -203,6 +203,7 @@ the link to the app, and notices a command that was replaced. Nothing puts the c
 | `joined.rs` | One command: from its words to its exit code. Also `millryte call <number>` |
 | `words.rs` | Takes the words apart by the fixed list. It decides nothing |
 | `files.rs` | Reads the files that the list marks, before anything is sent, and puts the agent's paths back into the outputs |
+| `figures.rs` | Which pictures an agent tool may send. Drafting Desk has the same rule, and both are tested with `tests/figures/cases.json` |
 | `far.rs` | One call, sent once, with its files. After a break it asks for the number |
 
 - The words are read by the list that the other Mac sent the last time, in `~/.millryte/mcp/commands.json`, or by that of this app. Only if a command is not in it, or is

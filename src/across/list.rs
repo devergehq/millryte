@@ -123,8 +123,10 @@ enum Holds {
     Any,
     /// One of these.
     Of(Vec<String>),
-    /// The path of a file or a folder that is read. On this Mac it would be another one, so it is refused until files can be sent (DEV-1996).
+    /// The path of a file that is read. From another Mac the file itself is sent.
     Read,
+    /// The path of a folder that is read. None is sent for an agent tool.
+    Folder,
     /// The path of a folder to write to. Without it the tool may take the folder that the agent works in, so the whole tool is refused.
     Written,
 }
@@ -257,7 +259,8 @@ impl Lists {
         (commands, pages)
     }
 
-    /// Whether an agent tool may be called with this. An error is the argument that is not on the list.
+    /// Whether an agent tool may be called with this. An error is the argument that is not on the list. What stands for a file is not looked
+    /// at here, only that it is no path.
     pub fn agent_tool(&self, tool: &str, name: &str, with: &Value) -> Result<(), Unlisted> {
         let begins = TOOLS.iter().find(|t| t.0 == tool).map(|t| t.1);
         let listed = self
@@ -266,9 +269,19 @@ impl Lists {
             .filter(|_| begins.is_some_and(|b| name.starts_with(b)))
             .ok_or(Unlisted::Tool)?;
         if listed.values().any(|v| *v == Holds::Written) {
-            return Err(Unlisted::File);
+            return Err(Unlisted::Folder);
         }
         inside(name, listed, "", with)
+    }
+
+    /// The arguments of an agent tool that are a file to read, in their order. **Both Macs find them by this**, so that what one sends is
+    /// what the other one puts in its place.
+    pub fn files_of<'a>(&self, name: &str, with: &'a mut Value) -> Vec<&'a mut Value> {
+        let mut all = vec![];
+        if let Some(listed) = self.agent_tools.get(name) {
+            files_in(listed, "", with, &mut all);
+        }
+        all
     }
 }
 
@@ -277,8 +290,11 @@ fn value(s: &str) -> Option<Holds> {
     if s.starts_with('>') {
         return Some(Holds::Written);
     }
-    if s.starts_with('<') {
+    if s == "<" {
         return Some(Holds::Read);
+    }
+    if s.starts_with('<') {
+        return Some(Holds::Folder);
     }
     let is_value = |v: &str| {
         !v.is_empty()
@@ -295,8 +311,10 @@ fn value(s: &str) -> Option<Holds> {
 pub enum Unlisted {
     Tool,
     Argument(String),
-    /// It is on the list, and names a file or a folder.
-    File,
+    /// It is on the list, and names a folder.
+    Folder,
+    /// It is a file that is read, and here is its path in place of the file.
+    Path,
 }
 
 /// What an argument has to be.
@@ -331,18 +349,12 @@ fn inside(name: &str, listed: &Arguments, at: &str, v: &Value) -> Result<(), Unl
     match (v, shape) {
         // As if it was left out.
         (Value::Null, _) => Ok(()),
-        _ if listed.get(at) == Some(&Holds::Read) => Err(Unlisted::File),
+        (Value::String(_), _) if listed.get(at) == Some(&Holds::Read) => Err(Unlisted::Path),
+        _ if listed.get(at) == Some(&Holds::Read) => Ok(()),
+        _ if listed.get(at) == Some(&Holds::Folder) => Err(Unlisted::Folder),
         (Value::Object(fields), Shape::Object) => fields.iter().try_for_each(|(field, v)| {
-            let path = if at.is_empty() {
-                field.clone()
-            } else {
-                format!("{at}.{field}")
-            };
-            // A name such as "brief.headline" would look like a listed argument inside another one.
-            let plain = field
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
-            if !plain || !listed.contains_key(&path) {
+            let path = below(at, field);
+            if !is_field(field) || !listed.contains_key(&path) {
                 return Err(Unlisted::Argument(path));
             }
             inside(name, listed, &path, v)
@@ -364,6 +376,39 @@ fn inside(name: &str, listed: &Arguments, at: &str, v: &Value) -> Result<(), Unl
             }
         }
         _ => Err(Unlisted::Argument(at.into())),
+    }
+}
+
+/// A name such as "brief.headline" would look like a listed argument inside another one.
+fn is_field(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn below(at: &str, field: &str) -> String {
+    if at.is_empty() {
+        field.into()
+    } else {
+        format!("{at}.{field}")
+    }
+}
+
+/// See [`Lists::files_of`].
+fn files_in<'a>(listed: &Arguments, at: &str, v: &'a mut Value, all: &mut Vec<&'a mut Value>) {
+    match v {
+        Value::Null => {}
+        v if listed.get(at) == Some(&Holds::Read) => all.push(v),
+        Value::Object(fields) => {
+            for (field, v) in fields.iter_mut().filter(|(f, _)| is_field(f)) {
+                files_in(listed, &below(at, field), v, all);
+            }
+        }
+        Value::Array(items) => {
+            let each = format!("{at}[]");
+            for v in items {
+                files_in(listed, &each, v, all);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -720,30 +765,42 @@ mod tests {
 
     /// By their marks, so a new one is refused too. The marks themselves are held by a test in tests/mcp.rs.
     #[test]
-    fn an_agent_tool_cannot_name_a_file_from_another_mac() {
+    fn an_agent_tool_names_no_path_and_no_folder_from_another_mac() {
         let listed = "floor_say body shots shots[].png=< dir=<*\nfloor_ask body to=>docs/*";
         let l = Lists::read("", listed).unwrap();
         let ask = |name, with: Value| l.agent_tool("floor", name, &with);
-        for path in [
-            json!("/etc/hosts"),
-            json!(""),
-            json!(["x"]),
-            json!({ "x": 1 }),
-        ] {
-            for with in [
-                json!({ "dir": path }),
-                json!({ "shots": [{ "png": path }] }),
-            ] {
-                assert_eq!(ask("floor_say", with), Err(Unlisted::File), "{path}");
-            }
+        for path in ["/etc/hosts", ""] {
+            let with = json!({ "shots": [{ "png": path }] });
+            assert_eq!(ask("floor_say", with), Err(Unlisted::Path), "{path}");
         }
-        let without = json!({ "body": "x", "dir": null, "shots": [{ "png": null }] });
-        assert_eq!(ask("floor_say", without), Ok(()));
+        for folder in [json!("/etc"), json!(["x"]), json!({ "files": [0] })] {
+            let with = json!({ "dir": folder });
+            assert_eq!(ask("floor_say", with), Err(Unlisted::Folder), "{folder}");
+        }
+        for good in [
+            json!({ "body": "x", "dir": null, "shots": [{ "png": null }] }),
+            json!({ "shots": [{ "png": { "file": 0 } }] }),
+        ] {
+            assert_eq!(ask("floor_say", good), Ok(()));
+        }
         // It would write into the folder that it is started in.
-        assert_eq!(
-            ask("floor_ask", json!({ "body": "x" })),
-            Err(Unlisted::File)
-        );
+        let with = json!({ "body": "x" });
+        assert_eq!(ask("floor_ask", with), Err(Unlisted::Folder));
+    }
+
+    #[test]
+    fn the_files_of_an_agent_tool_are_found_by_their_marks() {
+        let listed = "floor_say body one=< shots shots[].png=< dir=<*";
+        let l = Lists::read("", listed).unwrap();
+        let mut with = json!({ "body": "/b", "one": "/1", "dir": "/d", "shots[].png": "/no", "png": "/no",
+            "shots": [{ "png": "/2", "note": "/no" }, { "png": null }, "/no", { "png": "/3" }] });
+        let found: Vec<Value> = l
+            .files_of("floor_say", &mut with)
+            .into_iter()
+            .map(|v| v.clone())
+            .collect();
+        assert_eq!(found, ["/1", "/2", "/3"]);
+        assert!(l.files_of("floor_ask", &mut with).is_empty());
     }
 
     #[test]

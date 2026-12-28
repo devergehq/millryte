@@ -19,6 +19,7 @@
 //! `ask_there`. The queues, the limits, and what is kept for a time without an answer are the same.
 
 use super::far::{self, Call, End, Far, Tries};
+use super::files::Files;
 use super::journal::{self, Commands};
 use super::list::READS;
 use super::lock::{self, Lock};
@@ -758,6 +759,8 @@ impl Mcp {
         if arguments.is_null() {
             arguments = json!({});
         }
+        let files = Files::of_a_tool(name, &mut arguments, &mac.name).map_err(No::Because)?;
+        let places = files.places;
         let call = Call {
             number: far::new_number(),
             made: far::steady(),
@@ -768,9 +771,9 @@ impl Mcp {
                 "arguments": arguments,
                 "stdin": null,
                 "from": mac::from(),
-                "files": [],
+                "files": files.list,
             }),
-            files: vec![],
+            files: files.contents,
             start_by: r.until(),
             tries: Tries::Until(r.until()),
             waits: false,
@@ -813,12 +816,25 @@ impl Mcp {
                 Err(RecvTimeoutError::Disconnected) => return Err(nobody_knows()),
             }
         };
-        let (out, got) = match end {
-            End::Ran { out, confirm, .. } => (out, (reads || confirm).then_some(number)),
+        let (out, folder, got) = match end {
+            End::Ran {
+                out,
+                confirm,
+                folder,
+                ..
+            } => (out, folder, (reads || confirm).then_some(number)),
             End::Said(s) => return Err(No::Because(s.text)),
         };
         // A whole answer of the server there, with the number of the call in place of the session's id.
-        let said = serde_json::from_slice(&out).ok();
+        let mut said: Option<Value> = serde_json::from_slice(&out).ok();
+        // First, so that only what is named there gets on, whatever this makes of it. An error can name a file, too.
+        if let (Some(said), Some(folder)) = (&mut said, folder) {
+            for what in ["result", "error"] {
+                if let Some(v) = said.get_mut(what) {
+                    places.put_back_in(&folder, v);
+                }
+            }
+        }
         match said.and_then(|a| theirs::answer(&r.id, &a)) {
             Some(line) => Ok(Answer {
                 line: line.to_string().into(),
