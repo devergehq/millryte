@@ -13,6 +13,7 @@ use millryte::across::run::{Runner, Tool};
 use millryte::across::serve::Records;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -99,6 +100,12 @@ impl Write for Cut {
                     return Err(std::io::ErrorKind::BrokenPipe.into());
                 };
                 while !goes_on.load(SeqCst) {
+                    // As on the link: once the other side has answered, it takes no more.
+                    let (c, mut one) = (self.0 .0.as_raw_fd(), 0u8);
+                    let peek = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+                    if unsafe { libc::recv(c, (&raw mut one).cast(), 1, peek) } >= 0 {
+                        return Err(std::io::ErrorKind::BrokenPipe.into());
+                    }
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 self.3 = None;
@@ -2480,4 +2487,150 @@ fn on_a_mac_alone_a_command_with_files_is_the_same_as_ever() {
         )
     );
     assert!(!t.at(".millryte/calls").exists());
+}
+
+/// The parts of a PNG, with this in the middle.
+fn png(of: &[u8]) -> Vec<u8> {
+    let mut all = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (name, holds) in [(b"IHDR", &[0u8; 13][..]), (b"IDAT", of), (b"IEND", &[][..])] {
+        all.extend((holds.len() as u32).to_be_bytes());
+        all.extend(name);
+        all.extend(holds);
+        all.extend([0; 4]);
+    }
+    all
+}
+
+/// What the tool does with the path that it was given.
+const LOOKS: &str = r#"f="${line#*\"png\":\"}"; f="${f%%\"*}"; cp "$f" got.png; n=$(find "$HERE" -type f | wc -l); "#;
+
+#[test]
+fn the_pictures_of_an_agent_tool_arrive_and_their_paths_are_those_of_the_agent() {
+    let t = Two::desks();
+    let picture = png(&vec![7; 300_000]);
+    t.puts("a \"b\"/login.png", &picture);
+    t.puts("other/login.png", png(b"other"));
+    let here = t.at("work").canonicalize().unwrap();
+    let path = |f: &str| here.join(f).to_str().unwrap().to_string();
+    let first = path("a \"b\"/login.png");
+    let what = json!({ "session": "a", "figures": [
+        { "title": "Login", "png": first },
+        { "title": "None", "png": null },
+        { "title": "Other", "png": path("other/login.png") },
+    ] });
+    let mut s = Session::new(&t, "millryte");
+    s.open();
+    t.writes(
+        "call",
+        &format!(r#"{LOOKS} TEXT="$((n)) files, first $f.""#),
+    );
+    let id = s.call("drafting_add", what.clone());
+    assert_eq!(s.text(id), format!("2 files, first {first}."));
+    let got = std::fs::read(t.there.path().join("got.png")).unwrap();
+    assert!(got == picture, "{} bytes", got.len());
+    t.no_folder_stays();
+    // An answer that is JSON stays JSON.
+    t.writes(
+        "call",
+        &format!(r#"{LOOKS} TEXT='{{\"file\":\"'"$f"'\"}}'"#),
+    );
+    let id = s.call("drafting_add", what.clone());
+    let text = s.text(id);
+    let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    assert_eq!(v["file"], first);
+    // Wherever a path stands. What an answer does not need is left out all the same.
+    let says = |answer: &str| {
+        let line = format!(r#"'{{"jsonrpc":"2.0","id":'"$id"',{answer}}}'"#);
+        t.writes("call", &format!("{LOOKS} echo {line}; continue"));
+    };
+    let mut gets = |answer: &str| {
+        says(&answer.replace("FILE", r#"'"$f"'"#));
+        let id = s.call("drafting_add", what.clone());
+        let mut got = s.from.recv_timeout(LONG).expect("an answer");
+        assert_eq!(got["id"], id, "{got}");
+        got.as_object_mut().unwrap().remove("id");
+        got
+    };
+    let got = gets(r#""error":{"code":-32603,"message":"cannot read FILE","data":"FILE"}"#);
+    let message = format!("cannot read {first}");
+    let error = json!({ "code": -32603, "message": message });
+    assert_eq!(got, json!({ "jsonrpc": "2.0", "error": error }));
+    let got = gets(
+        r#""result":{"content":[],"structuredContent":{"at":["FILE"]},"_meta":"FILE","later":"FILE"}"#,
+    );
+    let result = json!({ "content": [], "structuredContent": { "at": [first] } });
+    assert_eq!(got, json!({ "jsonrpc": "2.0", "result": result }));
+}
+
+#[test]
+fn a_picture_that_may_not_be_read_is_refused_before_anything_leaves_this_mac() {
+    let t = Two::desks();
+    t.puts("good.png", png(b"x"));
+    t.puts("text.png", "a secret");
+    t.puts("../.ssh/a.png", png(b"x"));
+    let here = t.at("work").canonicalize().unwrap();
+    symlink(t.at(".ssh/a.png"), here.join("link.png")).unwrap();
+    t.writes("call", "TEXT=ran");
+    let mut s = Session::new(&t, "millryte");
+    s.open();
+    let hidden = here.parent().unwrap().join(".ssh/a.png");
+    let path = |f: &str| here.join(f).to_str().unwrap().to_string();
+    let good = path("good.png");
+    for (bad, says) in [
+        ("good.png".to_string(), "is not a full path"),
+        (path("no.png"), "No such file or directory"),
+        (path("text.png"), "is not a PNG"),
+        (
+            path("link.png"),
+            "is in no folder that figures are read from",
+        ),
+        (
+            hidden.to_str().unwrap().into(),
+            "is in no folder that figures are read from",
+        ),
+    ] {
+        // Also when another one is good.
+        let what = json!({ "session": "a", "figures": [{ "png": good }, { "png": bad }] });
+        let id = s.call("drafting_add", what);
+        let text = s.text(id);
+        assert!(text.starts_with("NO: "), "{bad}: {text}");
+        assert!(text.contains(says) && text.contains(&bad), "{bad}: {text}");
+        assert!(text.ends_with("Nothing was done."), "{bad}: {text}");
+        assert!(!text.contains("a secret"), "{text}");
+    }
+    assert_eq!(t.link.numbers("call"), Vec::<String>::new());
+    assert_eq!(t.folders(), 0);
+}
+
+#[test]
+fn an_agent_on_a_slow_link_hears_what_to_do_and_nothing_half_added_stays() {
+    let t = Two::desks();
+    t.puts("a.png", png(&vec![7; 600_000]));
+    t.writes("call", "TEXT=added");
+    let mut s = Session::new(&t, "millryte");
+    s.open();
+    let picture = t.at("work").canonicalize().unwrap().join("a.png");
+    // With something else that needs no picture. It is one call, so that is not added either.
+    let what = json!({ "session": "a", "notes": [{ "section": "today", "text": "Bread" }], "figures": [{ "png": picture }] });
+    // The link stops in the middle of it, and does not break.
+    *t.link.takes.lock().unwrap() = Some((300_000, Some(Arc::default())));
+    let start = Instant::now();
+    let id = s.call("drafting_add", what.clone());
+    let text = s.text(id);
+    assert!(
+        text.starts_with("NO: The pictures took too long to arrive"),
+        "{text}"
+    );
+    assert!(
+        text.contains("`drafting-desk figure add --png=<file>`"),
+        "{text}"
+    );
+    assert!(text.ends_with("Nothing was done."), "{text}");
+    assert!(start.elapsed() < LONG / 2, "{:?}", start.elapsed());
+    assert!(!t.there.path().join("calls").exists(), "the tool ran");
+    t.no_folder_stays();
+    // The next one is a new call.
+    let id = s.call("drafting_add", what);
+    assert_eq!(s.text(id), "added");
+    assert_eq!(t.reads("calls"), "x\n");
 }
