@@ -3,7 +3,9 @@
 use super::keep::{Records, Role};
 use super::net::{closed, last_words, Endpoint, Id, Key, Not};
 use super::wire::{self, code, hex, why, Cut, Greeting, Line, Lines, SHORT};
-use super::{find, keep, number, Inner, Joining, Link, LinkState, Mode, NotJoined, State, Update};
+use super::{
+    find, keep, number, Answered, Inner, Joining, Link, LinkState, Mode, NotJoined, State, Update,
+};
 use quinn::Connection;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::Arc;
@@ -66,6 +68,19 @@ impl Inner {
     }
 }
 
+impl State {
+    fn stop_joining(&mut self) {
+        self.joining = None;
+        // The task that waits for it closes the connection.
+        self.same = None;
+    }
+
+    fn has_joined(&self) -> Answered {
+        let to = self.book().and_then(|b| b.records.as_ref());
+        to.map_or(Answered::Over, |r| Answered::Already(r.name.clone()))
+    }
+}
+
 impl Link {
     /// Join the Mac with this name. An error is for the field that it was typed into.
     pub fn join(&self, typed: &str) -> Result<(), String> {
@@ -99,7 +114,7 @@ impl Link {
             }
         };
         s.joins += 1;
-        s.wrong = None;
+        s.put_away();
         s.joining = Some(Joining::Looking {
             host: there.host.clone(),
         });
@@ -115,27 +130,38 @@ impl Link {
         Ok(())
     }
 
-    /// The user's answer: does the other Mac show this number? Whether that question was still open.
-    pub fn same_number(&self, compared: &str, yes: bool) -> bool {
+    /// The user's answer: does the other Mac show this number?
+    pub fn same_number(&self, compared: &str, yes: bool) -> Answered {
         let mut s = self.0.lock();
-        let Some(Joining::Compare { name, number }) = s.joining.clone() else {
-            return false;
+        let (name, number) = match s.joining.clone() {
+            Some(Joining::Compare { name, number }) if number == compared => (name, number),
+            // The user has said yes before, and takes it back.
+            Some(Joining::Waiting { number, .. }) if number == compared && !yes => {
+                s.stop_joining();
+                return Answered::InTime;
+            }
+            // Joined with this very number, which the user says is another one.
+            None if s.joined_by.as_deref() == Some(compared) => return s.has_joined(),
+            _ => return Answered::Over,
         };
-        if number != compared {
-            return false;
-        }
         if let Some(tx) = &s.same {
             let _ = tx.send(Some(yes));
         }
         s.joining = yes.then_some(Joining::Waiting { name, number });
-        true
+        Answered::InTime
     }
 
-    pub fn stop_joining(&self) {
+    pub fn stop_joining(&self) -> Answered {
         let mut s = self.0.lock();
-        s.joining = None;
-        // The task that waits for it closes the connection.
-        s.same = None;
+        if s.joining.is_none() {
+            // It can have gone through just before. If there was nothing to stop, that is as the user wants it.
+            return match s.has_joined() {
+                Answered::Over => Answered::InTime,
+                joined => joined,
+            };
+        }
+        s.stop_joining();
+        Answered::InTime
     }
 
     /// Back to normal mode, with this Mac's own records. The other Mac is told if it can be reached.

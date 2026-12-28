@@ -4,7 +4,8 @@ use super::keep::{Mac, Role};
 use super::net::Lets;
 use super::wire::{self, code, hex, why, Cut, Fit, Greeting, Line, Lines, SHORT};
 use super::{
-    find, keep, net, now, number, words, Ask, Asking, Inner, Link, Mode, Open, Update, Window,
+    find, keep, net, now, number, words, Answered, Ask, Asking, Inner, Link, Mode, Open, Update,
+    Window,
 };
 use super::{ATTEMPTS, AT_ONCE};
 use quinn::{Connection, Incoming};
@@ -65,7 +66,7 @@ impl Link {
         if s.role() != Role::Records || s.joining.is_some() {
             return;
         }
-        s.wrong = None;
+        s.put_away();
         i.called(s);
         if matches!(s.mode, Mode::Normal) {
             match i.on_disk(s, || keep::begin(&i.with.home, &(i.with.name)())) {
@@ -96,12 +97,18 @@ impl Link {
     }
 
     /// The user's answer to one question. The ticket is from the question that was on the screen, so a click that comes late answers
-    /// no other one. Whether that question was still open.
-    pub fn answer(&self, ticket: u64, yes: bool) -> bool {
+    /// no other one.
+    pub fn answer(&self, ticket: u64, yes: bool) -> Answered {
         let mut s = self.0.lock();
         let s = &mut *s;
         let Some(n) = s.asking.iter().position(|a| a.shown.ticket == ticket) else {
-            return false;
+            // The other user can have said yes just before this one said no.
+            let id = s.approved_by.iter().find(|(t, _)| *t == ticket);
+            let on = id.zip(s.book());
+            let mac = on.and_then(|((_, id), b)| b.macs.iter().find(|m| m.id == *id));
+            return mac.map_or(Answered::Over, |m| {
+                Answered::Already(wire::letters(&m.name))
+            });
         };
         let _ = s.asking[n].answer.send(Some(yes));
         if yes {
@@ -113,7 +120,7 @@ impl Link {
             }
             self.0.settle(s);
         }
-        true
+        Answered::InTime
     }
 
     /// Takes a Mac off the list and ends its connection, as one step. It is cut off also if that cannot be saved: then the app goes on
@@ -357,8 +364,9 @@ impl Inner {
         });
         // One click lets one Mac join. Those that are on the screen already stay there.
         s.window = None;
-        if let Err(e) = &saved {
-            s.wrong = Some(words::not_begun(&e.to_string()));
+        match &saved {
+            Ok(()) => s.approved_by.push((ticket, a.id)),
+            Err(e) => s.wrong = Some(words::not_begun(&e.to_string())),
         }
         self.settle(s);
         saved.map_err(|_| why::NOT_SAVED)

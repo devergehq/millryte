@@ -9,7 +9,7 @@ use crate::settings;
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained, DispatchTime};
 use millryte::config::Config;
-use millryte::link::{words, Link};
+use millryte::link::{words, Answered, Link};
 use millryte::links::Links;
 use millryte::supervisor::{Act, Supervisor};
 use millryte::update::helper::{Answer, Told};
@@ -188,9 +188,10 @@ pub fn question(q: &Question, mtm: MainThreadMarker) -> Retained<NSAlert> {
     let a = NSAlert::new(mtm);
     a.setMessageText(&text(&q.title));
     a.setInformativeText(&text(&q.text));
-    let no = a.addButtonWithTitle(&text("Not Now"));
-    no.setKeyEquivalent(&text("\r"));
-    a.addButtonWithTitle(&text(q.yes));
+    for (title, key) in q.buttons() {
+        a.addButtonWithTitle(&text(title))
+            .setKeyEquivalent(&text(key));
+    }
     a
 }
 
@@ -249,7 +250,7 @@ fn check(tools: Arc<Supervisor>, offers: Arc<Offers>, again: Option<String>) {
 #[derive(Debug, PartialEq)]
 enum After {
     Nothing,
-    Note(&'static str, String),
+    Note(String, String),
     /// For the name of the Mac again: what was typed, and why it was not taken.
     AskAgain(String, String),
 }
@@ -257,16 +258,10 @@ enum After {
 /// Asks where a click needs it. What the click then does runs beside the menu, one after the other: it may have to wait for the disk.
 fn about_macs(c: Click, wrong: Option<String>, tools: Arc<Supervisor>, mtm: MainThreadMarker) {
     static ONE_BY_ONE: OnceLock<DispatchRetained<DispatchQueue>> = OnceLock::new();
+    if c.asks().is_some_and(|q| !ask(q, mtm)) {
+        return;
+    }
     let c = match c {
-        Click::Approve(_, ref q)
-        | Click::Same(_, ref q)
-        | Click::Remove(_, ref q)
-        | Click::Leave(ref q) => {
-            if !ask(q, mtm) {
-                return;
-            }
-            c
-        }
         Click::Join(host) => match window::name_of_mac(&host, wrong.as_deref(), mtm) {
             Some(name) => Click::Join(name),
             None => return,
@@ -280,7 +275,7 @@ fn about_macs(c: Click, wrong: Option<String>, tools: Arc<Supervisor>, mtm: Main
             || {
                 let more =
                     "Millryte is still checking a new version. Try again when it is finished.";
-                After::Note("Not now.", more.into())
+                After::Note("Not now.".into(), more.into())
             },
             |l| carry_out(c, l),
         );
@@ -291,7 +286,7 @@ fn about_macs(c: Click, wrong: Option<String>, tools: Arc<Supervisor>, mtm: Main
             let mtm = MainThreadMarker::new().expect("main thread");
             match after {
                 After::Nothing => {}
-                After::Note(says, more) => window::note(says, &more, mtm),
+                After::Note(says, more) => window::note(&says, &more, mtm),
                 After::AskAgain(typed, why) => {
                     about_macs(Click::Join(typed), Some(why), tools, mtm)
                 }
@@ -301,11 +296,14 @@ fn about_macs(c: Click, wrong: Option<String>, tools: Arc<Supervisor>, mtm: Main
 }
 
 fn carry_out(c: Click, link: &Link) -> After {
-    let in_time = match c {
+    // On this Mac, or on the one with the records.
+    let joins = matches!(c, Click::Same(..) | Click::NotSame(_) | Click::StopJoining);
+    let answered = match c {
         Click::Approve(ticket, _) => link.answer(ticket, true),
         Click::Refuse(ticket) => link.answer(ticket, false),
         Click::Same(number, _) => link.same_number(&number, true),
         Click::NotSame(number) => link.same_number(&number, false),
+        Click::StopJoining => link.stop_joining(),
         Click::Join(name) => {
             return match link.join(&name) {
                 Ok(()) => After::Nothing,
@@ -315,35 +313,38 @@ fn carry_out(c: Click, link: &Link) -> After {
         Click::Leave(_) => {
             return match link.leave() {
                 Ok(()) => After::Nothing,
-                Err(e) => After::Note("This Mac could not leave.", e),
+                Err(e) => After::Note("This Mac could not leave.".into(), e),
             }
         }
         Click::LetJoin => {
             link.let_join();
-            true
+            return After::Nothing;
         }
         Click::StopLetting => {
             link.stop_letting();
-            true
-        }
-        Click::StopJoining => {
-            link.stop_joining();
-            true
+            return After::Nothing;
         }
         Click::Remove(id, _) => {
             link.remove(&id);
-            true
+            return After::Nothing;
         }
         Click::Seen => {
             link.seen();
-            true
+            return After::Nothing;
         }
-        Click::AllowNetwork => true,
+        Click::AllowNetwork => return After::Nothing,
     };
-    if in_time {
-        After::Nothing
-    } else {
-        After::Note("Too late.", words::GONE.into())
+    match answered {
+        Answered::InTime => After::Nothing,
+        Answered::Over => After::Note("Too late.".into(), words::GONE.into()),
+        Answered::Already(name) => {
+            let (says, more) = if joins {
+                words::joined_already(&name)
+            } else {
+                words::approved_already(&name)
+            };
+            After::Note(says, more)
+        }
     }
 }
 
@@ -713,7 +714,7 @@ mod tests {
             tools: Box::new(Default::default),
         });
         let q = || crate::macs::to_approve("Laptop", "338 963", false);
-        let late = After::Note("Too late.", words::GONE.into());
+        let late = After::Note("Too late.".into(), words::GONE.into());
         for c in [
             Click::Approve(7, q()),
             Click::Refuse(7),

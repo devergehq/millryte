@@ -4,7 +4,8 @@
 use millryte::link::net::{self, Endpoint, Id, Key};
 use millryte::link::wire::{self, why, Line, Lines};
 use millryte::link::{
-    find, keep, words, Asking, Joining, Link, LinkState, LinkStatus, NotJoined, Pace, Update, With,
+    find, keep, words, Answered, Asking, Joining, Link, LinkState, LinkStatus, NotJoined, Pace,
+    Update, With,
 };
 use quinn::{Connection, SendStream};
 use std::io::Read;
@@ -102,7 +103,7 @@ impl Mac {
     }
 
     fn same(&self, yes: bool) {
-        assert!(self.link.same_number(&self.number(), yes));
+        assert_eq!(self.link.same_number(&self.number(), yes), Answered::InTime);
     }
 
     fn failed(&self) -> NotJoined {
@@ -383,6 +384,9 @@ fn removing_cuts_off_also_when_it_cannot_be_saved() {
         hub.now().wrong.is_some(),
         "it cannot be put away while it is still so"
     );
+    hub.link.let_join();
+    assert!(hub.now().stays && hub.now().wrong.is_some());
+    hub.link.stop_letting();
     closed(0o700);
     becomes("not saved later", || {
         !std::fs::read_to_string(keep::file(hub.dir.path()))
@@ -390,6 +394,15 @@ fn removing_cuts_off_also_when_it_cannot_be_saved() {
             .contains("Laptop")
     });
     becomes("still says so", || hub.link.status().is_none());
+}
+
+#[test]
+fn a_list_that_cannot_be_read_is_said_and_stays() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(keep::file(d.path()), "not a list").unwrap();
+    let link = start(d.path(), free(), "Studio", PACE);
+    let now = link.status().unwrap();
+    assert!(now.broken && now.stays && now.wrong.is_some() && !now.listens);
 }
 
 #[test]
@@ -491,18 +504,55 @@ fn a_second_request_takes_the_place_of_the_first_and_an_old_click_does_not_count
     mac.link.join(&hub.at()).unwrap();
     let new = hub.question();
     mac.number();
-    assert!(
-        !mac.link.same_number(&old.number, true),
+    assert_eq!(
+        mac.link.same_number(&old.number, true),
+        Answered::Over,
         "the number of before"
     );
     assert_ne!((old.ticket, &old.number), (new.ticket, &new.number));
     mac.number();
     mac.same(true);
-    assert!(!hub.link.answer(old.ticket, true));
+    assert_eq!(hub.link.answer(old.ticket, true), Answered::Over);
     std::thread::sleep(Duration::from_millis(300));
     assert!(hub.now().macs.is_empty());
     hub.link.answer(new.ticket, true);
     mac.state(LinkState::Connected);
+}
+
+/// The rows of an open menu are as old as the menu. A no that comes after both have said yes has not kept the other Mac out, and "nothing
+/// was changed" would be wrong.
+#[test]
+fn a_no_that_comes_after_the_approval_says_that_the_mac_is_in() {
+    let (hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    hub.link.let_join();
+    mac.link.join(&hub.at()).unwrap();
+    let q = hub.question();
+    mac.number();
+    assert_eq!(hub.link.answer(q.ticket, true), Answered::InTime);
+    mac.same(true);
+    mac.state(LinkState::Connected);
+    let laptop = Answered::Already("Laptop".into());
+    assert_eq!(hub.link.answer(q.ticket, false), laptop);
+    let studio = Answered::Already("Studio".into());
+    assert_eq!(mac.link.stop_joining(), studio);
+    assert_eq!(mac.link.same_number(&q.number, false), studio);
+    assert_eq!(hub.now().macs.len(), 1);
+    // Taken off since: then nothing has come of it.
+    hub.link.remove(&hub.now().macs[0].id);
+    assert_eq!(hub.link.answer(q.ticket, false), Answered::Over);
+}
+
+#[test]
+fn a_yes_to_the_number_can_be_taken_back_until_the_other_mac_has_approved() {
+    let (hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    hub.link.let_join();
+    mac.link.join(&hub.at()).unwrap();
+    let q = hub.question();
+    mac.same(true);
+    assert_eq!(mac.link.same_number(&q.number, false), Answered::InTime);
+    hub.until("still asks", |s| s.asking.is_empty().then_some(()));
+    assert_eq!(hub.link.answer(q.ticket, true), Answered::Over);
+    assert!(hub.now().macs.is_empty() && mac.link.status().is_none());
 }
 
 /// Without a limit, somebody in the middle could begin again and again until the number is the one on the other screen, and hang up
@@ -979,6 +1029,8 @@ fn a_port_that_another_program_has_is_said_also_if_only_the_greeting_needs_it() 
     hub.link.let_join();
     let wrong = hub.until("not a word", |s| s.wrong.clone());
     assert_eq!(wrong, words::port_taken(hub.port));
+    let now = hub.now();
+    assert!(now.port_taken && now.stays && !now.broken);
     drop(other);
     hub.until("still says so", |s| s.wrong.is_none().then_some(()));
     greeting(hub.port);

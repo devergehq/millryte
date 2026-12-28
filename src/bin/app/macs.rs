@@ -26,6 +26,28 @@ pub enum Click {
     AllowNetwork,
 }
 
+impl Click {
+    /// What the user is asked before it does anything. Every click is named here, so that nobody forgets a new one.
+    pub fn asks(&self) -> Option<&Question> {
+        match self {
+            Click::Approve(_, q) | Click::Remove(_, q) | Click::Same(_, q) | Click::Leave(q) => {
+                Some(q)
+            }
+            // This one asks for a name, and lets nobody in by itself.
+            Click::Join(_) => None,
+            // Say no, take something back, or only show something.
+            Click::Refuse(_)
+            | Click::NotSame(_)
+            | Click::StopLetting
+            | Click::StopJoining
+            | Click::Seen
+            | Click::AllowNetwork => None,
+            // Whoever asks then still has to be approved.
+            Click::LetJoin => None,
+        }
+    }
+}
+
 fn click(label: &str, c: Click) -> Entry {
     entry(label, Some(Action::Macs(c)))
 }
@@ -116,7 +138,8 @@ fn joining(j: &Joining) -> Entry {
     }
 }
 
-fn joined(j: &Joined) -> Entry {
+/// `busy`: this Mac is on its way to join one.
+fn joined(j: &Joined, busy: bool) -> Entry {
     let (label, below) = words::joined(j);
     let mark = match j.state {
         LinkState::Connected => Mark::Good,
@@ -134,7 +157,11 @@ fn joined(j: &Joined) -> Entry {
         LinkState::CannotReach
         | LinkState::Removed
         | LinkState::JoinAgain
-        | LinkState::AnotherMac => Some(click("Join Again…", Click::Join(j.host.clone()))),
+        | LinkState::AnotherMac
+            if !busy =>
+        {
+            Some(click("Join Again…", Click::Join(j.host.clone())))
+        }
         _ => None,
     });
     let q = question(
@@ -146,19 +173,20 @@ fn joined(j: &Joined) -> Entry {
     under((label, String::new()), mark, can)
 }
 
-fn approved(m: &Approved) -> Entry {
+fn approved(m: &Approved, all: &[Approved]) -> Entry {
+    let name = words::called(m, all);
     let mark = match (m.versions, m.connected) {
         (Some(_), _) => Mark::Bad,
         (None, true) => Mark::Good,
         (None, false) => Mark::Off,
     };
     let q = question(
-        format!("Remove {}?", m.name),
+        format!("Remove {name}?"),
         "Its connection ends at once. It can join again only if you let it.",
         "Remove",
     );
     let remove = click("Remove…", Click::Remove(m.id.clone(), q));
-    under((m.name.clone(), words::approved(m)), mark, vec![remove])
+    under((name, words::approved(m)), mark, vec![remove])
 }
 
 fn quiet(j: &Joined) -> bool {
@@ -170,7 +198,7 @@ pub fn first(l: &LinkStatus) -> Vec<Entry> {
     let mut all: Vec<Entry> = l.asking.iter().map(asking).collect();
     all.extend(l.joining.as_ref().map(joining));
     if let Some(j) = l.joined.as_ref().filter(|j| !quiet(j)) {
-        all.push(joined(j));
+        all.push(joined(j, l.joining.is_some()));
     }
     all
 }
@@ -182,13 +210,16 @@ pub fn entries(l: Option<&LinkStatus>) -> Option<Entry> {
     let mut all = vec![];
     if let Some(w) = &l.wrong {
         all.extend(rows(w));
-        all.extend([click("Hide This", Click::Seen), line()]);
+        if !l.stays {
+            all.push(click("Hide This", Click::Seen));
+        }
+        all.push(line());
     }
     // One that needs the user stands in the menu itself: see `first`.
     let calm = l.joined.as_ref().filter(|j| quiet(j));
-    all.extend(calm.map(joined));
+    all.extend(calm.map(|j| joined(j, l.joining.is_some())));
     if !l.macs.is_empty() {
-        all.extend(l.macs.iter().map(approved));
+        all.extend(l.macs.iter().map(|m| approved(m, &l.macs)));
         all.push(line());
     }
     if let Some((minutes, host)) = &l.letting {
@@ -198,15 +229,15 @@ pub fn entries(l: Option<&LinkStatus>) -> Option<Entry> {
             ..entry(&label, None)
         });
         all.push(click("Stop Letting Macs Join", Click::StopLetting));
-    } else if l.joined.is_none() && l.joining.is_none() {
+    } else if l.joined.is_none() && l.joining.is_none() && !l.broken {
         all.push(click("Let Another Mac Join", Click::LetJoin));
     }
     // One that others use cannot use another.
-    if l.joined.is_none() && l.joining.is_none() && !l.listens {
+    if l.joined.is_none() && l.joining.is_none() && !l.listens && !l.broken {
         all.push(click("Join Another Mac…", Click::Join(String::new())));
     }
-    if l.listens {
-        all.extend([line(), entry(words::LISTENS, None)]);
+    if let Some(t) = words::listens(l) {
+        all.extend([line(), entry(t, None)]);
     }
     let below = match (&l.wrong, &l.joined, l.macs.len()) {
         (Some(_), ..) => "Something needs your attention".into(),
@@ -392,6 +423,47 @@ mod tests {
     }
 
     #[test]
+    fn whatever_lets_a_mac_in_or_takes_one_away_asks_first() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, l) in examples() {
+            for c in clicks(l.as_ref()) {
+                let (what, yes) = match &c {
+                    Click::Approve(..) => ("approve", Some("Approve")),
+                    Click::Remove(..) => ("remove", Some("Remove")),
+                    Click::Same(..) => ("same", Some("Same Number")),
+                    Click::Leave(_) => ("leave", Some("Leave")),
+                    _ => ("else", None),
+                };
+                seen.insert(what);
+                assert_eq!(c.asks().map(|q| q.yes), yes, "{name}: {c:?}");
+            }
+        }
+        assert_eq!(seen.len(), 5, "{seen:?}");
+    }
+
+    #[test]
+    fn return_means_no() {
+        let [no, yes] = to_approve("Laptop", "338 963", false).buttons();
+        assert_eq!(no, ("Not Now", crate::layout::RETURN));
+        assert_eq!(yes, ("Approve", ""));
+    }
+
+    #[test]
+    fn approving_says_that_a_mac_with_this_name_is_there_already() {
+        let says = |same| to_approve("Laptop", "338 963", same).text;
+        let already = "Another Mac with this name is approved already";
+        assert!(says(true).contains(already) && !says(false).contains(already));
+        // And the menu passes it on.
+        let mut l = of("asking").unwrap();
+        l.asking[0].same_name = true;
+        let c = clicks(Some(&l));
+        assert!(c
+            .iter()
+            .filter_map(Click::asks)
+            .any(|q| q.text.contains(already)));
+    }
+
+    #[test]
     fn it_offers_only_what_is_possible() {
         let may = |name: &str| {
             let c = clicks(of(name).as_ref());
@@ -408,6 +480,50 @@ mod tests {
         assert_eq!(may("compare"), (false, false, false));
         assert_eq!(may("not-joined"), (false, true, false));
         assert!(clicks(of("not-allowed").as_ref()).contains(&Click::AllowNetwork));
+    }
+
+    #[test]
+    fn nothing_is_offered_that_would_do_nothing() {
+        let wrong = |change: fn(&mut LinkStatus)| {
+            let mut l = of("wrong").unwrap();
+            change(&mut l);
+            clicks(Some(&l))
+        };
+        assert!(wrong(|_| {}).contains(&Click::Seen));
+        assert!(!wrong(|l| l.stays = true).contains(&Click::Seen));
+        let broken = wrong(|l| (l.stays, l.broken) = (true, true));
+        assert_eq!(broken, [], "its list cannot be read");
+        // On its way to join again.
+        let mut l = of("cannot-reach").unwrap();
+        l.joining = of("looking").unwrap().joining;
+        let c = clicks(Some(&l));
+        assert!(!c.iter().any(|c| matches!(c, Click::Join(_))), "{c:?}");
+    }
+
+    #[test]
+    fn two_macs_with_one_name_can_be_told_apart() {
+        let mut l = of("macs").unwrap();
+        l.macs.truncate(2);
+        for (m, id) in l.macs.iter_mut().zip(["3f9a11c25e", "80aa11c25e"]) {
+            (m.id, m.name) = (id.into(), "Laptop".into());
+        }
+        let titles = clicks(Some(&l)).into_iter().filter_map(|c| match c {
+            Click::Remove(id, q) => Some((id, q.title)),
+            _ => None,
+        });
+        for (id, title) in titles.clone() {
+            assert_eq!(title, format!("Remove Laptop (key {})?", &id[..8]));
+        }
+        assert_eq!(titles.count(), 2);
+    }
+
+    #[test]
+    fn with_the_port_taken_it_does_not_say_that_it_listens() {
+        let mut l = of("letting").unwrap();
+        l.port_taken = true;
+        assert!(!words::lines(&l).join(" ").contains(words::LISTENS));
+        let all_of = entries(Some(&l)).unwrap().children;
+        assert!(!all_of.iter().any(|e| e.label.contains(words::LISTENS)));
     }
 
     #[test]

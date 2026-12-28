@@ -56,6 +56,16 @@ pub struct Question {
     pub yes: &'static str,
 }
 
+/// The key that a window answers to at once.
+pub const RETURN: &str = "\r";
+
+impl Question {
+    /// The titles of the two buttons and their keys, no before yes. Return means no: somebody can be typing when the window comes up.
+    pub fn buttons(&self) -> [(&'static str, &'static str); 2] {
+        [("Not Now", RETURN), (self.yes, "")]
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mark {
     Good,
