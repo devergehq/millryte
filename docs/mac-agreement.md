@@ -6,7 +6,7 @@ This is version **1** of the link.
 
 - **The Mac with the records** has the four stores. **A joined Mac** has none in use, and passes every call on.
 - *Must* means a test fails without it. The design says why; `D-` and `R-` numbers point there.
-- It is the text that the app and the tools are built from. Not built yet: notices (DEV-1997), signing in to a page from the menu (DEV-1998), and moving the records (DEV-2006).
+- It is the text that the app and the tools are built from. Not built yet: notices (DEV-1997) and moving the records (DEV-2006).
 - A Mac that never joined another one is in **normal mode**. For it, [nothing changes](#10-normal-mode).
 
 | Part | The answer in one line |
@@ -328,7 +328,7 @@ The address in the browser is the same before joining, while joined and after le
 - **The cookies of the other Mac have a name of their own here**: `millryte-<16 characters>-` before the name that the tool gave. The characters are others with another Mac, and after leaving. Joining the same Mac again without leaving keeps them. Only cookies with that beginning are passed on, without it.
   So a sign-in from before joining never goes to the other Mac, and after leaving no tool here takes that Mac's for its own.
 - A cookie is given to the browser only with `HttpOnly`, `SameSite=Strict` and `Path=/`. Beside those it may have `Max-Age`, `Expires` and `Secure`. With anything else, such as `Domain`, it is left out.
-  **It ends with the browser**, whatever life it asks for: `Max-Age` and `Expires` are not passed on. One that takes a cookie away still does.
+  **It ends with the browser**, whatever life it asks for: `Max-Age` and `Expires` are not passed on. One that takes a cookie away still does: a `Max-Age` of zero or less, or without one an `Expires` in an earlier year.
 - **Before each stream is written to, `mac.json` is read again**: whether this Mac is joined, and still by the same joining.
 - **A Mac can join another one without leaving first**, while its own cannot be reached. The four ports then show that one's pages at once. What was under way is not said to it, and a change
   whose answer was still missing gets `unknown`.
@@ -388,7 +388,7 @@ Mac's app puts it behind its own address and opens it. It never shows it, logs i
   in. It is never asked again by itself. A sign-in that got lost ends in its tool after a minute.
 - Whether that Mac is still approved, and for `setup` may still sign off, is looked at before the tool is asked and again directly before
   the answer goes out.
-- At most one question for each tool and Mac is open. A newer one ends the older, and a tool is asked once a second at most for each Mac.
+- At most one question for each tool and Mac is open: a second click joins the first. If a newer question comes all the same, it ends the older, and a tool is asked once a second at most for each Mac.
 - **What a sign-in lets a page do:** the changes that this tool's page offers a person who is signed in, and only as far as
   [the list](#7-the-fixed-lists) lets that Mac make them. **Signing off is a right of its own**, which a sign-in does not give.
 

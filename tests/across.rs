@@ -1247,10 +1247,11 @@ fn a_click_on_a_joined_mac_opens_the_page_signed_in_and_nothing_is_written_down(
     assert_eq!(mac.note(), Value::Null);
     assert_eq!(hub.opened(Some(Duration::ZERO)), [""; 0]);
 
-    // Two quick clicks are one question and open one page. One on the other Mac at the same time has its own.
+    // Two quick clicks are one question and open one page. One on the other Mac, which waits already, still gets its own.
     hub.links("late=1500");
-    mac.click("open floor\nopen floor");
     hub.click("open floor");
+    hub.waits_for("its tool is not asked", || hub.asked() == 2);
+    mac.click("open floor\nopen floor");
     let all = mac.opened(Some(Duration::from_secs(6)));
     assert_eq!(all.len(), 1, "{all:?}");
     signs_in(&mac, &all[0]);

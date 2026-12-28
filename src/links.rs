@@ -614,7 +614,10 @@ mod tests {
         let links = Links::of(tools.clone(), open);
         links.order("floor");
         let own = format!("http://floor.localhost:{port}");
-        assert_eq!(opened.try_iter().collect::<Vec<_>>(), [own.clone()]);
+        assert_eq!(
+            opened.try_iter().collect::<Vec<_>>(),
+            std::slice::from_ref(&own)
+        );
         let note = || tools.tool("floor").unwrap().note;
         assert_eq!(note().as_deref(), Some(UNSIGNED));
         // Its file says already that it has joined again, and the tool has not heard of that yet.

@@ -6,7 +6,7 @@
 //! A line in the file `test-link` in the app's folder is a click in the menu about other Macs: `let`, `stop`, `approve <number>`,
 //! `refuse <number>`, `remove <name>`, `join localhost:<port>`, `yes`, `no` or `leave`. `MILLRYTE_LINK_PORT` is the port to listen on.
 //!
-//! With `MILLRYTE_TEST_LINKS=<folder>` there are clicks on tools too: `open <tool>` in `test-link`. What the app would open goes to the
+//! `open <tool>` there is a click on a tool, with `--open` or with `MILLRYTE_TEST_LINKS=<folder>`. With the second, what the app would open goes to the
 //! file `opened` in that folder, a line each. The links do not come from macOS then, which gives them only to a signed job: whoever
 //! connects to `links.sock` there brings one, as the ticket, the tool and the link, a line each. With a file `panics` there, the app
 //! panics with the address in its hands.
@@ -97,8 +97,14 @@ fn main() {
         }
         std::thread::sleep(Duration::from_millis(200));
     });
-    let links = std::env::var_os("MILLRYTE_TEST_LINKS")
-        .map(|d| made_up(&app.tools, Path::new(&d)).unwrap_or_else(|e| fail(e)));
+    let links = match (opened, std::env::var_os("MILLRYTE_TEST_LINKS")) {
+        (Some(file), _) => {
+            let service = format!("{}.links", config.identifier);
+            Some(click_each(&app.tools, &service, file))
+        }
+        (_, Some(d)) => Some(made_up(&app.tools, Path::new(&d)).unwrap_or_else(|e| fail(e))),
+        _ => None,
+    };
     let (tools, clicked) = (app.tools.clone(), config.home.join("test-link"));
     std::thread::spawn(move || loop {
         let clicks = std::fs::read_to_string(&clicked).unwrap_or_default();
@@ -112,9 +118,6 @@ fn main() {
         }
         std::thread::sleep(Duration::from_millis(50));
     });
-    if let Some(file) = opened {
-        click_each(&app.tools, &format!("{}.links", config.identifier), file);
-    }
     if let Some(new) = new {
         match update(&config, &load(new), &app.tools, at) {
             Ok(what) => millryte::answer!("{what}"),
@@ -330,7 +333,7 @@ fn update(now: &Config, new: &Config, tools: &Supervisor, at: &str) -> Result<St
     Ok(format!("held: {}", what.join(", ")))
 }
 
-fn click_each(tools: &Arc<Supervisor>, service: &str, file: String) {
+fn click_each(tools: &Arc<Supervisor>, service: &str, file: String) -> Links {
     let write = move |address: &str| note(Path::new(&file), address);
     let links = Links::listen(service, tools.clone(), Box::new(write));
     let mut left: Vec<String> = tools.status().tools.into_iter().map(|t| t.name).collect();
@@ -343,4 +346,5 @@ fn click_each(tools: &Arc<Supervisor>, service: &str, file: String) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    links
 }

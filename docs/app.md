@@ -438,6 +438,8 @@ of [part 7 of the agreement](tool-agreement.md#7-the-sign-in-link).
 
 - **Only the menu can ask.** The `millryte` command and the app's socket have no way to, and no log, status or error holds a
   link.
+- **On a joined Mac** the click goes to the Mac with the records, whose tool makes the link, and only what stands after its `#` comes back:
+  [part 1 of the agreement between two Macs](mac-agreement.md#1-a-call-and-its-answer). A note about a click ends when this Mac leaves or joins another one.
 - **One page for each click.** A second click takes the place of the first, and a second link for one click is ignored.
 - **No link within 10 seconds:** the plain page is opened, and the menu says "Opened without signing in. Click again to retry"
   under the tool until a link works.
@@ -789,4 +791,4 @@ The tests in `together::` are about `millryte mcp`, which a launcher up to 0.13.
 Putting the commands on PATH.
 
 Using the tools of another Mac, as [mac-agreement.md](mac-agreement.md) describes it. What passes calls on and answers them is in `src/across/`, and the
-link carries it. The Mac with the records gives out the tools' pages to read (`pages.rs`) and makes changes on them (`change.rs`), and a joined Mac shows them at the usual addresses (`front.rs`). What is missing: signing in to them from the menu, and notices.
+link carries it. The Mac with the records gives out the tools' pages to read (`pages.rs`) and makes changes on them (`change.rs`), and a joined Mac shows them at the usual addresses (`front.rs`). A click in its menu opens them signed in (`sign_in.rs`). What is missing: notices.
