@@ -3,6 +3,9 @@
 #
 # A tool belongs to the program that its name begins with. An argument inside another is written with a dot, and "[]" stands for
 # each item of a list: "findings[].claim". One that takes only certain values has them, too: "size=small|large". The test with the real tools compares all of it.
+#
+# An argument that names a file or a folder says so, with the signs of the list of commands: "=<" is read, "=<*" is a folder that is
+# read, and "=>docs/desk/*" is a folder in which only that is written. A call from another Mac has to treat these in their own way.
 
 floor_brief
 floor_inbox
@@ -33,6 +36,15 @@ rulebook_evidence rule text
 rulebook_argue rule text
 rulebook_used helped note on rule
 rulebook_guide
+
+drafting_find closed project text
+drafting_start area project source ticket tier=lite|full title
+drafting_read from items parts parts[]=requirements|decisions|sheets|points|pages|messages|coverage|questions|rulings|rules|links|check project session waiting
+drafting_add decisions decisions[].alias decisions[].chosen decisions[].chosen.label decisions[].chosen.summary decisions[].context decisions[].kind=design|pattern decisions[].rejected decisions[].rejected[].label decisions[].rejected[].reason decisions[].rejected[].summary decisions[].req decisions[].resolves decisions[].supersedes decisions[].title figures figures[].caption figures[].png=< figures[].point figures[].section figures[].title notes notes[].detail notes[].point notes[].section notes[].state notes[].tag=agreed|open|gap|info notes[].text points points[].context points[].options points[].options[].cost points[].options[].label points[].options[].summary points[].options[].title points[].options[].undo points[].question points[].req points[].section points[].title questions questions[].owner questions[].question questions[].ref refs refs[].at refs[].note refs[].point refs[].section requirements requirements[].kind=story|criterion|functional requirements[].origin=ticket|developer|agent requirements[].quote requirements[].text session sheets sheets[].body sheets[].kind=architecture|erd|uml|sequence|state|workflow|other sheets[].mermaid sheets[].req sheets[].section sheets[].supersedes sheets[].title
+drafting_change changes changes[].detail changes[].heading changes[].hide changes[].item changes[].mermaid changes[].reason changes[].req changes[].summary changes[].tag=agreed|open|gap|info changes[].text changes[].withdraw pull_request session suggest_close suggest_close.outcome=shipped|dropped suggest_close.reason
+drafting_say body item label proposal section session touches working_on
+drafting_inbox again session
+drafting_export repo=>docs/desk/* session verify=<*
 
 review_find from pr repo
 review_open changed_lines head ledger not_checked pr repo session ticket ticket_url title

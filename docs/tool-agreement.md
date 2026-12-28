@@ -559,7 +559,8 @@ different tools run side by side, and one that is slow or broken holds up no oth
 - **Only tools and `ping`.** Any other method is refused.
 
 **The list of allowed tools** is `Contents/Resources/agent-tools.txt` in the app: a tool on each line, with its arguments and the values
-of an argument that takes only certain ones, such as `review_findings change[].became=fixed|still_open`. A tool that
+of an argument that takes only certain ones, such as `review_findings change[].became=fixed|still_open`. An argument that names a file or a
+folder has a mark, such as `figures[].png=<`, and a test holds those marks. The schema of a tool cannot say that. A tool that
 is not on it is not shown, also not from a kept list. A call to it is refused **under the lock, by the list of the app that would do
 it**, because the process can be older than the app, and an update can come between the question and the call. A tool with
 nothing on the list is not started. With an app that has no such file, the Floor and the rulebook are there as on the
@@ -591,8 +592,8 @@ show that.
   it once more.
 - Say where it reads or writes files, if it does, and refuse every other place.
 - Keep the arguments of one tool under 5,000 bytes, which is where Codex begins to shorten them.
-- Keep its introduction under **1,350 characters** if it is a desk's. Claude Code cuts all of them together at 4,096, and the Floor
-  has 826 and the rulebook 558 (December 2026).
+- Keep its introduction under **1,280 characters** if it is a desk's. Claude Code cuts all of them together at 4,096, and the Floor
+  has 969 and the rulebook 558 (December 2026).
 
 *Test.* `together::` in `tests/mcp.rs`, and `real_tools_offer_what_is_on_the_list_and_nothing_else` with the real four.
 
