@@ -1,6 +1,7 @@
 //! The Mac with the records: listening, letting a Mac in, and removing it.
 
 use super::keep::{Mac, Role};
+use super::net::Lets;
 use super::wire::{self, code, hex, why, Cut, Fit, Greeting, Line, Lines, SHORT};
 use super::{
     find, keep, net, now, number, words, Ask, Asking, Inner, Link, Mode, Open, Update, Window,
@@ -483,9 +484,10 @@ async fn link(i: &Arc<Inner>, conn: Connection, stranger: Place) {
     {
         // Looked up and noted as one step, so a Mac that is removed now is either not let in, or closed by `remove`.
         let mut s = i.lock();
-        if !s.approved(&id) {
-            conn.close(code(why::NOT_APPROVED), b"not approved");
-            return;
+        match s.lets(&id) {
+            Lets::In => {}
+            Lets::NotApproved => return conn.close(code(why::NOT_APPROVED), b"not approved"),
+            Lets::NotNow => return conn.close(code(why::DONE), b""),
         }
         let open = Open {
             conn: conn.clone(),

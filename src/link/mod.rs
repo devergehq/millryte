@@ -33,7 +33,7 @@ use crate::config::Config;
 use crate::supervisor::Supervisor;
 use crate::update::healthy::Time;
 use keep::{Book, Found, Role};
-use net::{Endpoint, Id, Key};
+use net::{Endpoint, Id, Key, Lets};
 use quinn::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -324,6 +324,15 @@ impl State {
                     && (self.window.is_some() || !self.asking.is_empty() || !b.macs.is_empty())
             }
             _ => false,
+        }
+    }
+
+    /// Whether that Mac is let in on the link. "Not approved" is only said by a Mac that has its records and knows its list.
+    fn lets(&self, id: &str) -> Lets {
+        match &self.mode {
+            _ if self.approved(id) => Lets::In,
+            Mode::Known(b, _) if b.role == Role::Records => Lets::NotApproved,
+            _ => Lets::NotNow,
         }
     }
 
@@ -744,10 +753,14 @@ impl Inner {
         let me = Arc::downgrade(self);
         // The handshake asks this with a lock of its own connection held. Under our lock only connections that are made are touched.
         let may = move |id: &Id| {
-            me.upgrade().is_some_and(|i| {
-                let s = i.lock();
-                s.window.is_some() || s.approved(&wire::hex(id.as_bytes()))
-            })
+            let Some(i) = me.upgrade() else {
+                return Lets::NotNow;
+            };
+            let s = i.lock();
+            match s.window {
+                Some(_) => Lets::In,
+                None => s.lets(&wire::hex(id.as_bytes())),
+            }
         };
         let lets = port.map(|_| (&[wire::JOIN, wire::LINK][..], Arc::new(may) as Arc<_>));
         Endpoint::new(key, port.unwrap_or(0), self.with.pace.silence, lets)
@@ -882,5 +895,46 @@ mod tests {
         link.let_join();
         assert_eq!(named().as_deref(), Some("New"));
         link.shut_down();
+    }
+
+    /// The other Mac takes "not approved" to mean that it was removed. Nobody says it who does not know the list.
+    #[test]
+    fn only_a_mac_that_knows_its_list_says_not_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = Link::start(With {
+            home: dir.path().into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(BTreeMap::new),
+        });
+        let (mut b, k) = keep::begin(dir.path(), "Mac").unwrap();
+        let id = wire::hex(Key::generate().public().as_bytes());
+        b.macs.push(keep::Mac {
+            id: id.clone(),
+            name: "Laptop".into(),
+            sign_off: false,
+            more: Default::default(),
+        });
+        let lets = |mode: Mode, id: &str| {
+            let mut s = link.0.lock();
+            s.mode = mode;
+            s.lets(id)
+        };
+        let known = || Mode::Known(Box::new(b.clone()), k.clone());
+        assert_eq!(lets(known(), &id), Lets::In);
+        assert_eq!(lets(known(), &"00".repeat(32)), Lets::NotApproved);
+        assert_eq!(lets(Mode::Normal, &id), Lets::NotNow);
+        assert_eq!(lets(Mode::Broken("x".into()), &id), Lets::NotNow);
+        let mut joined = b.clone();
+        joined.role = Role::Joined;
+        let joined = Mode::Known(Box::new(joined), k.clone());
+        assert_eq!(lets(joined, &id), Lets::NotNow);
+        // Quitting.
+        lets(known(), &id);
+        link.shut_down();
+        assert_eq!(link.0.lock().lets(&id), Lets::NotNow);
     }
 }

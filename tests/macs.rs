@@ -187,11 +187,15 @@ fn a_mac_that_stands_still_as_if_asleep_comes_back_by_itself() {
     assert!(mac.command(&["status"]).1.contains("Joined to "));
     // Nothing but the link, and no name of a server.
     assert_eq!(hub.sockets(), [format!("UDP *:{}", hub.link)]);
-    let of_mac = mac.sockets();
-    assert!(
-        of_mac.len() == 1 && of_mac[0].starts_with("UDP *:"),
-        "{of_mac:?}"
-    );
+    // The socket for joining goes once its goodbye is sent, and only the one of the link stays.
+    let one = |s: &[String]| s.len() == 1 && s[0].starts_with("UDP *:");
+    let end = Instant::now() + Duration::from_secs(10);
+    while !one(&mac.sockets()) {
+        assert!(Instant::now() < end, "{:?}", mac.sockets());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(one(&mac.sockets()), "{:?}", mac.sockets());
 
     // As a Mac that sleeps: it does nothing, and the other one gives the connection up.
     mac.signal(libc::SIGSTOP);

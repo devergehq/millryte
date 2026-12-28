@@ -1,7 +1,7 @@
 //! The Mac that joins another one, and then stays connected to it.
 
 use super::keep::{Records, Role};
-use super::net::{closed, Endpoint, Id, Key, Not};
+use super::net::{closed, last_words, Endpoint, Id, Key, Not};
 use super::wire::{self, code, hex, why, Cut, Greeting, Line, Lines, SHORT};
 use super::{find, keep, number, Inner, Joining, Link, LinkState, Mode, NotJoined, State, Update};
 use quinn::Connection;
@@ -233,7 +233,11 @@ async fn with(
         _ => NotJoined::Cut,
     })?;
     let said = steps(i, no, &conn, &there.host, id, key.public(), &mut same).await;
-    let name = said.map_err(|e| match (e, closed(&conn)) {
+    let end = match said {
+        Err(NotJoined::Cut) => last_words(&conn).await,
+        _ => None,
+    };
+    let name = said.map_err(|e| match (e, end) {
         // What the other one says about it is better than that the line was cut.
         (NotJoined::Cut, Some(why::NOT_JOINING | why::NOT_APPROVED)) => NotJoined::NotLetting,
         (NotJoined::Cut, Some(why::REFUSED)) => NotJoined::Refused,
@@ -490,7 +494,7 @@ async fn once(i: &Arc<Inner>, ep: &Endpoint, r: &Records, stop: &Arc<Notify>) ->
     };
     let hello = match timeout(i.with.pace.line, say_hello(i, &conn)).await {
         Ok(Ok(h)) => h,
-        _ => return no(after(&conn)),
+        _ => return no(after(last_words(&conn).await)),
     };
     if let Some(u) = Update::of(wire::fits(i.speaks(), hello.speaks)) {
         conn.close(code(why::VERSIONS), b"");
@@ -528,7 +532,7 @@ async fn once(i: &Arc<Inner>, ep: &Endpoint, r: &Records, stop: &Arc<Notify>) ->
             return (true, LinkState::Connecting);
         }
     }
-    (true, after(&conn))
+    (true, after(closed(&conn)))
 }
 
 fn in_reach(a: &SocketAddr) -> bool {
@@ -539,8 +543,10 @@ fn reached(conn: &Connection) -> Option<SocketAddr> {
     Some(conn.remote_address()).filter(in_reach)
 }
 
-fn after(conn: &Connection) -> LinkState {
-    match closed(conn) {
+/// **Only the other Mac's own word that this one is not on its list leads to "removed"**, on a connection where its key was checked. After
+/// that, two users would have to join the Macs again. With any other end this one stays joined and tries again.
+fn after(said: Option<u32>) -> LinkState {
+    match said {
         Some(why::NOT_APPROVED | why::REMOVED) => LinkState::Removed,
         _ => LinkState::CannotReach,
     }

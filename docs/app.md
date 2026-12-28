@@ -261,6 +261,9 @@ nothing listens any more. So "Cannot reach" names both reasons, and the user can
 Only `take_role` in `src/link/mod.rs` changes it, for joining and for leaving. **It does not stop the tools yet.** That comes with DEV-1994, and
 joining must not be released before it.
 
+**"Removed" comes only from the other Mac's own word**, on a connection where its key was checked, and only a Mac that knows its list says it.
+After quitting, a crash, a lost connection or an unknown reason, the joined Mac stays joined and tries again.
+
 **While something is saved, the state of the link stays locked**, so that checking and writing are one step. What the menu shows does not wait
 for that: it is what was so when saving began. A click waits, and so does another Mac that connects at that moment. On a very busy disk
 that can be seconds.

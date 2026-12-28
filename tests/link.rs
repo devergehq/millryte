@@ -698,7 +698,7 @@ fn somebody_in_the_middle_leads_to_two_numbers_and_cannot_say_yes_for_the_user()
     let hub_at = SocketAddr::from((Ipv4Addr::LOCALHOST, hub.port));
     rt.spawn(async move {
         use tokio::io::AsyncWriteExt;
-        let all = std::sync::Arc::new(|_: &Id| true);
+        let all = std::sync::Arc::new(|_: &Id| net::Lets::In);
         let ep = Endpoint::new(key, port, PACE.silence, Some((&[wire::JOIN], all))).unwrap();
         let l = tokio::net::TcpListener::bind(("0.0.0.0", port))
             .await
@@ -1125,4 +1125,185 @@ fn nobody_is_told_to_come_before_the_link_listens() {
     }
     drop(other);
     greeting(hub.port);
+}
+
+/// The user has to join the Macs again at two screens after "removed". So only that word leads there, and no other end of a connection.
+#[test]
+fn only_the_word_that_it_was_removed_makes_a_mac_removed() {
+    #[derive(Debug, Clone, Copy)]
+    enum End {
+        /// In the handshake: it cannot tell now.
+        NotNow,
+        Code(u32),
+        /// Without a reason, after the hello came.
+        Hello(u32),
+        Garbage,
+        /// The socket is gone without a word, as after a crash.
+        Crash,
+    }
+    let quiet = Pace {
+        silence: Duration::from_secs(1),
+        ..PACE
+    };
+    let (hub, mac) = (Mac::new("Studio"), Mac::with("Laptop", quiet));
+    mac.joins(&hub);
+    let key = hub.key();
+    hub.link.shut_down();
+    becomes("still listens", || !taken(hub.port));
+    let mut ends = vec![End::NotNow, End::Garbage, End::Hello(why::DONE), End::Crash];
+    // Every number but the two, and some that a later version could have.
+    let codes = (0..12).chain([255, 70_000]);
+    ends.extend(
+        codes
+            .filter(|n| ![why::NOT_APPROVED, why::REMOVED].contains(n))
+            .map(End::Code),
+    );
+    ends.push(End::Code(why::REMOVED));
+    let last = ends.len() - 1;
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for (n, end) in ends.into_iter().enumerate() {
+        // Each time it has come back by itself after the last one.
+        rt.block_on(async {
+            let lets = move |_: &Id| match end {
+                End::NotNow => net::Lets::NotNow,
+                _ => net::Lets::In,
+            };
+            let ep = loop {
+                let lets = Some((&[wire::LINK][..], Arc::new(lets) as Arc<_>));
+                match Endpoint::new(key.clone(), hub.port, PACE.silence, lets) {
+                    Ok(ep) => break ep,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            };
+            let come = tokio::time::timeout(Duration::from_secs(20), ep.accept()).await;
+            let come = come.unwrap_or_else(|_| panic!("it does not come back before {end:?}"));
+            let c = come.unwrap().accept().unwrap().await;
+            match (end, c) {
+                (End::NotNow, c) => assert!(c.is_err()),
+                (End::Code(n), Ok(c)) => c.close(wire::code(n), b""),
+                (End::Hello(n), Ok(c)) => {
+                    let _ = c.accept_bi().await;
+                    c.close(wire::code(n), b"");
+                }
+                (End::Garbage, Ok(c)) => {
+                    let (mut to, _from) = c.accept_bi().await.unwrap();
+                    to.write_all(b"removed\n").await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                (End::Crash, Ok(_)) => {}
+                (_, Err(e)) => panic!("{end:?}: {e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !matches!(end, End::Crash) {
+                ep.close().await;
+            }
+        });
+        if n < last {
+            let now = mac.now().joined.unwrap().state;
+            assert_ne!(now, LinkState::Removed, "after {end:?}");
+            let kept = std::fs::read(keep::file(mac.dir.path())).unwrap();
+            let kept: keep::Book = serde_json::from_slice(&kept).unwrap();
+            assert!(!kept.records.unwrap().removed, "after {end:?}");
+        }
+    }
+    mac.state(LinkState::Removed);
+}
+
+#[test]
+fn a_mac_that_is_quitting_or_cannot_read_its_list_says_removed_to_nobody() {
+    let (mut hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    mac.joins(&hub);
+    let stop = AtomicBool::new(false);
+    let (id, port) = (hub.id(), hub.port);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                let like = Stranger::new(mac.key());
+                while !stop.load(SeqCst) {
+                    if let Some(c) = like.try_dial(&id, port, wire::LINK) {
+                        let end = async { tokio::time::timeout(PACE.line, c.closed()).await };
+                        let _ = like.rt.block_on(end);
+                        let said = net::closed(&c);
+                        assert!(![Some(why::NOT_APPROVED), Some(why::REMOVED)].contains(&said));
+                    }
+                }
+            });
+        }
+        for _ in 0..12 {
+            hub.link.shut_down();
+            hub.restart();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        stop.store(true, SeqCst);
+    });
+}
+
+#[test]
+fn a_mac_that_stays_joined_after_a_join_that_failed_stays_on_the_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    mac.joins(&hub);
+    joins_while_the_old_link_comes_back(&mut hub, &mac, None);
+    let q = hub.question();
+    mac.number();
+    let closed =
+        |m| std::fs::set_permissions(mac.dir.path(), PermissionsExt::from_mode(m)).unwrap();
+    closed(0o500);
+    hub.link.answer(q.ticket, true);
+    mac.link.same_number(true);
+    mac.until("no word", |s| {
+        matches!(
+            &s.joining,
+            Some(Joining::Failed {
+                why: NotJoined::NotSaved(_),
+                ..
+            })
+        )
+        .then_some(())
+    });
+    closed(0o700);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(hub.now().macs.len(), 1);
+    mac.state(LinkState::Connected);
+}
+
+/// The end of the stream and the reason are two packets, and the first one can be here a moment earlier.
+#[test]
+fn a_no_that_comes_a_moment_after_the_end_of_the_stream_is_a_no() {
+    use tokio::io::AsyncWriteExt;
+    let (key, port, mac) = (Key::generate(), free(), Mac::new("Laptop"));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let own = format!(
+        "{{\"millryte\":\"{}\"}}\n",
+        wire::hex(key.public().as_bytes())
+    );
+    let (ep, l) = rt.block_on(async {
+        let lets = Arc::new(|_: &Id| net::Lets::In);
+        let ep = Endpoint::new(key, port, PACE.silence, Some((&[wire::JOIN], lets))).unwrap();
+        let l = tokio::net::TcpListener::bind(("0.0.0.0", port)).await;
+        (ep, l.unwrap())
+    });
+    mac.link.join(&format!("localhost:{port}")).unwrap();
+    rt.block_on(async {
+        l.accept()
+            .await
+            .unwrap()
+            .0
+            .write_all(own.as_bytes())
+            .await
+            .unwrap();
+        let c = ep.accept().await.unwrap().await.unwrap();
+        let (mut to, from) = c.accept_bi().await.unwrap();
+        let _ = Lines::new(from, wire::SHORT).next().await;
+        to.finish().unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        c.close(wire::code(why::REFUSED), b"");
+        c.closed().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+    let why = mac.until("no end", |s| match &s.joining {
+        Some(Joining::Failed { why, .. }) => Some(why.clone()),
+        _ => None,
+    });
+    assert_eq!(why, NotJoined::Refused);
 }

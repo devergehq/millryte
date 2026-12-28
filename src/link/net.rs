@@ -96,8 +96,17 @@ fn signs(secret: &[u8; 32]) -> Option<Arc<dyn rustls::sign::SigningKey>> {
     ring::sign::any_eddsa_type(&PrivatePkcs8KeyDer::from(der)).ok()
 }
 
-/// Whose key may be at the other end.
-type May = Arc<dyn Fn(&Id) -> bool + Send + Sync>;
+/// Whether a key may be at the other end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lets {
+    In,
+    /// It is not on the list. A Mac that was approved takes this to mean that it was removed, so it is only said by one that knows its list.
+    NotApproved,
+    /// This Mac cannot tell now, for example because it is quitting. The other one tries again.
+    NotNow,
+}
+
+type May = Arc<dyn Fn(&Id) -> Lets + Send + Sync>;
 
 struct Who {
     may: May,
@@ -112,10 +121,13 @@ impl fmt::Debug for Who {
 
 impl Who {
     fn key(&self, key: &CertificateDer<'_>, more: &[CertificateDer<'_>]) -> Result<(), Error> {
-        match Id::shown(key) {
-            Some(id) if more.is_empty() && (self.may)(&id) => Ok(()),
-            // The other end gets `REFUSED` for this one.
-            _ => Err(CertificateError::ApplicationVerificationFailure.into()),
+        // Neither of the first two is `REFUSED` at the other end.
+        let id = Id::shown(key).filter(|_| more.is_empty());
+        let id = id.ok_or(CertificateError::BadEncoding)?;
+        match (self.may)(&id) {
+            Lets::In => Ok(()),
+            Lets::NotNow => Err(CertificateError::UnknownIssuer.into()),
+            Lets::NotApproved => Err(CertificateError::ApplicationVerificationFailure.into()),
         }
     }
 
@@ -334,7 +346,13 @@ impl Endpoint {
 
     fn asks(&self, id: Id, protocol: &[u8]) -> Option<quinn::ClientConfig> {
         let who = Arc::new(Who {
-            may: Arc::new(move |k| *k == id),
+            may: Arc::new(move |k| {
+                if *k == id {
+                    Lets::In
+                } else {
+                    Lets::NotApproved
+                }
+            }),
             with: self.with.clone(),
         });
         let shows = rustls::client::AlwaysResolvesClientRawPublicKeys::new(self.key.shows().ok()?);
@@ -392,6 +410,12 @@ pub fn protocol(c: &Connection) -> Option<Vec<u8>> {
     d.downcast_ref::<HandshakeData>()?.protocol.clone()
 }
 
+/// The same, for one that has just broken off. Its last words can come a moment after the end of its stream.
+pub async fn last_words(c: &Connection) -> Option<u32> {
+    let _ = tokio::time::timeout(Duration::from_secs(1), c.closed()).await;
+    closed(c)
+}
+
 /// Why the other end has closed it, if it has said so. Only for a connection that was made: before that, anybody could have said it.
 pub fn closed(c: &Connection) -> Option<u32> {
     match c.close_reason()? {
@@ -411,7 +435,7 @@ mod tests {
     const SILENCE: Duration = Duration::from_secs(5);
 
     fn all() -> May {
-        Arc::new(|_| true)
+        Arc::new(|_| Lets::In)
     }
 
     async fn pair(
@@ -474,7 +498,7 @@ mod tests {
     #[tokio::test]
     async fn a_key_that_may_not_come_in_is_refused_in_the_handshake() {
         let a = Key::generate();
-        let nobody: May = Arc::new(|_| false);
+        let nobody: May = Arc::new(|_| Lets::NotApproved);
         let server = Endpoint::new(a.clone(), 0, SILENCE, Some((&[b"p"], nobody))).unwrap();
         let client = Endpoint::new(Key::generate(), 0, SILENCE, None).unwrap();
         let (s, c) = pair(&server, &client, a.public()).await;
@@ -500,5 +524,58 @@ mod tests {
         let id = Key::from_bytes(&secret.unwrap()).unwrap().public();
         let is = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
         assert_eq!(hex(id.as_bytes()), is);
+    }
+
+    #[test]
+    fn one_key_and_no_more() {
+        let k = Key::generate();
+        let who = Who {
+            may: all(),
+            #[allow(deprecated)]
+            with: Arc::new(ring::default_provider()),
+        };
+        let shown = CertificateDer::from([&KIND[..], k.id.as_bytes()].concat());
+        assert!(who.key(&shown, &[]).is_ok());
+        assert!(who.key(&shown, std::slice::from_ref(&shown)).is_err());
+    }
+
+    /// Whoever would come back with a ticket would not be asked for a key again. This one keeps tickets and would like to.
+    #[tokio::test]
+    async fn no_connection_is_taken_up_again() {
+        let a = Key::generate();
+        let server = Endpoint::new(a.clone(), 0, SILENCE, Some((&[b"p"], all()))).unwrap();
+        let client = Endpoint::new(Key::generate(), 0, SILENCE, None).unwrap();
+        #[allow(deprecated)]
+        let with = Arc::new(ring::default_provider());
+        let who = Who {
+            may: all(),
+            with: with.clone(),
+        };
+        let shows =
+            rustls::client::AlwaysResolvesClientRawPublicKeys::new(client.key.shows().unwrap());
+        let mut tls = rustls::ClientConfig::builder_with_provider(with)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(who))
+            .with_client_cert_resolver(Arc::new(shows));
+        tls.alpn_protocols = vec![b"p".to_vec()];
+        tls.enable_early_data = true;
+        let to = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, server.ep.local_addr().unwrap().port()));
+        for n in 0..3 {
+            let c = client
+                .ep
+                .connect_with(to.clone(), at, "mac.invalid")
+                .unwrap();
+            let c = c.into_0rtt().err();
+            let c = c.unwrap_or_else(|| panic!("the {n}. one has a ticket"));
+            let take = async { server.accept().await.unwrap().accept().unwrap().await };
+            let (s, c) = tokio::join!(take, c);
+            let (s, _c) = (s.unwrap(), c.unwrap());
+            assert!(id(&s).is_some());
+            // For a ticket to arrive.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 }
