@@ -4,7 +4,10 @@
 #
 # Needs jq, Node and pnpm (PNPM=<version>, 10.17.1 if not given) and fetches nothing else but Millryte's own libraries.
 # SIGN_ID=<fingerprint of the company's certificate> also checks the packing. Without it that part is left out, and says so.
+#
+# GitHub runs its two halves side by side: "tools" is how the tools are built and their licences, "app" is everything else.
 set -uo pipefail
+PART="${1:-all}"; case "$PART" in all | tools | app) ;; *) echo "scripts/check-release.sh [tools | app]" >&2; exit 64 ;; esac
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/release-lib.sh"
 DIR="$(new_folder)" || exit 1; trap 'rm -rf "${DIR:?}"' EXIT
@@ -75,6 +78,15 @@ stops() { # <words of the reason> <tool> <key> <value>
 }
 page() { "$DIR/out/drafting-desk" page; }
 
+change() { # <tool> <file> <command that changes it>. Undone by `undo`.
+  WAS="$(head_of "$1")" AT="$1"; (cd "$R/$1" && eval "$3" "$2"); commit "$R/$1" change
+}
+undo() { git -C "$R/$AT" reset -q --hard "$WAS"; }
+# A commit that is not on main, for both halves.
+git -C "$R/floor" switch -q -c proposal; echo '// not agreed' >> "$R/floor/src/main.rs"; commit "$R/floor" proposal
+PROPOSAL="$(head_of floor)"; git -C "$R/floor" switch -q main
+
+if [[ "$PART" != app ]]; then
 list > "$DIR/list.json"
 that "the listed tools are built" build "$DIR/list.json"
 that "with the dashboard, and no install script of a package was run" eval '[[ "$(page)" == "<p>the page, nosy: false</p>" ]]'
@@ -100,8 +112,6 @@ that "a repository that the environment names is not touched" eval '
 that "a short commit stops it" stops "not a whole commit" floor commit "$(head_of floor | cut -c1-12)"
 that "a branch stops it" stops "not a whole commit" floor commit main
 that "a commit that is not there stops it" stops "is not on the main branch" floor commit 0123456789012345678901234567890123456789
-git -C "$R/floor" switch -q -c proposal; echo '// not agreed' >> "$R/floor/src/main.rs"; commit "$R/floor" proposal
-PROPOSAL="$(head_of floor)"; git -C "$R/floor" switch -q main
 that "a commit that was not merged stops it" stops "is not on the main branch" floor commit "$PROPOSAL"
 that "a program with another version stops it" stops "says its version is 3.0.0, and the list says 3.0.1" floor version 3.0.1
 that "another Node stops it" stops "Node 1.2.3 is not installed" review-desk web ', "web": { "node": "1.2.3", "pnpm": "10.17.1" }'
@@ -112,10 +122,6 @@ that "a dashboard that the list does not know stops it" stops "the list does not
 list > "$DIR/list.json"
 that "another Rust stops it" eval '! build "$DIR/list.json" 1.2.3 && grep -q "Rust 1.2.3 is not installed" "$DIR/said"'
 
-change() { # <tool> <file> <command that changes it>. Undone by `undo`.
-  WAS="$(head_of "$1")" AT="$1"; (cd "$R/$1" && eval "$3" "$2"); commit "$R/$1" change
-}
-undo() { git -C "$R/$AT" reset -q --hard "$WAS"; }
 change floor Cargo.toml "printf '\n[profile.release]\npanic = \"abort\"\n' >>"
 that "panic = \"abort\" stops it" stops 'with panic = "abort"'; undo
 mkdir "$R/floor/.cargo"; change floor .cargo/config.toml "printf '[profile.release]\npanic = \"abort\"\n' >"
@@ -215,6 +221,8 @@ copied MIT "$MIT"; that "one that fits is on the page" eval 'with fine && grep -
 copied Apache-2.0 "Copyright Real Name. $(cat "$ROOT/LICENSE")"; that "also under the licence of the tool, if it has a text of its own" eval 'with fine && grep -q "<td>copied<td>7.0.0" "$NOTES/Licences.html"'; undo
 copied Apache-2.0; that "a part of the tool itself is no library" eval 'with fine && ! grep -q "<td>copied<td>" "$NOTES/Licences.html"'; undo
 with fine; rm "$DIR/out/inside/floor.tree"; that "a list that is not there is no empty one" eval '! notices'
+fi
+[[ "$PART" != tools ]] || exit $BAD
 
 mkdir "$DIR/traces"; echo "nothing" > "$DIR/traces/a"
 that "a file with nothing of this Mac in it is fine" eval '(no_traces "$DIR/traces") 2>"$DIR/said"'
@@ -232,7 +240,7 @@ that "a file that cannot be read stops it" eval '! (no_traces "$DIR/traces") 2>"
 
 # ---- Whether everybody can read a tool. A server with one repository, which answers in many ways.
 # Its branch "proposal" comes along.
-git clone -q --bare "$R/floor" "$DIR/web/floor.git"
+mkdir -p "$DIR/web"; git clone -q --bare "$R/floor" "$DIR/web/floor.git"
 git -C "$DIR/web/floor.git" update-server-info
 cat > "$DIR/web.py" <<'P'
 import base64, functools, http.server, sys
