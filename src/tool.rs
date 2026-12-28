@@ -526,6 +526,7 @@ impl Machine {
                             port: t.port,
                             hostname: self.hostname.clone(),
                             mac: away.to.clone(),
+                            between: away.between.clone(),
                             cookies: format!("millryte-{}-", away.joining),
                             still: Box::new(still),
                         }),

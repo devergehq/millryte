@@ -19,6 +19,7 @@ use super::change::{came, Came};
 use super::check::{Code, Refused, BODY, PAGE};
 use super::link::{Road, Stream};
 use super::request::{good_header, read_head, Asked, Header, CHANGES, READS};
+use crate::link::speaks::Between;
 use crate::links::new_ticket;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -78,6 +79,8 @@ pub struct Names {
     pub hostname: Option<String>,
     /// What the Mac with the records is called.
     pub mac: String,
+    /// The link leads to no other Mac than this.
+    pub between: Between,
     /// How the name of each cookie of that Mac begins here, for as long as this Mac is joined to it: see `keep::Away`.
     pub cookies: String,
     /// Whether `mac.json` says at this moment that this Mac is joined, and still by the same joining.
@@ -204,7 +207,8 @@ impl Read for Until<'_> {
 struct Same<'a>(&'a Front, &'a Names);
 
 impl Road for Same<'_> {
-    fn open(&self) -> Result<Box<dyn Stream>, Refused> {
+    /// For which Mac it is, a [`Names`] says itself.
+    fn open_to(&self, _: Option<&Between>) -> Result<Box<dyn Stream>, Refused> {
         self.0.opens(self.1)
     }
 }
@@ -324,8 +328,15 @@ impl Front {
             let why = "Millryte is still starting. Try again in a moment";
             Refused::new(Code::Unavailable, why)
         };
-        let mut far = self.road.get().ok_or_else(starting)?.open()?;
-        // Asked once there is a stream, and before a byte goes over it: it can lead to the Mac that this one has joined after that.
+        let road = self.road.get().ok_or_else(starting)?;
+        let mut far = road
+            .open_to(Some(&names.between))
+            .map_err(|r| match r.code {
+                Code::OtherMac => starting(),
+                _ => r,
+            })?;
+        // Asked once there is a stream, and before a byte goes over it. The link has looked for another Mac, and this is also for the same one
+        // that was left and joined again: its cookies have other names since.
         if !(names.still)() {
             return Err(starting());
         }
@@ -1052,17 +1063,36 @@ mod tests {
     const OURS: &str = "millryte-0123456789abcdef-";
 
     /// The link. The test itself answers at the other end.
-    struct Link(Mutex<Sender<UnixStream>>, Arc<AtomicBool>);
+    struct Link {
+        streams: Mutex<Sender<UnixStream>>,
+        down: Arc<AtomicBool>,
+        /// It leads to another Mac now.
+        other: Arc<AtomicBool>,
+    }
+
+    fn between() -> Between {
+        Between {
+            this: "this one".into(),
+            records: "Tower's".into(),
+        }
+    }
 
     impl Road for Link {
-        fn open(&self) -> Result<Box<dyn Stream>, Refused> {
-            if self.1.load(SeqCst) {
+        fn open_to(&self, only: Option<&Between>) -> Result<Box<dyn Stream>, Refused> {
+            assert_eq!(only, Some(&between()), "it is for one Mac only");
+            if self.other.load(SeqCst) {
+                return Err(Refused {
+                    code: Code::OtherMac,
+                    text: "another one".into(),
+                });
+            }
+            if self.down.load(SeqCst) {
                 let why = "Cannot reach <b>Tower</b>. Check that it is on";
                 return Err(Refused::new(Code::Unavailable, why));
             }
             let (ours, theirs) = UnixStream::pair().unwrap();
             theirs.set_read_timeout(Some(LONG)).unwrap();
-            self.0.lock().unwrap().send(theirs).unwrap();
+            self.streams.lock().unwrap().send(theirs).unwrap();
             Ok(Box::new(Socket(ours)))
         }
     }
@@ -1074,6 +1104,7 @@ mod tests {
         stand: Option<Placeholder>,
         streams: Receiver<UnixStream>,
         down: Arc<AtomicBool>,
+        other: Arc<AtomicBool>,
         still: Arc<AtomicBool>,
     }
 
@@ -1085,6 +1116,7 @@ mod tests {
             port,
             hostname: Some("wall.example.test".into()),
             mac: "Tower".into(),
+            between: between(),
             cookies: OURS.into(),
             still: Box::new(move || still.load(SeqCst)),
         }
@@ -1118,7 +1150,12 @@ mod tests {
             });
             let (tell, streams) = channel();
             let down = Arc::<AtomicBool>::default();
-            front.leads(Arc::new(Link(Mutex::new(tell), down.clone())));
+            let other = Arc::new(AtomicBool::new(false));
+            front.leads(Arc::new(Link {
+                streams: Mutex::new(tell),
+                down: down.clone(),
+                other: other.clone(),
+            }));
             let still = Arc::new(AtomicBool::new(true));
             let (port, stand) = stands(&front, "floor", &still);
             Here {
@@ -1127,6 +1164,7 @@ mod tests {
                 stand: Some(stand),
                 streams,
                 down,
+                other,
                 still,
             }
         }
@@ -1908,6 +1946,20 @@ mod tests {
             let text = "Millryte is still starting. Try again in a moment.";
             assert!(body(&said).starts_with(text), "{said}");
         }
+    }
+
+    /// Also while `mac.json` does not say so yet, or not any more.
+    #[test]
+    fn a_page_for_another_mac_than_the_one_at_the_link_gets_no_stream() {
+        let h = Here::new();
+        h.other.store(true, SeqCst);
+        for c in [h.asks("GET /", "", ""), h.posts("{}")] {
+            let said = rest(c);
+            assert_eq!(status(&said), "503");
+            let text = "Millryte is still starting. Try again in a moment.";
+            assert!(body(&said).starts_with(text), "{said}");
+        }
+        assert!(h.streams.try_recv().is_err(), "a stream was opened");
     }
 
     /// This Mac has joined another one while a change was under way. That one knows nothing of the change, and would say that it never came.

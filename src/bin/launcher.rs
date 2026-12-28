@@ -88,14 +88,20 @@ fn main() {
         drop(handed);
         mcp::serve(name, home)
     }
+    let asks = name == OURS && std::env::args_os().nth(1).is_some_and(|a| a == "call");
     // Then there is no update either, and nothing to wait for.
     if app(&home).is_err() {
-        fail(name, NO_APP, &never_opened(&home))
+        let mut why = never_opened(&home);
+        if asks {
+            // That would be heard about the call, which can have been done.
+            why = why.replace(" Nothing was done.", "");
+        }
+        fail(name, NO_APP, &why)
     }
     if name == OURS {
         // It opens no store, and `millryte status` is what one asks during an update.
         drop(handed);
-        if std::env::args_os().nth(1).is_some_and(|a| a == "call") {
+        if asks {
             if let Ok(Role::Joined(there)) = mac::role(&home, name) {
                 joined::look_up(&home, &there)
             }

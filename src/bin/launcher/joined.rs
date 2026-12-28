@@ -3,7 +3,7 @@
 use super::far::{self, Call, End, Export, Far, Said, Tries};
 use super::files::Files;
 use super::list::Lists;
-use super::mac::{self, Mac};
+use super::mac::{self, Other};
 use super::mcp::write_whole;
 use super::words::{self, apart, by_both, Not, Sent, Words};
 use super::{become_it, patience, wait, Lock, CALLER, OURS, WRONG_USE};
@@ -19,10 +19,10 @@ const START: Duration = Duration::from_secs(60);
 const LISTS: u64 = 60;
 
 /// `held` is let go before anything is sent: no store is opened here, and an update of this Mac must not wait for the other one.
-pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Instant) -> ! {
+pub fn run(name: &str, home: &Path, there: &Other, held: (Lock, u64), start: Instant) -> ! {
     let mut held = Some(held);
     let args = arguments(name);
-    let far = Far::new(home, &there.name);
+    let far = Far::new(home, there);
     let mut text = kept(home, there);
     let mut fresh = false;
     // Standard input can be read only once, and the list can have to be fetched after that.
@@ -31,7 +31,7 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
         // What this app was built with is nearly always the same, and the other Mac looks at everything itself.
         let theirs = text.as_deref().and_then(|t| Lists::read(t, "").ok());
         let lists = theirs.as_ref().unwrap_or_else(|| Lists::built_in());
-        let mut last = older as fn(&str, &[String], &Mac, Said) -> Said;
+        let mut last = older as fn(&str, &[String], &Other, Said) -> Said;
         let (said, unread) = match by_both(lists, name, &args) {
             Ok(Words::Here { .. }) => {
                 let held = held.take().unwrap_or_else(|| {
@@ -129,7 +129,7 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
 }
 
 /// `millryte call <number>`.
-pub fn look_up(home: &Path, there: &Mac) -> ! {
+pub fn look_up(home: &Path, there: &Other) -> ! {
     let args = arguments(OURS);
     let [_, number] = args.as_slice() else {
         let why = "usage: millryte call <number>".to_string();
@@ -139,7 +139,7 @@ pub fn look_up(home: &Path, there: &Mac) -> ! {
         let why = "this is no number of a call: 32 digits and letters from a to f".to_string();
         fail(OURS, &args, &far::wrong_words(why))
     }
-    match Far::new(home, &there.name).look_up(number) {
+    match Far::new(home, there).look_up(number) {
         // Not confirmed: nobody here knows whether that call marked messages as read.
         End::Ran {
             exit,
@@ -225,7 +225,7 @@ extern "C" fn stopped(signal: libc::c_int) {
 }
 
 impl Stopped {
-    fn says(name: &str, there: &Mac, number: &str) -> Stopped {
+    fn says(name: &str, there: &Other, number: &str) -> Stopped {
         let there = &there.name;
         let text = format!("{name}: Stopped waiting. The command may still be running on {there}. `millryte call {number}` says what became of it.\n");
         STOPPED.store(Box::leak(Box::new(text)), SeqCst);
@@ -276,7 +276,7 @@ pub fn fail(name: &str, args: &[String], s: &Said) -> ! {
 }
 
 /// If only the Millryte on this Mac knows the command, the other one has to be updated.
-fn older(name: &str, args: &[String], there: &Mac, said: Said) -> Said {
+fn older(name: &str, args: &[String], there: &Other, said: Said) -> Said {
     let known = matches!(apart(Lists::built_in(), name, args), Ok(Words::There(_)));
     if !known || !matches!(said.refused.as_deref(), None | Some("not_allowed")) {
         return said;
@@ -290,13 +290,13 @@ fn file(home: &Path) -> PathBuf {
 }
 
 /// The list that this Mac was sent the last time. Without it, that of this app is used first.
-fn kept(home: &Path, there: &Mac) -> Option<String> {
+fn kept(home: &Path, there: &Other) -> Option<String> {
     let v: Value = serde_json::from_slice(&std::fs::read(file(home)).ok()?).ok()?;
     let good = v["format"] == 1 && v["mac"] == there.id.as_str();
     good.then(|| v["commands"].as_str().map(Into::into))?
 }
 
-fn keep(home: &Path, there: &Mac, commands: &str) {
+fn keep(home: &Path, there: &Other, commands: &str) {
     let all = json!({ "format": 1, "mac": there.id, "commands": commands });
     // In a sandbox it cannot be written, and then it is asked for again.
     let _ = write_whole(&file(home), all.to_string().as_bytes());

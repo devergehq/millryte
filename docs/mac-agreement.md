@@ -205,8 +205,10 @@ on one line and without the characters that [a name may not have](#the-names-in-
 | `updating`, `moving` | 75 |
 | `file`, `too_large`, `unknown_kind`, `malformed` | 64 |
 | `unavailable`: the tool cannot be started there, or the call cannot be noted | 69 |
+| `versions`: the program and the app on the joined Mac do not fit together | 78 |
+| `other_mac`: from the app on the joined Mac, which [has joined another one](#from-the-agent-to-the-millryte-on-its-own-mac) | 75 or 76 |
 
-An unknown `code` is shown with its text and ends with 77. **Refused always means that nothing was done**, with [one exception](#5-call-numbers): the number of the call was not read. That text says so.
+An unknown `code` is shown with its text and ends with 77. **A refused call always means that nothing was done**, with [one exception](#5-call-numbers): the number of the call was not read. That text says so. If only the question about a call is refused, that says nothing about the call.
 
 ### From the agent to the Millryte on its own Mac
 
@@ -221,6 +223,16 @@ comes one exchange, `call`, `ask`, `stop`, `got` or `list`, with its bytes. The 
 4. If the launcher or the MCP process is gone before the call has ended, the app notices that the connection was closed, and sends `stop`.
 
 If the versions do not fit here, the text says to open a new session, because the older one is a program that is still running.
+
+**Everything about a call goes only to the Mac that it was for**: the call itself, also when it is tried again, `ask`, `stop` and `got`. This Mac can join another one while a command runs, and that one would say `never` of a number that it does not know.
+
+- The launcher says beside its `hello` which two Macs it means, by their ids: `{"hello":{…},"between":{"this":"3b6a…","records":"c01d…"}}`. The app answers with `"between":true` beside its own. Nothing of this goes to the other Mac.
+- The app compares both ids **in the step that chooses the connection**. If one differs, it opens no stream and refuses with `other_mac`. This Mac's own id counts because the numbers are kept under it: with a new key, the same Mac does not know them.
+- The agent then hears that the link broke: with 75 and "Nothing was done" only if the app never had the whole line of the call, and otherwise with 76. After leaving and joining the same Mac with the same key, it gets the true answer.
+- **Once the call has gone out, no refusal says that nothing was done**, also if this Mac was removed meanwhile: it is about the question, and the agent hears 76.
+- A program that names no Mac is refused with `versions`, and is told to open a new session. An app that does not say `"between":true` is sent nothing.
+
+*Test.* With three Macs: join another one while a command and an agent tool run, with and without leaving first, and before a call is tried again. The other one's `calls.db` has nothing of them. Leave and join the same one, also with a new key.
 
 **An agent's connection** (`millryte mcp`, `floor mcp`, `rulebook mcp`) works on a joined Mac as in [the MCP process](tool-agreement.md#the-mcp-process), with one difference: instead of starting a server for a
 request, it sends a call, and the Mac with the records starts that server, by steps 1 to 4 there. The 45 seconds count from when the agent's request arrived, over both Macs together. The order and "passed on once" hold. What
@@ -693,7 +705,7 @@ stateDiagram-v2
 76 and "The link to Tower broke. The call may have been done. When the link is back, `millryte call 7f3a…` says what became of it." If
 **no byte of the call had left**, it is 69, and nothing was done.
 
-**`millryte call <number>`** asks without `wait`, with `age` as `null`, and gives the answer again, output and exit code. It works for this Mac's own calls.
+**`millryte call <number>`** asks without `wait`, with `age` as `null`, and gives the answer again, output and exit code. It works for this Mac's own calls. It asks the Mac that is joined now, and never says that nothing was done because that one does not know the number.
 
 *Test.* Cut the link before the line, inside the files, after `arrived`, while the tool runs, and inside the answer. Kill either app at each of these
 places. Then the tool ran once or not at all, and the agent was told which. Sign in, choose a passphrase and unlock the rulebook over the link, also with a break in each, then search `~/.millryte` and the logs of both Macs for the cookie, the token and the passphrase: not there.

@@ -3,12 +3,15 @@
 //! The launcher and the MCP process know the number of their call and ask again after a break. Here every connection is one stream, and
 //! nothing in it is changed. One thing is added: when the program is gone, the other Mac is told that nobody waits any more.
 //!
+//! **Each program says for which Mac it is, and nothing of it goes to any other**: this Mac can join another one while a command runs, and that
+//! one would say of its number that it never arrived.
+//!
 //! **Only what is for agents is passed on**, by a fixed list: [`for_agents`]. Pages and sign-ins are for the browser and the menu.
 
 use super::calls::steady;
 use super::check::{object, Code, Line, Refused, LINE};
-use super::link::{Road, Socket};
-use crate::link::speaks::{self, fits, Fit, SPEAKS};
+use super::link::{Road, Socket, Stream};
+use crate::link::speaks::{self, fits, Between, Fit, SPEAKS};
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::json;
@@ -33,14 +36,40 @@ const CALL: u64 = 120;
 /// Two minutes after a break, the other Mac ends by itself what nobody asked for.
 const TELL: Duration = Duration::from_secs(150);
 
-/// The line to say, and whether the two fit. Given what the other one said.
-pub type Hello = dyn Fn(&str) -> (String, bool) + Send + Sync;
+/// What a program's first line says about it.
+#[derive(Debug, PartialEq)]
+pub enum Theirs {
+    Misfit,
+    /// It does not say for which Mac it is, so it is from before that. It would ask any Mac for its number, and believe the answer.
+    Older,
+    Fits(Between),
+}
+
+/// The line to say, and what the other one is. Given what that one said.
+pub type Hello = dyn Fn(&str) -> (String, Theirs) + Send + Sync;
+
+/// For a [`Theirs::Older`]. An agent's connection can have been started long before an update of this app. "Nothing was done" comes last:
+/// a program that asks what became of its call takes that off.
+pub fn older() -> Refused {
+    let why = "This program and the Millryte that runs are from versions that do not fit together. Open a new session";
+    Refused::new(Code::Versions, why)
+}
+
+/// The way to one Mac, and never to another that this one has joined meanwhile.
+struct Only<'a>(&'a dyn Road, Between);
+
+impl Road for Only<'_> {
+    fn open_to(&self, only: Option<&Between>) -> std::result::Result<Box<dyn Stream>, Refused> {
+        self.0.open_to(Some(only.unwrap_or(&self.1)))
+    }
+}
 
 /// The [`Hello`] of this app: a launcher or an agent's connection can be a release older or newer.
-pub fn hello(theirs: &str) -> (String, bool) {
+pub fn hello(theirs: &str) -> (String, Theirs) {
     #[derive(Deserialize)]
     struct Line {
         hello: speaks::Hello,
+        between: Option<Between>,
     }
     let ours = speaks::Hello {
         speaks: SPEAKS,
@@ -49,8 +78,16 @@ pub fn hello(theirs: &str) -> (String, bool) {
         host: None,
     };
     let theirs = serde_json::from_str::<Line>(theirs).ok();
-    let fit = theirs.is_some_and(|t| matches!(fits(SPEAKS, t.hello.speaks), Fit::Fits(_)));
-    (json!({ "hello": ours }).to_string(), fit)
+    let theirs = theirs.filter(|t| matches!(fits(SPEAKS, t.hello.speaks), Fit::Fits(_)));
+    let theirs = match theirs {
+        None => Theirs::Misfit,
+        Some(t) => t.between.map_or(Theirs::Older, Theirs::Fits),
+    };
+    // A launcher sends nothing to an app that does not say this.
+    (
+        json!({ "hello": ours, "between": true }).to_string(),
+        theirs,
+    )
 }
 
 /// Answers at `calls.sock` from now on. The caller must be the only app in this folder.
@@ -85,16 +122,20 @@ fn one(c: UnixStream, hello: &Hello, road: &dyn Road) -> Option<()> {
     c.set_write_timeout(Some(SAYS)).ok()?;
     let mut from = BufReader::new(Socket(&c));
     let theirs = line(&mut from, HELLO)?;
-    let (ours, fit) = hello(std::str::from_utf8(&theirs).ok()?);
+    let (ours, theirs) = hello(std::str::from_utf8(&theirs).ok()?);
     (&c).write_all(format!("{}\n", ours.trim_end()).as_bytes())
         .ok()?;
-    if !fit {
+    if theirs == Theirs::Misfit {
         return None;
     }
     let first = line(&mut from, LINE as u64 + 1)?;
     if let Err(why) = for_agents(&first) {
         return refuse(&c, &why);
     }
+    let Theirs::Fits(between) = theirs else {
+        return refuse(&c, &older());
+    };
+    let road = &Only(road, between);
     // The age in it counts from here. All that follows can take long.
     let came = steady();
     let mut far = match road.open() {
@@ -304,7 +345,6 @@ pub(super) fn tell(road: &dyn Road, number: &str, age: impl Fn() -> Option<u64>)
 #[cfg(test)]
 mod tests {
     use super::super::check::{Approved, Code};
-    use super::super::link::Stream;
     use super::super::serve::tests::{command, number_of, say, Place, LAPTOP};
     use super::super::serve::Records;
     use super::*;
@@ -315,12 +355,22 @@ mod tests {
     struct Link<A> {
         records: Arc<Records<A>>,
         down: AtomicBool,
+        /// This Mac has joined another one, which has these records, too.
+        other: AtomicBool,
         /// The far ends of all streams so far.
         streams: Mutex<Vec<UnixStream>>,
     }
 
     impl<A: Approved + Sync + Send + 'static> Road for Link<A> {
-        fn open(&self) -> std::result::Result<Box<dyn Stream>, Refused> {
+        fn open_to(&self, only: Option<&Between>) -> std::result::Result<Box<dyn Stream>, Refused> {
+            assert_eq!(only, Some(&between()), "it is for one Mac only");
+            if self.other.load(SeqCst) {
+                let text = "another one".into();
+                return Err(Refused {
+                    code: Code::OtherMac,
+                    text,
+                });
+            }
             if self.down.load(SeqCst) {
                 let why = "Tower cannot be reached";
                 return Err(Refused::new(Code::Unavailable, why));
@@ -355,6 +405,7 @@ mod tests {
             let $link = Arc::new(Link {
                 records: $place.records.clone(),
                 down: AtomicBool::new(false),
+                other: AtomicBool::new(false),
                 streams: Mutex::default(),
             });
             let $home = tempfile::tempdir().unwrap();
@@ -362,8 +413,20 @@ mod tests {
         };
     }
 
-    fn hello(theirs: &str) -> (String, bool) {
-        ("ours".into(), theirs == "fits\n")
+    fn between() -> Between {
+        Between {
+            this: LAPTOP.into(),
+            records: "the first".into(),
+        }
+    }
+
+    fn hello(theirs: &str) -> (String, Theirs) {
+        let theirs = match theirs {
+            "fits\n" => Theirs::Fits(between()),
+            "names no mac\n" => Theirs::Older,
+            _ => Theirs::Misfit,
+        };
+        ("ours".into(), theirs)
     }
 
     /// Everything said, and one direction closed.
@@ -408,7 +471,7 @@ mod tests {
         let at = home.path().join("calls.sock");
         let mode = std::fs::metadata(at).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        let other = |_: &str| ("new".into(), false);
+        let other = |_: &str| ("new".into(), Theirs::Misfit);
         serve(home.path(), Arc::new(other), link).unwrap();
         assert_eq!(rest(send(&home, "fits\n")), "new\n");
     }
@@ -452,6 +515,61 @@ mod tests {
         drop(c);
         assert_eq!(state(&p, 1, true), "stopped");
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// What the app says by itself goes to no other Mac either.
+    #[test]
+    fn a_program_that_goes_after_another_mac_was_joined_is_told_to_nobody_else() {
+        joined!(p, link, home);
+        p.write("inbox", "echo x > waits; exec sleep 60");
+        let call = command(1, "inbox", json!([["--wait"]]));
+        let c = send(&home, &format!("fits\n{call}\n"));
+        p.until("waits");
+        link.other.store(true, SeqCst);
+        drop(c);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!((state(&p, 1, false), link.opened()), (json!("running"), 1));
+        // The first one is joined again.
+        link.other.store(false, SeqCst);
+        assert_eq!(state(&p, 1, true), "stopped");
+    }
+
+    #[test]
+    fn a_program_that_names_no_mac_is_refused_before_there_is_a_stream() {
+        joined!(p, link, home);
+        let of = json!({ "number": number_of(1), "age": 1 });
+        for line in [
+            say(1, "echo a"),
+            json!({ "ask": of }),
+            json!({ "stop": of }),
+            json!({ "got": of }),
+            json!({ "list": {} }),
+        ] {
+            let said = rest(send(&home, &format!("names no mac\n{line}\n")));
+            let said: Value = serde_json::from_str(said.lines().nth(1).unwrap()).unwrap();
+            let why = "This program and the Millryte that runs are from versions that do not fit together. Open a new session. Nothing was done.";
+            assert_eq!(
+                said,
+                json!({ "refused": { "code": "versions", "text": why } }),
+                "{line}"
+            );
+        }
+        assert_eq!((link.opened(), p.starts()), (0, 0));
+    }
+
+    #[test]
+    fn a_hello_says_for_which_mac_it_is_and_the_answer_that_this_is_looked_at() {
+        let of = |more: &str| {
+            let speaks = "{\"hello\":{\"link\":1,\"oldest\":1,\"millryte\":\"0\"}";
+            let (ours, theirs) = super::hello(&format!("{speaks}{more}}}\n"));
+            let ours: Value = serde_json::from_str(&ours).unwrap();
+            assert_eq!(ours["between"], true);
+            theirs
+        };
+        let ids = json!({ "this": LAPTOP, "records": "the first" });
+        assert_eq!(of(&format!(",\"between\":{ids}")), Theirs::Fits(between()));
+        assert_eq!(of(""), Theirs::Older);
+        assert_eq!(super::hello("{}").1, Theirs::Misfit);
     }
 
     #[test]
@@ -498,7 +616,7 @@ mod tests {
     struct Ear(Mutex<std::sync::mpsc::Sender<(Vec<u8>, usize)>>);
 
     impl Road for Ear {
-        fn open(&self) -> std::result::Result<Box<dyn Stream>, Refused> {
+        fn open_to(&self, _: Option<&Between>) -> std::result::Result<Box<dyn Stream>, Refused> {
             let (ours, theirs) = UnixStream::pair().unwrap();
             let tell = self.0.lock().unwrap().clone();
             std::thread::spawn(move || {
@@ -543,7 +661,7 @@ mod tests {
     }
 
     impl Road for Deaf {
-        fn open(&self) -> std::result::Result<Box<dyn Stream>, Refused> {
+        fn open_to(&self, _: Option<&Between>) -> std::result::Result<Box<dyn Stream>, Refused> {
             use ErrorKind::{BrokenPipe, NotConnected, WouldBlock};
             let (ours, theirs) = UnixStream::pair().unwrap();
             let (says, stops) = (self.says.lock().unwrap().clone(), self.stops.clone());
@@ -597,7 +715,7 @@ mod tests {
     struct Slow(Ear, AtomicBool);
 
     impl Road for Slow {
-        fn open(&self) -> std::result::Result<Box<dyn Stream>, Refused> {
+        fn open_to(&self, _: Option<&Between>) -> std::result::Result<Box<dyn Stream>, Refused> {
             if !self.1.swap(true, SeqCst) {
                 std::thread::sleep(Duration::from_secs(2));
             }
@@ -716,7 +834,7 @@ mod tests {
     struct Quick(&'static str, Arc<Mutex<Vec<Option<Duration>>>>);
 
     impl Road for Quick {
-        fn open(&self) -> std::result::Result<Box<dyn Stream>, Refused> {
+        fn open_to(&self, _: Option<&Between>) -> std::result::Result<Box<dyn Stream>, Refused> {
             let (ours, theirs) = UnixStream::pair().unwrap();
             Ok(Box::new(Early {
                 ours: Socket(ours),

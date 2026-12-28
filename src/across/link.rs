@@ -5,6 +5,7 @@
 
 use super::check::Refused;
 pub use super::socket::Socket;
+use crate::link::speaks::Between;
 use crate::link::Handle;
 use std::io::{Read, Result, Write};
 use std::os::unix::net::UnixStream;
@@ -29,7 +30,14 @@ pub trait Stream: Read + Write + Send {
 pub trait Road: Send + Sync {
     /// Or why not, with the name of the other Mac. Then nothing was sent. **It says so at once and does not wait for a connection:** an
     /// `ask` goes on with the age that its program wrote, and one that is too young could count as never run.
-    fn open(&self) -> std::result::Result<Box<dyn Stream>, Refused>;
+    ///
+    /// With `only`, never to any other Mac, and as one step with choosing the connection. A look at `mac.json` before or after it would
+    /// leave a gap: the file changes first. **Whoever cannot tell must not leave it out.**
+    fn open_to(&self, only: Option<&Between>) -> std::result::Result<Box<dyn Stream>, Refused>;
+    /// To whichever Mac this one has joined now.
+    fn open(&self) -> std::result::Result<Box<dyn Stream>, Refused> {
+        self.open_to(None)
+    }
 }
 
 /// The Mac with the records, as the link sees it. **Each may be called on any thread, and none with a lock of the link held.**

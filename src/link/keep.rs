@@ -14,6 +14,7 @@
 //! a new Mac, the copy has to know that it is not the old one.
 
 use super::net::Key;
+use super::speaks::Between;
 use super::wire::{hex, unhex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -98,6 +99,10 @@ impl Book {
         let joining = hex(&Sha256::digest(one));
         Some(Away {
             to: to.into(),
+            between: Between {
+                this: self.id.clone(),
+                records: id.into(),
+            },
             joining: joining[..16].into(),
             archive: archive.map(Into::into),
         })
@@ -116,6 +121,8 @@ impl Book {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Away {
     pub to: String,
+    /// Nothing for the other Mac may go to any other.
+    pub between: Between,
     /// The same for as long as this joining lasts, and another one with another Mac, or after leaving and joining again. The cookies of the
     /// other Mac are named by it in the browser, so it gives away nothing about either.
     pub joining: String,
@@ -472,6 +479,9 @@ mod tests {
             has_joined(h.path(), archive);
             let a = away(h.path()).unwrap().unwrap();
             assert_eq!((&*a.to, a.archive.as_deref()), ("Tower", Some(archive)));
+            let b = book(h.path()).unwrap().unwrap();
+            let ids = (b.id, b.records.unwrap().id);
+            assert_eq!((a.between.this, a.between.records), ids);
             a.joining
         };
         let one = mark("20260101-000000");

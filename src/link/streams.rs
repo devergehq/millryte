@@ -4,6 +4,7 @@
 //! its lock held.
 
 use super::joined::after;
+use super::speaks::Between;
 use super::wire::{self, why};
 use super::{net, words, Before, Inner, Joined, Link, LinkState, State};
 use crate::across::check::{self, Code, Refused};
@@ -195,6 +196,8 @@ impl Handle {
 #[derive(Clone)]
 pub(super) struct Way {
     joined: bool,
+    /// Between which Macs it leads. `None` if this one has joined none.
+    between: Option<Between>,
     to: Result<(Connection, String), Refused>,
 }
 
@@ -209,8 +212,14 @@ impl State {
                 "This Mac has not joined another one".into(),
             ),
         };
+        let between = self.book().and_then(|b| {
+            let records = b.records.as_ref()?.id.clone();
+            let this = b.id.clone();
+            Some(Between { this, records })
+        });
         Way {
             joined: self.is_joined(),
+            between,
             to,
         }
     }
@@ -225,14 +234,25 @@ fn code(s: LinkState) -> Code {
 }
 
 impl Road for Handle {
-    fn open(&self) -> Result<Box<dyn Stream>, Refused> {
+    fn open_to(&self, only: Option<&Between>) -> Result<Box<dyn Stream>, Refused> {
         let not = |why: String| Refused::new(Code::Unavailable, why);
         let ending = || not("Millryte is ending".into());
         let i = self.0.upgrade().ok_or_else(ending)?;
         if i.quits.load(SeqCst) {
             return Err(ending());
         }
-        let (conn, name) = i.look(State::way, |b: &Before| b.road.clone()).to?;
+        let way = i.look(State::way, |b: &Before| b.road.clone());
+        // Without any it is as while the link is down: this Mac can join the same one again.
+        if let (Some(only), Some(now)) = (only, &way.between) {
+            if only != now {
+                return Err(Refused {
+                    code: Code::OtherMac,
+                    // An `ask` hears it, too, so it does not say that nothing was done.
+                    text: "This Mac has joined another one meanwhile.".into(),
+                });
+            }
+        }
+        let (conn, name) = way.to?;
         // Looked at once, so that nobody waits.
         let opens = pin!(conn.open_bi()).poll(&mut Context::from_waker(Waker::noop()));
         match opens {
@@ -829,6 +849,68 @@ mod tests {
         *notes.then.lock().unwrap() = None;
     }
 
+    /// Its id is all zeros. Gives the ids of both.
+    fn joined_to_studio(link: &Link, home: &std::path::Path, c: &Both) -> Between {
+        let (mut b, k) = keep::begin(home, "Mac").unwrap();
+        b.role = Role::Joined;
+        b.records = Some(keep::Records {
+            id: "00".repeat(32),
+            name: "Studio".into(),
+            host: "studio.local".into(),
+            last: None,
+            removed: false,
+            more: Default::default(),
+        });
+        let between = Between {
+            this: b.id.clone(),
+            records: "00".repeat(32),
+        };
+        let mut s = link.0.lock();
+        s.mode = Mode::Known(Box::new(b), k);
+        (s.up, s.link) = (Some(c.here.clone()), LinkState::Connected);
+        between
+    }
+
+    /// Also while `mac.json` has the new one already, and the connection is still that to the old one.
+    #[test]
+    fn a_stream_leads_to_no_other_mac_than_the_one_it_is_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, _) = link(dir.path());
+        let c = connected();
+        let studio = joined_to_studio(&link, dir.path(), &c);
+        let other = Between {
+            records: "11".repeat(32),
+            ..studio.clone()
+        };
+        // This Mac has joined the same one with a new key.
+        let new_key = Between {
+            this: "22".repeat(32),
+            ..studio.clone()
+        };
+        let handle = link.handle();
+        // The other end takes no stream here, so there is room for one only.
+        assert!(handle.open_to(Some(&studio)).is_ok());
+        let looks = || {
+            for right in [Some(&studio), None] {
+                let r = handle.open_to(right).err().expect("there is room");
+                assert_eq!(r.code, Code::Unavailable);
+            }
+            for wrong in [&other, &new_key] {
+                let r = handle.open_to(Some(wrong)).err().expect("it is open");
+                assert_eq!(r.code, Code::OtherMac);
+                assert!(!r.text.contains("Nothing was done"), "{}", r.text);
+            }
+        };
+        looks();
+        let s = link.0.lock();
+        link.0.on_disk(&s, looks);
+        drop(s);
+        // Joined to none, it can join the same one again. So that is no other Mac.
+        link.0.lock().mode = Mode::Normal;
+        let r = handle.open_to(Some(&studio)).err().unwrap();
+        assert_eq!(r.code, Code::Unavailable);
+    }
+
     /// The link itself notices the end a moment later.
     #[test]
     fn a_call_in_the_moment_of_the_end_says_whether_this_mac_was_removed() {
@@ -840,21 +922,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let (link, _) = link(dir.path());
             let c = connected();
-            let (mut b, k) = keep::begin(dir.path(), "Mac").unwrap();
-            b.role = Role::Joined;
-            b.records = Some(keep::Records {
-                id: "00".repeat(32),
-                name: "Studio".into(),
-                host: "studio.local".into(),
-                last: None,
-                removed: false,
-                more: Default::default(),
-            });
-            {
-                let mut s = link.0.lock();
-                s.mode = Mode::Known(Box::new(b), k);
-                (s.up, s.link) = (Some(c.here.clone()), LinkState::Connected);
-            }
+            joined_to_studio(&link, dir.path(), &c);
             assert!(link.handle().open().is_ok());
             c.there.close(wire::code(said), b"");
             c.rt.block_on(c.here.closed());

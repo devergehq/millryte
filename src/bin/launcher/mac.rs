@@ -13,7 +13,15 @@ pub enum Role {
     /// It has the records, and this is it.
     Records(Mac),
     /// The records are on that one.
-    Joined(Mac),
+    Joined(Other),
+}
+
+/// The Mac that this one has joined.
+pub struct Other {
+    pub id: String,
+    pub name: String,
+    /// The id of this Mac, by which that one knows it.
+    pub this: String,
 }
 
 #[derive(Deserialize)]
@@ -60,7 +68,11 @@ pub fn role(home: &Path, tool: &str) -> Result<Role, String> {
                 "{v} is set, but the records are on {}. Nothing was done. Leave {v} out.",
                 there.name
             )),
-            None => Ok(Role::Joined(there)),
+            None => Ok(Role::Joined(Other {
+                id: there.id,
+                name: there.name,
+                this: b.this.id,
+            })),
         },
         _ => Err(unreadable(
             home,
