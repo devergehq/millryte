@@ -681,7 +681,8 @@ mod tests {
             so_far: None,
         });
         keep::Records {
-            id: "aa".into(),
+            // A whole one, or `mac.json` could not be read again.
+            id: "aa".repeat(32),
             name: "Studio".into(),
             host,
             last: None,
