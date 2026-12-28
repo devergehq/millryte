@@ -712,6 +712,7 @@ mod tests {
             near: |_| false,
             name: Box::new(|| "Mac".into()),
             tools: Box::new(Default::default),
+            calls: None,
         });
         let q = || crate::macs::to_approve("Laptop", "338 963", false);
         let late = After::Note("Too late.".into(), words::GONE.into());

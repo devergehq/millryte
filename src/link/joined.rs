@@ -2,6 +2,7 @@
 
 use super::keep::{Records, Role};
 use super::net::{closed, last_words, Endpoint, Id, Key, Not};
+use super::streams::News;
 use super::wire::{self, code, hex, why, Cut, Greeting, Line, Lines, SHORT};
 use super::{
     find, keep, number, Answered, Inner, Joining, Link, LinkState, Mode, NotJoined, State, Update,
@@ -295,6 +296,33 @@ async fn with(
         removed: false,
         more: serde_json::Map::new(),
     };
+    // Before the lock and before anything is written: it can take a while.
+    let ready = {
+        let i = i.clone();
+        tokio::task::spawn_blocking(move || i.before_joining()).await
+    };
+    let told = match ready.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(told) => told,
+        Err(why) => {
+            conn.close(goodbye(&i.lock(), &records.id), b"");
+            return Err(NotJoined::NotSaved(why));
+        }
+    };
+    let done = joined(i, no, &conn, records, key);
+    if done.is_err() && told {
+        i.news(News::Role);
+    }
+    done
+}
+
+/// Both users have said yes: this Mac takes the other one's records for its own, unless the user has given up meanwhile.
+fn joined(
+    i: &Arc<Inner>,
+    no: u64,
+    conn: &Connection,
+    records: Records,
+    key: Key,
+) -> Result<(), NotJoined> {
     {
         let mut s = i.lock();
         let s = &mut *s;
@@ -576,7 +604,7 @@ fn reached(conn: &Connection) -> Option<SocketAddr> {
 
 /// **Only the other Mac's own word that this one is not on its list leads to "removed"**, on a connection where its key was checked. After
 /// that, two users would have to join the Macs again. With any other end this one stays joined and tries again.
-fn after(said: Option<u32>) -> LinkState {
+pub(super) fn after(said: Option<u32>) -> LinkState {
     match said {
         Some(why::NOT_APPROVED | why::REMOVED) => LinkState::Removed,
         _ => LinkState::CannotReach,

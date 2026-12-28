@@ -1,6 +1,7 @@
 //! Two Macs, played by two links in one process, over the encrypted link on this Mac. Nothing leaves it, and nothing is asked of
 //! macOS: `localhost` is no name on the network.
 
+use calls::Desk;
 use millryte::link::net::{self, Endpoint, Id, Key};
 use millryte::link::wire::{self, why, Line, Lines};
 use millryte::link::{
@@ -15,6 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering::Relaxed, O
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+#[path = "link/calls.rs"]
+mod calls;
 
 const PACE: Pace = Pace {
     window: Duration::from_secs(60),
@@ -50,6 +54,7 @@ struct Mac {
     port: u16,
     name: &'static str,
     pace: Pace,
+    desk: Option<Desk>,
 }
 
 impl Mac {
@@ -58,22 +63,28 @@ impl Mac {
     }
 
     fn with(name: &'static str, pace: Pace) -> Mac {
+        Mac::with_desk(name, pace, None)
+    }
+
+    fn with_desk(name: &'static str, pace: Pace, desk: Option<Desk>) -> Mac {
         let dir = tempfile::tempdir().unwrap();
         let port = free();
-        let link = start(dir.path(), port, name, pace);
+        let link = start_with(dir.path(), port, name, pace, find::at_home, desk.clone());
         Mac {
             link,
             dir,
             port,
             name,
             pace,
+            desk,
         }
     }
 
     /// The app ends and starts again. The old one's network goes with it.
     fn restart(&mut self) {
         self.link.shut_down();
-        self.link = start(self.dir.path(), self.port, self.name, self.pace);
+        let (at, desk) = (self.dir.path(), self.desk.clone());
+        self.link = start_with(at, self.port, self.name, self.pace, find::at_home, desk);
     }
 
     fn at(&self) -> String {
@@ -168,6 +179,17 @@ fn start(home: &Path, port: u16, name: &str, pace: Pace) -> Link {
 }
 
 fn start_near(home: &Path, port: u16, name: &str, pace: Pace, near: fn(Ipv4Addr) -> bool) -> Link {
+    start_with(home, port, name, pace, near, None)
+}
+
+fn start_with(
+    home: &Path,
+    port: u16,
+    name: &str,
+    pace: Pace,
+    near: fn(Ipv4Addr) -> bool,
+    desk: Option<Desk>,
+) -> Link {
     Link::start(With {
         near,
         home: home.into(),
@@ -179,6 +201,7 @@ fn start_near(home: &Path, port: u16, name: &str, pace: Pace, near: fn(Ipv4Addr)
             Box::new(move || n.clone())
         },
         tools: Box::new(|| [("floor".to_owned(), "1.0.0".to_owned())].into()),
+        calls: desk.map(|d| Box::new(d) as _),
     })
 }
 
