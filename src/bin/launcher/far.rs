@@ -26,6 +26,8 @@ const DOES_NOT_FIT: i32 = 78;
 
 /// What follows a line at most, and a line itself. That of the lists has the descriptions of all agent tools in it.
 const BYTES: u64 = 64 << 20;
+/// Of a file, in one write. Each has its own time.
+const PART: usize = 64 << 10;
 /// An answer of so many bytes is confirmed, whatever it was for: part 8. Few are so long, and they are what takes the room there.
 const LARGE: u128 = 64 << 10;
 /// Between two tries.
@@ -50,6 +52,8 @@ pub enum End {
         err: Vec<u8>,
         /// The other Mac has to hear that this has arrived, also if it marked nothing as read. Then it can make room.
         confirm: bool,
+        /// The folder of the call on the other Mac, whose path can be in the outputs.
+        folder: Option<String>,
     },
     Said(Said),
 }
@@ -96,6 +100,8 @@ pub struct Call {
     pub made: i64,
     /// All other fields, but for `start_within`.
     pub what: Value,
+    /// The contents of its files, which follow the line.
+    pub files: Vec<Vec<u8>>,
     /// It has to have started by then.
     pub start_by: Instant,
     pub tries: Tries,
@@ -136,6 +142,7 @@ struct Answer {
     no_room: bool,
     #[serde(default)]
     confirm: bool,
+    folder: Option<String>,
     text: Option<String>,
 }
 
@@ -189,7 +196,7 @@ impl Far {
                 let why = format!("This is too large to send to {there}: {long} bytes, and at most {LINE} can go. Nothing was done.");
                 return End::Said(wrong_words(why));
             }
-            match self.exchange("call", call, None) {
+            match self.sends("call", call, &c.files, None) {
                 Ok(end) => return self.first(c, end),
                 Err(Broke::NotSent(e)) => {
                     // A sandbox does not change its mind.
@@ -310,6 +317,7 @@ impl Far {
                     out,
                     err,
                     confirm,
+                    folder: a.folder,
                 })
             }
             "never" => say(super::TRY_AGAIN, format!("The link to {there} broke before the call arrived. Nothing was done. You can run it again.")),
@@ -327,6 +335,7 @@ impl Far {
             number: number.into(),
             made: 0,
             what: Value::Null,
+            files: vec![],
             start_by: Instant::now(),
             tries: Tries::Until(Instant::now()),
             waits: false,
@@ -427,6 +436,17 @@ impl Far {
     /// One exchange, on a connection of its own. `limit` is for the answer: some commands wait for hours, and a connection that breaks
     /// says so.
     fn exchange(&self, kind: &str, with: Value, limit: Option<Duration>) -> Result<Came, Broke> {
+        self.sends(kind, with, &[], limit)
+    }
+
+    /// The same, with files behind the line.
+    fn sends(
+        &self,
+        kind: &str,
+        with: Value,
+        files: &[Vec<u8>],
+        limit: Option<Duration>,
+    ) -> Result<Came, Broke> {
         let not_sent = Broke::NotSent;
         let c = UnixStream::connect(self.home.join("calls.sock")).map_err(not_sent)?;
         // An app that hangs is as good as none.
@@ -456,6 +476,16 @@ impl Far {
         // The app passes on whole lines only, and the last byte of this one is its end.
         let sent = to(&mut from, json!({ kind: with }));
         let c = &from.get_ref().0;
+        if sent.is_ok() && !files.is_empty() {
+            // The app passes them on as fast as the link takes them, and gives up on it after 30 seconds.
+            let _ = c.set_write_timeout(Some(patience(40)));
+            // It can have been refused before it was all there. If it broke, its number says what became of it.
+            let mut parts = files.iter().flat_map(|f| f.chunks(PART));
+            let _ = parts.try_for_each(|p| {
+                let mut c = c;
+                c.write_all(p)
+            });
+        }
         let _ = c.shutdown(Shutdown::Write);
         let _ = c.set_read_timeout(limit);
         let all_sent = Instant::now();

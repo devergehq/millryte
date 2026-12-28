@@ -301,8 +301,8 @@ impl Calls {
             None => vec![],
         };
         t.execute(
-            "INSERT INTO calls (mac, number, tool, command, sum, at, state, agent, reads, waits)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'arrived', ?7, ?8, ?9)",
+            "INSERT INTO calls (mac, number, tool, command, sum, at, state, agent, reads, waits, folder)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'arrived', ?7, ?8, ?9, ?10)",
             params![
                 key.0,
                 key.1,
@@ -312,7 +312,8 @@ impl Calls {
                 now,
                 call.agent(),
                 reads.is_some(),
-                call.waits()
+                call.waits(),
+                call.folder_name()
             ],
         )
         .map_err(cannot)?;
@@ -337,6 +338,13 @@ impl Calls {
         let all = self.lock();
         let sum = sum_of(&all.db, (call.mac(), call.number())).map_err(cannot)?;
         Ok(sum.map(|sum| all.known_call(call, sum)))
+    }
+
+    /// What became of this number, if it is there. Nothing is noted.
+    pub fn knows(&self, mac: &str, number: &str) -> Option<Became> {
+        let known = self.lock().known(mac, number);
+        // If it cannot be read, nobody knows.
+        known.unwrap_or(Some(Became::Unknown))
     }
 
     /// Its tool is there and has not begun, with the update lock held. **After an error it must not begin.**
@@ -503,6 +511,33 @@ impl Calls {
                 },
                 r.get(3)?,
             ))
+        };
+        let found = q.query_map([], one)?.collect();
+        found
+    }
+
+    /// The folder of a call, by its name. Its answer can have paths in it.
+    pub fn folder(&self, mac: &str, number: &str) -> rusqlite::Result<Option<String>> {
+        let all = self.lock();
+        let folder = "SELECT folder FROM calls WHERE mac = ?1 AND number = ?2";
+        let mut q = all.db.prepare_cached(folder)?;
+        let found = q.query_row((mac, number), |r| r.get(0)).optional()?;
+        Ok(found.flatten())
+    }
+
+    /// The folders of the tools in [`Calls::left`], by their names.
+    pub fn folders_left(&self) -> rusqlite::Result<Vec<(Process, String)>> {
+        let all = self.lock();
+        let left = "SELECT pid, began, program, folder FROM calls WHERE pid IS NOT NULL AND folder IS NOT NULL";
+        let mut q = all.db.prepare_cached(left)?;
+        let one = |r: &rusqlite::Row| {
+            let (pid, began, program) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            let tool = Process {
+                pid,
+                began,
+                program,
+            };
+            Ok((tool, r.get(3)?))
         };
         let found = q.query_map([], one)?.collect();
         found
@@ -763,6 +798,7 @@ fn open(at: &Path, now: i64) -> Result<(Connection, i64), Box<dyn std::error::Er
                 why TEXT, agent TEXT,
                 waits INTEGER NOT NULL DEFAULT 0,
                 pid INTEGER, began INTEGER, program TEXT,       -- its tool, until that is gone
+                folder TEXT,            -- the name of its folder, also when that is deleted
                 reads INTEGER NOT NULL DEFAULT 0,       -- it marks messages as read
                 unwanted INTEGER NOT NULL DEFAULT 0, got INTEGER NOT NULL DEFAULT 0, exit INTEGER, out_size INTEGER, err_size INTEGER,
                 lost TEXT CHECK (lost IN ('large', 'room')),    -- why what it said was never kept
@@ -1095,6 +1131,7 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::super::check::{Approved, Check, Mac};
+    use super::super::folder::Folder;
     use super::super::list::Lists;
     use super::*;
     use serde_json::json;
@@ -1159,7 +1196,12 @@ mod tests {
         };
         let line = json!({ "call": { "number": number(n), "kind": "command", "tool": "floor", "command": "say",
             "args": [["", text]], "stdin": null, "start_within": 41, "from": {} } });
-        check.call(mac, line.to_string().as_bytes(), |a| c.note(a))
+        check.call(
+            mac,
+            line.to_string().as_bytes(),
+            |_| Ok(Folder::none()),
+            |a| c.note(a),
+        )
     }
 
     fn ask(c: &Calls, n: u32, age: u64) -> Became {
@@ -1974,7 +2016,12 @@ mod tests {
                 "args": args, "stdin": null, "start_within": 41, "from": from } })
         };
         let a = check
-            .call(mac, line.to_string().as_bytes(), |a| c.note(a))
+            .call(
+                mac,
+                line.to_string().as_bytes(),
+                |_| Ok(Folder::none()),
+                |a| c.note(a),
+            )
             .unwrap();
         c.started(&a, &no_tool()).unwrap();
         a

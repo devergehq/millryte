@@ -5,8 +5,8 @@
 use super::far::shown;
 use serde_json::{json, Map, Value};
 
-/// The numbers of errors that this app has itself. Any other one becomes the last of them, an error that says nothing more.
-const CODES: [i64; 4] = [-32700, -32600, -32601, -32603];
+/// The numbers of errors that JSON-RPC itself has. They only say what went wrong. Any other one becomes the last of them, an error of the server.
+const CODES: [i64; 5] = [-32700, -32600, -32601, -32602, -32603];
 
 const LEFT_OUT: &str =
     "[Millryte on this Mac does not know this part of the answer, and left it out. Update Millryte on this Mac.]";
@@ -48,7 +48,7 @@ fn result(theirs: &Value) -> Option<Value> {
 fn error(theirs: &Value) -> Option<Value> {
     let code = theirs["code"].as_i64().filter(|c| CODES.contains(c));
     let message = shown(theirs["message"].as_str()?);
-    Some(json!({ "code": code.unwrap_or(CODES[3]), "message": message }))
+    Some(json!({ "code": code.unwrap_or(CODES[4]), "message": message }))
 }
 
 /// The answer to `initialize`, without the version of the protocol.

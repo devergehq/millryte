@@ -5,6 +5,8 @@
 mod budget;
 
 use budget::Budget;
+use millryte::across::link::Road;
+use millryte::link::{find, Link, LinkState, Pace, With};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -33,6 +35,7 @@ struct Mac {
     app: Option<Child>,
     port: u16,
     tool: u16,
+    desk: u16,
 }
 
 /// Whether nobody has this port, on any of the addresses that the app and its tool use.
@@ -52,6 +55,7 @@ impl Mac {
             "M.app/Contents/Helpers",
             "place",
             "data",
+            "desk",
         ] {
             std::fs::create_dir_all(at(d)).unwrap();
         }
@@ -62,6 +66,9 @@ impl Mac {
         let program = at("M.app/Contents/Helpers/floor");
         symlink(tool, &program).unwrap();
         symlink(at(".millryte/launcher"), at("bin/floor")).unwrap();
+        let desk = at("M.app/Contents/Helpers/review-desk");
+        symlink(tool, &desk).unwrap();
+        symlink(at(".millryte/launcher"), at("bin/review-desk")).unwrap();
         // macOS checks a new program at its first start.
         assert_eq!(
             Command::new(at(".millryte/launcher"))
@@ -71,19 +78,23 @@ impl Mac {
                 .code(),
             Some(64)
         );
-        let tool_port = free();
+        let (tool_port, desk_port) = (free(), free());
         let table = json!({ "identifier": "test", "home": at(".millryte"), "tools": [
             { "name": "floor", "title": "Floor", "port": tool_port, "program": program,
               // Set aside when this Mac joins another one.
               "store": { "variable": "STAND_IN_DB", "path": at("data/store.db") },
               "env": { "STAND_IN_DB": at("data/store.db"), "PLACE": at("place"), "SERVES": env!("CARGO_BIN_EXE_stand-in"),
-                "PLAYS": concat!(env!("CARGO_MANIFEST_DIR"), "/tests/far/tool.sh") } }] });
+                "PLAYS": concat!(env!("CARGO_MANIFEST_DIR"), "/tests/far/tool.sh") } },
+            { "name": "review-desk", "title": "Review Desk", "port": desk_port, "program": desk,
+              "store": { "variable": "STAND_IN_DB", "path": at("desk/store.db") },
+              "env": { "STAND_IN_DB": at("desk/store.db"), "PLACE": at("place"), "SERVES": env!("CARGO_BIN_EXE_stand-in") } }] });
         std::fs::write(at("table.json"), table.to_string()).unwrap();
         let mut m = Mac {
             dir,
             app: None,
             port: free(),
             tool: tool_port,
+            desk: desk_port,
         };
         m.starts_its_app(None);
         m
@@ -233,7 +244,9 @@ impl Mac {
         let here = self.dir.path().to_str().unwrap();
         let all = String::from_utf8_lossy(&o.stdout).into_owned();
         let programs = all.lines().filter(|l| l.contains(here)).map(str::to_owned);
-        let ports = [self.port, self.tool].into_iter().filter(|p| !is_free(*p));
+        let ports = [self.port, self.tool, self.desk]
+            .into_iter()
+            .filter(|p| !is_free(*p));
         programs.chain(ports.map(|p| format!("port {p}"))).collect()
     }
 }
@@ -249,7 +262,9 @@ impl Drop for Mac {
             let _ = app.wait();
         }
         // What stands in the place of its records can only be read, and could not be deleted.
-        let _ = std::fs::set_permissions(self.at("data"), PermissionsExt::from_mode(0o700));
+        for d in ["data", "desk"] {
+            let _ = std::fs::set_permissions(self.at(d), PermissionsExt::from_mode(0o700));
+        }
         let end = Instant::now() + Duration::from_secs(15);
         while !self.left().is_empty() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(50));
@@ -311,6 +326,173 @@ fn a_command_of_a_joined_mac_runs_on_the_one_with_the_records() {
     let (code, _, err) = mac.say("echo no");
     assert_eq!(code, Some(77), "{err}");
     assert_eq!((hub.starts(), mac.starts()), (before, 1));
+}
+
+/// Files of many megabytes, over the link itself. One that is refused while they are still on their way hears why.
+#[test]
+fn files_go_over_the_link_and_a_refusal_does_not_wait_for_them() {
+    let _budget = Budget::take(8);
+    let (hub, mac) = (Mac::new(), Mac::new());
+    mac.joins(&hub);
+    let review = |args: &[&str]| {
+        let mut c = mac.command(args);
+        let mut desk = Command::new(mac.at("bin/review-desk"));
+        desk.args(args).env_clear().current_dir(mac.at("place"));
+        desk.envs(
+            c.stdin(Stdio::null())
+                .get_envs()
+                .filter_map(|(k, v)| Some((k, v?))),
+        );
+        desk.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        said(desk.spawn().unwrap())
+    };
+    let large: Vec<u8> = (0..40_000_000u32).map(|n| (n % 251) as u8).collect();
+    std::fs::write(mac.at("place/large.bin"), &large).unwrap();
+    let names = r#"{"evidence":[{"file":"large.bin"}]}"#;
+    std::fs::write(mac.at("place/names.json"), names).unwrap();
+    let sum = |f: &str| {
+        let o = Command::new("/usr/bin/shasum")
+            .args(["-a", "256", f])
+            .current_dir(mac.at("place"))
+            .output()
+            .unwrap();
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let put = ["evidence", "put", "--review", "7", "--file", "names.json"];
+    let all = review(&put);
+    // With the names that the agent knows.
+    let want = sum("names.json") + &sum("large.bin");
+    assert_eq!(all, (Some(0), want, String::new()));
+    let folders = || {
+        std::fs::read_dir(hub.at(".millryte/calls"))
+            .unwrap()
+            .count()
+    };
+    hub.waits_for("the files are left", || folders() == 0);
+
+    // A list from another day has an option that the other Mac never allowed.
+    let kept = mac.at(".millryte/mcp/commands.json");
+    let role: Value =
+        serde_json::from_slice(&std::fs::read(mac.at(".millryte/mac.json")).unwrap()).unwrap();
+    let old = json!({ "format": 1, "mac": role["records"]["id"], "commands": "write review-desk evidence put --review= --file=<- --burn\n" });
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::fs::write(&kept, old.to_string()).unwrap();
+    let start = Instant::now();
+    let (code, out, err) = review(&[&put[..5], &["large.bin", "--burn"]].concat());
+    assert_eq!((code, &*out), (Some(77), ""), "{err}");
+    assert!(err.contains("Nothing was done."), "{err}");
+    // Before anybody's patience of 30 seconds is over.
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!((hub.starts(), folders()), (1, 0));
+}
+
+/// With an app that was killed, whichever of the two it was, nothing is run, and the next one deletes what had arrived.
+#[test]
+fn an_app_that_is_killed_inside_the_files_of_a_call_leaves_nothing_and_runs_nothing() {
+    let _budget = Budget::take(8);
+    let (mut hub, mut mac) = (Mac::new(), Mac::new());
+    mac.joins(&hub);
+    // The numbers are whole only from the start of the other app on, and an age is rounded up.
+    std::thread::sleep(Duration::from_millis(2500));
+    std::fs::write(mac.at("place/large.bin"), vec![b'x'; 60 << 20]).unwrap();
+    let folders = |hub: &Mac| std::fs::read_dir(hub.at(".millryte/calls")).map_or(0, |d| d.count());
+    for the_hub in [false, true] {
+        let c = mac.command(&["brief", "put", "--review", "7", "--file", "large.bin"]);
+        let mut desk = Command::new(mac.at("bin/review-desk"));
+        desk.args(c.get_args()).env_clear();
+        desk.envs(c.get_envs().filter_map(|(k, v)| Some((k, v?))));
+        desk.current_dir(mac.at("place"));
+        desk.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let c = desk.spawn().unwrap();
+        let start = Instant::now();
+        while folders(&hub) == 0 {
+            assert!(start.elapsed() < LONG, "nothing arrives");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let killed = if the_hub { &mut hub } else { &mut mac };
+        killed.kills_its_app();
+        killed.starts_its_app(None);
+        let (code, out, err) = said(c);
+        // 75 if it is known that it never ran, and 76 if the app that would know has just begun.
+        assert!(matches!(code, Some(75 | 76)), "{code:?} {err}");
+        assert_eq!(out, "");
+        hub.waits_for("the files are left", || folders(&hub) == 0);
+        assert_eq!((hub.starts(), mac.starts()), (0, 0), "{err}");
+        mac.is_connected();
+    }
+}
+
+/// No app asks for a page yet, and `calls.sock` rightly refuses to. So once two apps have joined, this takes the place of the joined one, with
+/// its key, and speaks to the other over the link.
+#[test]
+fn a_page_of_the_mac_with_the_records_is_read_over_the_link() {
+    let _budget = Budget::take(8);
+    let (hub, mut mac) = (Mac::new(), Mac::new());
+    mac.joins(&hub);
+    mac.kills_its_app();
+    let link = Link::start(With {
+        own: None,
+        home: mac.at(".millryte"),
+        real: false,
+        port: mac.port,
+        pace: Pace::default(),
+        near: find::at_home,
+        name: Box::new(|| "Laptop".into()),
+        tools: Box::new(Default::default),
+        still: Box::new(|write| {
+            write();
+            Ok(())
+        }),
+        calls: None,
+    });
+    mac.waits_for("not connected again", || {
+        let joined = link.status().and_then(|s| s.joined);
+        joined.is_some_and(|j| j.state == LinkState::Connected)
+    });
+    // The first line of the answer, and what stands behind it. An error if the stream was not finished.
+    let ask = |line: Value| -> (Value, String) {
+        let mut s = link.handle().open().expect("a stream");
+        writeln!(s, "{line}").unwrap();
+        s.finish().unwrap();
+        let mut all = String::new();
+        s.read_to_string(&mut all).unwrap();
+        let (first, rest) = all.split_once('\n').expect("a line");
+        (serde_json::from_str(first).unwrap(), rest.into())
+    };
+    let page = |method: &str, path: &str| json!({ "page": { "tool": "floor", "method": method, "path": path, "headers": [] } });
+
+    let (said, body) = ask(page("GET", "/health"));
+    assert_eq!(said["answer"]["status"], 200, "{said}");
+    assert_eq!(said["answer"]["stdout"], body.len());
+    let health: Value = serde_json::from_str(&body).unwrap();
+    // Not the Floor of this Mac.
+    assert_eq!(health["store"]["path"], json!(hub.at("data/store.db")));
+    let (said, body) = ask(page("GET", "/"));
+    assert_eq!(said["answer"]["status"], 200, "{said}");
+    assert!(body.starts_with("This is a test page"), "{body}");
+
+    for (line, code) in [
+        (
+            page("GET", "/ HTTP/1.1\r\nHost: x\r\n\r\nPOST /use"),
+            "malformed",
+        ),
+        (page("GET", "/a%2fb"), "malformed"),
+        (page("POST", "/use"), "malformed"),
+    ] {
+        let (said, body) = ask(line);
+        assert_eq!((&said["refused"]["code"], &*body), (&json!(code), ""));
+    }
+    // No command was run for any of it.
+    assert_eq!(hub.starts(), 0);
+    link.shut_down();
 }
 
 /// One session, as an agent's program has it.

@@ -14,9 +14,11 @@
 
 use super::calls::{self, Calls};
 use super::check::{Approved, Code, Refused};
+use super::folder::Folders;
+use super::pages::Site;
 use super::run::{Runner, Tool};
 use super::serve::Records;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Result as Io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -50,6 +52,8 @@ struct Inner {
     tools: Mutex<Option<BTreeMap<String, Tool>>>,
     role: Box<Role>,
     again: Duration,
+    /// The tools' pages on this Mac.
+    site: Option<Arc<dyn Site>>,
     /// Held while the runner is made, and while answers are removed. That can take seconds.
     making: Mutex<()>,
     now: Mutex<Now>,
@@ -94,12 +98,14 @@ impl Side {
         home: PathBuf,
         tools: BTreeMap<String, Tool>,
         role: impl Fn() -> Io<Is> + Send + Sync + 'static,
+        site: Option<Arc<dyn Site>>,
     ) -> Side {
         Side(Arc::new(Inner {
             home,
             tools: Mutex::new(Some(tools)),
             role: Box::new(role),
             again: AGAIN,
+            site,
             making: Mutex::default(),
             now: Mutex::default(),
         }))
@@ -118,7 +124,7 @@ impl Side {
             Err(e) => return Err(format!("mac.json cannot be read there: {e}")),
         };
         let runner = self.0.runner()?;
-        let records = Arc::new(Records::new(runner, macs, me));
+        let records = Arc::new(Records::new(runner, macs, me).showing(self.0.site.clone()));
         beat(&records);
         Ok(records)
     }
@@ -312,10 +318,17 @@ impl Inner {
         }
         let runner = self.now().runner.clone();
         let done = match runner {
-            Some(r) => r.calls.take_out_all_answers(),
+            Some(r) => {
+                r.tidy();
+                r.calls.take_out_all_answers()
+            }
             // Not made here: a Mac that never kept records has none.
             None if !calls::file(&self.home).exists() => return Ok(()),
-            None => Calls::open(&self.home)?.take_out_all_answers(),
+            None => {
+                // No tool of a call runs any more, or this Mac could not have joined.
+                Folders::new(&self.home).tidy(&BTreeSet::new());
+                Calls::open(&self.home)?.take_out_all_answers()
+            }
         };
         done.map_err(|e| e.to_string())
     }
@@ -333,6 +346,7 @@ fn beat<A: Approved + Send + Sync + 'static>(records: &Arc<Records<A>>) {
             r.look();
             // At once, too: an app before this one can have left a lot behind.
             if n % TICK == 0 {
+                r.runner.tidy();
                 if let Err(e) = r.runner.calls.tick() {
                     crate::tell!("millryte: calls.db cannot be written: {e}");
                 }
@@ -385,7 +399,12 @@ mod tests {
         fn app(&self) -> Side {
             let role = self.role.clone();
             let tools = tools_in(self.dir.path());
-            let mut side = Side::new(self.home(), tools, move || Ok(role.lock().unwrap().clone()));
+            let mut side = Side::new(
+                self.home(),
+                tools,
+                move || Ok(role.lock().unwrap().clone()),
+                None,
+            );
             Arc::get_mut(&mut side.0).unwrap().again = Duration::from_millis(50);
             side
         }
@@ -434,7 +453,8 @@ mod tests {
         let r = r.clone();
         std::thread::spawn(move || r.serve(LAPTOP, 1, Box::new(Socket(theirs))));
         ours.write_all(format!("{line}\n").as_bytes()).unwrap();
-        ours.shutdown(std::net::Shutdown::Write).unwrap();
+        // It can have answered and closed by now, and macOS refuses this then.
+        let _ = ours.shutdown(std::net::Shutdown::Write);
         let mut all = String::new();
         Socket(ours).read_to_string(&mut all).unwrap();
         let (line, rest) = all.split_once('\n').expect("a line");
@@ -542,6 +562,8 @@ mod tests {
         let count = "SELECT count(*) FROM calls";
         assert_eq!(other.query_row(count, [], |r| r.get(0)), Ok(1));
         app.before_joining().unwrap();
+        let left = mac.home().join("calls").join("a".repeat(32));
+        std::fs::create_dir_all(&left).unwrap();
         mac.becomes(Is::Joined);
         app.role_changed();
         assert!(mac.has_answers());
@@ -554,6 +576,7 @@ mod tests {
         other.execute_batch("COMMIT").unwrap();
         mac.until(|| !mac.has_answers());
         mac.until(|| !app.0.now().removing);
+        assert!(!left.exists(), "files of the other Mac are left");
         assert_eq!(mac.starts(), 1);
     }
 

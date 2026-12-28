@@ -202,7 +202,8 @@ the link to the app, and notices a command that was replaced. Nothing puts the c
 | `mac.rs` | What this Mac is to others, and who calls |
 | `joined.rs` | One command: from its words to its exit code. Also `millryte call <number>` |
 | `words.rs` | Takes the words apart by the fixed list. It decides nothing |
-| `far.rs` | One call, sent once. After a break it asks for the number |
+| `files.rs` | Reads the files that the list marks, before anything is sent, and puts the agent's paths back into the outputs |
+| `far.rs` | One call, sent once, with its files. After a break it asks for the number |
 
 - The words are read by the list that the other Mac sent the last time, in `~/.millryte/mcp/commands.json`, or by that of this app. Only if a command is not in it, or is
   refused there, is the list asked for, and the command tried once more. A refusal means that nothing was done.
@@ -227,6 +228,9 @@ the link to the app, and notices a command that was replaced. Nothing puts the c
 with a line of 64 KB, 8 of them with one of 1 MB, 32 MB for calls once they are read, and 64 KB of an answer for each stream. A call is
 weighed before anything is made of it, and one that cannot be weighed is refused. An answer is in `calls.db` in pieces of that size, from the
 moment it is said, and is never here as a whole: of each output of a command that runs only the last piece is. `tests/memory.rs` measures it.
+
+Files go from the stream straight to the disk, into the folder of their call: 64 MB for a call and 512 MB for a Mac, taken before the first byte
+is read. `folder.rs` makes the folder, and deletes it when the tool has ended.
 
 This comes on top. The link holds up to 64 MB for each connection that has arrived and that nobody has read yet (`UNREAD_IN_ALL` in
 `src/link/net.rs`), and about 10 MB that is sent and not confirmed yet, which is what `quinn` allows by itself. A Mac has one connection: a
@@ -781,4 +785,4 @@ The tests in `together::` are about `millryte mcp`, which a launcher up to 0.13.
 Putting the commands on PATH.
 
 Using the tools of another Mac, as [mac-agreement.md](mac-agreement.md) describes it. What passes calls on and answers them is in `src/across/`, and the
-link carries it. What is missing: files, reading and changing pages, and notices.
+link carries it. The Mac with the records gives out the tools' pages to read (`pages.rs`), and nobody asks for them yet. What is missing: files, the pages on a joined Mac, changing them, and notices.

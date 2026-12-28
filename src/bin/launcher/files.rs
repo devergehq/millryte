@@ -1,0 +1,378 @@
+//! The files that a command names, for the Mac with the records: part 6 of docs/mac-agreement.md.
+//!
+//! **Only what the fixed list marks is opened**, by this process, with the rights of the agent that started it. All of it is read before
+//! anything is sent, and what was read is what is sent. An error is for the agent, and then nothing was done.
+
+use super::list::Takes;
+use super::words::Sent;
+use serde::de::IgnoredAny;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
+
+/// The files of one call: how many bytes together, and how many files.
+const BYTES: u64 = 64 << 20;
+const MANY: usize = 1000;
+
+pub struct Files {
+    /// What the line says of each.
+    pub list: Vec<Value>,
+    pub contents: Vec<Vec<u8>>,
+    /// Which of them is standard input.
+    pub stdin: Option<usize>,
+    pub places: Places,
+    left: u64,
+    there: String,
+}
+
+/// What the agent wrote before the name of a file, by the place of its argument: `run/` of `run/evidence.json`, and of `--dir run`.
+#[derive(Clone, Default)]
+pub struct Places(BTreeMap<usize, String>);
+
+type Not = String;
+
+fn nothing(why: String) -> Not {
+    format!("{why}. Nothing was done.")
+}
+
+/// A path for a message, which is one line.
+fn shown(path: &str) -> String {
+    path.replace(char::is_control, "?")
+}
+
+fn cannot_be_read(path: &str, e: std::io::Error) -> Not {
+    nothing(format!("`{}` cannot be read: {e}", shown(path)))
+}
+
+impl Files {
+    /// Puts the numbers of the files in the place of their paths. `input` is what was read from standard input, for the next time.
+    pub fn of(sent: &mut Sent, there: &str, input: &mut Option<Vec<u8>>) -> Result<Files, Not> {
+        let mut all = Files {
+            list: vec![],
+            contents: vec![],
+            stdin: None,
+            places: Places::default(),
+            left: BYTES,
+            there: there.into(),
+        };
+        let text = |args: &[Value], n: usize| args[n][1].as_str().unwrap_or_default().to_string();
+        let is_input = |takes: &Takes, path: &str| {
+            matches!(takes, Takes::File { stdin: true, .. }) && path == "-"
+        };
+        let input_of = sent.marked.iter();
+        let input_of = input_of.filter(|(n, takes)| is_input(takes, &text(&sent.args, *n)));
+        if input_of.count() > 1 {
+            let why = "Only one argument can be `-`: there is one standard input";
+            return Err(nothing(why.into()));
+        }
+        // The contents of a file by the name of its argument, for those that name others.
+        let mut texts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut folders = vec![];
+        for (n, takes) in &sent.marked {
+            let path = text(&sent.args, *n);
+            match takes {
+                Takes::File { .. } => {
+                    let i = all.list.len();
+                    if is_input(takes, &path) {
+                        all.standard_input(input)?;
+                    } else {
+                        let name = Path::new(&path).file_name();
+                        let name = name.map(|n| n.to_string_lossy().into_owned());
+                        all.add(&name.unwrap_or_default(), &path, Path::new(&path))?;
+                        all.places.0.insert(*n, before_name(&path));
+                        sent.args[*n][1] = json!({ "file": i });
+                    }
+                    let name = sent.args[*n][0].as_str().unwrap_or_default();
+                    texts.insert(name.into(), i);
+                }
+                Takes::Folder(which) => folders.push((*n, path, which.clone())),
+                // One to write to. The other Mac says that this cannot be done yet.
+                _ => {}
+            }
+        }
+        for (name, which) in &sent.left_out {
+            // As the tool does it. It has its own words for a folder that is missing.
+            let beside = which.strip_prefix('@').and_then(|w| w.split_once(':'));
+            let place = beside.and_then(|(file, _)| {
+                let is_it = |(n, _): &&(usize, Takes)| sent.args[*n][0] == file;
+                let (n, _) = sent.marked.iter().find(is_it)?;
+                all.places.0.get(n)
+            });
+            if let Some(place) = place {
+                let n = sent.args.len();
+                folders.push((n, place.clone(), which.clone()));
+                sent.args.push(json!([name, null]));
+            }
+        }
+        for (n, folder, which) in folders {
+            let first = all.list.len();
+            let place = if folder.is_empty() || folder.ends_with('/') {
+                folder
+            } else {
+                format!("{folder}/")
+            };
+            match which.strip_prefix('@') {
+                Some(which) => all.named(&place, which, &texts)?,
+                None => all.each_folder(&place, which.trim_start_matches("*/"))?,
+            }
+            all.places.0.insert(n, place);
+            let which: Vec<usize> = (first..all.list.len()).collect();
+            sent.args[n][1] = json!({ "files": which });
+        }
+        Ok(all)
+    }
+
+    /// Those that the JSON of another argument names: `--file:evidence[].file,evidence[].thumb`.
+    fn named(
+        &mut self,
+        place: &str,
+        which: &str,
+        texts: &BTreeMap<String, usize>,
+    ) -> Result<(), Not> {
+        let Some((file, fields)) = which.split_once(':') else {
+            return Ok(());
+        };
+        let text = texts.get(file).map(|i| &self.contents[*i]);
+        // If it cannot be read, the tool says what is wrong with it.
+        let Some(v) = text.and_then(|t| serde_json::from_slice::<Value>(t).ok()) else {
+            return Ok(());
+        };
+        let mut names = BTreeSet::new();
+        for field in fields.split(',') {
+            let parts: Vec<_> = field.split('.').collect();
+            collect(&v, &parts, &mut names);
+        }
+        let mut seen = BTreeSet::new();
+        for name in &names {
+            let Some(plain) = plain(name) else {
+                return Err(outside(name, place));
+            };
+            let real = self.inside(place, &plain, name)?;
+            // For macOS `A.png` and `a.png` are nearly always one file, and the tool finds it by both.
+            if seen.insert((real.clone(), plain.to_lowercase())) {
+                self.add(&plain, &format!("{place}{plain}"), &real)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The file of this name in each folder of this one.
+    fn each_folder(&mut self, place: &str, file: &str) -> Result<(), Not> {
+        let folder = if place.is_empty() { "." } else { place };
+        let all = std::fs::read_dir(folder).and_then(|all| {
+            let names = all.map(|e| Ok(e?.file_name()));
+            names.collect::<std::io::Result<BTreeSet<_>>>()
+        });
+        for name in all.map_err(|e| cannot_be_read(without_end(folder), e))? {
+            let there = Path::new(folder).join(&name).join(file);
+            if there.symlink_metadata().is_err() {
+                continue;
+            }
+            let name = format!("{}/{file}", name.to_string_lossy());
+            let real = self.inside(place, &name, &name)?;
+            self.add(&name, &format!("{place}{name}"), &real)?;
+        }
+        Ok(())
+    }
+
+    /// Where it really is, if that is in the folder.
+    fn inside(&self, place: &str, plain: &str, name: &str) -> Result<PathBuf, Not> {
+        let folder = Path::new(if place.is_empty() { "." } else { place });
+        let path = format!("{place}{plain}");
+        let real = folder.canonicalize().and_then(|folder| {
+            let real = folder.join(plain).canonicalize()?;
+            Ok(real.starts_with(&folder).then_some(real))
+        });
+        let real = real.map_err(|e| cannot_be_read(&path, e))?;
+        real.ok_or_else(|| outside(name, place))
+    }
+
+    fn standard_input(&mut self, input: &mut Option<Vec<u8>>) -> Result<(), Not> {
+        let all = match input {
+            Some(all) => all.clone(),
+            None => {
+                let mut all = vec![];
+                let read = std::io::stdin()
+                    .lock()
+                    .take(BYTES + 1)
+                    .read_to_end(&mut all);
+                read.map_err(|e| nothing(format!("Standard input cannot be read: {e}")))?;
+                input.insert(all).clone()
+            }
+        };
+        let now = SystemTime::UNIX_EPOCH.elapsed();
+        self.stdin = Some(self.list.len());
+        self.take("stdin", "-", all, now.map_or(0, |d| d.as_secs() as i64))
+    }
+
+    /// `path` is as the agent knows it.
+    fn add(&mut self, name: &str, path: &str, real: &Path) -> Result<(), Not> {
+        let cannot = |e| cannot_be_read(path, e);
+        // One that is a pipe would wait here for good.
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(real)
+            .map_err(cannot)?;
+        let about = file.metadata().map_err(cannot)?;
+        if !about.is_file() {
+            return Err(nothing(format!("`{}` is no plain file", shown(path))));
+        }
+        if about.len() > self.left {
+            return Err(self.too_large(path));
+        }
+        let mut all = vec![];
+        // It can have grown.
+        let mut some = file.take(self.left + 1);
+        some.read_to_end(&mut all).map_err(cannot)?;
+        self.take(name, path, all, about.mtime())
+    }
+
+    fn take(&mut self, name: &str, path: &str, all: Vec<u8>, modified: i64) -> Result<(), Not> {
+        if name.contains(char::is_control) {
+            let path = shown(path);
+            return Err(nothing(format!(
+                "`{path}` has a name that cannot be sent to another Mac"
+            )));
+        }
+        if self.list.len() == MANY {
+            return Err(nothing(format!(
+                "This names more than 1,000 files, and no more can be sent to {} at once",
+                self.there
+            )));
+        }
+        let left = self.left.checked_sub(all.len() as u64);
+        self.left = left.ok_or_else(|| self.too_large(path))?;
+        self.list
+            .push(json!({ "name": name, "size": all.len(), "modified": modified }));
+        self.contents.push(all);
+        Ok(())
+    }
+
+    fn too_large(&self, path: &str) -> Not {
+        nothing(format!(
+            "`{}` makes this call too large: at most 64 MB of files can be sent to {} at once",
+            shown(path),
+            self.there
+        ))
+    }
+}
+
+/// `run/` of `run/evidence.json`.
+fn before_name(path: &str) -> String {
+    path[..path.rfind('/').map_or(0, |i| i + 1)].into()
+}
+
+fn without_end(place: &str) -> &str {
+    match place.trim_end_matches('/') {
+        "" if place.is_empty() => ".",
+        "" => "/",
+        some => some,
+    }
+}
+
+fn outside(name: &str, place: &str) -> Not {
+    let (name, folder) = (shown(name), shown(without_end(place)));
+    nothing(format!(
+        "`{name}` is not in the folder `{folder}`, and only files in it are sent"
+    ))
+}
+
+/// The same path without what means nothing, as the other Mac wants it. `None` if it could lead out of the folder.
+fn plain(name: &str) -> Option<String> {
+    let mut all = vec![];
+    for part in Path::new(name).components() {
+        match part {
+            Component::Normal(part) => all.push(part.to_str()?),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!all.is_empty()).then(|| all.join("/"))
+}
+
+/// The texts at `evidence[].file`. What is of another kind there is for the tool to judge.
+fn collect(v: &Value, parts: &[&str], names: &mut BTreeSet<String>) {
+    let Some((part, rest)) = parts.split_first() else {
+        names.extend(v.as_str().filter(|s| !s.is_empty()).map(String::from));
+        return;
+    };
+    match part.strip_suffix("[]") {
+        Some(part) => {
+            for v in v[part].as_array().into_iter().flatten() {
+                collect(v, rest, names);
+            }
+        }
+        None => collect(&v[*part], rest, names),
+    }
+}
+
+impl Places {
+    /// The paths of the agent in the place of those in the folder of the call, which are of the other Mac.
+    pub fn put_back(&self, folder: &str, all: Vec<u8>) -> Vec<u8> {
+        // macOS has two names for some folders, and tools print either.
+        let folder = folder.strip_prefix("/private").unwrap_or(folder);
+        if !folder.starts_with('/') || folder.len() < 2 {
+            return all;
+        }
+        let Some(first) = find(&all, folder.as_bytes()) else {
+            return all;
+        };
+        let is_json = is_json(&all);
+        let here = std::env::current_dir().unwrap_or_default();
+        let here = here.to_string_lossy();
+        let mut new = Vec::with_capacity(all.len());
+        let mut rest = &all[..];
+        let mut next = Some(first);
+        while let Some(at) = next {
+            let before = &rest[..at];
+            new.extend(before.strip_suffix(b"/private").unwrap_or(before));
+            rest = &rest[at + folder.len()..];
+            let (path, used) = self.path(rest).unwrap_or((&here, 0));
+            if is_json {
+                let text = json!(path).to_string();
+                new.extend(&text.as_bytes()[1..text.len() - 1]);
+            } else {
+                new.extend(path.as_bytes());
+            }
+            rest = &rest[used..];
+            next = find(rest, folder.as_bytes());
+        }
+        new.extend(rest);
+        new
+    }
+
+    /// For `/2/shots/a.png` the path before `shots`, and how much of this it stands for.
+    fn path(&self, rest: &[u8]) -> Option<(&str, usize)> {
+        let digits = rest.strip_prefix(b"/")?;
+        let n = digits.iter().take_while(|b| b.is_ascii_digit()).count();
+        let number = std::str::from_utf8(&digits[..n]).ok()?.parse().ok()?;
+        let place = self.0.get(&number)?;
+        match digits.get(n) {
+            Some(b'/') => Some((place, n + 2)),
+            _ => Some((without_end(place), n + 1)),
+        }
+    }
+}
+
+fn find(all: &[u8], what: &[u8]) -> Option<usize> {
+    let mut from = 0;
+    loop {
+        from += all[from..].iter().position(|b| *b == what[0])?;
+        if all[from..].starts_with(what) {
+            return Some(from);
+        }
+        from += 1;
+    }
+}
+
+/// One value, or several one after the other, as tools print them for a program.
+fn is_json(all: &[u8]) -> bool {
+    let first = all.iter().find(|b| !b.is_ascii_whitespace());
+    let mut values = serde_json::Deserializer::from_slice(all).into_iter::<IgnoredAny>();
+    matches!(first, Some(b'{' | b'[' | b'"')) && values.all(|v| v.is_ok())
+}

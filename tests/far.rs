@@ -42,21 +42,35 @@ impl Approved for Macs {
 
 /// The link. It answers as the real one: at once, with a stream or with why there is none.
 struct Link {
+    /// The commands that it says it has. It takes no call then.
+    lists: Mutex<Option<String>>,
     records: Arc<dyn Answers>,
     down: AtomicBool,
     connection: AtomicU64,
-    streams: Mutex<Vec<UnixStream>>,
+    /// Those that are answered at the moment.
+    streams: Arc<Mutex<Vec<(u64, UnixStream)>>>,
     /// How often a stream was asked for, also while there is no link.
     opened: AtomicU64,
     /// Of the next answer only so many bytes arrive.
     cut_after: Mutex<Option<usize>>,
-    /// All that was said to the other Mac.
+    /// Of the next stream only so much is taken.
+    takes: Mutex<Option<Stops>>,
+    /// All lines that were said to the other Mac.
     said: Arc<Mutex<Vec<u8>>>,
     /// The next stream breaks before anything of it arrives.
     loses_next: AtomicBool,
 }
 
-struct Cut(Socket<UnixStream>, Option<usize>, Arc<Mutex<Vec<u8>>>);
+/// Bytes until the end of what is taken, and what lets it go on. With nothing it breaks there.
+type Stops = (usize, Option<Arc<AtomicBool>>);
+
+struct Cut(
+    Socket<UnixStream>,
+    Option<usize>,
+    /// The first line is written down here.
+    Option<Arc<Mutex<Vec<u8>>>>,
+    Option<Stops>,
+);
 
 impl Read for Cut {
     fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
@@ -77,8 +91,32 @@ impl Read for Cut {
 
 impl Write for Cut {
     fn write(&mut self, all: &[u8]) -> std::io::Result<usize> {
+        let mut all = all;
+        if let Some((left, goes_on)) = &mut self.3 {
+            if *left == 0 {
+                let Some(goes_on) = goes_on else {
+                    self.0 .0.shutdown(std::net::Shutdown::Both)?;
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                };
+                while !goes_on.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                self.3 = None;
+            } else {
+                all = &all[..all.len().min(*left)];
+                *left -= all.len();
+            }
+        }
         let n = self.0.write(all)?;
-        self.2.lock().unwrap().extend(&all[..n]);
+        if let Some(said) = &self.2 {
+            let end = all[..n].iter().position(|b| *b == b'\n');
+            let mut said = said.lock().unwrap();
+            said.extend(&all[..end.map_or(n, |e| e + 1)]);
+            drop(said);
+            if end.is_some() {
+                self.2 = None;
+            }
+        }
         Ok(n)
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -97,24 +135,46 @@ impl Stream for Cut {
 
 impl Road for Link {
     fn open(&self) -> Result<Box<dyn Stream>, Refused> {
-        self.opened.fetch_add(1, SeqCst);
+        let id = self.opened.fetch_add(1, SeqCst);
         if self.down.load(SeqCst) {
             return Err(Refused::new(Code::Unavailable, "Tower cannot be reached"));
         }
         let (ours, theirs) = UnixStream::pair().unwrap();
+        if let Some(commands) = self.lists.lock().unwrap().clone() {
+            std::thread::spawn(move || {
+                let mut asked = String::new();
+                let _ = Socket(&theirs).read_to_string(&mut asked);
+                let list = json!({ "list": { "commands": commands, "tools": [] } });
+                let _ = (&theirs).write_all(format!("{list}\n").as_bytes());
+            });
+            return Ok(Box::new(Cut(
+                Socket(ours),
+                None,
+                Some(self.said.clone()),
+                None,
+            )));
+        }
         if self.loses_next.swap(false, SeqCst) {
             // What is written goes nowhere.
             std::thread::spawn(move || {
                 let _ = Socket(theirs).read_to_end(&mut vec![]);
             });
-            return Ok(Box::new(Cut(Socket(ours), Some(0), self.said.clone())));
+            let said = Some(self.said.clone());
+            return Ok(Box::new(Cut(Socket(ours), Some(0), said, None)));
         }
         let copy = theirs.try_clone().unwrap();
-        self.streams.lock().unwrap().push(copy);
+        self.streams.lock().unwrap().push((id, copy));
         let (records, n) = (self.records.clone(), self.connection.load(SeqCst));
-        std::thread::spawn(move || records.serve(LAPTOP, n, Box::new(Socket(theirs))));
+        let streams = self.streams.clone();
+        std::thread::spawn(move || {
+            records.serve(LAPTOP, n, Box::new(Socket(theirs)));
+            // As on the link: whoever still writes to one that is done gets an error.
+            streams.lock().unwrap().retain(|(of, _)| *of != id);
+        });
         let cut = self.cut_after.lock().unwrap().take();
-        Ok(Box::new(Cut(Socket(ours), cut, self.said.clone())))
+        let takes = self.takes.lock().unwrap().take();
+        let said = Some(self.said.clone());
+        Ok(Box::new(Cut(Socket(ours), cut, said, takes)))
     }
 }
 
@@ -132,7 +192,7 @@ impl Link {
     fn cut(&self) {
         self.down.store(true, SeqCst);
         self.records.broke(self.connection.load(SeqCst));
-        for s in self.streams.lock().unwrap().drain(..) {
+        for (_, s) in self.streams.lock().unwrap().drain(..) {
             // Not `Both`: macOS refuses that once the other side has said everything, and then nothing breaks. One that has ended
             // already refuses this, too.
             let _ = s.shutdown(std::net::Shutdown::Write);
@@ -181,6 +241,18 @@ impl Two {
     }
 
     fn with(launcher: &Path) -> Two {
+        Two::of(launcher, &["floor"])
+    }
+
+    /// With the two that take files.
+    fn desks() -> Two {
+        let launcher = Path::new(env!("CARGO_BIN_EXE_launcher"));
+        let t = Two::of(launcher, &["floor", "review-desk", "drafting-desk"]);
+        t.opens_the_app();
+        t
+    }
+
+    fn of(launcher: &Path, tools: &[&str]) -> Two {
         let here = tempfile::tempdir_in(budget::short()).unwrap();
         let there = tempfile::tempdir_in(budget::short()).unwrap();
         let at = |p: &str| here.path().join(p);
@@ -200,18 +272,22 @@ impl Two {
         symlink(at(".millryte/launcher"), at("bin/millryte")).unwrap();
         std::fs::write(at(".millryte/mac.json"), joined().to_string()).unwrap();
 
-        let program = there.path().join("floor");
-        let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/far/tool.sh");
-        symlink(tool, &program).unwrap();
         let place = there.path().to_str().unwrap().to_string();
-        let tool = Tool {
-            program,
-            env: [("PLACE".into(), place)].into(),
+        let tool = |name: &&str| {
+            let program = there.path().join(name);
+            let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/far/tool.sh");
+            symlink(tool, &program).unwrap();
+            let tool = Tool {
+                program,
+                env: [("PLACE".into(), place.clone())].into(),
+            };
+            (name.to_string(), tool)
         };
+        let tools = tools.iter().map(tool).collect();
         let home = there.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let calls = Arc::new(Calls::open(&home).unwrap());
-        let runner = Runner::new(home, [("floor".into(), tool)].into(), calls.clone());
+        let runner = Runner::new(home, tools, calls.clone());
         let records = Records::new(runner, Macs, TOWER.into());
         let records: Arc<dyn Answers> = Arc::new(records);
         records.connected(1);
@@ -219,11 +295,13 @@ impl Two {
             records,
             down: false.into(),
             connection: 1.into(),
-            streams: Mutex::default(),
+            streams: Arc::default(),
             opened: 0.into(),
             cut_after: Mutex::default(),
+            takes: Mutex::default(),
             said: Arc::default(),
             loses_next: false.into(),
+            lists: Mutex::default(),
         };
         Two {
             here,
@@ -1079,6 +1157,19 @@ fn an_older_launcher_works_with_this_app_as_before() {
     t.say(":").is(69, &["Too many answers for this Mac"]);
 }
 
+/// It sends the path of a file as a text.
+#[test]
+#[ignore = "needs a launcher from before files, built for tests: OLD_LAUNCHER=<its path> cargo test --test far older -- --ignored"]
+fn an_older_launcher_hears_that_a_path_cannot_be_opened_there() {
+    let old = std::env::var_os("OLD_LAUNCHER").expect("OLD_LAUNCHER");
+    let t = Two::of(Path::new(&old), &["floor", "review-desk"]);
+    t.opens_the_app();
+    t.puts("a.md", "x");
+    let s = t.review(&["brief", "put", "--review", "7", "--file", "a.md"]);
+    s.is(64, &["Nothing was done."]);
+    assert_eq!((t.starts(), t.folders()), (0, 0));
+}
+
 #[test]
 fn an_unreadable_role_is_never_taken_for_normal() {
     let t = Two::new();
@@ -1200,14 +1291,6 @@ fn the_list_of_the_other_mac_counts() {
     assert_eq!(said.out, "ok\n", "{said:?}");
 }
 
-/// The list that the other Mac sent the last time.
-fn has_the_list(t: &Two, commands: &str) {
-    let kept = t.at(".millryte/mcp/commands.json");
-    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
-    let list = json!({ "format": 1, "mac": TOWER, "commands": commands });
-    std::fs::write(kept, list.to_string()).unwrap();
-}
-
 /// The tool of this Mac is `env`, which ends with 127 for a command that it does not find.
 const RAN_HERE: i32 = 127;
 
@@ -1234,7 +1317,7 @@ fn only_the_own_list_starts_a_tool_on_this_mac() {
             &["draft", "show", "--version", "2"],
         ),
     ] {
-        has_the_list(&t, theirs);
+        t.keeps_list(theirs);
         let s = said(t.command(tool, args).spawn().unwrap());
         assert_ne!(s.code, Some(RAN_HERE), "{theirs} {s:?}");
         match args[0] {
@@ -1245,7 +1328,7 @@ fn only_the_own_list_starts_a_tool_on_this_mac() {
     }
     // And what it starts here is not sent.
     let before = t.link.numbers("call");
-    has_the_list(&t, "read drafting-desk verify <DIR>\n");
+    t.keeps_list("read drafting-desk verify <DIR>\n");
     let mut verify = t.command("drafting-desk", &["verify", "x"]);
     assert_eq!(said(verify.spawn().unwrap()).code, Some(RAN_HERE));
     assert_eq!(t.link.numbers("call"), before);
@@ -1288,7 +1371,7 @@ fn what_the_user_hears_about_repeating_a_command_goes_by_the_own_list() {
         ),
     ] {
         let t = Two::alone();
-        has_the_list(&t, theirs);
+        t.keeps_list(theirs);
         let no = json!({ "refused": { "code": "not_approved", "text": ended } });
         plays(&t, vec![App::Cuts(0), App::Says(0, format!("{no}\n"))]);
         let s = t.floor(args);
@@ -1300,7 +1383,7 @@ fn what_the_user_hears_about_repeating_a_command_goes_by_the_own_list() {
 #[test]
 fn a_new_command_of_the_other_mac_is_sent() {
     let t = Two::alone();
-    has_the_list(&t, "write floor shout <BODY> --twice\n");
+    t.keeps_list("write floor shout <BODY> --twice\n");
     let ended =
         "{\"answer\":{\"state\":\"ended\",\"exit\":4,\"stdout\":3,\"stderr\":0}}\nok\n".into();
     plays(&t, vec![App::Says(0, ended)]);
@@ -1606,6 +1689,10 @@ fn an_answer_for_an_agent_has_only_what_an_answer_needs() {
             json!({ "error": error(-32601) }),
             gets("error", error(-32601)),
         ),
+        (
+            json!({ "error": error(-32602) }),
+            gets("error", error(-32602)),
+        ),
         // A request.
         (
             json!({ "result": result, "method": "sampling/createMessage", "params": {} }),
@@ -1884,4 +1971,510 @@ fn nothing_is_left_behind_in_the_folder_of_a_mac_alone() {
         all
     };
     assert_eq!(names(&t.at(".millryte")), ["app", "launcher", "lock"]);
+}
+
+/// Files that travel with a command: part 6.
+impl Two {
+    fn puts(&self, name: &str, bytes: impl AsRef<[u8]>) {
+        let at = self.at("work").join(name);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, bytes).unwrap();
+    }
+
+    fn review(&self, args: &[&str]) -> Said {
+        said(self.command("review-desk", args).spawn().unwrap())
+    }
+
+    /// With this on standard input.
+    fn review_with(&self, args: &[&str], input: &str) -> Said {
+        let mut c = self.command("review-desk", args);
+        let mut c = c.stdin(Stdio::piped()).spawn().unwrap();
+        let mut to = c.stdin.take().unwrap();
+        let input = input.to_owned();
+        std::thread::spawn(move || to.write_all(input.as_bytes()));
+        said(c)
+    }
+
+    /// The folders of calls on the other Mac.
+    fn folders(&self) -> usize {
+        let at = self.there.path().join("home/calls");
+        std::fs::read_dir(at).map_or(0, |d| d.count())
+    }
+
+    #[track_caller]
+    fn no_folder_stays(&self) {
+        let start = Instant::now();
+        while self.folders() > 0 {
+            assert!(start.elapsed() < LONG, "a folder is left");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// With the list that this Mac was sent the last time.
+    fn keeps_list(&self, commands: &str) {
+        let kept = self.at(".millryte/mcp/commands.json");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        let all = json!({ "format": 1, "mac": TOWER, "commands": commands });
+        std::fs::write(kept, all.to_string()).unwrap();
+    }
+}
+
+const PUT: [&str; 5] = ["evidence", "put", "--review", "7", "--file"];
+
+#[test]
+fn the_files_that_a_command_names_arrive_and_no_others() {
+    let t = Two::desks();
+    let named = json!({ "evidence": [
+        { "file": "shots/login.png", "thumb": "./shots//small.png" },
+        // Twice, once for nobody, and by another kind of value.
+        { "file": "shots/login.png", "thumb": null }, { "thumb": 7, "other": "secret" }, { "file": "ein Brot é.txt" },
+    ], "file": "secret" });
+    t.puts("run/evidence.json", named.to_string());
+    let bytes: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
+    t.puts("run/shots/login.png", &bytes);
+    t.puts("run/shots/small.png", "small");
+    t.puts("run/ein Brot é.txt", "");
+    t.puts("run/secret", "secret");
+    t.writes(
+        "does",
+        r#"cp -Rp "$HERE" all; (cd "$HERE"; find . -type f | sort); shift 3; echo "$*""#,
+    );
+    let s = t.review(&[&PUT[..], &["run/evidence.json"]].concat());
+    assert_eq!(s.code, Some(0), "{s:?}");
+    // `--dir` was left out, and is the folder of the file, as the tool would take it.
+    let words = "./1/evidence.json\n./2/ein Brot é.txt\n./2/shots/login.png\n./2/shots/small.png\n--file=run/evidence.json --dir=run\n";
+    assert_eq!(s.out, words);
+    let all = t.there.path().join("all");
+    assert_eq!(std::fs::read(all.join("2/shots/login.png")).unwrap(), bytes);
+    let changed = |p: PathBuf| {
+        let t = p.metadata().unwrap().modified().unwrap();
+        t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    };
+    let here = changed(t.at("work/run/evidence.json"));
+    assert_eq!(changed(all.join("1/evidence.json")), here);
+    t.no_folder_stays();
+
+    // JSON that nobody can read: only that file is sent, and the tool says what is wrong.
+    t.puts("run/evidence.json", "{");
+    t.writes("does", r#"(cd "$HERE"; find . -type f)"#);
+    let s = t.review(&[&PUT[..], &["run/evidence.json"]].concat());
+    assert_eq!(s.out, "./1/evidence.json\n");
+}
+
+#[test]
+fn the_paths_in_what_it_says_are_those_of_the_agent() {
+    let t = Two::desks();
+    t.puts("a \"b\"/x.json", "{}");
+    t.puts("x.json", "{}");
+    let says = r#"for a; do case $a in --file=*) f="${a#*=}" ;; --dir=*) d="${a#*=}" ;; esac; done
+        echo "read $f and ${f#/private}, not ${f%/*/*}/99/x"; echo "no $d/b.png, in $d." >&2"#;
+    t.writes("does", says);
+    let here = t.at("work").canonicalize().unwrap();
+    let s = t.review(&[&PUT[..], &["a \"b\"/x.json", "--dir", "."]].concat());
+    let f = "a \"b\"/x.json";
+    assert_eq!(
+        s.out,
+        format!("read {f} and {f}, not {}/99/x\n", here.display())
+    );
+    assert_eq!(s.err, "no ./b.png, in ..\n");
+    let s = t.review(&[&PUT[..], &["x.json"]].concat());
+    assert!(s.out.starts_with("read x.json and x.json, not "), "{s:?}");
+    assert_eq!(s.err, "no b.png, in ..\n");
+    // In JSON it has to stay JSON.
+    t.writes("does", r#"echo "{\"file\":\"${4#*=}\"}""#);
+    let s = t.review(&[&PUT[..], &[f, "--dir", ".", "--json"]].concat());
+    let v: Value = serde_json::from_str(&s.out).unwrap_or_else(|e| panic!("{e}: {s:?}"));
+    assert_eq!(v["file"], f);
+}
+
+#[test]
+fn what_cannot_be_sent_is_refused_before_anything_leaves_this_mac() {
+    let t = Two::desks();
+    let put = |file: &str, more: &[&str]| t.review(&[&PUT[..], &[file], more].concat());
+    let names = |file: &str| {
+        let all = json!({ "evidence": [{ "file": file }] });
+        t.puts("run/names.json", all.to_string());
+        put("run/names.json", &[])
+    };
+    t.puts("run/a.json", "{}");
+    t.puts("other/a.png", "x");
+    let large = std::fs::File::create(t.at("work/run/film.mov")).unwrap();
+    large.set_len((64 << 20) + 1).unwrap();
+    symlink(t.at("work/other/a.png"), t.at("work/run/link.png")).unwrap();
+    std::fs::create_dir_all(t.at("work/run/shots")).unwrap();
+    let pipe = std::ffi::CString::new(t.at("work/run/pipe").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let missing = "No such file or directory (os error 2). Nothing was done.";
+    let outside = "and only files in it are sent. Nothing was done.";
+    for (s, says) in [
+        (put("run/b.json", &[]), format!("review-desk: `run/b.json` cannot be read: {missing}")),
+        (names("shots/no.png"), format!("`run/shots/no.png` cannot be read: {missing}")),
+        (names("shots"), "`run/shots` is no plain file. Nothing was done.".into()),
+        (put("run", &[]), "`run` is no plain file. Nothing was done.".into()),
+        (put("run/pipe", &[]), "`run/pipe` is no plain file. Nothing was done.".into()),
+        (names("film.mov"), "`run/film.mov` makes this call too large: at most 64 MB of files can be sent to Tower at once. Nothing was done.".into()),
+        (names("../other/a.png"), format!("`../other/a.png` is not in the folder `run`, {outside}")),
+        (names("link.png"), format!("`link.png` is not in the folder `run`, {outside}")),
+        (names("/etc/passwd"), format!("`/etc/passwd` is not in the folder `run`, {outside}")),
+        (t.review(&["draft", "put", "--review", "7", "--file", "-", "--lint", "-"]), "Only one argument can be `-`: there is one standard input. Nothing was done.".into()),
+    ] {
+        s.is(64, &[&says]);
+    }
+    t.puts("a\nb.md", "x");
+    let s = t.review(&["brief", "put", "--review", "7", "--file", "a\nb.md"]);
+    s.is(
+        64,
+        &["`a?b.md` has a name that cannot be sent to another Mac. Nothing was done."],
+    );
+    let many: Vec<_> = (0..1000)
+        .map(|n| json!({ "file": format!("many/{n}") }))
+        .collect();
+    for n in 0..1000 {
+        t.puts(&format!("run/many/{n}"), "");
+    }
+    t.puts("run/names.json", json!({ "evidence": many }).to_string());
+    put("run/names.json", &[]).is(64, &["This names more than 1,000 files, and no more can be sent to Tower at once. Nothing was done."]);
+    let s = said(
+        t.command("drafting-desk", &["linear", "import", "--dir", "nowhere"])
+            .spawn()
+            .unwrap(),
+    );
+    s.is(64, &["`nowhere` cannot be read: No such file"]);
+    // With `--json` a program reads why.
+    let s = put("run/b.json", &["--json"]);
+    let v: Value = serde_json::from_str(&s.out).unwrap();
+    assert!(v["error"].as_str().unwrap().contains("cannot be read"));
+    assert_eq!(
+        (t.link.opened.load(SeqCst), t.starts(), t.folders()),
+        (0, 0, 0)
+    );
+}
+
+#[test]
+fn an_argument_without_a_mark_is_a_text_and_is_never_opened() {
+    let t = Two::desks();
+    t.puts("x.json", "{}");
+    let pipe = t.at("work/pipe");
+    let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+    // Whoever opened it would wait for good, or refuse it as no plain file.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    t.writes("does", r#"echo "$4""#);
+    let s = t.review(&[
+        "evidence",
+        "put",
+        "--review",
+        "7",
+        "--artifact",
+        "pipe",
+        "--file",
+        "x.json",
+    ]);
+    assert_eq!(s.out, "--artifact=pipe\n", "{s:?}");
+    let s = t.review(&[
+        "evidence",
+        "put",
+        "--review",
+        "7",
+        "--artifact",
+        "/etc/passwd",
+        "--file",
+        "x.json",
+    ]);
+    assert_eq!(s.out, "--artifact=/etc/passwd\n", "{s:?}");
+}
+
+#[test]
+fn a_folder_is_sent_by_its_pattern() {
+    let t = Two::desks();
+    for f in [
+        "bread/linear-links.jsonl",
+        "oven/linear-links.jsonl",
+        "oven/other",
+        "linear-links.jsonl",
+        "a/b/linear-links.jsonl",
+    ] {
+        t.puts(&format!("areas/{f}"), f);
+    }
+    t.writes("does", r#"(cd "$HERE"; find . -type f | sort); echo "$*""#);
+    let import = |dir: &str| {
+        said(
+            t.command(
+                "drafting-desk",
+                &["linear", "import", "--project", "x", "--dir", dir],
+            )
+            .spawn()
+            .unwrap(),
+        )
+    };
+    let want = "./1/bread/linear-links.jsonl\n./1/oven/linear-links.jsonl\nlinear import --project=x --dir=areas\n";
+    assert_eq!(import("areas").out, want);
+    assert_eq!(import("areas/").out, want);
+    // None is for the tool to say.
+    assert_eq!(
+        import("areas/bread").out,
+        "linear import --project=x --dir=areas/bread\n"
+    );
+    // Left out, it is left out.
+    let s = said(
+        t.command("drafting-desk", &["linear", "import", "--project", "x"])
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(s.out, "linear import --project=x\n");
+}
+
+#[test]
+fn standard_input_arrives_also_when_the_list_had_to_be_fetched_after_it_was_read() {
+    let t = Two::desks();
+    t.writes("does", r#"cat; echo "$4""#);
+    let brief = ["brief", "put", "--review", "7", "--file", "-"];
+    let s = t.review_with(&brief, "from here\n");
+    assert_eq!(s.out, "from here\n--file=-\n", "{s:?}");
+    // The kept list takes the address for one that has no value, so the first call is refused.
+    t.keeps_list("write review-desk evidence put --review= --file=<- --artifact --dir=<@--file:evidence[].file,evidence[].thumb [PAGE]\n");
+    t.puts("run/a.png", "picture");
+    t.writes("does", r#"cat; echo "$5"; cat "$HERE"/*/a.png"#);
+    let evidence = [
+        "evidence",
+        "put",
+        "--review",
+        "7",
+        "--file",
+        "-",
+        "--artifact",
+        "page",
+        "--dir",
+        "run",
+    ];
+    let input = r#"{"evidence":[{"file":"a.png"}]}"#;
+    let s = t.review_with(&evidence, input);
+    assert_eq!(s.out, format!("{input}--artifact=page\npicture"), "{s:?}");
+    assert_eq!((t.link.numbers("call").len(), t.starts()), (3, 2));
+    // One that takes none gets an empty one.
+    let mut c = t.command("floor", &["say", "cat; echo end"]);
+    let s = said(c.stdin(Stdio::piped()).spawn().unwrap());
+    assert_eq!(s.out, "end\n");
+}
+
+/// The other Mac could otherwise have any file of the user: it says which command it takes, and by which list.
+#[test]
+fn a_file_is_opened_only_where_the_list_of_this_app_has_it_whatever_the_other_list_says() {
+    let t = Two::desks();
+    t.puts("bakery/app/.env", "made up");
+    t.puts("run/names.json", r#"{"evidence":[],"note":"private.txt"}"#);
+    t.puts("run/private.txt", "made up");
+    t.puts("page", "made up");
+    t.writes("does", "echo ran");
+    let evidence = "write review-desk evidence put --review= --file=<-";
+    let new = ["session", "new", "--title", "x", "--project", "bakery"];
+    let project = "write drafting-desk session new --title= --project=";
+    let put = [&PUT[..], &["run/names.json"]].concat();
+    let artifact = [&put[..], &["--artifact", "page"]].concat();
+    let input = [&PUT[..], &["-", "--artifact", "-"]].concat();
+    let own = "--artifact= --dir=<@--file:evidence[].file,evidence[].thumb";
+    for (list, tool, args) in [
+        // A text that would be a folder, or a file.
+        (format!("{project}<*/.env"), "drafting-desk", &new[..]),
+        (format!("{project}<"), "drafting-desk", &new),
+        (
+            format!("{evidence} --artifact=< {own}").replace(" --artifact= ", " "),
+            "review-desk",
+            &artifact,
+        ),
+        (
+            format!("{evidence} --artifact=<- {own}").replace(" --artifact= ", " "),
+            "review-desk",
+            &input,
+        ),
+        // Another pattern, for a folder that was named and for one that was not.
+        (
+            format!("{evidence} --dir=<@--file:note"),
+            "review-desk",
+            &put,
+        ),
+        (
+            format!("{evidence} --dir=<@--file:note"),
+            "review-desk",
+            &[&put[..], &["--dir", "run"]].concat(),
+        ),
+        // Standard input, where this app only takes a file.
+        (
+            "write drafting-desk figure add --session= --png=<-".into(),
+            "drafting-desk",
+            &["figure", "add", "--session", "a", "--png", "-"],
+        ),
+        // A command that this app does not have.
+        (
+            "write review-desk evidence burn --file=<".into(),
+            "review-desk",
+            &["evidence", "burn", "--file", "page"],
+        ),
+    ] {
+        t.keeps_list(&format!("{list}\n"));
+        t.link.said.lock().unwrap().clear();
+        let before = t.starts();
+        let s = said(t.command(tool, args).spawn().unwrap());
+        // The other Mac had a new list, and with that one the command is an ordinary one.
+        let calls = t.link.numbers("call").len();
+        let refused = matches!(s.code, Some(64 | 77));
+        assert_eq!(calls, usize::from(!refused), "{list}: {s:?}");
+        assert_eq!(t.starts() - before, calls, "{list}: {s:?}");
+        let line = String::from_utf8(t.link.said.lock().unwrap().clone()).unwrap();
+        for name in [".env", "private.txt", "\"name\":\"page\""] {
+            assert!(!line.contains(name), "{list}: {line}");
+        }
+        // If it still says so when it is asked, nothing is sent at all.
+        *t.link.lists.lock().unwrap() = Some(format!("{list}\n"));
+        t.keeps_list(&format!("{list}\n"));
+        t.link.said.lock().unwrap().clear();
+        let s = said(t.command(tool, args).spawn().unwrap());
+        s.is(77, &["Update Millryte on this Mac. Nothing was done."]);
+        assert_eq!(t.link.numbers("call"), Vec::<String>::new());
+        *t.link.lists.lock().unwrap() = None;
+    }
+}
+
+/// The command is then sent by the list of this app, with the files that this one marks and no other.
+#[test]
+fn a_command_that_the_other_list_starts_here_sends_only_the_files_of_the_own_list() {
+    let t = Two::desks();
+    t.puts(
+        "run/names.json",
+        r#"{"evidence":[{"file":"a.png"}],"note":"private.txt"}"#,
+    );
+    t.puts("run/a.png", "picture");
+    t.puts("run/private.txt", "made up");
+    t.puts("page", "made up");
+    t.writes("does", r#"(cd "$HERE"; find . -type f | sort); echo "$*""#);
+    let all = "--review= --file=<- --artifact=< --dir=<@--file:note";
+    for list in [
+        format!("here review-desk evidence put {all}\n"),
+        format!("here review-desk evidence put {all}\nwrite review-desk evidence put now\n"),
+    ] {
+        t.keeps_list(&list);
+        t.link.said.lock().unwrap().clear();
+        let s = t.review(&[&PUT[..], &["run/names.json", "--artifact", "page"]].concat());
+        assert_eq!(s.code, Some(0), "{list}: {s:?}");
+        assert!(
+            s.out
+                .starts_with("./1/names.json\n./3/a.png\nevidence put ")
+                && s.out.contains("--artifact=page"),
+            "{list}: {s:?}"
+        );
+        let line = String::from_utf8_lossy(&t.link.said.lock().unwrap()).into_owned();
+        assert!(!line.contains("made up"), "{list}: {line}");
+    }
+}
+
+/// Whoever writes it can take minutes, and the call would be too old before it was sent.
+#[test]
+fn the_time_to_start_counts_from_when_standard_input_was_read() {
+    let t = Two::desks();
+    t.writes("does", "cat");
+    let args = ["brief", "put", "--review", "7", "--file", "-"];
+    let mut c = t.command("review-desk", &args);
+    let mut c = c.stdin(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+    c.stdin.take().unwrap().write_all(b"slowly").unwrap();
+    assert_eq!(said(c).out, "slowly");
+    let line = String::from_utf8(t.link.said.lock().unwrap().clone()).unwrap();
+    let calls = line
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap());
+    let within = calls.filter_map(|l| l["call"]["start_within"].as_u64());
+    // Of 60, and rounded down.
+    assert!(within.min().unwrap() > 56, "{line}");
+}
+
+#[test]
+fn a_break_inside_the_files_leaves_nothing_and_runs_nothing() {
+    let t = Two::desks();
+    t.puts("run/a.json", "x".repeat(3_000_000));
+    t.writes("does", "echo done");
+    let put = [&PUT[..], &["run/a.json"]].concat();
+    t.some_time_later();
+    for at in [1, 400, 1_000, 2_000_000] {
+        *t.link.takes.lock().unwrap() = Some((at, None));
+        let s = t.review(&put);
+        s.is(75, &["The link to Tower broke before the call arrived. Nothing was done. You can run it again."]);
+        t.no_folder_stays();
+    }
+    assert_eq!(t.starts(), 0);
+    assert_eq!(t.review(&put).out, "done\n");
+}
+
+#[test]
+fn a_command_that_is_ended_while_it_sends_files_never_runs() {
+    let t = Two::desks();
+    t.puts("run/a.json", "x".repeat(3_000_000));
+    let goes_on = Arc::new(AtomicBool::new(false));
+    *t.link.takes.lock().unwrap() = Some((1_000_000, Some(goes_on.clone())));
+    let mut c = t
+        .command("review-desk", &[&PUT[..], &["run/a.json"]].concat())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while t.folders() == 0 {
+        assert!(start.elapsed() < LONG, "nothing arrives");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    c.kill().unwrap();
+    c.wait().unwrap();
+    goes_on.store(true, SeqCst);
+    let number = t.link.numbers("call")[0].clone();
+    t.hears_stop(&number);
+    t.no_folder_stays();
+    assert_eq!(t.starts(), 0);
+}
+
+/// The app then says why while the launcher is still writing.
+#[test]
+fn a_refusal_is_heard_although_the_files_were_not_all_taken() {
+    let t = Two::desks();
+    t.puts("run/a.json", vec![b'x'; 30 << 20]);
+    // A list from another day has an option that the other Mac does not know.
+    t.keeps_list("write review-desk evidence put --review= --file=<- --burn\n");
+    let s = t.review(&[&PUT[..], &["run/a.json", "--burn"]].concat());
+    s.is(77, &["Nothing was done."]);
+    assert_eq!(t.link.numbers("call").len(), 1);
+    assert_eq!((t.starts(), t.folders()), (0, 0));
+}
+
+#[test]
+fn as_many_bytes_as_may_go_arrive() {
+    let t = Two::desks();
+    t.puts("run/a.json", vec![b'x'; 64 << 20]);
+    t.writes("does", r#"wc -c < "$HERE/1/a.json""#);
+    let s = t.review(&["brief", "put", "--review", "7", "--file", "run/a.json"]);
+    assert_eq!(s.out.trim(), (64 << 20).to_string(), "{s:?}");
+    // The kept answer has the folder, too, and it is gone.
+    t.no_folder_stays();
+}
+
+#[test]
+fn on_a_mac_alone_a_command_with_files_is_the_same_as_ever() {
+    let t = Two::alone();
+    std::fs::remove_file(t.at(".millryte/mac.json")).unwrap();
+    let tool = t.at("M.app/Contents/Helpers/review-desk");
+    std::fs::remove_file(&tool).unwrap();
+    symlink("/bin/echo", &tool).unwrap();
+    // Nothing is read or looked for, also not what is missing, and no word is changed.
+    let s = t.review(&[
+        "evidence",
+        "put",
+        "--file",
+        "nowhere/a.json",
+        "--lint",
+        "-",
+        "--dir=..",
+    ]);
+    assert_eq!(
+        (s.code, &*s.out, &*s.err),
+        (
+            Some(0),
+            "evidence put --file nowhere/a.json --lint - --dir=..\n",
+            ""
+        )
+    );
+    assert!(!t.at(".millryte/calls").exists());
 }
