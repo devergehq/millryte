@@ -7,7 +7,7 @@
 //! So `put_aside` can be called again after any stop, and does what is left to do. `put_back` comes before `mac.json` says otherwise, and
 //! after a stop in the middle of it `put_aside` undoes it. See "Old records" in docs/app.md.
 
-use crate::config::Config;
+use crate::config::{Config, ToolConfig};
 use crate::update::look::Quiet;
 use crate::update::release::sha256;
 use crate::update::store::{self, Problem};
@@ -81,6 +81,16 @@ pub struct Old {
     pub waits: Option<String>,
     /// The titles of the tools whose records were not the same after they had been set aside.
     pub differs: Vec<String>,
+    /// Why leaving stopped after some had come back, until all are set aside again. This Mac is still joined.
+    #[serde(default)]
+    pub not_left: Option<String>,
+}
+
+impl Old {
+    /// They are not all in one place.
+    pub fn is_unfinished(&self) -> bool {
+        self.waits.is_some() || self.not_left.is_some()
+    }
 }
 
 fn all(home: &Path) -> PathBuf {
@@ -325,6 +335,31 @@ fn is_placeholder(at: &Path) -> std::io::Result<bool> {
         }
     }
     Ok(note)
+}
+
+/// For a tool that is about to start on this Mac's own records: why it cannot, if they are still set aside. `mac.json` was lost, or an older
+/// one was put in its place. Without this the tool would only say that it cannot open its store.
+pub fn left_behind(home: &Path, tool: &ToolConfig) -> Option<String> {
+    let (store, title) = (tool.store_path().ok()?, &tool.title);
+    let folder = store.parent()?;
+    if !is_placeholder(folder).unwrap_or(false) {
+        return None;
+    }
+    let found = std::fs::read_dir(all(home)).into_iter().flatten().flatten();
+    let kept = found.map(|e| e.path().join(&tool.name));
+    let has_records = |k: &PathBuf| k.is_dir() && !is_placeholder(k).unwrap_or(true);
+    let place = folder.display();
+    Some(match kept.filter(has_records).max() {
+        Some(kept) => format!(
+            "This Mac's own records of {title} are in {}. They were set aside when this Mac joined another one, and mac.json does not say \
+             that any more. To use them here, put that folder in the place of {place}, and start {title} again",
+            kept.display()
+        ),
+        None => format!(
+            "{place} was made when this Mac joined another one, and mac.json does not say that any more. This Mac had no records of {title}. \
+             Delete that folder, and start {title} again"
+        ),
+    })
 }
 
 /// The rows of each table and the hash of each file. The store itself is only read as a file, and SQLite sees a clone of it: opening the

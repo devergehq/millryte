@@ -640,6 +640,7 @@ mod tests {
                 "join-again",
                 "wrong",
                 "own-records-wait",
+                "not-left",
             ];
             assert_eq!(s.needs_attention(), calls.contains(&name), "{name}");
             assert_eq!(says(&s).contains("another Mac"), s.needs_attention());

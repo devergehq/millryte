@@ -369,7 +369,8 @@ each table had, and the size and checksum of each store. `mac.json` names the fo
 | `about.json` says that it is finished | Nothing to do |
 
 Leaving goes the other way round: the folders come back first, and then `mac.json` says `records`. **A stop in between means that this Mac is
-still joined**, so the next start sets aside again what had come back, and the user can leave once more.
+still joined**, so the next start sets aside again what had come back, and the user can leave once more. If leaving stops halfway without a
+stop of the app, the menu says so, and the app sets the rest aside again at once.
 
 - **What stays in the old place can only be read**, and has a note that says where the records are. So a tool that is started by hand makes no
   new store there.
@@ -381,6 +382,10 @@ still joined**, so the next start sets aside again what had come back, and the u
 - New records in the old place are never moved or deleted. Leaving is refused, and names them.
 - **An update on a joined Mac touches no store** and makes no copy of one. A store that was set aside is brought up to date by its tool, at the
   first start after leaving.
+- **A tool starts on what `mac.json` says at that moment**, read once for the role and the id. If it cannot be read, no tool starts.
+- **If `mac.json` is lost while this Mac is joined**, the next start takes it for a Mac that never joined one. Then no tool starts whose place
+  still has the small folder, and the menu says where its records are. To use them, for example for the Floor:
+  `chmod u+w <the small folder>`, `rm -r <the small folder>`, and `mv <the records> <the place of the small folder>`.
 - `~/.millryte/calls.db` stays where it is. It is about this Mac, not about its records.
 - The folder is deleted when this Mac has left and nothing but the small folders is in it. One with records in it is never deleted.
 

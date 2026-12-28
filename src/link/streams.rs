@@ -691,13 +691,17 @@ mod tests {
             removed: false,
             more: Default::default(),
         };
-        let c = connected();
+        let (c, again) = (connected(), records.clone());
         let by = Instant::now() - Duration::from_millis(1);
         let done = joined(&link.0, (0, by), &c.here, records, Key::generate());
         let late = NotJoined::NotSaved(words::NOT_READY.into());
         assert_eq!(done, Err(late));
         c.rt.block_on(c.there.closed());
         assert_eq!(net::closed(&c.there), Some(why::LEFT));
+        // With records of its own it is told what has taken the time.
+        let key = Key::generate();
+        let late = super::super::joined::write_joined(&link.0, (0, by), again, &key, Some("x"));
+        assert_eq!(late, Err(NotJoined::OwnRecords(words::TOO_LONG.into())));
         assert!(!link.handle().joined() && !dir.path().join("mac.json").exists());
     }
 

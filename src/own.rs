@@ -24,16 +24,19 @@ pub trait Own: Send + Sync {
     /// them. `write` says whether that is written: if not, nothing is moved. If `mac.json` names a folder already, it goes on from there
     /// and does not call `write`.
     ///
+    /// `wanted` is asked when nobody else is moving them any more, and before anything is held: the user can have left meanwhile.
+    ///
     /// **An error means that nothing was written.** After that, this Mac has joined, and what goes wrong is in `Old::waits`. `None`:
-    /// `write` has said no.
+    /// `wanted` or `write` has said no.
     fn set_aside(
         &self,
         until: Instant,
+        wanted: &dyn Fn() -> bool,
         write: &mut dyn FnMut(&str) -> bool,
     ) -> Result<Option<Old>, String>;
 
     /// Holds all still, puts the records back, and has `write` put the role `records` into `mac.json`. If that is not written, they are set
-    /// aside again. An error means that this Mac is joined as before.
+    /// aside again. An error means that this Mac is joined as before. If they could not all be set aside again, `now` says so.
     fn put_back(&self, write: &mut dyn FnMut() -> bool) -> Result<(), String>;
 
     /// What `mac.json` and the disk say now, and whether nothing is left to do. `None`: this Mac uses its own records.
@@ -104,6 +107,7 @@ impl Records {
             differs: differ.map(|k| title(&k.tool)).collect(),
             folder: archive,
             waits,
+            not_left: None,
         }
     }
 }
@@ -123,9 +127,13 @@ impl Own for Records {
     fn set_aside(
         &self,
         until: Instant,
+        wanted: &dyn Fn() -> bool,
         write: &mut dyn FnMut(&str) -> bool,
     ) -> Result<Option<Old>, String> {
         let _one = self.one.lock().unwrap();
+        if !wanted() {
+            return Ok(None);
+        }
         let (home, tools) = (&self.config.home, self.tools()?);
         let places = self.places()?;
         let named = self.away()?.and_then(|a| a.archive);

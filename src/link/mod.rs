@@ -196,7 +196,7 @@ impl LinkStatus {
             .joined
             .as_ref()
             .is_some_and(|j| j.state.needs_attention());
-        let waits = self.old.as_ref().is_some_and(|o| o.waits.is_some());
+        let waits = self.old.as_ref().is_some_and(Old::is_unfinished);
         self.wrong.is_some()
             || asks
             || waits
@@ -921,12 +921,13 @@ impl Inner {
         let (Some(own), false) = (&self.with.own, self.quits.load(SeqCst)) else {
             return true;
         };
+        let wanted = || self.lock().is_joined();
         // From before folders were set aside: it has none yet.
         let mut name = |archive: &str| {
             let mut s = self.lock();
             s.is_joined() && s.keep(self, |b| b.set_archive(archive)).is_ok()
         };
-        let tried = own.set_aside(std::time::Instant::now() + own::TRY, &mut name);
+        let tried = own.set_aside(std::time::Instant::now() + own::TRY, &wanted, &mut name);
         let mut s = self.lock();
         if !s.is_joined() {
             // The user has left the other Mac meanwhile, or the app ends.
@@ -934,8 +935,12 @@ impl Inner {
             return true;
         }
         let waits = match tried {
-            Ok(Some(old)) => {
-                let waits = old.waits.is_some();
+            Ok(Some(mut old)) => {
+                // Asked again: the user can have tried to leave since, and that can have stopped halfway.
+                let waits = old.waits.is_some() || own.now().is_some_and(|(_, done)| !done);
+                if waits {
+                    old.not_left = s.old.take().and_then(|o| o.not_left);
+                }
                 s.old = Some(old);
                 waits
             }

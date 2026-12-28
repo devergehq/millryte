@@ -737,3 +737,64 @@ fn an_open_store_at_a_start_is_named_and_the_mac_stays_joined() {
     mac.all_run();
     mac.are_back(&TOOLS);
 }
+
+/// Too many open files, for example, or a file that is just being put back: one look at `mac.json` fails, and the next one does not.
+#[test]
+fn a_mac_json_that_cannot_be_read_for_a_moment_starts_no_tool_on_a_joined_mac() {
+    let _budget = Budget::take(3);
+    let (hub, mut mac) = (Mac::new(), Mac::new());
+    mac.mark_records(&["floor"]);
+    mac.joins(&hub);
+    mac.are_aside(&["floor"]);
+    mac.ends();
+    let before = mac.ids("floor");
+    let file = mac.dir.path().join("home/mac.json");
+    let may = |m: u32| std::fs::set_permissions(&file, PermissionsExt::from_mode(m)).unwrap();
+    // A tool looks, then the login shell is asked for a `PATH`, and then the tool looks again. This shell makes the file whole.
+    let (shell, asked) = (mac.dir.path().join("shell"), mac.dir.path().join("asked"));
+    let text = format!(
+        "#!/bin/sh\nchmod 600 '{}'\ntouch '{}'\nexit 1\n",
+        file.display(),
+        asked.display()
+    );
+    std::fs::write(&shell, text).unwrap();
+    std::fs::set_permissions(&shell, PermissionsExt::from_mode(0o700)).unwrap();
+    may(0o000);
+    let env = [
+        ("SHELL", shell.to_str().unwrap()),
+        ("PATH", "/usr/bin:/bin"),
+    ];
+    mac.child = run_with(mac.dir.path(), mac.link, &env);
+    mac.all_elsewhere();
+    assert!(asked.exists(), "the first look has not failed");
+    assert_eq!(mac.ids("floor"), before, "it was started");
+}
+
+/// Deleted by hand, or everything but this file was put back from a backup.
+#[test]
+fn without_mac_json_a_tool_says_where_its_records_are() {
+    let _budget = Budget::take(3);
+    let (hub, mut mac) = (Mac::new(), Mac::new());
+    mac.mark_records(&["floor"]);
+    mac.joins(&hub);
+    mac.are_aside(&["floor"]);
+    mac.ends();
+    let (before, kept) = (mac.ids("floor"), mac.archive().join("floor"));
+    std::fs::remove_file(mac.dir.path().join("home/mac.json")).unwrap();
+    mac.child = run(mac.dir.path(), mac.link);
+    let now = mac.until("it is not refused", |s| s["tools"][0]["state"] == "refused");
+    let why = now["tools"][0]["reason"].as_str().unwrap();
+    assert!(why.contains(&kept.display().to_string()), "{why}");
+    assert_eq!(mac.ids("floor"), before, "it was started");
+    let text = mac.command(&["status"]).1;
+    assert!(text.contains(&kept.display().to_string()), "{text}");
+
+    // What it says helps.
+    let place = mac.dir.path().join("floor");
+    std::fs::set_permissions(&place, PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::remove_dir_all(&place).unwrap();
+    std::fs::rename(&kept, &place).unwrap();
+    mac.command(&["start", "floor"]);
+    mac.all_run();
+    assert_eq!(notes(&mac.store("floor"), "floor"), 1);
+}

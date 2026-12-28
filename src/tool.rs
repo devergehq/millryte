@@ -6,6 +6,7 @@
 use crate::config::{Timing, ToolConfig};
 use crate::health::{self, Health};
 use crate::link::keep;
+use crate::old_records;
 use crate::ports::{self, Listeners, Placeholder};
 use crate::spawn::{self, Exit, Program};
 use crate::status::{State, ToolStatus};
@@ -507,16 +508,21 @@ impl Machine {
         self.r.shared.lock().unwrap().status.state == State::Elsewhere
     }
 
-    /// Whether this Mac has joined another one. Then no tool starts (A12 of the agreement between two Macs), and its port says why. A file
-    /// that cannot be read is for `launch_with`, which starts nothing with it and says so.
-    fn is_away(&mut self) -> bool {
-        let to = keep::away(&self.r.home).ok().flatten().map(|a| a.to);
+    /// `to`: the Mac that this one has joined, as `mac.json` says. Then no tool starts (A12 of the agreement between two Macs), and its
+    /// port says why.
+    fn stays_down(&mut self, to: Option<String>) -> bool {
         if self.elsewhere != to {
             self.elsewhere = to;
             self.placeholder = None;
             self.not_running();
         }
-        self.elsewhere.is_some()
+        let Some(mac) = &self.elsewhere else {
+            return false;
+        };
+        let what = format!("Uses the records on {mac}");
+        self.phase = Phase::Down;
+        self.set(State::Elsewhere, &what, None);
+        true
     }
 
     // ------------------------------------------------------------ the process
@@ -535,14 +541,11 @@ impl Machine {
             };
             return self.set(State::Starting, "Starting", None);
         }
-        if self.is_away() {
-            self.phase = Phase::Down;
-            let mac = self.elsewhere.as_deref().unwrap_or_default();
-            return self.set(
-                State::Elsewhere,
-                &format!("Uses the records on {mac}"),
-                None,
-            );
+        // Only so that nothing is asked of the login shell for it. A file that cannot be read now says nothing, and `launch_with` decides.
+        if let Ok(away) = keep::away(&self.r.home) {
+            if self.stays_down(away.map(|a| a.to)) {
+                return;
+            }
         }
         if !self.r.tool.program.is_file() {
             self.phase = Phase::Down;
@@ -568,6 +571,14 @@ impl Machine {
             // Too many open files, for example. That passes, and it is tried again as after any other start that failed.
             Err(e) => return self.crashed(format!("it could not be started: {e}")),
         };
+        // From the same read as the id. Nothing starts on an answer from before.
+        if self.stays_down(mac.as_ref().and_then(|m| m.joined.clone())) {
+            return;
+        }
+        if let Some(why) = old_records::left_behind(&self.r.home, &self.r.tool) {
+            self.phase = Phase::Down;
+            return self.set(State::Refused, "Will not start", Some(why));
+        }
         self.placeholder = None;
         self.run += 1;
         match self.start(path, mac) {
@@ -585,7 +596,7 @@ impl Machine {
         }
     }
 
-    fn start(&self, path: &str, mac: Option<(String, String)>) -> Result<Child> {
+    fn start(&self, path: &str, mac: Option<keep::ThisMac>) -> Result<Child> {
         let (t, Some(ports)) = (&self.r.tool, &self.ports) else {
             return Err(std::io::ErrorKind::NotConnected.into());
         };
@@ -616,8 +627,8 @@ impl Machine {
             "hostname": self.hostname, "changes": self.r.changes, "end_sign_ins": false,
         });
         // Not there at all in normal mode.
-        if let Some((id, name)) = mac {
-            line["mac"] = serde_json::json!({ "id": id, "name": name });
+        if let Some(m) = mac {
+            line["mac"] = serde_json::json!({ "id": m.id, "name": m.name });
         }
         // If it has ended already this fails, and the news of its end says why.
         let _ = write.write_all(format!("{line}\n").as_bytes());

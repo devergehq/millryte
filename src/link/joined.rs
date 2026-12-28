@@ -210,8 +210,17 @@ impl Link {
                 Ok(())
             }
         };
-        i.lock().leaving = false;
-        held.and(done)
+        let mut s = i.lock();
+        s.leaving = false;
+        let left = held.and(done);
+        if let (Err(why), true) = (&left, s.is_joined()) {
+            let now = i.with.own.as_ref().and_then(|o| o.now());
+            if now.is_some_and(|(_, done)| !done) {
+                i.repair(&mut s);
+                s.old.get_or_insert_default().not_left = Some(why.clone());
+            }
+        }
+        left
     }
 }
 
@@ -487,7 +496,7 @@ pub(super) fn joined(
     };
     let held = match &i.with.own {
         // One that is joined already has set them aside before.
-        Some(own) if first => own.set_aside(by, &mut |name| write(Some(name))),
+        Some(own) if first => own.set_aside(by, &|| true, &mut |name| write(Some(name))),
         _ => {
             write(None);
             Ok(None)
@@ -517,7 +526,7 @@ pub(super) fn joined(
 }
 
 /// The step that decides. `archive` is the folder for this Mac's own records.
-fn write_joined(
+pub(super) fn write_joined(
     i: &Arc<Inner>,
     (no, by): (u64, Instant),
     records: Records,
@@ -531,7 +540,11 @@ fn write_joined(
         return Err(NotJoined::Refused);
     }
     if Instant::now() > by {
-        return Err(NotJoined::NotSaved(words::NOT_READY.into()));
+        // Nobody waits for calls any more by now. What has taken the time is the counting, if there was any.
+        return Err(match archive {
+            Some(_) => NotJoined::OwnRecords(words::TOO_LONG.into()),
+            None => NotJoined::NotSaved(words::NOT_READY.into()),
+        });
     }
     let not_saved = |e: std::io::Error| NotJoined::NotSaved(e.to_string());
     let mut b = match s.book() {

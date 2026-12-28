@@ -12,6 +12,10 @@ pub const NOT_READY: &str =
 pub const KEEPS_RECORDS: &str =
     "This Mac keeps the records of others, so it cannot join another one. Remove those Macs first";
 
+/// Without the last full stop.
+pub const TOO_LONG: &str =
+    "Counting this Mac's own records took too long, so it has not joined, and nothing was changed. Try again when this Mac is less busy";
+
 /// Before anything has begun.
 pub fn own_records(why: &str) -> String {
     format!("This Mac's own records could not be set aside, so it cannot join. {why}")
@@ -20,6 +24,12 @@ pub fn own_records(why: &str) -> String {
 /// What the user has to know about this Mac's own records, a paragraph each.
 pub fn old(o: &Old) -> Vec<String> {
     let mut all = vec![];
+    if let Some(why) = &o.not_left {
+        all.push(format!(
+            "Leaving is not finished: {why}. This Mac is still joined. Millryte is setting its own records aside again. After that you can \
+             leave once more."
+        ));
+    }
     if let Some(why) = &o.waits {
         all.push(format!(
             "This Mac's own records are not all set aside yet: {why}. Millryte keeps trying, and everything else works meanwhile."
@@ -319,7 +329,7 @@ pub fn lines(l: &LinkStatus) -> Vec<String> {
     }));
     all.extend(l.old.iter().flat_map(old));
     // The menu shows the folder in the Finder.
-    let done = |o: &&Old| o.waits.is_none() && !o.folder.as_os_str().is_empty();
+    let done = |o: &&Old| !o.is_unfinished() && !o.folder.as_os_str().is_empty();
     all.extend(l.old.iter().filter(done).map(|o| {
         format!(
             "This Mac's own records are set aside in {}",

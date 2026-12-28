@@ -233,7 +233,7 @@ fn approved(m: &Approved, all: &[Approved]) -> Entry {
 
 /// This Mac's own records are not all set aside.
 fn waits(l: &LinkStatus) -> bool {
-    l.old.as_ref().is_some_and(|o| o.waits.is_some())
+    l.old.as_ref().is_some_and(|o| o.is_unfinished())
 }
 
 /// Joined, and nothing for the user to see at once.
@@ -463,6 +463,12 @@ pub fn examples() -> Vec<(&'static str, Option<LinkStatus>)> {
             with_old(|o| o.waits = Some("floor (pid 812) still has a tool's data open".into())),
         ),
         (
+            "not-left",
+            with_old(|o| {
+                o.not_left = Some("/m/Floor could not be put back: Permission denied (os error 13)".into())
+            }),
+        ),
+        (
             "own-records-changed",
             with_old(|o| o.differs = vec!["Floor".into(), "Rulebook".into()]),
         ),
@@ -684,6 +690,7 @@ mod tests {
         assert_eq!(show("joined"), 0, "nothing is known of a folder");
         // Something waits for the user, and only then.
         assert!(of("own-records-wait").unwrap().needs_attention());
+        assert!(of("not-left").unwrap().needs_attention());
         assert!(!of("own-records-changed").unwrap().needs_attention());
         assert_eq!(clicks(of("leaving").as_ref()), []);
     }
@@ -764,6 +771,7 @@ mod tests {
                 "looking" => "Looking for studio.local",
                 "setting-aside" => "Joining Studio",
                 "own-records-wait" => "floor (pid 812) still has a tool's data open",
+                "not-left" => "Leaving is not finished: /m/Floor could not be put back",
                 "own-records-changed" => "The records of Floor and Rulebook changed",
                 "damaged" => "because they are damaged",
                 "leaving" => "Leaving Studio",
