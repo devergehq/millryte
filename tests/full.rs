@@ -49,6 +49,14 @@ impl Disk {
             while f.write_all(&vec![b'x'; size]).is_ok() {}
         }
     }
+    fn fill_but(&self, free: u64) {
+        self.fill();
+        let filler = self.at().join("filler");
+        let size = filler.metadata().unwrap().len();
+        let f = std::fs::File::options().write(true).open(filler).unwrap();
+        f.set_len(size - free).unwrap();
+        f.sync_all().unwrap();
+    }
 }
 
 impl Drop for Disk {
@@ -223,16 +231,42 @@ fn a_store_that_fills_the_disk_can_be_opened_again() {
             .unwrap();
     }
     drop(db);
-    d.fill();
-    // So much is free, and four times as much has to go.
-    let filler = d.at().join("filler");
-    let size = filler.metadata().unwrap().len();
-    let f = std::fs::File::options().write(true).open(&filler).unwrap();
-    f.set_len(size - (1 << 20)).unwrap();
-    f.sync_all().unwrap();
+    // Four times as much has to go.
+    d.fill_but(1 << 20);
     let calls = Calls::open(&home).unwrap();
     calls.tick().unwrap();
     drop(calls);
     let left = home.join("calls.db").metadata().unwrap().len();
     assert!(left < 1 << 20, "{left}");
+}
+
+/// An app that was killed has left a log that the store has no room to take in. That is no reason to refuse every call.
+#[test]
+#[ignore = "attaches a small disk image, which a stopped run would leave behind: cargo test --test full -- --ignored"]
+fn a_store_whose_log_cannot_be_emptied_can_be_opened_all_the_same() {
+    use millryte::across::calls::Calls;
+    let d = Disk::new("8m");
+    let home = d.at().join("home");
+    std::fs::create_dir(&home).unwrap();
+    drop(Calls::open(&home).unwrap());
+    let db = rusqlite::Connection::open(home.join("calls.db")).unwrap();
+    db.execute_batch(
+        "PRAGMA wal_autocheckpoint = 0;
+         INSERT INTO calls (id, mac, number, at, state) VALUES (1, 'a', 'b', 1, 'started');",
+    )
+    .unwrap();
+    for n in 0..48 {
+        db.execute("INSERT INTO said VALUES (1, 0, ?1, randomblob(65536))", [n])
+            .unwrap();
+    }
+    // Closing it would empty the log.
+    std::mem::forget(db);
+    let size = |name: &str| home.join(name).metadata().unwrap().len();
+    d.fill_but(1 << 18);
+    let calls = Calls::open(&home).unwrap();
+    assert!(size("calls.db-wal") > 3 << 20, "the log was emptied");
+    std::fs::remove_file(d.at().join("filler")).unwrap();
+    calls.tick().unwrap();
+    let left = (size("calls.db"), size("calls.db-wal"));
+    assert!(left.0 < 1 << 20 && left.1 == 0, "{left:?}");
 }

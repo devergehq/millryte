@@ -183,6 +183,8 @@ impl Calls {
         let (mut db, whole) = open(&at, now).map_err(|e| bad(&e))?;
         // Before anybody asks: the app can have been away for days.
         clean(&mut db, now).map_err(|e| bad(&e))?;
+        // A full disk can have no room for this, and that is no reason to refuse every call. `tick` tries it again.
+        let _ = forget(&db);
         let home = home.to_owned();
         let full = move || matches!(room(&home, 0), Err(Problem::NoSpace { .. }));
         Ok(Calls {
@@ -243,6 +245,8 @@ impl Calls {
             all.write_ends();
             all.db.execute("UPDATE whole SET alive = ?1", [now])?;
             clean(&mut all.db, now)?;
+            // Every time: the last app can have been killed just before this, or it did not work then.
+            forget(&all.db)?;
         }
         swept.and(self.sweep(false))
     }
@@ -696,7 +700,7 @@ fn sum_of(db: &Connection, key: (&str, &str)) -> rusqlite::Result<Option<Option<
     .optional()
 }
 
-/// Takes out what is too old.
+/// Takes out what is too old. The log still has it: see [`forget`].
 fn clean(db: &mut Connection, now: i64) -> rusqlite::Result<()> {
     let t = db.transaction()?;
     t.execute(
@@ -713,9 +717,7 @@ fn clean(db: &mut Connection, now: i64) -> rusqlite::Result<()> {
         "DELETE FROM carried WHERE NOT EXISTS (SELECT 1 FROM calls c WHERE c.mac = carried.mac AND c.number = carried.number)",
         [],
     )?;
-    t.commit()?;
-    // Every time: the last app can have been killed just before this, or it did not work then. So it does not matter if it does not work now.
-    forget(db).map(|_| ())
+    t.commit()
 }
 
 /// What was taken out is overwritten in the store, by `secure_delete`. The log beside it still has it, until it is emptied.
@@ -1583,7 +1585,7 @@ mod tests {
         let c = p.open();
         let a = runs(&c, LAPTOP, 1, 2, "Kuchen");
         c.lock().full = Box::new(|| true);
-        says(&c, &a, 1, "Kuchen");
+        says(&c, &a, 2, "Kuchen");
         assert_eq!(pieces(&c), 0);
         c.ended(&a, 0, (3 * PAGE, 0), [b"", b""]);
         assert_eq!(output(&c, LAPTOP, 1), Output::NoRoom);
