@@ -118,6 +118,13 @@ impl Supervisor {
         }
     }
 
+    /// Returns at once.
+    pub(crate) fn role_changed(&self) {
+        for t in &self.tools {
+            let _ = t.tx.send(Msg::Role);
+        }
+    }
+
     /// Take every port and start every tool. Returns at once.
     pub fn start(config: &Config, timing: Timing) -> Result<Supervisor> {
         Supervisor::with(config, timing, true)

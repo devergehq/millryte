@@ -35,6 +35,8 @@ pub enum Msg {
     /// show meanwhile. The sender hears back once there is no process.
     Hold(&'static str, Sender<()>),
     Release,
+    /// `mac.json` has just changed. After a join without leaving first, no `Hold` came before this.
+    Role,
     /// Whether the tool accepts changes, from now on and after every start.
     Changes(bool),
     /// The custom host name to run with, or none.
@@ -233,6 +235,10 @@ impl Runner {
                     m.release();
                     false
                 }
+                Some(Msg::Role) => {
+                    m.role_changed();
+                    false
+                }
                 Some(Msg::Changes(yes)) => {
                     m.r.changes = yes;
                     m.tell(&serde_json::json!({ "changes": yes }));
@@ -401,6 +407,14 @@ impl Machine {
         }
     }
 
+    /// Its port shows the pages of the Mac that this one has joined now. One that is held still looks when it is released, and every other
+    /// one at its next start.
+    fn role_changed(&mut self) {
+        if matches!(self.phase, Phase::Down) && self.is_elsewhere() {
+            self.launch();
+        }
+    }
+
     fn rename(&mut self, hostname: Option<String>) {
         if self.hostname != hostname {
             self.hostname = hostname;
@@ -503,9 +517,7 @@ impl Machine {
             let answers = match &self.elsewhere {
                 Some(away) => {
                     let (home, joining) = (self.r.home.clone(), away.joining.clone());
-                    let same = move |a: &keep::Away| a.joining == joining;
-                    // A file that cannot be read is no yes.
-                    let still = move || matches!(keep::away(&home), Ok(Some(a)) if same(&a));
+                    let still = move || keep::still(&home, &joining);
                     Placeholder::with(
                         l,
                         self.r.front.serves(Names {

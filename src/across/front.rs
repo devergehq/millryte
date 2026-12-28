@@ -26,11 +26,12 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result as Io, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Requests over the link at once, of all pages here together, and of one tool. A browser has six connections to each address at most. So
-/// four of them fit for each tool, and one tool's pages never take the room of the others.
+/// four of them fit for each tool, and two tools with all their pages open leave room for the others.
 const AT_ONCE: usize = 64;
 const OF_ONE: usize = 24;
 /// Connections to one port, also those that say nothing. Browsers open some in advance.
@@ -89,6 +90,8 @@ pub struct Front {
     road: OnceLock<Arc<dyn Road>>,
     /// Requests over the link now, by tool.
     places: Mutex<BTreeMap<String, usize>>,
+    /// Changes that the browser has given up, while the other Mac is told. If it does not listen, that takes minutes.
+    telling: AtomicUsize,
     waits: Waits,
 }
 
@@ -197,6 +200,15 @@ impl Read for Until<'_> {
     }
 }
 
+/// The way to the Mac that a request went to, and to no other one that this Mac has joined since.
+struct Same<'a>(&'a Front, &'a Names);
+
+impl Road for Same<'_> {
+    fn open(&self) -> Result<Box<dyn Stream>, Refused> {
+        self.0.opens(self.1)
+    }
+}
+
 impl Front {
     /// The way to the other Mac. Until it is there, every request hears that Millryte is starting.
     pub fn leads(&self, road: Arc<dyn Road>) {
@@ -219,8 +231,10 @@ impl Front {
             let _ = std::thread::Builder::new().spawn(move || {
                 let given_up = front.one(&names, &c, || alive.strong_count() > 0);
                 drop((c, one));
-                if let (Some((number, made)), Some(road)) = (given_up, front.road.get()) {
-                    super::pass::tell(&**road, &number, || Some(age(made)));
+                if let Some((number, made)) = given_up {
+                    let road = Same(&front, &names);
+                    super::pass::tell(&road, &number, || Some(age(made)));
+                    front.telling.fetch_sub(1, SeqCst);
                 }
             });
         }
@@ -260,6 +274,11 @@ impl Front {
         if !alive() {
             return None;
         }
+        // Not sent at all, rather than given up later without a word to the other Mac.
+        if !r.reads() && self.telling.load(SeqCst) >= AT_ONCE {
+            refused(Some(&r), too_many(names));
+            return None;
+        }
         // Before the body, which takes room.
         let Some(place) = self.place(&names.tool) else {
             refused(Some(&r), too_many(names));
@@ -279,6 +298,9 @@ impl Front {
             }
             self.change(names, &r, &body, c)
         };
+        if matches!(done, Ok(Some(_))) {
+            self.telling.fetch_add(1, SeqCst);
+        }
         drop(place);
         done.unwrap_or_else(|no| {
             refused(Some(&r), no);
@@ -458,7 +480,8 @@ impl Front {
             if is_gone(c) {
                 return None;
             }
-            if Instant::now() >= end {
+            // Nobody else knows the number, and one that says so would not say what became of the change.
+            if Instant::now() >= end || !(names.still)() {
                 return Some(unknown);
             }
             std::thread::sleep(self.waits.look);
@@ -553,6 +576,10 @@ fn request(
     let site = all("sec-fetch-site");
     if !matches!(site[..], [] | ["same-origin"] | ["none"]) && !(leads && site.len() == 1) {
         return theirs();
+    }
+    // It would stay in the browser at this address, also after this Mac has left the other one.
+    if all("sec-fetch-dest").contains(&"serviceworker") {
+        return Err(cannot(names));
     }
     if !methods.contains(&method) {
         let mut no = cannot(names);
@@ -652,7 +679,7 @@ fn head(names: &Names, r: &Request, status: u16, headers: &[Header], body: Size)
         } else if name == "set-cookie" {
             // Left out if it breaks a rule. The answer is shown all the same.
             if is_plain_cookie(value) {
-                let value = value.trim_start();
+                let value = for_now(value);
                 all += &format!("{name}: {}{value}\r\n", names.cookies);
             }
         } else if name == "location" {
@@ -708,6 +735,29 @@ fn is_plain_cookie(value: &str) -> bool {
         && one("samesite", "samesite=strict")
         && one("path", "path=/")
         && all.iter().all(|p| SAID.contains(&&*key(p)))
+}
+
+/// Without a life of its own, so that it ends with the browser. One that takes a cookie away still does.
+fn for_now(cookie: &str) -> String {
+    let (mut kept, mut age, mut date) = (vec![], None, None);
+    for part in cookie.split(';').map(str::trim) {
+        let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        match &*key.trim().to_ascii_lowercase() {
+            // The name of the cookie itself comes first.
+            "max-age" if !kept.is_empty() => age = Some(value.trim()),
+            "expires" if !kept.is_empty() => date = Some(value),
+            _ => kept.push(part),
+        }
+    }
+    let over = match age {
+        Some(age) => age == "0" || age.starts_with('-'),
+        // The usual way to say it with a date.
+        None => date.is_some_and(|d| d.contains("1970")),
+    };
+    if over {
+        kept.push("Max-Age=0");
+    }
+    kept.join("; ")
 }
 
 /// `head` without its end, and what holds for every answer here.
@@ -993,7 +1043,7 @@ mod tests {
     use crate::ports::{tests::hold_again, Placeholder};
     use std::net::{Ipv4Addr, TcpListener};
     use std::os::unix::net::UnixStream;
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 
     const LONG: Duration = Duration::from_secs(20);
@@ -1308,6 +1358,11 @@ mod tests {
             ("TRACE /", "", "405"),
             ("get /", "", "405"),
             ("GET /", "Content-Length: 1\r\n", "400"),
+            (
+                "GET /sw.js",
+                "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: same-origin\r\nSec-Fetch-Dest: serviceworker\r\n",
+                "400",
+            ),
             ("GET /", "Transfer-Encoding: chunked\r\n", "400"),
             ("POST /", "Transfer-Encoding: chunked\r\n", "400"),
             ("POST /", "Content-Length: +1\r\n", "400"),
@@ -1408,6 +1463,7 @@ mod tests {
     fn only_the_headers_on_the_list_are_given_and_nothing_is_kept_by_the_browser() {
         let h = Here::new();
         let c = h.asks("GET /", "", "");
+        const FLAGS: &str = "HttpOnly; SameSite=Strict; Path=/";
         let good = "a=1; HttpOnly; SameSite=Strict; Path=/";
         h.far().page(
             200,
@@ -1423,6 +1479,14 @@ mod tests {
                 [
                     "set-cookie",
                     "b=2; path=/; samesite=strict; httponly; Max-Age=0"
+                ],
+                [
+                    "Set-Cookie",
+                    format!("c=3; Max-Age=99; {FLAGS}; Expires=Fri, 01 Jan 2100 00:00:00 GMT")
+                ],
+                [
+                    "Set-Cookie",
+                    format!("expires=4; {FLAGS}; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
                 ],
                 ["Set-Cookie", format!("{good}; Domain=localhost")],
                 ["Set-Cookie", format!("{good}; Path=/a")],
@@ -1451,6 +1515,9 @@ mod tests {
         let lines: Vec<_> = head.split("\r\n").collect();
         let first = format!("set-cookie: {OURS}{good}");
         let second = format!("set-cookie: {OURS}b=2; path=/; samesite=strict; httponly; Max-Age=0");
+        // Each ends with the browser at the latest.
+        let third = format!("set-cookie: {OURS}c=3; {FLAGS}");
+        let fourth = format!("set-cookie: {OURS}expires=4; {FLAGS}; Max-Age=0");
         assert_eq!(
             lines,
             [
@@ -1463,6 +1530,8 @@ mod tests {
                 "retry-after: 5",
                 &*first,
                 &*second,
+                &*third,
+                &*fourth,
                 "Content-Length: 5",
                 "Cache-Control: no-store",
                 "Cross-Origin-Resource-Policy: same-origin",
@@ -1765,9 +1834,11 @@ mod tests {
             "{said}"
         );
         assert!(!said.contains("{t"), "a place is not filled: {said}");
+        assert_eq!(of(&said, "x-frame-options"), ["DENY"]);
         // For the script of a page that is open.
         let said = rest(h.asks("GET /", "Accept: application/json\r\n", ""));
         assert_eq!(of(&said, "content-type"), ["text/plain; charset=utf-8"]);
+        assert_eq!(of(&said, "x-frame-options"), ["DENY"]);
         let said = rest(h.posts("{}"));
         assert_eq!(of(&said, "millryte-says"), ["not_done"]);
         let text = "Cannot reach <b>Tower</b>. Check that it is on. Nothing was done.\n";
@@ -1839,6 +1910,37 @@ mod tests {
         }
     }
 
+    /// This Mac has joined another one while a change was under way. That one knows nothing of the change, and would say that it never came.
+    #[test]
+    fn a_change_that_went_to_the_mac_before_is_not_said_to_the_next_one() {
+        // Longer than anybody waits here: it is said at once.
+        let h = Here::waiting(Waits {
+            look: Duration::from_millis(20),
+            ..Waits::default()
+        });
+        let hears_nothing = |mut there: UnixStream| {
+            let _ = there.write_all(b"{\"answer\":{\"state\":\"never\"}}\n");
+            let mut said = String::new();
+            assert_eq!(Socket(&there).read_to_string(&mut said).unwrap(), 0);
+        };
+        let c = h.posts("{}");
+        let far = h.far();
+        h.still.store(false, SeqCst);
+        drop(far);
+        let said = rest(c);
+        assert_eq!(of(&said, "millryte-says"), ["unknown"], "{said}");
+        h.streams.try_iter().for_each(hears_nothing);
+
+        // Nor that nobody waits for it any more.
+        h.still.store(true, SeqCst);
+        let c = h.posts("{}");
+        let far = h.far();
+        h.still.store(false, SeqCst);
+        drop(c);
+        is_let_go(&far.stream);
+        hears_nothing(h.streams.recv_timeout(LONG).unwrap());
+    }
+
     #[test]
     fn before_there_is_a_link_a_page_waits_for_millryte() {
         let front = Arc::<Front>::default();
@@ -1870,6 +1972,68 @@ mod tests {
     }
 
     // ------------------------------------------------------------ room
+
+    /// Two ends of one connection.
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        (c, l.accept().unwrap().0)
+    }
+
+    #[test]
+    fn nothing_that_comes_is_kept_without_a_limit() {
+        let (mut browser, c) = pair();
+        // The line of the other Mac, with its end.
+        let line = |n: usize| [vec![b' '; n - 1], b"\n".to_vec()].concat();
+        assert!(hears(&mut &*line(LINE + 1), &c).is_ok());
+        assert_eq!(hears(&mut &*line(LINE + 2), &c).err(), Some(End::Cut));
+        // Its answer to a change.
+        let answer = vec![0; ANSWER + 1];
+        assert!(whole(&mut &answer[1..], &c, None).is_ok());
+        assert_eq!(whole(&mut &*answer, &c, None), Err(End::Cut));
+        // What the browser sends behind its request.
+        let mut there = vec![0; BEHIND];
+        browser.write_all(&there[1..]).unwrap();
+        while c.peek(&mut there).unwrap() < BEHIND - 1 {}
+        assert!(!is_gone(&c));
+        browser.write_all(&there).unwrap();
+        while c.peek(&mut there).unwrap() < BEHIND {}
+        assert!(is_gone(&c));
+    }
+
+    #[test]
+    fn a_change_is_not_sent_while_too_many_given_up_ones_are_still_being_told() {
+        let h = Here::new();
+        let telling = |n: usize| {
+            let end = Instant::now() + LONG;
+            while h.front.telling.load(SeqCst) != n {
+                assert!(Instant::now() < end, "not {n}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let c = h.posts("{}");
+        let far = h.far();
+        drop(c);
+        is_let_go(&far.stream);
+        // The other Mac does not answer yet.
+        let stop = h.far();
+        telling(1);
+        h.front.telling.fetch_add(AT_ONCE - 1, SeqCst);
+        let said = rest(h.posts("{}"));
+        assert_eq!(status(&said), "503");
+        assert_eq!(of(&said, "millryte-says"), ["not_done"]);
+        h.sends_nothing();
+        // A page can still be read.
+        let c = h.asks("GET /", "", "");
+        h.far().page(200, json!([]), "there");
+        assert_eq!(body(&rest(c)), "there");
+        // One has been told.
+        stop.answers(json!({ "answer": {} }), "");
+        telling(AT_ONCE - 1);
+        let c = h.posts("{}");
+        h.far().page(200, json!([]), "done");
+        assert_eq!(body(&rest(c)), "done");
+    }
 
     #[test]
     fn pages_of_one_tool_leave_room_for_the_others_and_all_together_have_a_limit() {

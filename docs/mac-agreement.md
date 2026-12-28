@@ -299,6 +299,7 @@ The address in the browser is the same before joining, while joined and after le
 | `GET` or `HEAD` with an `Origin` | Only if it is the page's own |
 | With `Sec-Fetch-Site` | `same-origin` and `none`. Any other only for a `GET` that opens a page in a tab: `Sec-Fetch-Mode: navigate` with `Sec-Fetch-Dest: document`. That is a link |
 | A change | Only with the page's own `Origin`, and never from another site |
+| `Sec-Fetch-Dest: serviceworker` | Never. It would stay in the browser at this address after leaving |
 | `localhost` or a number in place of the name | `GET` and `HEAD` are led to the tool's address. Anything else gets `403` |
 
 | | On the list. Everything else is left out |
@@ -307,11 +308,15 @@ The address in the browser is the same before joining, while joined and after le
 | Headers of an answer | `Content-Type`, `Content-Security-Policy`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Retry-After`, `Location` and `Set-Cookie`. Millryte adds `Cache-Control: no-store` and `Cross-Origin-Resource-Policy: same-origin` |
 
 - **`Location` leads to the same tool only**, as a path or with the tool's `address`. An answer that leads anywhere else is not shown.
-- **The cookies of the other Mac have a name of their own here**: `millryte-<16 characters>-` before the name that the tool gave. The characters are made anew by each joining. Only cookies with that beginning are passed on, without it.
+- **The cookies of the other Mac have a name of their own here**: `millryte-<16 characters>-` before the name that the tool gave. The characters are others with another Mac, and after leaving. Joining the same Mac again without leaving keeps them. Only cookies with that beginning are passed on, without it.
   So a sign-in from before joining never goes to the other Mac, and after leaving no tool here takes that Mac's for its own.
 - A cookie is given to the browser only with `HttpOnly`, `SameSite=Strict` and `Path=/`. Beside those it may have `Max-Age`, `Expires` and `Secure`. With anything else, such as `Domain`, it is left out.
+  **It ends with the browser**, whatever life it asks for: `Max-Age` and `Expires` are not passed on. One that takes a cookie away still does.
 - **Before each stream is written to, `mac.json` is read again**: whether this Mac is joined, and still by the same joining.
-- At most 24 pages of one tool are open at once, and 64 of all four.
+- **A Mac can join another one without leaving first**, while its own cannot be reached. The four ports then show that one's pages at once. What was under way is not said to it, and a change
+  whose answer was still missing gets `unknown`.
+- At most 24 pages of one tool are open at once, and 64 of all four. So two tools leave room for the others, and three may not.
+- While the other Mac still has to be told of 64 changes that the browser has given up, no further change is sent.
 
 | `Millryte-Says` | For the page's own script, on an answer that Millryte itself gives |
 |---|---|

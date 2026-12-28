@@ -116,7 +116,7 @@ impl Book {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Away {
     pub to: String,
-    /// The same for as long as this joining lasts, and another one after leaving and joining again, also the same Mac. The cookies of the
+    /// The same for as long as this joining lasts, and another one with another Mac, or after leaving and joining again. The cookies of the
     /// other Mac are named by it in the browser, so it gives away nothing about either.
     pub joining: String,
     /// `None`: nobody has set them aside yet.
@@ -127,6 +127,11 @@ pub struct Away {
 pub fn away(home: &Path) -> Result<Option<Away>> {
     let b = book(home).map_err(named(file(home)))?;
     Ok(b.and_then(|b| b.away()))
+}
+
+/// Whether this Mac is joined at this moment, and still by the same `Away::joining`. A file that cannot be read is no yes.
+pub fn still(home: &Path, joining: &str) -> bool {
+    matches!(away(home), Ok(Some(a)) if a.joining == joining)
 }
 
 /// What a start finds.
@@ -477,6 +482,12 @@ mod tests {
             "joined again, to the same Mac"
         );
         assert!(one.len() == 16 && unhex(&one.repeat(4)).is_some(), "{one}");
+        assert!(!still(h.path(), &one), "joined, and by another joining");
+        assert!(still(h.path(), &mark("20260101-000000")));
+        std::fs::write(file(h.path()), "{").unwrap();
+        assert!(!still(h.path(), &one), "it cannot be read");
+        std::fs::remove_file(file(h.path())).unwrap();
+        assert!(!still(h.path(), &one), "not joined");
     }
 
     fn from_another_mac(h: &Path) {
