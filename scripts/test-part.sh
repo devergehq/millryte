@@ -32,6 +32,9 @@ cargo test --locked --no-run 2>&1 | tee target/part-build.txt
 # "<name> <program>": tests/update.rs is "update", and src/bin/helper.rs is "src/bin/helper".
 ALL="$(sed -n 's/^ *Executable \(unittests \)\{0,1\}\([^ ]*\)\.rs (\(.*\))$/\2 \3/p' target/part-build.txt | sed 's|^tests/||')"
 [[ -n "$ALL" ]] || { echo "It names no test programs."; exit 1; }
+# A line that does not fit the pattern above would leave its tests out, and nobody would notice.
+[[ "$(grep -c '^ *Executable' target/part-build.txt)" == "$(wc -l <<< "$ALL" | tr -d ' ')" ]] || {
+  echo "Not every test program of cargo's list is understood:"; grep '^ *Executable' target/part-build.txt; exit 1; }
 
 FAILED=""
 run() { # <name> <program> [<arguments>]
