@@ -388,7 +388,9 @@ Mac's app puts it behind its own address and opens it. It never shows it, logs i
   in. It is never asked again by itself. A sign-in that got lost ends in its tool after a minute.
 - Whether that Mac is still approved, and for `setup` may still sign off, is looked at before the tool is asked and again directly before
   the answer goes out.
-- At most one question for each tool and Mac is open: a second click joins the first. If a newer question comes all the same, it ends the older, and a tool is asked once a second at most for each Mac.
+- **A second click joins the first while that one's question is open**: one question, and one page. Two could arrive in the other order. A click after
+  the question has ended, or failed, always asks anew.
+- At most one question for each tool and Mac is open. If a newer one comes all the same, it ends the older, and a tool is asked once a second at most for each Mac.
 - **What a sign-in lets a page do:** the changes that this tool's page offers a person who is signed in, and only as far as
   [the list](#7-the-fixed-lists) lets that Mac make them. **Signing off is a right of its own**, which a sign-in does not give.
 
