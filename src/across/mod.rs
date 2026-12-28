@@ -14,6 +14,7 @@
 //! | `change.rs` | Makes a change on a page there, once, parts 1 and 5 |
 //! | `serve.rs` | Answers a stream on the Mac with the records, parts 1, 5 and 8 |
 //! | `pass.rs` | On a joined Mac, passes on what its agents say at `calls.sock`, part 1 |
+//! | `front.rs` | On a joined Mac, answers the browser at the tools' usual addresses, part 1 |
 //! | `side.rs` | What the app holds of it, and what a change of the role does to it |
 //! | `wired.rs` | Puts that and the link together, for the app |
 //! | `reply.rs` | What a line of a tool's MCP server is, read while it comes in |
@@ -26,6 +27,7 @@ pub mod calls;
 pub mod change;
 pub mod check;
 pub mod folder;
+pub mod front;
 pub mod left;
 pub mod link;
 pub mod list;

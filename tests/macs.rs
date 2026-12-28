@@ -512,8 +512,9 @@ fn a_mac_that_joins_runs_no_tool_and_has_its_own_records_again_when_it_leaves() 
         let says = now["tools"][0]["summary"].as_str().unwrap().to_owned();
         assert!(says.starts_with("Uses the records on "), "{says}");
         let page = mac.port_says();
+        // It asks the other Mac, and that one does not have this tool.
         assert!(
-            page.contains("503") && page.contains("has joined"),
+            page.starts_with("HTTP/1.1 503 ") && page.contains("Millryte-Says: unreachable"),
             "{page}"
         );
         mac.are_aside(&TOOLS);

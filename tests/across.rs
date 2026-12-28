@@ -430,8 +430,8 @@ fn an_app_that_is_killed_inside_the_files_of_a_call_leaves_nothing_and_runs_noth
     }
 }
 
-/// No app asks for a page yet, and `calls.sock` rightly refuses to. So once two apps have joined, this takes the place of the joined one, with
-/// its key, and speaks to the other over the link.
+/// What stands on the link itself. Once two apps have joined, this takes the place of the joined one, with its key, and speaks to the other
+/// over the link.
 #[test]
 fn a_page_of_the_mac_with_the_records_is_read_and_changed_over_the_link() {
     let _budget = Budget::take(8);
@@ -520,6 +520,79 @@ fn a_page_of_the_mac_with_the_records_is_read_and_changed_over_the_link() {
     // No command was run for any of it.
     assert_eq!(hub.starts(), 0);
     link.shut_down();
+}
+
+/// What a browser on this Mac gets from a tool's usual address.
+fn browser(m: &Mac, method: &str, path: &str, body: &str) -> (u16, String) {
+    use std::io::Read;
+    let mut c = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, m.tool)).unwrap();
+    c.set_read_timeout(Some(LONG)).unwrap();
+    let host = format!("floor.localhost:{}", m.tool);
+    let size = body.len();
+    let more = match method {
+        "GET" => String::new(),
+        _ => format!("Origin: http://{host}\r\nContent-Length: {size}\r\n"),
+    };
+    write!(
+        c,
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAccept: text/html\r\n{more}\r\n{body}"
+    )
+    .unwrap();
+    let mut all = String::new();
+    c.read_to_string(&mut all).unwrap();
+    let (head, body) = all.split_once("\r\n\r\n").expect("an answer");
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, body.into())
+}
+
+#[test]
+fn a_browser_on_a_joined_mac_has_the_pages_of_the_other_one_at_the_usual_address() {
+    let _budget = Budget::take(8);
+    let (mut hub, mac) = (Mac::new(), Mac::new());
+    let health = |m: &Mac| -> Value {
+        let (status, body) = browser(m, "GET", "/health", "");
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let store = |m: &Mac| json!(m.at("data/store.db"));
+    assert_eq!(health(&mac)["store"]["path"], store(&mac), "its own");
+    mac.joins(&hub);
+    mac.until("not elsewhere", |s| s["tools"][0]["state"] == "elsewhere");
+    assert_eq!(health(&mac)["store"]["path"], store(&hub));
+    let (status, page) = browser(&mac, "GET", "/", "");
+    assert!(
+        status == 200 && page.starts_with("This is a test page"),
+        "{page}"
+    );
+    for unsent in [true, false] {
+        let body = json!({ "unsent": unsent }).to_string();
+        assert_eq!(browser(&mac, "POST", "/use", &body), (204, String::new()));
+        assert_eq!(health(&hub)["unsent"], unsent);
+    }
+    // Not on the other Mac's list for this tool.
+    let (status, said) = browser(&mac, "POST", "/decide", "{}");
+    assert!(
+        status == 400 && said.starts_with("This request cannot be passed on to "),
+        "{status} {said}"
+    );
+
+    // The other Mac goes, and comes back.
+    hub.kills_its_app();
+    mac.waits_for("the page does not wait", || {
+        let (status, page) = browser(&mac, "GET", "/", "");
+        status == 503 && page.contains("This page looks again every few seconds")
+    });
+    hub.starts_its_app(None);
+    mac.waits_for("the page does not come back", || {
+        browser(&mac, "GET", "/", "").0 == 200
+    });
+
+    mac.click("leave");
+    mac.until("its own does not run", |s| {
+        s["tools"][0]["state"] == "running"
+    });
+    assert_eq!(health(&mac)["store"]["path"], store(&mac));
+    assert_eq!(hub.starts() + mac.starts(), 0, "no command was run for it");
 }
 
 /// One session, as an agent's program has it.

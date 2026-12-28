@@ -1,5 +1,6 @@
 //! All the tools together.
 
+use crate::across::front::Front;
 use crate::config::{Config, Timing, ToolConfig};
 use crate::hosts::{self, Hosts, Saved};
 use crate::link::Link;
@@ -63,6 +64,8 @@ pub struct Supervisor {
     not_shown: Mutex<Option<News>>,
     /// To other Macs. Not there while the app only waits for an update.
     link: OnceLock<Link>,
+    /// The pages of the other Mac, at the ports of the tools here. It does nothing on a Mac that has not joined one.
+    front: Arc<Front>,
 }
 
 impl Supervisor {
@@ -92,6 +95,7 @@ impl Supervisor {
             news: Mutex::default(),
             not_shown: Mutex::default(),
             link: OnceLock::new(),
+            front: Arc::default(),
         }
     }
 
@@ -147,6 +151,7 @@ impl Supervisor {
         std::fs::create_dir_all(&logs)?;
         // Before the first start, so that no tool has to start twice.
         let hosts = hosts::read(&config.home, &config.tools, config.real);
+        let front = Arc::<Front>::default();
         let tools = config.tools.iter().map(|t| {
             let (tx, rx) = channel();
             let shared = Arc::new(Mutex::new(Shared::new(t, &logs)));
@@ -160,6 +165,7 @@ impl Supervisor {
                 rx,
                 changes,
                 hostname: hosts.hosts.get(&t.name).cloned(),
+                front: front.clone(),
             };
             let thread = std::thread::Builder::new()
                 .name(t.name.clone())
@@ -187,6 +193,7 @@ impl Supervisor {
             news: Mutex::default(),
             not_shown: Mutex::default(),
             link: OnceLock::new(),
+            front,
         })
     }
 
@@ -313,6 +320,7 @@ impl Supervisor {
     }
 
     pub(crate) fn on_link(&self, l: Link) {
+        self.front.leads(Arc::new(l.handle()));
         let _ = self.link.set(l);
     }
 

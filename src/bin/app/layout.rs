@@ -257,7 +257,7 @@ pub fn short(s: &str) -> String {
 /// The row of a tool. A click does the most useful thing there is: open it, or else help to get there.
 fn row(t: &ToolStatus) -> Entry {
     let action = match t.state {
-        State::Running => Some(Action::Open(t.name.clone())),
+        State::Running | State::Elsewhere => Some(Action::Open(t.name.clone())),
         State::Stopped => Some(Action::OpenWhenUp {
             tool: t.name.clone(),
             start: true,
@@ -1043,11 +1043,12 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_that_uses_another_mac_can_neither_be_opened_nor_started() {
+    fn a_tool_that_uses_another_mac_can_be_opened_and_not_started() {
         let s = status(State::Elsewhere, None);
+        let open = Some(Action::Open("floor".into()));
         assert_eq!(
             (row(&s.tools[0]).action, s.needs_attention()),
-            (None, false)
+            (open, false)
         );
         let acts = manage(&s.tools);
         assert!(!acts
