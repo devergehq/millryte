@@ -52,6 +52,15 @@ fn ok(r: i32) -> Result<()> {
 
 /// Start a program, in this app's process group, and give its process id. The caller must `reap` it.
 pub fn start(p: &Program) -> Result<i32> {
+    start_as(p, 0)
+}
+
+/// The same, but it does nothing before it gets SIGCONT. If this app ends before that, it stays there, paused.
+pub fn start_paused(p: &Program) -> Result<i32> {
+    start_as(p, libc::POSIX_SPAWN_START_SUSPENDED)
+}
+
+fn start_as(p: &Program, more: i32) -> Result<i32> {
     let null = std::fs::File::options()
         .read(true)
         .write(true)
@@ -126,7 +135,8 @@ pub fn start(p: &Program) -> Result<i32> {
             ok(libc::posix_spawnattr_setsigdefault(&mut attr, &set))?;
             let flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT
                 | libc::POSIX_SPAWN_SETSIGMASK
-                | libc::POSIX_SPAWN_SETSIGDEF;
+                | libc::POSIX_SPAWN_SETSIGDEF
+                | more;
             ok(libc::posix_spawnattr_setflags(
                 &mut attr,
                 flags as libc::c_short,
@@ -179,7 +189,7 @@ pub fn wait_until_ended(pid: i32) {
 }
 
 /// Also true when there is no such child.
-fn has_ended(pid: i32) -> bool {
+pub fn has_ended(pid: i32) -> bool {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let how = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
     let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, how) };
