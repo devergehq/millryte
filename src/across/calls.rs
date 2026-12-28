@@ -161,6 +161,17 @@ impl Calls {
         self.all.lock().unwrap()
     }
 
+    /// Before this Mac gives up the records, with no call running any more. Nobody can ask for an answer then, and nobody would take it out
+    /// after its time. The numbers stay, so that none runs twice if the records come back.
+    pub fn take_out_all_answers(&self) -> rusqlite::Result<()> {
+        let all = self.lock();
+        all.db.execute(
+            "UPDATE calls SET out = NULL, err = NULL WHERE out IS NOT NULL",
+            [],
+        )?;
+        forget(&all.db)
+    }
+
     /// Once a minute. Also takes out what is too old.
     pub fn tick(&self) -> rusqlite::Result<()> {
         let mut all = self.lock();
@@ -920,6 +931,33 @@ mod tests {
 
     fn has(all: &[u8], text: &[u8]) -> bool {
         all.windows(text.len()).any(|w| w == text)
+    }
+
+    #[test]
+    fn a_mac_that_gives_up_the_records_keeps_the_numbers_and_no_answer() {
+        let p = Place::new();
+        let c = p.open();
+        // The last one was never fetched.
+        for (n, got) in [(1, true), (2, false)] {
+            let a = send(&c, LAPTOP, n, "a").unwrap();
+            c.started(&a, &no_tool()).unwrap();
+            c.ended(&a, &end("Kuchen"));
+            if got {
+                c.got(LAPTOP, &number(n)).unwrap();
+            }
+        }
+        assert!(has(&on_the_disk(&p), b"Kuchen"));
+        c.take_out_all_answers().unwrap();
+        assert!(!has(&on_the_disk(&p), b"Kuchen"));
+        drop(c);
+        let c = p.open();
+        for n in [1, 2] {
+            assert!(
+                matches!(send(&c, LAPTOP, n, "a"), Err(No::Known(..))),
+                "{n}"
+            );
+        }
+        assert_eq!(kept(&c, LAPTOP, [1, 2]), [false, false]);
     }
 
     #[test]
