@@ -3,12 +3,12 @@
 //! **Only this file can make an [`Allowed`]**, and what starts a tool for another Mac takes nothing else. So there is no second way in,
 //! and the words that were checked are the words that the tool gets.
 
+use super::asks::wrong_with;
+pub use super::asks::LINE;
 use super::list::{How, Lists, Takes, Unlisted};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// The longest line, part 1.
-pub const LINE: usize = 1 << 20;
 /// The longest that a call may wait for its start. An agent has given up by then.
 const START_WITHIN: u64 = 60;
 
@@ -26,6 +26,8 @@ pub enum Code {
     UnknownKind,
     Malformed,
     Unavailable,
+    /// The Millrytes of the two Macs do not fit together.
+    Versions,
 }
 
 /// Nothing was done, and the text says so.
@@ -106,9 +108,11 @@ pub struct Allowed {
     mac: String,
     number: String,
     tool: &'static str,
+    name: String,
     what: What,
     waits: bool,
     start_within: u64,
+    agent: Option<String>,
     caller: String,
 }
 
@@ -122,6 +126,10 @@ impl Allowed {
     pub fn tool(&self) -> &'static str {
         self.tool
     }
+    /// The words of a command as in the list, or the name of an agent tool.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
     pub fn what(&self) -> &What {
         &self.what
     }
@@ -133,11 +141,28 @@ impl Allowed {
     pub fn start_within(&self) -> u64 {
         self.start_within
     }
+    /// Which agent of its Mac made it, by the one rule of part 2. `None` if nobody can tell.
+    pub fn agent(&self) -> Option<&str> {
+        self.agent.as_deref()
+    }
+    /// The SHA-256 of what is to be run. Another one under the same number is another call.
+    pub fn sum(&self) -> String {
+        // As JSON, or two calls with their words divided in another way would be the same.
+        let all = match &self.what {
+            What::Command(words) => json!([self.tool, "command", words]),
+            What::AgentTool { name, arguments } => json!([self.tool, "tool", name, arguments]),
+        };
+        let all = all.to_string();
+        crate::update::release::sha256_of(all.as_bytes()).expect("it is in memory")
+    }
     /// For `MILLRYTE_CALLER`, part 2.
     pub fn caller(&self) -> &str {
         &self.caller
     }
 }
+
+/// The call, its tool, what is to be run, and whether that waits.
+type Looked = (Call, &'static str, What, bool);
 
 pub struct Check<'a, A> {
     pub lists: &'a Lists,
@@ -150,7 +175,7 @@ fn malformed(why: impl std::fmt::Display) -> Refused {
     Refused::new(Code::Malformed, why)
 }
 
-fn not_approved() -> Refused {
+pub(super) fn not_approved() -> Refused {
     Refused::new(Code::NotApproved, "This Mac is not approved there any more")
 }
 
@@ -165,14 +190,38 @@ fn named(s: &str) -> &str {
 }
 
 impl<A: Approved> Check<'_, A> {
-    /// `mac` is the key that the connection has proved. `note` writes the number down, in one step with the last look at that key. A
-    /// call that it refuses is not run.
-    pub fn call(
+    /// `mac` is the key that the connection has proved. `note` writes the number down, in one step with the last look at that key, and gives
+    /// the numbers of the calls that are lost to this agent, part 8. A call that it says no to is not run, also not if the reason is that the
+    /// number is known already.
+    pub fn call<No: std::convert::From<Refused>>(
         &self,
         mac: &str,
         line: &[u8],
-        note: impl FnOnce(&Allowed) -> Result<(), Refused>,
-    ) -> Result<Allowed, Refused> {
+        note: impl FnOnce(&Allowed) -> Result<Vec<String>, No>,
+    ) -> Result<Allowed, No> {
+        let (call, tool, what, waits) = self.look(mac, line)?;
+        // 5. and 6. The name and the right to sign off are those of this moment.
+        let noted = self.macs.while_approved(mac, |approved| {
+            let mut allowed = Allowed {
+                caller: String::new(),
+                agent: agent(&call.from),
+                mac: mac.into(),
+                number: call.number.clone(),
+                tool,
+                name: call.command.clone().unwrap_or_default(),
+                what,
+                waits,
+                start_within: call.start_within.min(START_WITHIN),
+            };
+            let lost = note(&allowed)?;
+            allowed.caller = caller(mac, approved, &call, &lost);
+            Ok(allowed)
+        });
+        noted.unwrap_or_else(|| Err(not_approved().into()))
+    }
+
+    /// Steps 1 to 4.
+    fn look(&self, mac: &str, line: &[u8]) -> Result<Looked, Refused> {
         // A tool refuses an id of another form, and one of this Mac in a call that was not made here. So no such object is made.
         if !is_id(self.me) {
             return Err(Refused::new(Code::Unavailable, "This Mac has no id"));
@@ -210,21 +259,7 @@ impl<A: Approved> Check<'_, A> {
         if !call.files.is_empty() || call.stdin.is_some() {
             return Err(no_files());
         }
-
-        // 5. and 6. The name and the right to sign off are those of this moment.
-        let noted = self.macs.while_approved(mac, |approved| {
-            let allowed = Allowed {
-                caller: caller(mac, approved, &call),
-                mac: mac.into(),
-                number: call.number,
-                tool,
-                what,
-                waits,
-                start_within: call.start_within.min(START_WITHIN),
-            };
-            note(&allowed).map(|()| allowed)
-        });
-        noted.ok_or_else(not_approved)?
+        Ok((call, tool, what, waits))
     }
 
     /// The words for the tool, and whether it waits.
@@ -322,6 +357,7 @@ impl<A: Approved> Check<'_, A> {
                 let why = format!("Millryte has no tool {} for agents", named(name));
                 Err(not_allowed(why))
             }
+            Err(Unlisted::File) => Err(no_files()),
             Err(Unlisted::Argument(a)) => {
                 let a = named(&a);
                 Err(not_allowed(format!(
@@ -334,6 +370,11 @@ impl<A: Approved> Check<'_, A> {
 
 fn is_hex(s: &str, long: usize) -> bool {
     s.len() == long && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Of a call.
+pub(super) fn is_number(s: &str) -> bool {
+    is_hex(s, 32)
 }
 
 /// A Mac's public key.
@@ -361,21 +402,15 @@ fn read(line: &[u8]) -> Result<Call, Refused> {
         Refused::new(Code::UnknownKind, "This kind of exchange is not known here")
     })?;
     let call: Call = serde_json::from_value(call).map_err(cannot)?;
-    if !is_hex(&call.number, 32) {
+    if !is_number(&call.number) {
         return Err(malformed("The number of the call cannot be read"));
     }
     look_like_names(&call.from)?;
     Ok(call)
 }
 
-/// Part 3. These names are shown in terminals and on pages, and Allele's session is found by how its id begins. So each has to look like
-/// one. What is refused is said without the name itself, which could do in a terminal what it is refused for.
+/// Part 3. The names of the agent, by the rule that its own Mac has, too.
 fn look_like_names(from: &From) -> Result<(), Refused> {
-    // Also those that turn the direction of the text round, or end a line.
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    };
     for (what, name) in [
         ("project", &from.project),
         ("workspace", &from.workspace),
@@ -384,36 +419,27 @@ fn look_like_names(from: &From) -> Result<(), Refused> {
         ("name for the rulebook", &from.agent.rulebook),
     ] {
         // An empty one is as if it was not there.
-        let Some(name) = name.as_deref().filter(|n| !n.is_empty()) else {
-            continue;
-        };
-        let begins_well = name.starts_with(|c: char| c.is_ascii_alphanumeric());
-        let of_an_id = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
-        let rule = if name.len() > 255 {
-            "is longer than 255 bytes"
-        } else if name.contains(hidden) {
-            "has a character that cannot be shown"
-        } else if what == "project" && (name.contains('/') || name == "." || name == "..") {
-            "is a path and not the name of a folder"
-        } else if what == "session" && name.contains('/') {
-            // A tool's store can have one between the Mac and the session. This would then be another Mac's agent.
-            "has a \"/\""
-        } else if what == "workspace"
-            && !(begins_well && (8..=64).contains(&name.len()) && name.bytes().all(of_an_id))
-        {
-            "is not 8 to 64 letters, digits and \"-\", beginning with a letter or digit"
-        } else {
-            continue;
-        };
-        return Err(malformed(format!("The {what} of this agent {rule}")));
+        let name = name.as_deref().filter(|n| !n.is_empty());
+        if let Some(rule) = name.and_then(|n| wrong_with(what, n)) {
+            return Err(malformed(format!("The {what} of this agent {rule}")));
+        }
     }
     Ok(())
 }
 
+/// An empty name would make all agents that have one the same agent.
+fn some(s: &Option<String>) -> Option<String> {
+    s.clone().filter(|s| !s.is_empty())
+}
+
+/// By the workspace alone, and by the session only outside Allele.
+fn agent(from: &From) -> Option<String> {
+    let workspace = some(&from.workspace).map(|w| format!("workspace {w}"));
+    workspace.or_else(|| some(&from.session).map(|s| format!("session {s}")))
+}
+
 /// Part 2. Whatever came that calls itself this is gone by now: only the fields of [`From`] were read.
-fn caller(mac: &str, approved: &Mac, call: &Call) -> String {
-    // An empty name would make all agents that have one the same agent.
-    let some = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
+fn caller(mac: &str, approved: &Mac, call: &Call, lost: &[String]) -> String {
     let from = &call.from;
     json!({
         "format": 1,
@@ -426,8 +452,7 @@ fn caller(mac: &str, approved: &Mac, call: &Call) -> String {
         "agent": { "floor": some(&from.agent.floor), "rulebook": some(&from.agent.rulebook) },
         "sign_off": approved.sign_off,
         "call": call.number,
-        // From the numbers of the calls, once they are kept.
-        "lost": [],
+        "lost": lost,
     })
     .to_string()
 }
@@ -496,7 +521,7 @@ mod tests {
         let noted = Cell::new(0);
         let said = check.call(mac, line, |_| {
             noted.set(noted.get() + 1);
-            Ok(())
+            Ok::<_, Refused>(vec![])
         });
         assert_eq!(noted.get(), usize::from(said.is_ok()));
         said
@@ -740,6 +765,16 @@ mod tests {
             refused(agent_tool(tool, name, with), Code::NotAllowed);
         }
         refused(agent_tool("floor", "floor_say", json!([])), Code::Malformed);
+        for (name, with) in [
+            ("drafting_add", json!({ "figures": [{ "png": "/a.png" }] })),
+            ("drafting_export", json!({ "session": "a" })),
+            ("drafting_export", json!({ "repo": "/a" })),
+            ("drafting_export", json!({ "verify": "/a" })),
+        ] {
+            refused(agent_tool("drafting-desk", name, with), Code::File);
+        }
+        let figure = json!({ "session": "a", "figures": [{ "title": "a" }] });
+        assert!(ask(agent_tool("drafting-desk", "drafting_add", figure)).is_ok());
     }
 
     #[test]
@@ -822,6 +857,43 @@ mod tests {
     }
 
     #[test]
+    fn a_name_has_nothing_in_it_that_cannot_be_seen() {
+        let of = |name: String| {
+            let mut call = command("floor", "who", json!([]));
+            call["from"]["project"] = json!(name);
+            ask(call)
+        };
+        for c in [
+            '\u{ad}',
+            '\u{61c}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{206f}',
+            '\u{feff}',
+            '\u{fff9}',
+            '\u{e0041}',
+            '\u{7f}',
+            '\u{9b}',
+        ] {
+            assert!(of(format!("ba{c}kery")).is_err(), "{c:?}");
+        }
+        for name in [
+            "نامه\u{200c}ها",
+            "👩\u{200d}🍳 ❤\u{fe0f}",
+            "Bäckerei – 2 (neu)",
+            "パン屋",
+        ] {
+            assert!(of(name.into()).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
     fn the_names_of_the_agent_are_passed_on_and_have_to_be_names() {
         let with = |field: &str, v: &str| {
             let mut call = command("floor", "who", json!([]));
@@ -895,6 +967,37 @@ mod tests {
     }
 
     #[test]
+    fn it_knows_an_agent_by_its_workspace_or_else_by_its_session() {
+        let agent = |workspace: &str, session: &str| {
+            let mut call = command("floor", "who", json!([]));
+            call["from"]["workspace"] = json!(workspace);
+            call["from"]["session"] = json!(session);
+            ask(call).unwrap().agent().map(str::to_owned)
+        };
+        let same = Some("workspace 9f2c1a7b".to_owned());
+        // The session of an agent in Allele changes after `/clear`.
+        assert_eq!(agent("9f2c1a7b", "a"), same);
+        assert_eq!(agent("9f2c1a7b", ""), same);
+        assert_eq!(agent("", "9f2c1a7b"), Some("session 9f2c1a7b".into()));
+        assert_eq!(agent("", ""), None);
+    }
+
+    #[test]
+    fn the_tool_is_told_which_calls_were_lost() {
+        let macs = macs();
+        let check = Check {
+            lists: Lists::built_in(),
+            me: TOWER,
+            macs: &macs,
+        };
+        let line = json!({ "call": command("floor", "inbox", json!([])) }).to_string();
+        let lost = vec!["a".repeat(32)];
+        let said = check.call(LAPTOP, line.as_bytes(), |_| Ok::<_, Refused>(lost.clone()));
+        let caller: Value = serde_json::from_str(said.unwrap().caller()).unwrap();
+        assert_eq!(caller["lost"], json!(lost));
+    }
+
+    #[test]
     fn a_mac_that_is_not_approved_gets_nothing() {
         let line = json!({ "call": command("floor", "who", json!([])) }).to_string();
         let code = |macs: &Macs, mac| ask_with(macs, mac, line.as_bytes()).unwrap_err().code;
@@ -944,7 +1047,7 @@ mod tests {
                 me,
                 macs: &All,
             };
-            check.call(mac, line.as_bytes(), |_| Ok(()))
+            check.call(mac, line.as_bytes(), |_| Ok::<_, Refused>(vec![]))
         };
         let allowed = ask(TOWER, LAPTOP).unwrap();
         let caller: Value = serde_json::from_str(allowed.caller()).unwrap();

@@ -193,10 +193,28 @@ the link to the app, and notices a command that was replaced. Nothing puts the c
 - One start costs about 2 ms more. A new launcher file costs more than 100 ms once, because macOS checks it at its first
   start. So the app writes it only when it has changed.
 
+**On a Mac that has joined another one** it sends the command there and shows the answer as if it had run here. The rules are in
+[the agreement between two Macs](mac-agreement.md). On every other Mac all that is new is one look for `mac.json`.
+
+| In `src/bin/launcher/` | What |
+|---|---|
+| `mac.rs` | What this Mac is to others, and who calls |
+| `joined.rs` | One command: from its words to its exit code. Also `millryte call <number>` |
+| `words.rs` | Takes the words apart by the fixed list. It decides nothing |
+| `far.rs` | One call, sent once. After a break it asks for the number |
+
+- The words are read by the list that the other Mac sent the last time, in `~/.millryte/mcp/commands.json`, or by that of this app. Only if a command is not in it, or is
+  refused there, is the list asked for, and the command tried once more. A refusal means that nothing was done.
+- After Ctrl-C it says that the command may go on over there, if it was sent and does not wait for anything.
+- If the app hangs after it has taken a call, that looks the same as a command that runs long, and the launcher waits on.
+- It takes in `asks.rs`, `list.rs`, `socket.rs` and `speaks.rs` of the library as files, too, so that each rule is written once. By `asks.rs` it refuses a
+  call that is too long, and leaves out a name that the other Mac would refuse.
+- `tests/far.rs` has both Macs in two folders, and a link between them that breaks where a test wants it to.
+
 ### An agent's connection
 
 `src/bin/launcher/mcp.rs` is what `floor mcp` and `rulebook mcp` start: a process that stays with an agent's session, and
-starts the tool in the app anew for each request. See [part 4 of the agreement](tool-agreement.md#the-mcp-process).
+starts the tool in the app anew for each request. On a joined Mac it sends the request to the other one: `ask_there`. See [part 4 of the agreement](tool-agreement.md#the-mcp-process).
 
 What Claude Code did in headless sessions (2.1.357), which decided the design:
 
@@ -220,7 +238,8 @@ that a build needs no other tool.
 ## Other Macs
 
 In `src/link/`. One Mac can hold the records, and others join it. **A Mac that never joins another and lets none in opens nothing on the
-network and writes no file for this**, and `millryte status` says nothing about it. Tests show both. The menu has no entry for it yet.
+network and writes no file for this**, and `millryte status` says nothing about it. Tests show both.
+Its menu has one entry more, "Other Macs", to begin.
 
 | What | How |
 |---|---|
@@ -244,9 +263,20 @@ network and writes no file for this**, and `millryte status` says nothing about 
 - What the other Mac calls itself is shown in letters only until it is approved, and the joining Mac shows the name that its user typed.
 - Whoever was refused cannot ask again until the user lets Macs join anew. At most three can ask at once, each with a number of its
   own, and a click answers the one question that it was made for.
-- One that is called like an approved Mac is pointed out. The names are compared as they look on the screen.
+- One that is called like an approved Mac is pointed out. The names are compared as they look on the screen. If both are approved, the
+  list shows the first eight characters of the key behind each of the two names.
 - **Outside those minutes an unknown key gets nothing**, not even a question on the screen.
 - Nothing but the menu can change any of this. The app's socket and `millryte` only show it.
+- **A click that lets a Mac in or takes one away opens a window first**, which keeps the number it was opened for. The rows of an open menu
+  change each second, so a click there could be meant for another Mac. If the request is over by the time of the answer, the window says so.
+  If the other Mac was approved just before a "no", it says that instead, and where to take it off the list.
+
+What the menu shows is in `src/bin/app/macs.rs`, and its texts are in `src/link/words.rs`, which `millryte status` uses, too. For pictures of every
+state, without showing anything on the screen:
+
+```
+MILLRYTE_PICTURES=<folder> cargo test --bin millryte-app -- --ignored pictures
+```
 
 ### Removing
 
@@ -406,7 +436,7 @@ scripts/check-launchd.sh
 ```
 
 **`scripts/test.sh` runs the same tests as `cargo test`, several files side by side.** Their folders are on a disk in memory, because an
-update forces each step onto the disk, and a Mac does only a few hundred of those in a second. GitHub runs `cargo test` on a real disk.
+update forces each step onto the disk, and a Mac does only a few hundred of those in a second. GitHub tests on a real disk.
 The tests and the check scripts put their temporary folders where `TMPDIR` says, and remove them at the end. What tests share stays in
 Cargo's `target`, and so does what they said in the last run of `scripts/test.sh`, in `target/test-logs`: one run at a time in a checkout.
 `scripts/show-update.sh` has its folder in the home folder until `end`, because macOS lets no app in `/tmp` send a notification.
@@ -419,6 +449,11 @@ administrator's password if the folder is on such a drive, and wait for ever. If
 looks for scripts and tests that mount in another way.
 `TMPDIR` must be short, because macOS allows 103 bytes for the path of a socket. If it is too long, the tests that need one say so.
 
+**On GitHub, the same tests are divided over three Macs** by `scripts/test-part.sh`, because most of their time is waiting. In each part one
+file runs after the other. A new file or test is in the part "rest" by itself. If that part gets too slow, name the file in another one, at
+the top of the script. A name that is gone stops the run. A fourth Mac checks the release scripts, and the lint runs on Linux. All our repositories share the few
+Macs that GitHub gives us, so a fifth would mostly wait. There is no cache: it would save about ten seconds in a build of 40.
+
 While you work, `scripts/test.sh --changed` runs only what your changes can affect, and says what it left out.
 
 What keeps the tests quick, and has to stay so in new ones:
@@ -428,7 +463,7 @@ What keeps the tests quick, and has to stay so in new ones:
   each test gets links to them. Never write into a program in a test app: replace the file.
 - Cases of one test run side by side with `each`.
 
-`check-release.sh` needs Node and pnpm. With `SIGN_ID=<fingerprint of the certificate>` it also checks the packing.
+`check-release.sh` needs Node and pnpm. `check-release.sh tools` and `check-release.sh app` are its two halves, which GitHub runs at once. With `SIGN_ID=<fingerprint of the certificate>` it also checks the packing.
 The one with `--test links` has macOS run the app's link code under different signatures, with nothing on the screen. The last one signs a
 test app with an identifier of its own, has macOS run it, kills it, quits it, opens it again, changes it and removes it.
 Both need a "Developer ID Application" certificate, so they do not run in CI. With one,
@@ -618,7 +653,7 @@ argument, also inside others, and the values of one that takes only certain ones
 The part in `--lib` compares the commands of the four, by their `--help`, with `resources/mac-commands.txt`. A new command or argument
 fails it until it is on that list, or left off by name in the test. So does an argument whose value `--help` calls a path, such as `<PATH>` or `<BODY_FILE>`, until it has a mark for files. **It does not see what a tool
 hides from its `--help`.** Such a command is refused, because it is not on the list. The part also compares what the agent tools say of their arguments with the check: an object, a list or a plain value. And it gives each tool a `MILLRYTE_CALLER` that cannot be read, which the
-tool has to refuse. **The versions up to Drafting Desk 0.23.9, Review Desk 0.4.12, Floor 0.7.0 and rulebook 0.2.6 do not, so this part fails
+tool has to refuse. **The versions up to Drafting Desk 0.24.0, Review Desk 0.4.13, Floor 0.8.0 and rulebook 0.2.6 do not, so this part fails
 with them.** The list must not be given out with such a tool.
 
 All four go to a newer version whose stores have a higher number, once to stay there, and once to be taken back because another
@@ -651,5 +686,5 @@ The tests in `together::` are about `millryte mcp`, which a launcher up to 0.13.
 
 Putting the commands on PATH.
 
-Using the tools of another Mac, as [mac-agreement.md](mac-agreement.md) describes it. So far there are the fixed list and the one check, in
-`src/across/`, and nothing uses them. Files, changes on pages and the link itself are missing.
+Using the tools of another Mac, as [mac-agreement.md](mac-agreement.md) describes it. What passes calls on and answers them is in `src/across/`, and the
+launcher uses it on a joined Mac, but the app starts none of it yet: the link has no streams for calls. Files and changes on pages are missing, too.

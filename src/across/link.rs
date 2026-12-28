@@ -1,0 +1,89 @@
+//! One stream to the other Mac. What makes the connection is not known here, and tests use a socket on one Mac in its place.
+//!
+//! What the link has to do for `serve.rs`: give each connection a number that is never used again, say `connected` before its first stream
+//! and `broke` when it has ended, also for one that was replaced, and limit how many streams one connection has open.
+
+use super::check::Refused;
+pub use super::socket::Socket;
+use std::io::{Read, Result, Write};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+/// One exchange. Each side writes, says that it has finished, and reads until the other has.
+pub trait Stream: Read + Write + Send {
+    /// Nothing more comes from this side.
+    fn finish(&mut self) -> Result<()>;
+    /// How long one read or write may take. `None` is without end. It may fail once the other side has ended, and what that side said can
+    /// still be read then, also after a write or `finish` that failed.
+    fn limit(&mut self, limit: Option<Duration>) -> Result<()>;
+}
+
+/// The way from a joined Mac to the one with the records.
+pub trait Road: Send + Sync {
+    /// Or why not, with the name of the other Mac. Then nothing was sent. **It says so at once and does not wait for a connection:** an
+    /// `ask` goes on with the age that its program wrote, and one that is too young could count as never run.
+    fn open(&self) -> std::result::Result<Box<dyn Stream>, Refused>;
+}
+
+/// The Mac with the records, as the link sees it. **Each may be called on any thread, and none with a lock of the link held.**
+pub trait Answers: Send + Sync {
+    /// There is a new connection, with a number that is never used again. Before its first stream.
+    fn connected(&self, connection: u64);
+    /// Answers one stream, of which nothing was read yet, on a thread of its own. `mac` is the key that the connection has proved.
+    fn serve(&self, mac: &str, connection: u64, stream: Box<dyn Stream>);
+    /// It has ended, also if a new one has taken its place. Some of its streams may still be served.
+    fn broke(&self, connection: u64);
+    /// This Mac is not approved any more.
+    fn removed(&self, mac: &str);
+}
+
+impl Stream for Socket<UnixStream> {
+    fn finish(&mut self) -> Result<()> {
+        self.0.shutdown(std::net::Shutdown::Write)
+    }
+    fn limit(&mut self, limit: Option<Duration>) -> Result<()> {
+        self.0.set_read_timeout(limit)?;
+        self.0.set_write_timeout(limit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+    use std::net::Shutdown;
+
+    /// With a plain `read` this fails after a few thousand.
+    #[test]
+    fn whoever_reads_hears_of_every_end() {
+        let one = |n: u32| {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            theirs
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            std::thread::scope(|s| {
+                let hears = s.spawn(|| Socket(&theirs).read(&mut [0; 8]));
+                // At another moment each time.
+                for i in 0..n % 60 * 100 {
+                    std::hint::black_box(i);
+                }
+                ours.shutdown(Shutdown::Write).unwrap();
+                assert_eq!(hears.join().unwrap().unwrap(), 0);
+            });
+        };
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| (0..5000).for_each(one));
+            }
+        });
+    }
+
+    #[test]
+    fn a_read_ends_with_its_time() {
+        let (_ours, theirs) = UnixStream::pair().unwrap();
+        let mut theirs = Socket(theirs);
+        theirs.limit(Some(Duration::from_millis(50))).unwrap();
+        let e = theirs.read(&mut [0; 8]).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::WouldBlock);
+    }
+}

@@ -1,0 +1,850 @@
+//! The Mac with the records answers a stream of another Mac: parts 1, 5 and 8.
+//!
+//! The link calls [`Records::serve`] on a thread of its own for each stream, with the key that the connection has proved.
+
+use super::calls::{steady, Became, No};
+use super::check::{is_number, Approved, Check, Code, Refused, LINE};
+use super::link::{Answers, Stream};
+use super::list::Lists;
+use super::run::Runner;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Read};
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// A command that waits is ended when nobody has asked for it for so long after a break, in milliseconds.
+const ALONE: i64 = 120_000;
+/// Until the end of a call, whenever that is.
+const TO_THE_END: Duration = Duration::from_secs(365 * 24 * 3600);
+
+pub struct Records<A> {
+    pub runner: Runner,
+    pub macs: A,
+    /// The id of this Mac, from `mac.json`.
+    pub me: String,
+    listeners: Mutex<Listeners>,
+}
+
+/// Who still hears the end of a call. A stream does until its connection breaks, and nothing says so to the thread that waits here. So the
+/// link says which connections there are. After a break only a new `ask` counts as somebody listening again: the other Mac can be back
+/// without the agent's program.
+#[derive(Default)]
+struct Listeners {
+    connections: BTreeSet<u64>,
+    /// The calls that run, and those that somebody asks for.
+    calls: BTreeMap<(String, String), Heard>,
+}
+
+#[derive(Default)]
+struct Heard {
+    /// The connections with a stream that listens.
+    by: BTreeSet<u64>,
+    /// Since when there is none, by [`steady`].
+    alone: Option<i64>,
+    /// The call itself is here, and takes this out at its end.
+    runs: bool,
+}
+
+impl Listeners {
+    fn listens(&mut self, call: &(String, String), connection: u64) {
+        let there = self.connections.contains(&connection);
+        // Also before the call itself is here: an `ask` can come between its number and that.
+        let heard = self.calls.entry(call.clone()).or_default();
+        if there {
+            heard.by.insert(connection);
+            heard.alone = None;
+        } else if heard.by.is_empty() {
+            heard.alone.get_or_insert_with(steady);
+        }
+    }
+
+    fn runs(&mut self, call: &(String, String), connection: u64) {
+        self.listens(call, connection);
+        self.calls.entry(call.clone()).or_default().runs = true;
+    }
+
+    /// An `ask` has its answer, and the call is not running.
+    fn asked(&mut self, call: &(String, String)) {
+        if self.calls.get(call).is_some_and(|heard| !heard.runs) {
+            self.calls.remove(call);
+        }
+    }
+
+    fn broke(&mut self, connection: u64) {
+        self.connections.remove(&connection);
+        for heard in self.calls.values_mut() {
+            if heard.by.remove(&connection) && heard.by.is_empty() {
+                heard.alone = Some(steady());
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Ask {
+    number: String,
+    age: Option<u64>,
+    #[serde(default)]
+    wait: bool,
+}
+
+#[derive(Deserialize)]
+struct Of {
+    number: String,
+}
+
+/// A line, and what follows it.
+type Answer = (Value, Vec<Vec<u8>>);
+
+impl<A: Approved + Sync> Records<A> {
+    pub fn new(runner: Runner, macs: A, me: String) -> Records<A> {
+        Records {
+            runner,
+            macs,
+            me,
+            listeners: Mutex::default(),
+        }
+    }
+
+    /// Answers one stream of this connection, of which nothing was read yet. **A call runs to its end whatever becomes of the stream.**
+    pub fn serve(&self, mac: &str, connection: u64, mut stream: Box<dyn Stream>) {
+        let came = steady();
+        let mut line = vec![];
+        // One more than it may be, to see that it is longer.
+        let most = LINE as u64 + 2;
+        let read = BufReader::new(&mut stream)
+            .take(most)
+            .read_until(b'\n', &mut line);
+        if read.is_err() || line.is_empty() {
+            return;
+        }
+        let whole = line.pop_if(|b| *b == b'\n').is_some();
+        let mut send = |(line, rest): Answer| {
+            let mut write = || {
+                stream.write_all(format!("{line}\n").as_bytes())?;
+                rest.iter().try_for_each(|r| stream.write_all(r))?;
+                stream.finish()
+            };
+            // The other Mac asks again by the number.
+            let _ = write();
+        };
+        if !whole && line.len() <= LINE {
+            // Cut off on its way. Nobody reads an answer.
+            return;
+        }
+        // Only its kind is looked at here. The check reads a call itself.
+        let kind = serde_json::from_slice::<BTreeMap<String, Value>>(&line).ok();
+        let kind = kind
+            .filter(|k| k.len() == 1)
+            .and_then(|mut k| k.pop_first());
+        match kind {
+            Some((kind, with)) if kind != "call" => {
+                let said = self.other(mac, &kind, with, connection);
+                send(said.unwrap_or_else(|r| (json!({ "refused": r }), vec![])));
+            }
+            _ => self.call(mac, &line, (came, connection), send),
+        }
+    }
+
+    fn listeners(&self) -> std::sync::MutexGuard<'_, Listeners> {
+        self.listeners.lock().unwrap()
+    }
+
+    fn call(
+        &self,
+        mac: &str,
+        line: &[u8],
+        (came, connection): (i64, u64),
+        mut send: impl FnMut(Answer),
+    ) {
+        let check = Check {
+            lists: Lists::built_in(),
+            me: &self.me,
+            macs: &self.macs,
+        };
+        let refused = |r: Refused| (json!({ "refused": r }), vec![]);
+        let call = match check.call(mac, line, |a| self.runner.note(a)) {
+            Ok(call) => call,
+            Err(No::Refused(r)) => return send(refused(r)),
+            // As if it had asked.
+            Err(No::Known(number, became)) => return send(answer(&number, became)),
+        };
+        let key = (mac.to_string(), call.number().to_string());
+        self.listeners().runs(&key, connection);
+        std::thread::scope(|s| {
+            let run = || self.runner.run(&call, came);
+            let Ok(runs) = std::thread::Builder::new().spawn_scoped(s, run) else {
+                self.runner.give_up(&call);
+                self.listeners().calls.remove(&key);
+                let why = "Millryte has no thread for this call there";
+                return send(refused(Refused::new(Code::Unavailable, why)));
+            };
+            // An agent tool has answered before its server has ended.
+            let calls = &self.runner.calls;
+            let became = calls.became(mac, call.number(), None, TO_THE_END);
+            self.listeners().calls.remove(&key);
+            if became == Became::Never {
+                if let Ok(Err(r)) = runs.join() {
+                    return send(refused(r));
+                }
+            }
+            send(answer(call.number(), became));
+        });
+    }
+
+    fn other(
+        &self,
+        mac: &str,
+        kind: &str,
+        with: Value,
+        connection: u64,
+    ) -> Result<Answer, Refused> {
+        self.macs
+            .while_approved(mac, |_| ())
+            .ok_or_else(super::check::not_approved)?;
+        let calls = &self.runner.calls;
+        let cannot = |e| {
+            let why = format!("This cannot be written down there: {e}");
+            Refused::new(Code::Unavailable, why)
+        };
+        let line = match kind {
+            "ask" => {
+                let ask: Ask = read(with)?;
+                number(&ask.number)?;
+                let wait = if ask.wait { TO_THE_END } else { Duration::ZERO };
+                let call = (mac.into(), ask.number.clone());
+                if ask.wait {
+                    self.listeners().listens(&call, connection);
+                }
+                // After a break the program asks again, on a new connection. Going on here, each break would leave one more thread behind
+                // for every command that waits.
+                let listens = || self.listeners().connections.contains(&connection);
+                let became = calls.became_while(mac, &ask.number, ask.age, wait, listens);
+                if ask.wait && became != Became::Running {
+                    self.listeners().asked(&call);
+                }
+                return Ok(answer(&ask.number, became));
+            }
+            "stop" => {
+                let of: Ask = read(with)?;
+                number(&of.number)?;
+                // It can overtake its call, which has a stream of its own. This notes a number that is not known, so that it never runs.
+                calls.became(mac, &of.number, of.age, Duration::ZERO);
+                calls.unwanted(mac, &of.number).map_err(cannot)?;
+                let why = "The command was ended on its own Mac";
+                json!({ "stopped": self.runner.stop(mac, &of.number, why) })
+            }
+            "got" => {
+                let of: Of = read(with)?;
+                number(&of.number)?;
+                calls.got(mac, &of.number).map_err(cannot)?;
+                json!({ "got": true })
+            }
+            "list" => {
+                let (commands, pages) = Lists::texts();
+                let agents = self.runner.offers(Lists::built_in());
+                json!({ "list": { "commands": commands, "pages": pages, "agents": agents } })
+            }
+            // To read a page and to sign in: DEV-1998. Also whatever a newer Millryte has.
+            _ => {
+                let why = "This kind of exchange is not known there";
+                return Err(Refused::new(Code::UnknownKind, why));
+            }
+        };
+        Ok((line, vec![]))
+    }
+
+    /// Said by the link before the first stream of a connection. Each has a number of its own, and a Mac can have more than one: the new
+    /// one can be there before anybody notices that the old one is not.
+    pub fn connected(&self, connection: u64) {
+        self.listeners().connections.insert(connection);
+    }
+
+    /// Said by the link. Its streams have nobody at the other end any more.
+    pub fn broke(&self, connection: u64) {
+        self.listeners().broke(connection);
+        self.runner.calls.look_again();
+    }
+
+    /// Said by the link, once this Mac is not approved any more.
+    pub fn removed(&self, mac: &str) {
+        let why = "This Mac is not approved there any more";
+        self.runner.stop_all_of(mac, why);
+    }
+
+    /// Every few seconds: ends what waits and has had no listener for too long.
+    pub fn look(&self) {
+        self.look_at(steady());
+    }
+
+    fn alone(&self, now: i64) -> Vec<(String, String)> {
+        let all = self.listeners();
+        let long = |since: &Option<i64>| since.is_some_and(|s| now - s >= ALONE);
+        let calls = all.calls.iter().filter(|(_, heard)| long(&heard.alone));
+        calls.map(|(call, _)| call.clone()).collect()
+    }
+
+    fn look_at(&self, now: i64) {
+        for (mac, number) in self.alone(now) {
+            let why = "The connection broke and nobody asked for this command for two minutes, so it was ended. Start it again";
+            self.runner.stop(&mac, &number, why);
+        }
+    }
+}
+
+impl<A: Approved + Send + Sync> Answers for Records<A> {
+    fn connected(&self, connection: u64) {
+        Records::connected(self, connection)
+    }
+    fn serve(&self, mac: &str, connection: u64, stream: Box<dyn Stream>) {
+        Records::serve(self, mac, connection, stream)
+    }
+    fn broke(&self, connection: u64) {
+        Records::broke(self, connection)
+    }
+    fn removed(&self, mac: &str) {
+        Records::removed(self, mac)
+    }
+}
+
+fn read<T: serde::de::DeserializeOwned>(with: Value) -> Result<T, Refused> {
+    serde_json::from_value(with)
+        .map_err(|_| Refused::new(Code::Malformed, "The question cannot be read"))
+}
+
+fn number(n: &str) -> Result<(), Refused> {
+    let why = "The number of the call cannot be read";
+    is_number(n)
+        .then_some(())
+        .ok_or_else(|| Refused::new(Code::Malformed, why))
+}
+
+/// Part 1, and the states of part 5.
+fn answer(number: &str, became: Became) -> Answer {
+    let mut line = json!({ "number": number });
+    let mut rest = vec![];
+    let state = match became {
+        Became::Running => "running",
+        Became::Never => "never",
+        Became::Unknown => "unknown",
+        Became::TooOld => "too_old",
+        Became::Stopped(why) => {
+            line["text"] = json!(why);
+            "stopped"
+        }
+        Became::Ended(e) => {
+            line["exit"] = json!(e.exit);
+            line["files"] = json!([]);
+            (line["stdout"], line["stderr"]) = (json!(e.sizes.0), json!(e.sizes.1));
+            match e.said {
+                Some((out, err)) => rest = vec![out, err],
+                None if e.too_large => line["too_large"] = json!(true),
+                // Too old to be kept. The sizes alone would announce bytes that do not come.
+                None => line["gone"] = json!(true),
+            }
+            "ended"
+        }
+    };
+    line["state"] = json!(state);
+    (json!({ "answer": line }), rest)
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::super::check::Mac;
+    use super::super::link::Socket;
+    use super::super::run::tests::{in_time, runner};
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    pub(in crate::across) const LAPTOP: &str =
+        "3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a";
+    const DESK: &str = "d35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35c";
+    const TOWER: &str = "c01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01d";
+
+    pub(in crate::across) struct Macs(Mutex<Vec<&'static str>>);
+    impl Approved for Macs {
+        fn while_approved<T>(&self, id: &str, f: impl FnOnce(&Mac) -> T) -> Option<T> {
+            let all = self.0.lock().unwrap();
+            let mac = Mac {
+                name: "Laptop".into(),
+                sign_off: false,
+            };
+            all.contains(&id).then(|| f(&mac))
+        }
+    }
+
+    pub(in crate::across) struct Place {
+        pub(in crate::across) dir: tempfile::TempDir,
+        pub(in crate::across) records: Arc<Records<Macs>>,
+        /// The one that each Mac uses now.
+        connections: Mutex<BTreeMap<&'static str, u64>>,
+        _in_time: Arc<()>,
+    }
+
+    pub(in crate::across) fn number_of(n: u32) -> String {
+        format!("{n:032x}")
+    }
+
+    pub(in crate::across) fn command(n: u32, words: &str, args: Value) -> Value {
+        json!({ "call": { "number": number_of(n), "kind": "command", "tool": "floor", "command": words, "args": args,
+            "stdin": null, "start_within": 20, "from": { "session": "a" } } })
+    }
+
+    pub(in crate::across) fn say(n: u32, does: &str) -> Value {
+        command(n, "say", json!([["", does]]))
+    }
+
+    impl Place {
+        pub(in crate::across) fn new() -> Place {
+            let (dir, r) = runner();
+            let macs = Macs(Mutex::new(vec![LAPTOP, DESK]));
+            Place {
+                dir,
+                records: {
+                    let records = Records::new(r, macs, TOWER.into());
+                    records.connected(1);
+                    records.connected(2);
+                    Arc::new(records)
+                },
+                connections: Mutex::new([(LAPTOP, 1), (DESK, 2)].into()),
+                _in_time: in_time(),
+            }
+        }
+
+        /// It has a new connection. Gives the number of the old one, which is still there.
+        fn connect(&self, mac: &'static str) -> u64 {
+            let mut all = self.connections.lock().unwrap();
+            let new = all.values().max().unwrap() + 1;
+            self.records.connected(new);
+            all.insert(mac, new).unwrap()
+        }
+        /// The connection breaks, and there is a new one.
+        fn again(&self, mac: &'static str) {
+            let old = self.connect(mac);
+            self.records.broke(old);
+        }
+
+        /// The stand-in for the link: the end of the other Mac.
+        fn open(&self, mac: &'static str) -> UnixStream {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let records = self.records.clone();
+            let connection = self.connections.lock().unwrap()[mac];
+            std::thread::spawn(move || records.serve(mac, connection, Box::new(Socket(theirs))));
+            ours
+        }
+
+        fn raw(&self, mac: &'static str, text: &[u8]) -> Vec<u8> {
+            let mut s = self.open(mac);
+            // The other end may have refused it before it was all there.
+            let _ = s.write_all(text);
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let mut all = vec![];
+            let _ = Socket(s).read_to_end(&mut all);
+            all
+        }
+
+        /// The line and the bytes behind it.
+        fn ask_as(&self, mac: &'static str, line: Value) -> (Value, String) {
+            let all = self.raw(mac, format!("{line}\n").as_bytes());
+            let at = all.iter().position(|b| *b == b'\n').expect("a line");
+            let rest = String::from_utf8(all[at + 1..].to_vec()).unwrap();
+            (serde_json::from_slice(&all[..at]).unwrap(), rest)
+        }
+
+        pub(in crate::across) fn ask(&self, line: Value) -> (Value, String) {
+            self.ask_as(LAPTOP, line)
+        }
+
+        fn refused(&self, line: Value) -> String {
+            let (said, rest) = self.ask(line);
+            assert_eq!(rest, "");
+            said["refused"]["code"].as_str().expect("a refusal").into()
+        }
+
+        pub(in crate::across) fn until(&self, file: &str) {
+            let start = Instant::now();
+            while !self.dir.path().join(file).exists() {
+                assert!(start.elapsed() < Duration::from_secs(20), "{file}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        fn wait(&self, what: impl Fn() -> bool) {
+            let start = Instant::now();
+            while !what() {
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        pub(in crate::across) fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.dir.path().join(name), text).unwrap();
+        }
+        pub(in crate::across) fn starts(&self) -> usize {
+            let all = std::fs::read_to_string(self.dir.path().join("starts"));
+            all.unwrap_or_default().lines().count()
+        }
+    }
+
+    #[test]
+    fn a_call_is_answered_with_what_it_said_and_only_once_run() {
+        let p = Place::new();
+        let want = json!({ "answer": { "number": number_of(1), "state": "ended", "exit": 3, "stdout": 4, "stderr": 2,
+            "files": [] } });
+        let call = say(1, "echo out; echo e >&2; exit 3");
+        assert_eq!(p.ask(call.clone()), (want.clone(), "out\ne\n".into()));
+        // The same call again, and the question for it.
+        assert_eq!(p.ask(call), (want.clone(), "out\ne\n".into()));
+        let ask = json!({ "ask": { "number": number_of(1), "age": null } });
+        assert_eq!(p.ask(ask.clone()), (want, "out\ne\n".into()));
+        assert_eq!(p.starts(), 1);
+        // It is not another Mac's.
+        assert_eq!(p.ask_as(DESK, ask).0["answer"]["state"], "unknown");
+    }
+
+    #[test]
+    fn a_call_whose_stream_broke_runs_on_and_can_be_asked_for() {
+        let p = Place::new();
+        let mut s = p.open(LAPTOP);
+        let call = say(
+            1,
+            "echo x > runs; while [ ! -e go ] && kill -0 $PPID; do sleep 0.02; done; echo done",
+        );
+        s.write_all(format!("{call}\n").as_bytes()).unwrap();
+        p.until("runs");
+        drop(s);
+        let ask =
+            |wait| p.ask(json!({ "ask": { "number": number_of(1), "age": 1, "wait": wait } }));
+        assert_eq!(
+            ask(false).0,
+            json!({ "answer": { "number": number_of(1), "state": "running" } })
+        );
+        std::thread::scope(|s| {
+            let waits = s.spawn(|| ask(true));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!waits.is_finished());
+            p.write("go", "");
+            assert_eq!(waits.join().unwrap().1, "done\n");
+        });
+        assert_eq!(p.starts(), 1);
+    }
+
+    #[test]
+    fn half_a_line_is_not_run_and_one_that_is_too_long_is_refused() {
+        let p = Place::new();
+        let line = say(1, "echo a").to_string();
+        // Whole, but for the end of the line: more could have been on its way.
+        assert_eq!(p.raw(LAPTOP, line.as_bytes()), b"");
+        assert_eq!(p.raw(LAPTOP, &line.as_bytes()[..40]), b"");
+        assert_eq!(p.raw(LAPTOP, b""), b"");
+        assert_eq!(p.refused(say(1, &"a".repeat(LINE))), "too_large");
+        assert_eq!(p.starts(), 0);
+        assert_eq!(p.ask(say(1, "echo a")).1, "a\n");
+    }
+
+    #[test]
+    fn what_is_not_known_or_not_allowed_is_refused() {
+        let p = Place::new();
+        for (line, code) in [
+            (command(1, "serve", json!([])), "not_allowed"),
+            (json!({ "page": {} }), "unknown_kind"),
+            (json!({ "sing": {} }), "unknown_kind"),
+            (json!({ "ask": {} }), "malformed"),
+            (json!({ "ask": { "number": "x", "age": 1 } }), "malformed"),
+            (json!({ "stop": { "number": 7 } }), "malformed"),
+            (json!({ "got": null }), "malformed"),
+            (json!({ "ask": {}, "got": {} }), "malformed"),
+            (json!([]), "malformed"),
+        ] {
+            assert_eq!(p.refused(line.clone()), code, "{line}");
+        }
+        p.records.macs.0.lock().unwrap().clear();
+        for line in [
+            say(1, "echo a"),
+            json!({ "ask": { "number": number_of(1), "age": 1 } }),
+            json!({ "stop": { "number": number_of(1) } }),
+            json!({ "got": { "number": number_of(1) } }),
+            json!({ "list": {} }),
+            json!({ "sing": {} }),
+        ] {
+            assert_eq!(p.refused(line.clone()), "not_approved", "{line}");
+        }
+        assert_eq!(p.starts(), 0);
+    }
+
+    #[test]
+    fn a_refusal_of_the_start_reaches_the_other_mac() {
+        let p = Place::new();
+        std::fs::remove_file(p.dir.path().join("floor")).unwrap();
+        assert_eq!(p.refused(say(1, "echo a")), "unavailable");
+        let ask = json!({ "ask": { "number": number_of(1), "age": 1 } });
+        assert_eq!(p.ask(ask).0["answer"]["state"], "never");
+        assert!(p.records.listeners().calls.is_empty());
+    }
+
+    #[test]
+    fn a_command_that_waits_is_ended_when_nobody_listens() {
+        let p = Place::new();
+        let wait = |n: u32| {
+            p.write("inbox", &format!("echo x > waits{n}; exec sleep 60"));
+            let mut s = p.open(LAPTOP);
+            let call = command(n, "inbox", json!([["--wait"]]));
+            s.write_all(format!("{call}\n").as_bytes()).unwrap();
+            p.until(&format!("waits{n}"));
+            s
+        };
+        let became = |n: u32| {
+            p.ask(json!({ "ask": { "number": number_of(n), "age": 1, "wait": true } }))
+                .0
+        };
+
+        // Its agent has ended it.
+        let first = wait(1);
+        let stop = |n: u32| p.ask(json!({ "stop": { "number": number_of(n) } })).0;
+        assert_eq!(stop(1), json!({ "stopped": true }));
+        assert_eq!(became(1)["answer"]["state"], "stopped");
+        assert_eq!(stop(1), json!({ "stopped": false }));
+
+        // Its Mac is away. It is no help that the Mac is back, if the program is not.
+        let _second = wait(2);
+        p.again(LAPTOP);
+        p.records.look_at(steady() + ALONE);
+        let said = became(2);
+        assert_eq!(said["answer"]["state"], "stopped");
+        assert!(said["answer"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("two minutes"));
+
+        // Its Mac was removed. Another one's goes on.
+        let _third = wait(3);
+        p.records.removed(DESK);
+        std::thread::sleep(Duration::from_millis(300));
+        let ask = json!({ "ask": { "number": number_of(3), "age": 1 } });
+        assert_eq!(p.ask(ask).0["answer"]["state"], "running");
+        p.records.removed(LAPTOP);
+        assert_eq!(became(3)["answer"]["state"], "stopped");
+        drop(first);
+    }
+
+    /// With a thread left behind at each break, a few of them would fill the link, and nobody could ask any more.
+    #[test]
+    fn an_ask_ends_with_its_connection_and_its_command_does_not() {
+        let p = Place::new();
+        let mut s = p.open(LAPTOP);
+        let call = say(
+            1,
+            "echo x > runs; while [ ! -e go ] && kill -0 $PPID; do sleep 0.02; done; echo done",
+        );
+        s.write_all(format!("{call}\n").as_bytes()).unwrap();
+        p.until("runs");
+        let ask = json!({ "ask": { "number": number_of(1), "age": 1, "wait": true } });
+        let key = (LAPTOP.to_string(), number_of(1));
+        for _ in 0..3 {
+            let old = p.connect(LAPTOP);
+            let new = p.connections.lock().unwrap()[LAPTOP];
+            let mut waits = p.open(LAPTOP);
+            waits.write_all(format!("{ask}\n").as_bytes()).unwrap();
+            p.wait(|| p.records.listeners().calls[&key].by.contains(&new));
+            // The end of another connection is nothing to it.
+            p.records.broke(old);
+            waits
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            assert!(Socket(&waits).read(&mut [0; 1]).is_err(), "it still waits");
+            p.records.broke(new);
+            waits
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut said = String::new();
+            Socket(&waits).read_to_string(&mut said).unwrap();
+            assert!(said.contains("running"), "{said}");
+        }
+        p.connect(LAPTOP);
+        p.write("go", "");
+        assert_eq!(p.ask(ask).1, "done\n");
+        assert_eq!(p.starts(), 1);
+    }
+
+    #[test]
+    fn a_command_that_does_not_wait_runs_to_its_end_without_its_mac() {
+        let p = Place::new();
+        let mut s = p.open(LAPTOP);
+        let call = say(
+            1,
+            "echo x > runs; while [ ! -e go ] && kill -0 $PPID; do sleep 0.02; done; echo done",
+        );
+        s.write_all(format!("{call}\n").as_bytes()).unwrap();
+        p.until("runs");
+        p.again(LAPTOP);
+        drop(s);
+        let later = steady() + ALONE;
+        assert_eq!(p.records.alone(later).len(), 1);
+        p.records.look_at(later);
+        // Time for a signal to arrive.
+        std::thread::sleep(Duration::from_millis(300));
+        let ask = |wait| json!({ "ask": { "number": number_of(1), "age": 1, "wait": wait } });
+        assert_eq!(p.ask(ask(false)).0["answer"]["state"], "running");
+        p.write("go", "");
+        let (line, out) = p.ask(ask(true));
+        assert_eq!(
+            (&line["answer"]["state"], &*out),
+            (&json!("ended"), "done\n")
+        );
+    }
+
+    #[test]
+    fn a_stop_that_overtakes_its_call_keeps_it_from_running() {
+        let p = Place::new();
+        p.write("inbox", "echo a");
+        let stop = |n, age| json!({ "stop": { "number": number_of(n), "age": age } });
+        let call = |n| command(n, "inbox", json!([["--wait"]]));
+        // The age says that these numbers are whole. So it is sure that nothing was done.
+        p.records.runner.calls.whole_for_an_hour();
+        assert_eq!(p.ask(stop(1, json!(1))).0, json!({ "stopped": false }));
+        assert_eq!(p.ask(call(1)).0["answer"]["state"], "never");
+        p.ask(stop(2, json!(null)));
+        assert_eq!(p.ask(call(2)).0["answer"]["state"], "unknown");
+        assert_eq!(p.starts(), 0);
+        // It says nothing about the number of another Mac.
+        p.ask_as(DESK, stop(3, json!(1)));
+        assert_eq!(p.ask(call(3)).1, "a\n");
+    }
+
+    #[test]
+    fn an_ask_is_heard_before_the_call_itself_is_here() {
+        let mut all = Listeners::default();
+        let call = (LAPTOP.to_string(), number_of(1));
+        // The connection of the call has broken since its number was noted, and this is the next one.
+        all.connections.insert(2);
+        all.listens(&call, 2);
+        all.runs(&call, 1);
+        assert_eq!(all.calls[&call].alone, None);
+        // An answer to an earlier `ask` does not take out a call that runs.
+        all.asked(&call);
+        assert!(all.calls.contains_key(&call));
+        all.broke(2);
+        assert!(all.calls[&call].alone.is_some());
+
+        let p = Place::new();
+        p.ask(json!({ "ask": { "number": number_of(1), "age": 1, "wait": true } }));
+        assert!(p.records.listeners().calls.is_empty());
+    }
+
+    #[test]
+    fn a_command_is_alone_after_a_break_until_somebody_asks_for_it() {
+        let p = Place::new();
+        p.write("inbox", "echo x > waits; exec sleep 60");
+        let r = &p.records;
+        let mut s = p.open(LAPTOP);
+        let call = command(1, "inbox", json!([["--wait"]]));
+        s.write_all(format!("{call}\n").as_bytes()).unwrap();
+        p.until("waits");
+        let later = || steady() + ALONE;
+        let one = [(LAPTOP.to_string(), number_of(1))];
+        assert_eq!(r.alone(later()), []);
+        p.again(DESK);
+        assert_eq!(r.alone(later()), []);
+        let before = steady();
+        p.again(LAPTOP);
+        assert_eq!(r.alone(before + ALONE - 1), []);
+        std::thread::sleep(Duration::from_millis(20));
+        // At the next break it counts on from the first.
+        let first = steady();
+        p.again(LAPTOP);
+        assert_eq!(r.alone(first + ALONE - 1), one);
+
+        // Only looking is not listening, and neither is another Mac.
+        let ask = |wait| json!({ "ask": { "number": number_of(1), "age": 1, "wait": wait } });
+        p.ask(ask(false));
+        p.ask_as(DESK, ask(true));
+        assert_eq!(r.alone(later()), one);
+        let mut s = p.open(LAPTOP);
+        s.write_all(format!("{}\n", ask(true)).as_bytes()).unwrap();
+        p.wait(|| r.alone(later()).is_empty());
+        // As long as that stream is open, somebody listens. The two minutes count from its end, and not from when it began.
+        assert_eq!(r.alone(steady() + 60 * ALONE), []);
+        let broken = steady();
+        p.again(LAPTOP);
+        assert_eq!(r.alone(broken + ALONE - 1), []);
+        assert_eq!(r.alone(later()), one);
+        // The Mac is back and asks. Only then is it noticed that the connection before that is gone.
+        let listens = |mac| {
+            let mut s = p.open(mac);
+            s.write_all(format!("{}\n", ask(true)).as_bytes()).unwrap();
+            s
+        };
+        let _first = listens(LAPTOP);
+        p.wait(|| r.alone(later()).is_empty());
+        let old = p.connect(LAPTOP);
+        let _second = listens(LAPTOP);
+        p.wait(|| r.listeners().calls.values().all(|h| h.by.len() == 2));
+        r.broke(old);
+        assert_eq!(r.alone(later()), []);
+        // A stream of the connection that broke, which is only read now.
+        r.listeners().listens(&one[0], old);
+        p.again(LAPTOP);
+        assert_eq!(r.alone(later()), one);
+        r.removed(LAPTOP);
+        p.wait(|| r.listeners().calls.is_empty());
+    }
+
+    /// An answer that nobody got, and the messages in it.
+    #[test]
+    fn a_lost_inbox_is_told_to_the_next_one_until_that_was_got() {
+        let p = Place::new();
+        p.write("inbox", "echo $MILLRYTE_CALLER");
+        let lost = |n: u32| {
+            let (_, out) = p.ask(command(n, "inbox", json!([])));
+            serde_json::from_str::<Value>(&out).unwrap()["lost"].clone()
+        };
+        let of = |kind: &str, n: u32| p.ask(json!({ kind: { "number": number_of(n) } })).0;
+        assert_eq!(lost(1), json!([]));
+        assert_eq!(of("stop", 1), json!({ "stopped": false }));
+        assert_eq!(lost(2), json!([number_of(1)]));
+        assert_eq!(of("got", 2), json!({ "got": true }));
+        assert_eq!(lost(3), json!([]));
+    }
+
+    #[test]
+    fn the_list_has_all_that_the_other_mac_needs() {
+        let p = Place::new();
+        let list = json!({ "id": "list", "result": { "tools": [{ "name": "floor_say" }] } });
+        p.write("list", &format!("{list}\n"));
+        let said = p.ask(json!({ "list": {} })).0;
+        let commands = said["list"]["commands"].as_str().unwrap();
+        assert!(commands.lines().any(|l| l.starts_with("read floor who ")));
+        assert!(said["list"]["pages"]
+            .as_str()
+            .unwrap()
+            .contains("rulebook POST /decide"));
+        assert_eq!(
+            said["list"]["agents"]["floor"]["tools"][0]["name"],
+            "floor_say"
+        );
+    }
+
+    #[test]
+    fn an_answer_says_what_does_not_follow() {
+        let ended = |too_large| {
+            Became::Ended(super::super::calls::Ended {
+                exit: 0,
+                sizes: (7, 1),
+                said: None,
+                too_large,
+            })
+        };
+        let (line, rest) = answer("1", ended(true));
+        assert_eq!(
+            (&line["answer"]["too_large"], rest.len()),
+            (&json!(true), 0)
+        );
+        let (line, rest) = answer("1", ended(false));
+        assert_eq!((&line["answer"]["gone"], rest.len()), (&json!(true), 0));
+        assert_eq!(answer("1", Became::TooOld).0["answer"]["state"], "too_old");
+    }
+}

@@ -13,9 +13,11 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 /// Removed before the app adds the ones it means (see "The environment" in the agreement).
-pub const NOT_FOR_TOOLS: [&str; 7] = [
+pub const NOT_FOR_TOOLS: [&str; 8] = [
     "MILLRYTE_LOCK_FD",
     "MILLRYTE_SAFE_MODE",
+    // Who made a call from another Mac. The app says so itself, for each call.
+    "MILLRYTE_CALLER",
     "DRAFTING_DESK_DB",
     "REVIEW_DESK_DB",
     "FLOOR_DB",

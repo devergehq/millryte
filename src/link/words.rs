@@ -1,5 +1,6 @@
 //! Every text about other Macs, for the menu and for `millryte status`.
 
+use super::wire;
 use super::{Approved, Asking, Joined, Joining, LinkState, LinkStatus, NotJoined, Update};
 
 pub const TOO_MANY: &str =
@@ -22,6 +23,44 @@ pub fn removed_not_saved(name: &str) -> String {
 
 pub fn port_taken(port: u16) -> String {
     format!("Other Macs cannot connect, because another program uses port {port}. Millryte keeps trying.")
+}
+
+/// The user has to be able to see it.
+pub const LISTENS: &str = "Millryte listens on the home network";
+
+/// Not while another program has the port: then nobody can connect.
+pub fn listens(l: &LinkStatus) -> Option<&'static str> {
+    (l.listens && !l.port_taken).then_some(LISTENS)
+}
+
+/// What an approved Mac is called in a list. With two of one name, as they look on the screen, the beginning of the key tells them apart.
+pub fn called(m: &Approved, all: &[Approved]) -> String {
+    let name = wire::letters(&m.name);
+    let same = |o: &&Approved| wire::letters(&o.name) == name;
+    if all.iter().filter(same).count() < 2 {
+        return m.name.clone();
+    }
+    let key: String = m.id.chars().take(8).collect();
+    format!("{} (key {key})", m.name)
+}
+
+pub const GONE: &str =
+    "This request is over. Nothing was changed. Ask again on the Mac that wants to join.";
+
+/// After a no that came too late, on the Mac with the records.
+pub fn approved_already(name: &str) -> (String, String) {
+    (
+        format!("{name} is approved already."),
+        format!("Your click came too late, and {name} is on the list. To take it off the list, choose Other Macs, {name}, Remove…"),
+    )
+}
+
+/// The same on the Mac that joins.
+pub fn joined_already(name: &str) -> (String, String) {
+    (
+        format!("This Mac has joined {name} already."),
+        format!("Your click came too late. To undo it, choose Leave {name}… in the menu."),
+    )
 }
 
 /// The state of the link, and what it means or what to do.
@@ -105,7 +144,7 @@ pub fn joining(j: &Joining) -> (String, String) {
         Joining::Looking { host } => (format!("Looking for {host}…"), String::new()),
         Joining::Compare { name, number } => (
             format!("Does {name} show {number}?"),
-            "Say yes only if both numbers are the same.".into(),
+            "Choose Same Number only if both are the same.".into(),
         ),
         Joining::Waiting { name, number } => (
             format!("Waiting for approval on {name}"),
@@ -164,10 +203,8 @@ pub fn lines(l: &LinkStatus) -> Vec<String> {
     all.extend(
         l.macs
             .iter()
-            .map(|m| format!("{}: {}", m.name, approved(m))),
+            .map(|m| format!("{}: {}", called(m, &l.macs), approved(m))),
     );
-    if l.listens {
-        all.push("Millryte listens on the home network for these Macs.".into());
-    }
+    all.extend(listens(l).map(|t| format!("{t}.")));
     all
 }

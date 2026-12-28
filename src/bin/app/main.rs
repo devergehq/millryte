@@ -6,6 +6,7 @@
 mod ask;
 mod icon;
 mod layout;
+mod macs;
 mod menu;
 mod notify;
 mod service;

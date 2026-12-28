@@ -1,0 +1,251 @@
+//! A command on a joined Mac: it runs on the Mac with the records, and here it looks as if it had run on this one.
+
+use super::far::{self, Call, End, Far, Said, Tries};
+use super::list::Lists;
+use super::mac::{self, Mac};
+use super::mcp::write_whole;
+use super::words::{self, apart, Not, Sent, Words};
+use super::{become_it, patience, wait, Lock, CALLER, OURS, WRONG_USE};
+use serde_json::{json, Value};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicPtr, Ordering::SeqCst};
+use std::time::{Duration, Instant};
+
+/// How long a command may wait for its start, both Macs together.
+const START: Duration = Duration::from_secs(60);
+/// For the lists.
+const LISTS: u64 = 60;
+
+/// `held` is let go before anything is sent: no store is opened here, and an update of this Mac must not wait for the other one.
+pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Instant) -> ! {
+    let mut held = Some(held);
+    let args = arguments(name);
+    let far = Far::new(home, &there.name);
+    let mut text = kept(home, there);
+    let mut fresh = false;
+    loop {
+        // What this app was built with is nearly always the same, and the other Mac looks at everything itself.
+        let theirs = text.as_deref().and_then(|t| Lists::read(t, "").ok());
+        let lists = theirs.as_ref().unwrap_or_else(|| Lists::built_in());
+        let (said, unread) = match apart(lists, name, &args) {
+            Ok(Words::Here) => {
+                let held = held.take().unwrap_or_else(|| {
+                    let (lock, swaps, _) = wait(name, home, None);
+                    (lock, swaps)
+                });
+                // Nobody calls it from another Mac.
+                std::env::remove_var(CALLER);
+                become_it(name, home, Some(held))
+            }
+            Ok(Words::There(sent)) => {
+                drop(held.take());
+                let marks_read = sent.marks_read;
+                let call = call(name, sent, start);
+                let stopped = (!call.waits).then(|| Stopped::says(name, there, &call.number));
+                let end = far.call(&call);
+                // The answer is there. While it is written, nothing may be said about it.
+                drop(stopped);
+                match end {
+                    End::Ran { exit, out, err } => {
+                        give(name, exit, &out, &err);
+                        if marks_read {
+                            far.got(&call.number);
+                        }
+                        std::process::exit(exit)
+                    }
+                    End::Said(s) => {
+                        let list = matches!(
+                            s.refused.as_deref(),
+                            Some("not_allowed" | "malformed" | "unknown_kind")
+                        );
+                        if !list {
+                            fail(name, &args, &s)
+                        }
+                        (s, false)
+                    }
+                }
+            }
+            Err(Not::Wrong(why)) => (far::wrong_words(format!("{why}. Nothing was done.")), true),
+            Err(Not::Listed(why)) => (far::not_listed(format!("{why}. Nothing was done.")), true),
+        };
+        // Nothing was done so far. Perhaps the other Mac has another list by now.
+        if fresh {
+            fail(name, &args, &older(name, &args, there, said))
+        }
+        fresh = true;
+        drop(held.take());
+        let list = far.list(Instant::now() + patience(LISTS));
+        match list.map(|mut l| l["commands"].take()) {
+            Ok(Value::String(new)) if text.as_ref() != Some(&new) => {
+                keep(home, there, &new);
+                text = Some(new);
+            }
+            // The same, or none that can be read.
+            Ok(_) => fail(name, &args, &older(name, &args, there, said)),
+            // Whoever cannot reach the other Mac hears that, and not what an old list says.
+            Err(e) => fail(name, &args, if unread { &e } else { &said }),
+        }
+    }
+}
+
+/// `millryte call <number>`.
+pub fn look_up(home: &Path, there: &Mac) -> ! {
+    let args = arguments(OURS);
+    let [_, number] = args.as_slice() else {
+        let why = "usage: millryte call <number>".to_string();
+        fail(OURS, &args, &far::wrong_words(why))
+    };
+    if !far::is_number(number) {
+        let why = "this is no number of a call: 32 digits and letters from a to f".to_string();
+        fail(OURS, &args, &far::wrong_words(why))
+    }
+    match Far::new(home, &there.name).look_up(number) {
+        End::Ran { exit, out, err } => {
+            give(OURS, exit, &out, &err);
+            std::process::exit(exit)
+        }
+        End::Said(s) => fail(OURS, &args, &s),
+    }
+}
+
+fn arguments(name: &str) -> Vec<String> {
+    let all = std::env::args_os().skip(1).map(|a| a.into_string());
+    all.collect::<Result<_, _>>().unwrap_or_else(|a| {
+        let why = format!(
+            "{} is no text that can be sent to another Mac. Nothing was done.",
+            a.display()
+        );
+        super::fail(name, WRONG_USE, &why)
+    })
+}
+
+fn call(tool: &str, sent: Sent, start: Instant) -> Call {
+    let look = if sent.only_reads {
+        "It changes nothing, so it can be run again."
+    } else {
+        match tool {
+            "floor" => "Look with `floor search` before you repeat it.",
+            "rulebook" => "Look with `rulebook list` before you repeat it.",
+            "drafting-desk" => "Look with `drafting-desk session list` before you repeat it.",
+            _ => "Look with `review-desk work` before you repeat it.",
+        }
+    };
+    Call {
+        number: far::new_number(),
+        made: far::steady(),
+        what: json!({
+            "kind": "command",
+            "tool": tool,
+            "command": sent.command,
+            "args": sent.args,
+            "stdin": null,
+            "from": mac::from(),
+            "files": [],
+        }),
+        start_by: start + START,
+        // Its Mac ends one that waits after two minutes without a listener.
+        tries: Tries::Each(patience(if sent.waits { 120 } else { 60 })),
+        waits: sent.waits,
+        look: look.into(),
+    }
+}
+
+/// While it is there, Ctrl-C says that the command may go on without this one. One that waits is ended by its own Mac.
+struct Stopped;
+
+/// Made before, and never given back: a signal can come at any moment.
+static STOPPED: AtomicPtr<String> = AtomicPtr::new(std::ptr::null_mut());
+
+extern "C" fn stopped(signal: libc::c_int) {
+    // Only what is allowed while anything else is interrupted: no memory is taken, and no lock.
+    if far::SENT.load(SeqCst) {
+        if let Some(s) = unsafe { STOPPED.load(SeqCst).as_ref() } {
+            unsafe { libc::write(2, s.as_ptr().cast(), s.len()) };
+        }
+    }
+    // It ends as it would have without this.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
+impl Stopped {
+    fn says(name: &str, there: &Mac, number: &str) -> Stopped {
+        let there = &there.name;
+        let text = format!("{name}: Stopped waiting. The command may still be running on {there}. `millryte call {number}` says what became of it.\n");
+        STOPPED.store(Box::leak(Box::new(text)), SeqCst);
+        far::SENT.store(false, SeqCst);
+        let ours = stopped as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        unsafe {
+            // Whoever started this can have switched it off, as `nohup` does for another one.
+            if libc::signal(libc::SIGINT, ours) == libc::SIG_IGN {
+                libc::signal(libc::SIGINT, libc::SIG_IGN);
+            }
+        }
+        Stopped
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        unsafe {
+            if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_IGN {
+                libc::signal(libc::SIGINT, libc::SIG_IGN);
+            }
+        }
+    }
+}
+
+/// Both outputs as they are. Returns only if they were given.
+fn give(name: &str, exit: i32, out: &[u8], err: &[u8]) {
+    let write = |to: &mut dyn Write, all: &[u8]| to.write_all(all).and_then(|()| to.flush());
+    let given = write(&mut std::io::stdout().lock(), out)
+        .and_then(|()| write(&mut std::io::stderr().lock(), err));
+    match given {
+        Ok(()) => {}
+        // Whoever reads has enough, as with `| head`.
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => std::process::exit(exit),
+        Err(e) => {
+            let why = format!("This ran and ended with {exit}, but its output cannot be written: {e}. Do not run it again for that.");
+            let s = far::not_given(why);
+            super::fail(name, s.code, &s.text)
+        }
+    }
+}
+
+pub fn fail(name: &str, args: &[String], s: &Said) -> ! {
+    if words::has(args, "--json") {
+        let line = json!({ "error": s.text });
+        let _ = std::io::stdout().write_all(format!("{line}\n").as_bytes());
+    }
+    super::fail(name, s.code, &s.text)
+}
+
+/// If only the Millryte on this Mac knows the command, the other one has to be updated.
+fn older(name: &str, args: &[String], there: &Mac, said: Said) -> Said {
+    let known = matches!(apart(Lists::built_in(), name, args), Ok(Words::There(_)));
+    if !known || !matches!(said.refused.as_deref(), None | Some("not_allowed")) {
+        return said;
+    }
+    let there = &there.name;
+    far::not_listed(format!("The Millryte on {there} does not know this yet, or does not allow it. Update Millryte on {there}. Nothing was done."))
+}
+
+fn file(home: &Path) -> PathBuf {
+    home.join("mcp").join("commands.json")
+}
+
+/// The list that this Mac was sent the last time. Without it, that of this app is used first.
+fn kept(home: &Path, there: &Mac) -> Option<String> {
+    let v: Value = serde_json::from_slice(&std::fs::read(file(home)).ok()?).ok()?;
+    let good = v["format"] == 1 && v["mac"] == there.id.as_str();
+    good.then(|| v["commands"].as_str().map(Into::into))?
+}
+
+fn keep(home: &Path, there: &Mac, commands: &str) {
+    let all = json!({ "format": 1, "mac": there.id, "commands": commands });
+    // In a sandbox it cannot be written, and then it is asked for again.
+    let _ = write_whole(&file(home), all.to_string().as_bytes());
+}

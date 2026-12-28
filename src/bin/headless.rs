@@ -17,6 +17,7 @@
 //! running. Nothing is swapped. With `--stop-at` it prints the step and goes no further, so that it can be killed there.
 
 use millryte::config::{Config, Timing};
+use millryte::link::Joining;
 use millryte::links::Links;
 use millryte::status::State;
 use millryte::supervisor::Supervisor;
@@ -177,7 +178,9 @@ fn click_link(tools: &Supervisor, click: &str) {
         }
         ("join", _) => l.join(about),
         ("yes" | "no", _) => {
-            l.same_number(what == "yes");
+            if let Some(Joining::Compare { number, .. }) = &s.joining {
+                l.same_number(number, what == "yes");
+            }
             Ok(())
         }
         ("leave", _) => l.leave(),
