@@ -9,7 +9,7 @@ use super::list::Lists;
 use super::run::Runner;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -27,23 +27,45 @@ pub struct Records<A> {
     listeners: Mutex<Listeners>,
 }
 
-/// Who still hears the end of a call. A stream does until the connection breaks, and nothing says so to the thread that waits here. So the
-/// breaks are counted, and only a new `ask` counts as somebody listening again: the other Mac can be back without the agent's program.
+/// Who still hears the end of a call. A stream does until its connection breaks, and nothing says so to the thread that waits here. So the
+/// link says which connections there are. After a break only a new `ask` counts as somebody listening again: the other Mac can be back
+/// without the agent's program.
 #[derive(Default)]
 struct Listeners {
-    /// How often the connection of each Mac has changed.
-    changes: BTreeMap<String, u64>,
-    /// The calls that run, and since when nobody listens, by [`steady`].
-    alone: BTreeMap<(String, String), Option<i64>>,
+    connections: BTreeSet<u64>,
+    /// The calls that run.
+    calls: BTreeMap<(String, String), Heard>,
+}
+
+#[derive(Default)]
+struct Heard {
+    /// The connections with a stream that listens.
+    by: BTreeSet<u64>,
+    /// Since when there is none, by [`steady`].
+    alone: Option<i64>,
 }
 
 impl Listeners {
-    fn changes(&self, mac: &str) -> u64 {
-        self.changes.get(mac).copied().unwrap_or(0)
+    fn listens(&mut self, call: &(String, String), connection: u64) {
+        let there = self.connections.contains(&connection);
+        let Some(heard) = self.calls.get_mut(call) else {
+            return;
+        };
+        if there {
+            heard.by.insert(connection);
+            heard.alone = None;
+        } else if heard.by.is_empty() {
+            heard.alone.get_or_insert_with(steady);
+        }
     }
-    /// For a stream that came after so many changes. It is not listening if there was another one since.
-    fn alone(&self, mac: &str, changes: u64) -> Option<i64> {
-        (self.changes(mac) != changes).then(steady)
+
+    fn broke(&mut self, connection: u64) {
+        self.connections.remove(&connection);
+        for heard in self.calls.values_mut() {
+            if heard.by.remove(&connection) && heard.by.is_empty() {
+                heard.alone = Some(steady());
+            }
+        }
     }
 }
 
@@ -73,10 +95,9 @@ impl<A: Approved + Sync> Records<A> {
         }
     }
 
-    /// Answers one stream, of which nothing was read yet. **A call runs to its end whatever becomes of the stream.**
-    pub fn serve(&self, mac: &str, mut stream: Box<dyn Stream>) {
+    /// Answers one stream of this connection, of which nothing was read yet. **A call runs to its end whatever becomes of the stream.**
+    pub fn serve(&self, mac: &str, connection: u64, mut stream: Box<dyn Stream>) {
         let came = steady();
-        let changes = self.listeners().changes(mac);
         let mut line = vec![];
         // One more than it may be, to see that it is longer.
         let most = LINE as u64 + 2;
@@ -107,10 +128,10 @@ impl<A: Approved + Sync> Records<A> {
             .and_then(|mut k| k.pop_first());
         match kind {
             Some((kind, with)) if kind != "call" => {
-                let said = self.other(mac, &kind, with, changes);
+                let said = self.other(mac, &kind, with, connection);
                 send(said.unwrap_or_else(|r| (json!({ "refused": r }), vec![])));
             }
-            _ => self.call(mac, &line, (came, changes), send),
+            _ => self.call(mac, &line, (came, connection), send),
         }
     }
 
@@ -122,7 +143,7 @@ impl<A: Approved + Sync> Records<A> {
         &self,
         mac: &str,
         line: &[u8],
-        (came, changes): (i64, u64),
+        (came, connection): (i64, u64),
         mut send: impl FnMut(Answer),
     ) {
         let check = Check {
@@ -140,25 +161,37 @@ impl<A: Approved + Sync> Records<A> {
         let key = (mac.to_string(), call.number().to_string());
         {
             let mut all = self.listeners();
-            let alone = all.alone(mac, changes);
-            all.alone.insert(key.clone(), alone);
+            all.calls.insert(key.clone(), Heard::default());
+            all.listens(&key, connection);
         }
         std::thread::scope(|s| {
-            let runs = s.spawn(|| self.runner.run(&call, came));
+            let run = || self.runner.run(&call, came);
+            let Ok(runs) = std::thread::Builder::new().spawn_scoped(s, run) else {
+                self.runner.give_up(&call);
+                self.listeners().calls.remove(&key);
+                let why = "Millryte has no thread for this call there";
+                return send(refused(Refused::new(Code::Unavailable, why)));
+            };
             // An agent tool has answered before its server has ended.
             let calls = &self.runner.calls;
             let became = calls.became(mac, call.number(), None, TO_THE_END);
+            self.listeners().calls.remove(&key);
             if became == Became::Never {
                 if let Ok(Err(r)) = runs.join() {
                     return send(refused(r));
                 }
             }
-            self.listeners().alone.remove(&key);
             send(answer(call.number(), became));
         });
     }
 
-    fn other(&self, mac: &str, kind: &str, with: Value, changes: u64) -> Result<Answer, Refused> {
+    fn other(
+        &self,
+        mac: &str,
+        kind: &str,
+        with: Value,
+        connection: u64,
+    ) -> Result<Answer, Refused> {
         self.macs
             .while_approved(mac, |_| ())
             .ok_or_else(super::check::not_approved)?;
@@ -173,11 +206,8 @@ impl<A: Approved + Sync> Records<A> {
                 number(&ask.number)?;
                 let wait = if ask.wait { TO_THE_END } else { Duration::ZERO };
                 if ask.wait {
-                    let mut all = self.listeners();
-                    let alone = all.alone(mac, changes);
-                    if let Some(a) = all.alone.get_mut(&(mac.into(), ask.number.clone())) {
-                        *a = alone;
-                    }
+                    let call = (mac.into(), ask.number.clone());
+                    self.listeners().listens(&call, connection);
                 }
                 let became = calls.became(mac, &ask.number, ask.age, wait);
                 return Ok(answer(&ask.number, became));
@@ -211,14 +241,15 @@ impl<A: Approved + Sync> Records<A> {
         Ok((line, vec![]))
     }
 
-    /// Said by the link, each time a Mac is connected or not any more. Its streams from before have nobody at the other end.
-    pub fn changed(&self, mac: &str) {
-        let mut all = self.listeners();
-        *all.changes.entry(mac.into()).or_default() += 1;
-        let of_it = all.alone.iter_mut().filter(|((m, _), _)| m == mac);
-        for (_, alone) in of_it {
-            alone.get_or_insert_with(steady);
-        }
+    /// Said by the link before the first stream of a connection. Each has a number of its own, and a Mac can have more than one: the new
+    /// one can be there before anybody notices that the old one is not.
+    pub fn connected(&self, connection: u64) {
+        self.listeners().connections.insert(connection);
+    }
+
+    /// Said by the link. Its streams have nobody at the other end any more.
+    pub fn broke(&self, connection: u64) {
+        self.listeners().broke(connection);
     }
 
     /// Said by the link, once this Mac is not approved any more.
@@ -235,7 +266,7 @@ impl<A: Approved + Sync> Records<A> {
     fn alone(&self, now: i64) -> Vec<(String, String)> {
         let all = self.listeners();
         let long = |since: &Option<i64>| since.is_some_and(|s| now - s >= ALONE);
-        let calls = all.alone.iter().filter(|(_, since)| long(since));
+        let calls = all.calls.iter().filter(|(_, heard)| long(&heard.alone));
         calls.map(|(call, _)| call.clone()).collect()
     }
 
@@ -292,6 +323,7 @@ fn answer(number: &str, became: Became) -> Answer {
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::check::Mac;
+    use super::super::link::Socket;
     use super::super::run::tests::{in_time, runner};
     use super::*;
     use std::io::Write;
@@ -319,6 +351,8 @@ pub(super) mod tests {
     pub(in crate::across) struct Place {
         pub(in crate::across) dir: tempfile::TempDir,
         pub(in crate::across) records: Arc<Records<Macs>>,
+        /// The one that each Mac uses now.
+        connections: Mutex<BTreeMap<&'static str, u64>>,
         _in_time: Arc<()>,
     }
 
@@ -341,16 +375,36 @@ pub(super) mod tests {
             let macs = Macs(Mutex::new(vec![LAPTOP, DESK]));
             Place {
                 dir,
-                records: Arc::new(Records::new(r, macs, TOWER.into())),
+                records: {
+                    let records = Records::new(r, macs, TOWER.into());
+                    records.connected(1);
+                    records.connected(2);
+                    Arc::new(records)
+                },
+                connections: Mutex::new([(LAPTOP, 1), (DESK, 2)].into()),
                 _in_time: in_time(),
             }
+        }
+
+        /// It has a new connection. Gives the number of the old one, which is still there.
+        fn connect(&self, mac: &'static str) -> u64 {
+            let mut all = self.connections.lock().unwrap();
+            let new = all.values().max().unwrap() + 1;
+            self.records.connected(new);
+            all.insert(mac, new).unwrap()
+        }
+        /// The connection breaks, and there is a new one.
+        fn again(&self, mac: &'static str) {
+            let old = self.connect(mac);
+            self.records.broke(old);
         }
 
         /// The stand-in for the link: the end of the other Mac.
         fn open(&self, mac: &'static str) -> UnixStream {
             let (ours, theirs) = UnixStream::pair().unwrap();
             let records = self.records.clone();
-            std::thread::spawn(move || records.serve(mac, Box::new(theirs)));
+            let connection = self.connections.lock().unwrap()[mac];
+            std::thread::spawn(move || records.serve(mac, connection, Box::new(Socket(theirs))));
             ours
         }
 
@@ -360,7 +414,7 @@ pub(super) mod tests {
             let _ = s.write_all(text);
             let _ = s.shutdown(std::net::Shutdown::Write);
             let mut all = vec![];
-            let _ = s.read_to_end(&mut all);
+            let _ = Socket(s).read_to_end(&mut all);
             all
         }
 
@@ -386,6 +440,13 @@ pub(super) mod tests {
             let start = Instant::now();
             while !self.dir.path().join(file).exists() {
                 assert!(start.elapsed() < Duration::from_secs(20), "{file}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        fn wait(&self, what: impl Fn() -> bool) {
+            let start = Instant::now();
+            while !what() {
+                assert!(start.elapsed() < Duration::from_secs(20));
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -491,6 +552,7 @@ pub(super) mod tests {
         assert_eq!(p.refused(say(1, "echo a")), "unavailable");
         let ask = json!({ "ask": { "number": number_of(1), "age": 1 } });
         assert_eq!(p.ask(ask).0["answer"]["state"], "never");
+        assert!(p.records.listeners().calls.is_empty());
     }
 
     #[test]
@@ -518,8 +580,7 @@ pub(super) mod tests {
 
         // Its Mac is away. It is no help that the Mac is back, if the program is not.
         let _second = wait(2);
-        p.records.changed(LAPTOP);
-        p.records.changed(LAPTOP);
+        p.again(LAPTOP);
         p.records.look_at(steady() + ALONE);
         let said = became(2);
         assert_eq!(said["answer"]["state"], "stopped");
@@ -531,6 +592,9 @@ pub(super) mod tests {
         // Its Mac was removed. Another one's goes on.
         let _third = wait(3);
         p.records.removed(DESK);
+        std::thread::sleep(Duration::from_millis(300));
+        let ask = json!({ "ask": { "number": number_of(3), "age": 1 } });
+        assert_eq!(p.ask(ask).0["answer"]["state"], "running");
         p.records.removed(LAPTOP);
         assert_eq!(became(3)["answer"]["state"], "stopped");
         drop(first);
@@ -546,7 +610,7 @@ pub(super) mod tests {
         );
         s.write_all(format!("{call}\n").as_bytes()).unwrap();
         p.until("runs");
-        p.records.changed(LAPTOP);
+        p.again(LAPTOP);
         drop(s);
         let later = steady() + ALONE;
         assert_eq!(p.records.alone(later).len(), 1);
@@ -593,15 +657,15 @@ pub(super) mod tests {
         let later = || steady() + ALONE;
         let one = [(LAPTOP.to_string(), number_of(1))];
         assert_eq!(r.alone(later()), []);
-        r.changed(DESK);
+        p.again(DESK);
         assert_eq!(r.alone(later()), []);
         let before = steady();
-        r.changed(LAPTOP);
+        p.again(LAPTOP);
         assert_eq!(r.alone(before + ALONE - 1), []);
         std::thread::sleep(Duration::from_millis(20));
-        // At the next change it counts on from the first.
+        // At the next break it counts on from the first.
         let first = steady();
-        r.changed(LAPTOP);
+        p.again(LAPTOP);
         assert_eq!(r.alone(first + ALONE - 1), one);
 
         // Only looking is not listening, and neither is another Mac.
@@ -611,23 +675,32 @@ pub(super) mod tests {
         assert_eq!(r.alone(later()), one);
         let mut s = p.open(LAPTOP);
         s.write_all(format!("{}\n", ask(true)).as_bytes()).unwrap();
-        let start = Instant::now();
-        while !r.alone(later()).is_empty() {
-            assert!(start.elapsed() < Duration::from_secs(20));
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        p.wait(|| r.alone(later()).is_empty());
         // As long as that stream is open, somebody listens. The two minutes count from its end, and not from when it began.
         assert_eq!(r.alone(steady() + 60 * ALONE), []);
         let broken = steady();
-        r.changed(LAPTOP);
+        p.again(LAPTOP);
         assert_eq!(r.alone(broken + ALONE - 1), []);
         assert_eq!(r.alone(later()), one);
-        // A stream from before the break that is only read now.
-        let old = r.listeners().changes(LAPTOP) - 1;
-        assert!(r.listeners().alone(LAPTOP, old).is_some());
+        // The Mac is back and asks. Only then is it noticed that the connection before that is gone.
+        let listens = |mac| {
+            let mut s = p.open(mac);
+            s.write_all(format!("{}\n", ask(true)).as_bytes()).unwrap();
+            s
+        };
+        let _first = listens(LAPTOP);
+        p.wait(|| r.alone(later()).is_empty());
+        let old = p.connect(LAPTOP);
+        let _second = listens(LAPTOP);
+        p.wait(|| r.listeners().calls.values().all(|h| h.by.len() == 2));
+        r.broke(old);
+        assert_eq!(r.alone(later()), []);
+        // A stream of the connection that broke, which is only read now.
+        r.listeners().listens(&one[0], old);
+        p.again(LAPTOP);
+        assert_eq!(r.alone(later()), one);
         r.removed(LAPTOP);
-        p.ask(ask(true));
-        assert!(r.listeners().alone.is_empty());
+        p.wait(|| r.listeners().calls.is_empty());
     }
 
     /// An answer that nobody got, and the messages in it.

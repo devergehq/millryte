@@ -5,7 +5,7 @@
 
 use super::calls::steady;
 use super::check::{Refused, LINE};
-use super::link::Road;
+use super::link::{Road, Socket};
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::json;
@@ -35,6 +35,7 @@ pub type Hello = dyn Fn(&str) -> (String, bool) + Send + Sync;
 
 /// Answers at `calls.sock` from now on. The caller must be the only app in this folder.
 pub fn serve(home: &Path, hello: Arc<Hello>, road: Arc<dyn Road>) -> Result<()> {
+    super::run::room_for_files();
     let at = home.join("calls.sock");
     match std::fs::remove_file(&at) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
@@ -42,7 +43,8 @@ pub fn serve(home: &Path, hello: Arc<Hello>, road: Arc<dyn Road>) -> Result<()> 
     }
     let l = UnixListener::bind(&at)?;
     std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o600))?;
-    std::thread::spawn(move || {
+    let new = std::thread::Builder::new;
+    new().spawn(move || {
         for c in l.incoming() {
             let Ok(c) = c else {
                 // Out of files, for example. Do not spin.
@@ -50,9 +52,10 @@ pub fn serve(home: &Path, hello: Arc<Hello>, road: Arc<dyn Road>) -> Result<()> 
                 continue;
             };
             let (hello, road) = (hello.clone(), road.clone());
-            std::thread::spawn(move || one(c, &*hello, &*road));
+            // Without a thread the connection is closed, and the program tries again.
+            let _ = new().spawn(move || one(c, &*hello, &*road));
         }
-    });
+    })?;
     Ok(())
 }
 
@@ -60,7 +63,7 @@ pub fn serve(home: &Path, hello: Arc<Hello>, road: Arc<dyn Road>) -> Result<()> 
 fn one(c: UnixStream, hello: &Hello, road: &dyn Road) -> Option<()> {
     c.set_read_timeout(Some(SAYS)).ok()?;
     c.set_write_timeout(Some(SAYS)).ok()?;
-    let mut from = BufReader::new(&c);
+    let mut from = BufReader::new(Socket(&c));
     let theirs = line(&mut from, HELLO)?;
     let (ours, fit) = hello(std::str::from_utf8(&theirs).ok()?);
     (&c).write_all(format!("{}\n", ours.trim_end()).as_bytes())
@@ -88,15 +91,18 @@ fn one(c: UnixStream, hello: &Hello, road: &dyn Road) -> Option<()> {
     };
     let done = AtomicBool::new(false);
     std::thread::scope(|s| {
-        s.spawn(|| {
+        let look = || {
             until_gone(&c);
             if !done.load(SeqCst) {
                 // By the clock that counts sleep, too.
-                tell(road, &number, || {
-                    Some(age? + (steady() - came) as u64 / 1000 + 1)
-                });
+                let now = || Some(age? + (steady() - came) as u64 / 1000 + 1);
+                tell(road, &number, now);
             }
-        });
+        };
+        // Without a thread nobody would see that the program is gone. Its connection is closed, and it asks again.
+        if std::thread::Builder::new().spawn_scoped(s, look).is_err() {
+            return;
+        }
         let mut there = true;
         let _ = pass(&mut far, |b| {
             (&c).write_all(b).inspect_err(|_| there = false)
@@ -120,7 +126,9 @@ fn refuse(mut c: &UnixStream, why: &Refused) -> Option<()> {
     c.write_all(format!("{line}\n").as_bytes()).ok()?;
     // Closed with something unread, it could lose the answer.
     c.shutdown(Shutdown::Write).ok()?;
-    pass(&mut c.take(BYTES), |_| Ok(())).ok().map(|_| ())
+    pass(&mut Socket(c).take(BYTES), |_| Ok(()))
+        .ok()
+        .map(|_| ())
 }
 
 /// Each piece at once, up to the end.
@@ -261,8 +269,8 @@ mod tests {
                 .unwrap()
                 .push(theirs.try_clone().unwrap());
             let records = self.records.clone();
-            std::thread::spawn(move || records.serve(LAPTOP, Box::new(theirs)));
-            Ok(Box::new(ours))
+            std::thread::spawn(move || records.serve(LAPTOP, 1, Box::new(Socket(theirs))));
+            Ok(Box::new(Socket(ours)))
         }
     }
 
@@ -305,9 +313,9 @@ mod tests {
         c
     }
 
-    fn rest(mut c: UnixStream) -> String {
+    fn rest(c: UnixStream) -> String {
         let mut all = String::new();
-        c.read_to_string(&mut all).unwrap();
+        Socket(c).read_to_string(&mut all).unwrap();
         all
     }
 
@@ -422,6 +430,117 @@ mod tests {
         p.write("go", "");
         assert_eq!(state(&p, 1, true), "ended");
         assert_eq!(p.starts(), 1);
+    }
+
+    /// The other Mac, as far as it matters here: what arrived in each stream until its end, or that it broke off.
+    struct Ear(Mutex<std::sync::mpsc::Sender<(Vec<u8>, usize)>>);
+
+    impl Road for Ear {
+        fn open(&self) -> std::result::Result<Box<dyn Stream>, Refused> {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let tell = self.0.lock().unwrap().clone();
+            std::thread::spawn(move || {
+                let mut from = BufReader::new(Socket(&theirs));
+                let mut line = vec![];
+                from.read_until(b'\n', &mut line).unwrap();
+                let rest = std::io::copy(&mut from, &mut std::io::sink()).unwrap();
+                tell.send((line.clone(), rest as usize)).unwrap();
+                // Only a stop is answered. A call runs on.
+                if line.starts_with(b"{\"stop\"") {
+                    (&theirs).write_all(b"{\"stopped\":true}\n").unwrap();
+                } else if rest > 0 {
+                    (&theirs).write_all(b"all of it\n").unwrap();
+                } else {
+                    let _ = theirs.set_read_timeout(None);
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            });
+            Ok(Box::new(Socket(ours)))
+        }
+    }
+
+    fn ear() -> (
+        tempfile::TempDir,
+        std::sync::mpsc::Receiver<(Vec<u8>, usize)>,
+    ) {
+        let (tell, heard) = std::sync::mpsc::channel();
+        let home = tempfile::tempdir().unwrap();
+        serve(
+            home.path(),
+            Arc::new(hello),
+            Arc::new(Ear(Mutex::new(tell))),
+        )
+        .unwrap();
+        (home, heard)
+    }
+
+    #[test]
+    fn a_stop_says_how_old_its_number_is_at_most() {
+        let (home, heard) = ear();
+        let next = || heard.recv_timeout(Duration::from_secs(20)).unwrap().0;
+        for (line, least) in [
+            (say(1, "a"), Some(CALL)),
+            (
+                json!({ "ask": { "number": number_of(1), "age": 7, "wait": true } }),
+                Some(7),
+            ),
+            (
+                json!({ "ask": { "number": number_of(1), "age": null, "wait": true } }),
+                None,
+            ),
+        ] {
+            let c = send(&home, &format!("fits\n{line}\n"));
+            next();
+            // One second is in it already, because it is counted in whole ones.
+            std::thread::sleep(Duration::from_millis(1100));
+            drop(c);
+            let stop: Value = serde_json::from_slice(&next()).unwrap();
+            assert_eq!(stop["stop"]["number"], number_of(1));
+            let age = stop["stop"]["age"].as_u64();
+            assert_eq!(age.is_some(), least.is_some());
+            assert!(
+                age.is_none_or(|a| (2..30).contains(&(a - least.unwrap()))),
+                "{age:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_more_is_passed_on_than_a_call_may_have() {
+        let (home, heard) = ear();
+        let send = |more: u64| {
+            let mut c = UnixStream::connect(home.path().join("calls.sock")).unwrap();
+            c.write_all(format!("fits\n{}\n", json!({ "x": {} })).as_bytes())
+                .unwrap();
+            let _ = std::io::copy(&mut std::io::repeat(b'a').take(BYTES + more), &mut c);
+            let _ = c.shutdown(Shutdown::Write);
+            heard.recv_timeout(Duration::from_secs(20)).unwrap();
+            rest(c)
+        };
+        assert_eq!(send(0), "ours\nall of it\n");
+        assert_eq!(send(1), "ours\n");
+    }
+
+    /// Alone, because it counts what the whole process has open: `cargo test --lib -- --ignored --exact` and its name.
+    #[test]
+    #[ignore = "counts the files of the whole process"]
+    fn how_many_files_a_command_that_waits_takes_on_a_joined_mac() {
+        let (home, heard) = ear();
+        let open = || std::fs::read_dir("/dev/fd").unwrap().count();
+        let before = open();
+        let all: Vec<_> = (1..=20)
+            .map(|n| {
+                let c = send(&home, &format!("fits\n{}\n", say(n, "a")));
+                heard.recv_timeout(Duration::from_secs(20)).unwrap();
+                c
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(500));
+        // Less the program's own end, and the two of the stand-in for the link.
+        let each = (open() - before).div_ceil(20) - 3;
+        println!("{each} files for each command that waits");
+        assert!(each <= 4);
+        drop(all);
     }
 
     #[test]

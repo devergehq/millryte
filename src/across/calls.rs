@@ -7,6 +7,7 @@
 //! store is opened. Set back or forward later, it cannot make an old number look like a new one.
 
 use super::check::{Allowed, Code, Refused};
+use super::left::Process;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeSet;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -27,6 +28,9 @@ const GOT: i64 = 2 * MINUTE;
 
 /// So many numbers that never had a call are noted for one Mac. More would only come from a fault there, and could fill the disk.
 const NOTED: i64 = 10_000;
+
+/// How many bytes of answers are kept, for one Mac and for all. Beyond that the oldest go, of the Mac that has the most.
+const KEPT: (i64, i64) = (512 << 20, 2 << 30);
 
 /// What marks messages as read, and whether it asks for an inbox: part 8. Commands and agent tools.
 const READS: [(&str, &str, bool); 5] = [
@@ -94,8 +98,9 @@ struct Inner {
     db: Connection,
     /// From when on every number is there.
     whole: i64,
-    /// Calls whose end could not be written down.
+    /// Calls of which it is not known what is on the disk.
     not_written: BTreeSet<(String, String)>,
+    kept: (i64, i64),
 }
 
 fn file(home: &Path) -> PathBuf {
@@ -134,12 +139,15 @@ impl Calls {
             .and_then(|f| f.set_permissions(std::fs::Permissions::from_mode(0o600)));
         made.map_err(|e| bad(&e))?;
         let now = clock();
-        let (db, whole) = open(&at, now).map_err(|e| bad(&e))?;
+        let (mut db, whole) = open(&at, now).map_err(|e| bad(&e))?;
+        // Before anybody asks: the app can have been away for days.
+        clean(&mut db, now).map_err(|e| bad(&e))?;
         Ok(Calls {
             all: Mutex::new(Inner {
                 db,
                 whole,
                 not_written: BTreeSet::new(),
+                kept: KEPT,
             }),
             news: Condvar::new(),
             clock,
@@ -154,87 +162,73 @@ impl Calls {
     pub fn tick(&self) -> rusqlite::Result<()> {
         let mut all = self.lock();
         let now = (self.clock)();
-        let t = all.db.transaction()?;
-        t.execute("UPDATE whole SET alive = ?1", [now])?;
-        t.execute(
-            "UPDATE calls SET out = NULL, err = NULL WHERE out IS NOT NULL AND ended <= ?1",
-            [now - RESULT],
-        )?;
-        t.execute(
-            "DELETE FROM calls WHERE at <= ?1 AND state NOT IN ('arrived', 'started')",
-            [now - NUMBER],
-        )?;
-        t.execute(
-            "DELETE FROM carried WHERE NOT EXISTS (SELECT 1 FROM calls c WHERE c.mac = carried.mac AND c.number = carried.number)",
-            [],
-        )?;
-        t.commit()
+        all.db.execute("UPDATE whole SET alive = ?1", [now])?;
+        clean(&mut all.db, now)
     }
 
     /// For the check, in its last step. After this the number can never be run again, and only the caller of the check may run it now.
     ///
     /// Gives the calls whose messages never reached this agent, if this one asks for an inbox. The tool gives those messages out again.
     pub fn note(&self, call: &Allowed) -> Result<Vec<String>, No> {
-        let cannot = |e: rusqlite::Error| {
-            No::Refused(Refused::new(
-                Code::Unavailable,
-                format!("The call cannot be written down there: {e}"),
-            ))
-        };
         let mut all = self.lock();
         let now = (self.clock)();
         let key = (call.mac(), call.number());
         let t = all.db.transaction().map_err(cannot)?;
-        let before: Option<Option<String>> = t
-            .query_row(
-                "SELECT sum FROM calls WHERE mac = ?1 AND number = ?2",
-                key,
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(cannot)?;
-        match before {
-            None => {
-                let reads = READS
-                    .iter()
-                    .find(|r| (r.0, r.1) == (call.tool(), call.name()));
-                let lost = match call.agent().filter(|_| reads.is_some_and(|r| r.2)) {
-                    Some(agent) => lost(&t, call.mac(), agent, call.tool(), now).map_err(cannot)?,
-                    None => vec![],
-                };
-                t.execute(
-                    "INSERT INTO calls (mac, number, tool, command, sum, at, state, agent, reads) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'arrived', ?7, ?8)",
-                    params![key.0, key.1, call.tool(), call.name(), call.sum(), now, call.agent(), reads.is_some()],
-                )
-                .map_err(cannot)?;
-                for number in &lost {
-                    t.execute(
-                        "INSERT INTO carried (mac, number, lost) VALUES (?1, ?2, ?3)",
-                        (key.0, key.1, number),
-                    )
-                    .map_err(cannot)?;
-                }
-                // An error here can also come after it was written. Then the number is known, and the call is not run.
-                t.commit().map_err(cannot)?;
-                Ok(lost)
-            }
-            Some(Some(sum)) if sum != call.sum() => {
-                let why = "This number belongs to another call";
-                Err(No::Refused(Refused::new(Code::Malformed, why)))
-            }
-            Some(_) => {
-                drop(t);
-                Err(No::Known(key.1.into(), all.became(key.0, key.1)))
-            }
+        if let Some(known) = sum_of(&t, key).map_err(cannot)? {
+            drop(t);
+            return Err(all.known_call(call, known));
         }
+        let reads = READS
+            .iter()
+            .find(|r| (r.0, r.1) == (call.tool(), call.name()));
+        let lost = match call.agent().filter(|_| reads.is_some_and(|r| r.2)) {
+            Some(agent) => lost(&t, call.mac(), agent, call.tool(), now).map_err(cannot)?,
+            None => vec![],
+        };
+        t.execute(
+            "INSERT INTO calls (mac, number, tool, command, sum, at, state, agent, reads, waits)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'arrived', ?7, ?8, ?9)",
+            params![
+                key.0,
+                key.1,
+                call.tool(),
+                call.name(),
+                call.sum(),
+                now,
+                call.agent(),
+                reads.is_some(),
+                call.waits()
+            ],
+        )
+        .map_err(cannot)?;
+        for number in &lost {
+            t.execute(
+                "INSERT INTO carried (mac, number, lost) VALUES (?1, ?2, ?3)",
+                (key.0, key.1, number),
+            )
+            .map_err(cannot)?;
+        }
+        if let Err(e) = t.commit() {
+            // It can be there all the same. It is not run, and nobody may wait for its end.
+            all.not_written.insert((key.0.into(), key.1.into()));
+            return Err(cannot(e));
+        }
+        Ok(lost)
     }
 
-    /// Just before the tool starts, with the update lock held. **After an error it must not start.**
-    pub fn started(&self, call: &Allowed) -> Result<(), Refused> {
+    /// What `note` says to a call whose number is known. It writes nothing.
+    pub fn known(&self, call: &Allowed) -> Result<Option<No>, No> {
+        let all = self.lock();
+        let sum = sum_of(&all.db, (call.mac(), call.number())).map_err(cannot)?;
+        Ok(sum.map(|sum| all.known_call(call, sum)))
+    }
+
+    /// Its tool is there and has not begun, with the update lock held. **After an error it must not begin.**
+    pub fn started(&self, call: &Allowed, p: &Process) -> Result<(), Refused> {
         let all = self.lock();
         let changed = all.db.execute(
-            "UPDATE calls SET state = 'started' WHERE mac = ?1 AND number = ?2 AND state = 'arrived'",
-            (call.mac(), call.number()),
+            "UPDATE calls SET state = 'started', pid = ?3, began = ?4, program = ?5 WHERE mac = ?1 AND number = ?2 AND state = 'arrived'",
+            params![call.mac(), call.number(), p.pid, p.began, p.program],
         );
         let why = match changed {
             Ok(1) => return Ok(()),
@@ -248,7 +242,7 @@ impl Calls {
     pub fn given_up(&self, call: &Allowed) {
         self.end(call, |db, key, now| {
             db.execute(
-                "UPDATE calls SET state = 'never', ended = ?3 WHERE mac = ?1 AND number = ?2 AND state IN ('arrived', 'started')",
+                "UPDATE calls SET state = 'never', ended = ?3, pid = NULL WHERE mac = ?1 AND number = ?2 AND state IN ('arrived', 'started')",
                 params![key.0, key.1, now],
             )
         });
@@ -259,7 +253,7 @@ impl Calls {
             let end = |said: Option<&(Vec<u8>, Vec<u8>)>| {
                 let (out, err) = said.map(|(out, err)| (out, err)).unzip();
                 db.execute(
-                    "UPDATE calls SET state = 'ended', ended = ?3, exit = ?4, large = ?5, out = ?6, err = ?7, out_size = ?8, err_size = ?9
+                    "UPDATE calls SET state = 'ended', ended = ?3, exit = ?4, large = ?5, out = ?6, err = ?7, out_size = ?8, err_size = ?9, pid = NULL
                      WHERE mac = ?1 AND number = ?2 AND state = 'started'",
                     params![key.0, key.1, now, e.exit, e.too_large, out, err, e.sizes.0, e.sizes.1],
                 )
@@ -267,13 +261,80 @@ impl Calls {
             // Without room for what it said, that it has ended is still worth something.
             end(e.said.as_ref()).or_else(|_| end(None))
         });
+        self.make_room();
+    }
+
+    /// Takes out the oldest answers when there are too many.
+    fn make_room(&self) {
+        let mut all = self.lock();
+        let (of_one, of_all) = all.kept;
+        let one = |db: &mut Connection| -> rusqlite::Result<bool> {
+            let sums = "SELECT mac, sum(out_size + err_size) AS n FROM calls WHERE out IS NOT NULL GROUP BY mac";
+            let most: Option<(String, i64, i64)> = db
+                .prepare_cached(&format!(
+                    "SELECT mac, n, (SELECT sum(n) FROM ({sums})) FROM ({sums}) ORDER BY n DESC LIMIT 1"
+                ))?
+                .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?;
+            let Some((mac, _, _)) = most.filter(|(_, n, sum)| *n > of_one || *sum > of_all) else {
+                return Ok(false);
+            };
+            db.execute(
+                "UPDATE calls SET out = NULL, err = NULL WHERE rowid =
+                 (SELECT rowid FROM calls WHERE mac = ?1 AND out IS NOT NULL ORDER BY ended, rowid LIMIT 1)",
+                [mac],
+            )?;
+            Ok(true)
+        };
+        let mut some = false;
+        loop {
+            match one(&mut all.db) {
+                Ok(true) => some = true,
+                Ok(false) => break,
+                Err(e) => return crate::tell!("Old answers of calls cannot be taken out: {e}"),
+            }
+        }
+        if some {
+            let _ = forget(&all.db);
+        }
+    }
+
+    /// The tools that an app before this one had started, as far as nobody has seen that they are gone, and whether each waits.
+    pub fn left(&self) -> rusqlite::Result<Vec<(Process, bool)>> {
+        let all = self.lock();
+        let mut q = all
+            .db
+            .prepare("SELECT pid, began, program, waits FROM calls WHERE pid IS NOT NULL")?;
+        let one = |r: &rusqlite::Row| {
+            let (pid, began, program) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            Ok((
+                Process {
+                    pid,
+                    began,
+                    program,
+                },
+                r.get(3)?,
+            ))
+        };
+        let found = q.query_map([], one)?.collect();
+        found
+    }
+
+    pub fn gone(&self, p: &Process) -> rusqlite::Result<()> {
+        self.lock()
+            .db
+            .execute(
+                "UPDATE calls SET pid = NULL WHERE pid = ?1 AND began = ?2",
+                (p.pid, p.began),
+            )
+            .map(|_| ())
     }
 
     /// It was started, and nobody can say what came of it.
     pub fn lost_sight(&self, call: &Allowed) {
         self.end(call, |db, key, now| {
             db.execute(
-                "UPDATE calls SET state = 'unknown', ended = ?3 WHERE mac = ?1 AND number = ?2 AND state = 'started'",
+                "UPDATE calls SET state = 'unknown', ended = ?3, pid = NULL WHERE mac = ?1 AND number = ?2 AND state = 'started'",
                 params![key.0, key.1, now],
             )
         });
@@ -283,7 +344,7 @@ impl Calls {
     pub fn stopped(&self, call: &Allowed, why: &str) {
         self.end(call, |db, key, now| {
             db.execute(
-                "UPDATE calls SET state = 'stopped', ended = ?3, why = ?4 WHERE mac = ?1 AND number = ?2 AND state = 'started'",
+                "UPDATE calls SET state = 'stopped', ended = ?3, why = ?4, pid = NULL WHERE mac = ?1 AND number = ?2 AND state = 'started'",
                 params![key.0, key.1, now, why],
             )
         });
@@ -359,13 +420,56 @@ impl Calls {
     }
 }
 
+fn cannot(e: rusqlite::Error) -> No {
+    let why = format!("The call cannot be written down there: {e}");
+    No::Refused(Refused::new(Code::Unavailable, why))
+}
+
+/// The sum of a number that is known. `Some(None)` if it never had a call.
+fn sum_of(db: &Connection, key: (&str, &str)) -> rusqlite::Result<Option<Option<String>>> {
+    db.query_row(
+        "SELECT sum FROM calls WHERE mac = ?1 AND number = ?2",
+        key,
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Takes out what is too old.
+fn clean(db: &mut Connection, now: i64) -> rusqlite::Result<()> {
+    let t = db.transaction()?;
+    let answers = t.execute(
+        "UPDATE calls SET out = NULL, err = NULL WHERE out IS NOT NULL AND ended <= ?1",
+        [now - RESULT],
+    )?;
+    t.execute(
+        "DELETE FROM calls WHERE at <= ?1 AND state NOT IN ('arrived', 'started')",
+        [now - NUMBER],
+    )?;
+    t.execute(
+        "DELETE FROM carried WHERE NOT EXISTS (SELECT 1 FROM calls c WHERE c.mac = carried.mac AND c.number = carried.number)",
+        [],
+    )?;
+    t.commit()?;
+    if answers > 0 {
+        forget(db)?;
+    }
+    Ok(())
+}
+
+/// What was taken out is overwritten in the store, by `secure_delete`. The log beside it still has it, until it is emptied.
+fn forget(db: &Connection) -> rusqlite::Result<()> {
+    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+}
+
 /// The store, and from when on it is whole.
 fn open(at: &Path, now: i64) -> Result<(Connection, i64), Box<dyn std::error::Error>> {
     let mut db = Connection::open(at)?;
     db.busy_timeout(Duration::from_secs(5))?;
     // Really on the disk: macOS keeps a plain sync in the drive's own memory, where it is lost with the power.
     db.execute_batch(
-        "PRAGMA auto_vacuum = FULL; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;",
+        "PRAGMA auto_vacuum = FULL; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;
+         PRAGMA secure_delete = ON;",
     )?;
     let t = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let version: i64 = t.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -378,10 +482,14 @@ fn open(at: &Path, now: i64) -> Result<(Connection, i64), Box<dyn std::error::Er
                 at INTEGER NOT NULL, ended INTEGER,
                 state TEXT NOT NULL CHECK (state IN ('arrived', 'started', 'ended', 'never', 'unknown', 'stopped')),
                 why TEXT, agent TEXT,
+                waits INTEGER NOT NULL DEFAULT 0,
+                pid INTEGER, began INTEGER, program TEXT,       -- its tool, until that is gone
                 reads INTEGER NOT NULL DEFAULT 0,       -- it marks messages as read
                 unwanted INTEGER NOT NULL DEFAULT 0, got INTEGER NOT NULL DEFAULT 0, exit INTEGER, out_size INTEGER, err_size INTEGER, large INTEGER, out BLOB, err BLOB,
                 PRIMARY KEY (mac, number));
              CREATE INDEX lost ON calls (mac, agent, tool) WHERE reads AND NOT got;
+             CREATE INDEX kept ON calls (mac, ended, out_size, err_size) WHERE out IS NOT NULL;
+             CREATE INDEX tools ON calls (pid) WHERE pid IS NOT NULL;
              CREATE INDEX noted ON calls (mac) WHERE tool IS NULL;
              -- Which lost calls a call for an inbox was given.
              CREATE TABLE carried (mac TEXT NOT NULL, number TEXT NOT NULL, lost TEXT NOT NULL,
@@ -434,6 +542,15 @@ fn lost(
 
 impl Inner {
     /// A number that is there. If it cannot be read, nobody knows.
+    /// The answer to a call whose number was there before.
+    fn known_call(&self, call: &Allowed, sum: Option<String>) -> No {
+        if sum.is_some_and(|s| s != call.sum()) {
+            let why = "This number belongs to another call";
+            return No::Refused(Refused::new(Code::Malformed, why));
+        }
+        No::Known(call.number().into(), self.became(call.mac(), call.number()))
+    }
+
     fn became(&self, mac: &str, number: &str) -> Became {
         self.known(mac, number)
             .ok()
@@ -587,12 +704,12 @@ mod tests {
         };
         let a = send(&c, LAPTOP, 1, "a").unwrap();
         assert_eq!(known(&c), Became::Running);
-        c.started(&a).unwrap();
+        c.started(&a, &no_tool()).unwrap();
         assert_eq!(known(&c), Became::Running);
-        assert!(c.started(&a).is_err(), "a second start");
+        assert!(c.started(&a, &no_tool()).is_err(), "a second start");
         c.ended(&a, &end("done"));
         assert_eq!(known(&c), Became::Ended(end("done")));
-        assert!(c.started(&a).is_err());
+        assert!(c.started(&a, &no_tool()).is_err());
         // Another call under the same number.
         assert!(
             matches!(send(&c, LAPTOP, 1, "b"), Err(No::Refused(r)) if r.code == Code::Malformed)
@@ -612,9 +729,9 @@ mod tests {
         let c = p.open();
         send(&c, LAPTOP, 1, "a").unwrap();
         let started = send(&c, LAPTOP, 2, "a").unwrap();
-        c.started(&started).unwrap();
+        c.started(&started, &no_tool()).unwrap();
         let stopped = send(&c, LAPTOP, 3, "a").unwrap();
-        c.started(&stopped).unwrap();
+        c.started(&stopped, &no_tool()).unwrap();
         c.stopped(&stopped, "The app was closed");
         let late = send(&c, LAPTOP, 4, "a").unwrap();
         c.given_up(&late);
@@ -683,7 +800,7 @@ mod tests {
         p.pass(10 * MINUTE);
         let c = p.open();
         let a = send(&c, LAPTOP, 1, "a").unwrap();
-        c.started(&a).unwrap();
+        c.started(&a, &no_tool()).unwrap();
         c.ended(&a, &end("done"));
         drop(c);
         std::fs::write(file(p.home.path()), copy).unwrap();
@@ -695,10 +812,10 @@ mod tests {
         let p = Place::new();
         let c = p.open();
         let a = send(&c, LAPTOP, 1, "a").unwrap();
-        c.started(&a).unwrap();
+        c.started(&a, &no_tool()).unwrap();
         c.ended(&a, &end("done"));
         let runs = send(&c, LAPTOP, 2, "a").unwrap();
-        c.started(&runs).unwrap();
+        c.started(&runs, &no_tool()).unwrap();
         p.run(&c, RESULT - MINUTE);
         assert_eq!(ask(&c, 1, 0), Became::Ended(end("done")));
         p.run(&c, MINUTE);
@@ -718,10 +835,11 @@ mod tests {
 
     #[test]
     fn whoever_asks_with_wait_hears_of_the_end() {
+        let _in_time = crate::across::run::tests::in_time();
         let p = Place::new();
         let c = p.open();
         let a = send(&c, LAPTOP, 1, "a").unwrap();
-        c.started(&a).unwrap();
+        c.started(&a, &no_tool()).unwrap();
         let long = Duration::from_secs(20);
         std::thread::scope(|s| {
             let start = Instant::now();
@@ -733,7 +851,7 @@ mod tests {
             assert!(start.elapsed() < long / 2);
         });
         let b = send(&c, LAPTOP, 2, "a").unwrap();
-        c.started(&b).unwrap();
+        c.started(&b, &no_tool()).unwrap();
         let short = Duration::from_millis(30);
         assert_eq!(
             c.became(LAPTOP, &number(2), Some(0), short),
@@ -741,7 +859,119 @@ mod tests {
         );
     }
 
+    /// Of no program that runs.
+    fn no_tool() -> Process {
+        Process {
+            pid: 99_999_999,
+            began: 1,
+            program: "floor".into(),
+        }
+    }
+
     const NOTHING: [u32; 0] = [];
+
+    /// All that is in the files of the store.
+    fn on_the_disk(p: &Place) -> Vec<u8> {
+        let all = ["calls.db", "calls.db-wal"].map(|n| p.home.path().join(n));
+        all.iter()
+            .flat_map(|f| std::fs::read(f).unwrap_or_default())
+            .collect()
+    }
+
+    fn has(all: &[u8], text: &[u8]) -> bool {
+        all.windows(text.len()).any(|w| w == text)
+    }
+
+    #[test]
+    fn an_answer_that_is_too_old_is_in_no_file() {
+        let p = Place::new();
+        let c = p.open();
+        // The second one takes more than a page.
+        for (n, text) in [(1, "Kuchen".to_string()), (2, "Brot".repeat(20_000))] {
+            let a = send(&c, LAPTOP, n, "a").unwrap();
+            c.started(&a, &no_tool()).unwrap();
+            c.ended(
+                &a,
+                &Ended {
+                    exit: 0,
+                    ..end(&text)
+                },
+            );
+        }
+        let there = || ["Kuchen", "BrotBrot"].map(|t| has(&on_the_disk(&p), t.as_bytes()));
+        assert_eq!(there(), [true, true]);
+        p.run(&c, RESULT);
+        assert_eq!(there(), [false, false]);
+        assert!(matches!(ask(&c, 1, 0), Became::Ended(e) if e.said.is_none()));
+        drop(c);
+        assert_eq!(there(), [false, false]);
+    }
+
+    #[test]
+    fn an_app_that_was_away_for_long_takes_out_what_is_old_at_its_start() {
+        let p = Place::new();
+        let c = p.open();
+        let a = send(&c, LAPTOP, 1, "a").unwrap();
+        c.started(&a, &no_tool()).unwrap();
+        c.ended(&a, &end("Kuchen"));
+        drop(c);
+        p.pass(RESULT);
+        let _c = p.open();
+        assert!(!has(&on_the_disk(&p), b"Kuchen"));
+    }
+
+    #[test]
+    fn the_oldest_answers_of_the_mac_with_the_most_go_first() {
+        let p = Place::new();
+        let c = p.open();
+        c.lock().kept = (100, 150);
+        let run = |mac: &str, n: u32| {
+            let a = send(&c, mac, n, "a").unwrap();
+            c.started(&a, &no_tool()).unwrap();
+            let e = Ended {
+                sizes: (40, 0),
+                ..end(&"x".repeat(40))
+            };
+            c.ended(&a, &e);
+            p.pass(1);
+        };
+        let kept = |mac: &str, n| match c.became(mac, &number(n), None, NONE) {
+            Became::Ended(e) => e.said.is_some(),
+            other => panic!("{other:?}"),
+        };
+        // Too much for one Mac.
+        for n in [1, 2, 3] {
+            run(LAPTOP, n);
+        }
+        assert_eq!([1, 2, 3].map(|n| kept(LAPTOP, n)), [false, true, true]);
+        run(DESK, 1);
+        // Too much for all, and both have as much. Only one goes.
+        run(DESK, 2);
+        let all = [
+            kept(LAPTOP, 2),
+            kept(LAPTOP, 3),
+            kept(DESK, 1),
+            kept(DESK, 2),
+        ];
+        assert_eq!(all.iter().filter(|k| **k).count(), 3);
+        assert!(kept(DESK, 2) && kept(LAPTOP, 3));
+    }
+
+    #[test]
+    fn a_call_that_may_not_be_written_down_is_not_said_to_be_undone() {
+        let p = Place::new();
+        let c = p.open();
+        c.whole_for_an_hour();
+        // The end of the step fails, and not a part of it.
+        let fails = "PRAGMA foreign_keys = ON; CREATE TABLE a (x PRIMARY KEY);
+            CREATE TABLE b (x REFERENCES a DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER t AFTER INSERT ON calls BEGIN INSERT INTO b VALUES (1); END;";
+        c.lock().db.execute_batch(fails).unwrap();
+        let no = send(&c, LAPTOP, 1, "a").unwrap_err();
+        assert!(matches!(no, No::Refused(r) if r.code == Code::Unavailable));
+        c.lock().db.execute_batch("DROP TRIGGER t").unwrap();
+        assert_eq!(ask(&c, 1, 0), Became::Unknown);
+    }
 
     #[test]
     fn a_mac_cannot_fill_the_store_with_numbers_that_had_no_call() {
@@ -789,7 +1019,7 @@ mod tests {
         let a = check
             .call(mac, line.to_string().as_bytes(), |a| c.note(a))
             .unwrap();
-        c.started(&a).unwrap();
+        c.started(&a, &no_tool()).unwrap();
         a
     }
 
@@ -904,6 +1134,7 @@ mod tests {
     /// Eight connections bring the same call at the same moment, and eight others ask for it.
     #[test]
     fn the_same_call_from_many_sides_is_run_once() {
+        let _in_time = crate::across::run::tests::in_time();
         let p = Place::new();
         let c = p.open();
         p.pass(MINUTE);
@@ -913,7 +1144,7 @@ mod tests {
                 for _ in 0..8 {
                     s.spawn(|| {
                         if let Ok(a) = send(&c, LAPTOP, n, "a") {
-                            c.started(&a).unwrap();
+                            c.started(&a, &no_tool()).unwrap();
                             runs.fetch_add(1, SeqCst);
                         }
                     });
@@ -960,12 +1191,15 @@ mod tests {
         p.pass(MINUTE);
         let arrived = send(&c, LAPTOP, 1, "a").unwrap();
         let runs = send(&c, LAPTOP, 2, "a").unwrap();
-        c.started(&runs).unwrap();
+        c.started(&runs, &no_tool()).unwrap();
         c.lock().db.execute_batch("PRAGMA query_only = ON").unwrap();
         assert!(
             matches!(send(&c, LAPTOP, 3, "a"), Err(No::Refused(r)) if r.code == Code::Unavailable)
         );
-        assert_eq!(c.started(&arrived).unwrap_err().code, Code::Unavailable);
+        assert_eq!(
+            c.started(&arrived, &no_tool()).unwrap_err().code,
+            Code::Unavailable
+        );
         assert_eq!(ask(&c, 4, 5), Became::Unknown);
         // Nobody waits for an end that has been.
         c.ended(&runs, &end("done"));

@@ -5,6 +5,7 @@
 
 use super::calls::{steady, Calls, Ended, No};
 use super::check::{Allowed, Code, Refused, What};
+use super::left::{self, Process};
 use super::list::Lists;
 use crate::spawn::{self, Exit, Program};
 use crate::update::journal::{self, Commands};
@@ -14,7 +15,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, PipeReader, Read, Write};
 use std::os::fd::AsFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -29,6 +30,12 @@ const LAST_WORDS: Duration = Duration::from_secs(2);
 const SERVER: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(2));
 /// How long an agent waits for one of its tools. Also how long one goes on for nobody.
 const AGENT_WAITS: Duration = Duration::from_secs(45);
+
+/// How many calls run at once, for one Mac and for all: those that wait for messages, which can take hours, and the others.
+const WAITING: (usize, usize) = (200, 600);
+const OTHERS: (usize, usize) = (50, 150);
+/// How many files this app may have open. macOS gives it 256. A command that waits takes three on the Mac with the records.
+const FILES: libc::rlim_t = 8192;
 
 /// The lock's number in the tool.
 const LOCK: i32 = 3;
@@ -49,6 +56,11 @@ pub struct Runner {
     offers: Mutex<BTreeMap<String, (u64, Value)>>,
     /// A call is over.
     news: Condvar,
+    /// What an app before this one left waiting, and what could not be ended.
+    /// `None` if that is not known.
+    left: Mutex<Option<Vec<Process>>>,
+    waiting: (usize, usize),
+    others: (usize, usize),
 }
 
 /// Its Mac and its number.
@@ -83,7 +95,11 @@ fn unavailable(why: impl std::fmt::Display) -> Refused {
 }
 
 impl Runner {
+    /// **Ends what an app before this one left waiting, and returns once it is gone.** Nobody may be answered before that: what one of those
+    /// took until then is given out again, and what it took after an answer would be lost. That can take five seconds.
     pub fn new(home: PathBuf, tools: BTreeMap<String, Tool>, calls: Arc<Calls>) -> Runner {
+        room_for_files();
+        let left = end_what_is_left(&tools, &calls);
         Runner {
             home,
             tools,
@@ -91,6 +107,9 @@ impl Runner {
             now: Mutex::default(),
             offers: Mutex::default(),
             news: Condvar::new(),
+            left: Mutex::new(left),
+            waiting: WAITING,
+            others: OTHERS,
         }
     }
 
@@ -101,8 +120,9 @@ impl Runner {
     /// For the check, in its last step. From here on the call can be stopped, so that a `stop` right behind it is not lost.
     pub fn note(&self, call: &Allowed) -> Result<Vec<String>, No> {
         let mut now = self.now();
-        if let Some(why) = &now.closed {
-            return Err(No::Refused(why.clone()));
+        if let Some(why) = now.closed.clone().or_else(|| self.no_room(&now, call)) {
+            // A call that has run is never told that nothing was done.
+            return Err(self.calls.known(call)?.unwrap_or(No::Refused(why)));
         }
         let lost = self.calls.note(call)?;
         let run = Run {
@@ -113,13 +133,51 @@ impl Runner {
         Ok(lost)
     }
 
+    /// Why this call cannot be taken now.
+    fn no_room(&self, now: &Now, call: &Allowed) -> Option<Refused> {
+        let waits = call.waits();
+        if waits {
+            let mut left = self.left.lock().unwrap();
+            if let Some(left) = left.as_mut() {
+                left.retain(Process::runs);
+            }
+            if left.as_ref().is_none_or(|l| !l.is_empty()) {
+                let why = "A command from before Millryte was started again may still be there and could take the messages";
+                return Some(unavailable(why));
+            }
+        }
+        let (of_one, of_all) = if waits { self.waiting } else { self.others };
+        let all = || now.all.iter().filter(|(_, r)| r.waits == waits);
+        let its = all().filter(|((mac, _), _)| mac == call.mac()).count();
+        let what = if waits { "commands that wait" } else { "calls" };
+        if its >= of_one {
+            let why = format!(
+                "{its} {what} from this Mac are running there already, and that is the most"
+            );
+            return Some(unavailable(why));
+        }
+        let n = all().count();
+        (n >= of_all).then(|| {
+            unavailable(format!(
+                "{n} {what} are running there already, and that is the most"
+            ))
+        })
+    }
+
+    /// For a call that was noted and that nobody can run.
+    pub fn give_up(&self, call: &Allowed) {
+        self.calls.given_up(call);
+        self.now().all.remove(&key(call));
+        self.news.notify_all();
+    }
+
     /// Runs a call that was noted, and returns when its tool has ended. **What came of it is in the store**, for an agent tool already
     /// before that, and also after a refusal: such a number is `never`. `came` is when its line arrived, by [`steady`].
     pub fn run(&self, call: &Allowed, came: i64) -> Result<(), Refused> {
         let key = key(call);
         let done = self.start(call, &key, came);
         if done.is_err() {
-            self.calls.given_up(call);
+            self.give_up(call);
         }
         self.now().all.remove(&key);
         self.news.notify_all();
@@ -132,7 +190,6 @@ impl Runner {
         let no_tool = || unavailable(format!("{name} is not in Millryte there"));
         let tool = self.tools.get(name).ok_or_else(no_tool)?;
         let (lock, swaps) = self.wait(call, key, came)?;
-        self.calls.started(call)?;
         let env = self.env(tool, Some(call), swaps);
         match call.what() {
             What::Command(words) => self.command(call, key, tool, words, &env, lock),
@@ -186,6 +243,23 @@ impl Runner {
         crate::env::for_tool(std::env::vars_os(), &path, &extra)
     }
 
+    /// Notes a tool that was started paused, and lets it begin. So there is none that began and is not known: one that an app leaves
+    /// behind is found by the next one.
+    fn begin(&self, call: &Allowed, key: &Key, pid: i32) -> Result<(), Refused> {
+        let none = || unavailable(format!("{} ended before it began", call.tool()));
+        let noted = Process::of(pid)
+            .ok_or_else(none)
+            .and_then(|p| self.calls.started(call, &p));
+        if noted.is_err() {
+            spawn::signal(pid, libc::SIGKILL);
+            spawn::reap(pid);
+            return noted;
+        }
+        self.started(key, pid);
+        spawn::signal(pid, libc::SIGCONT);
+        Ok(())
+    }
+
     /// From here on it can be ended. If it was to be ended already, it is now.
     fn started(&self, key: &Key, pid: i32) {
         if let Some(run) = self.now().all.get_mut(key) {
@@ -199,13 +273,22 @@ impl Runner {
     /// Waits until a tool has ended. A server gets `SERVER` for that. The second is why it was stopped, if it was.
     fn ended(&self, key: &Key, pid: i32, server: bool) -> (Exit, Option<String>) {
         let (tell, over) = channel();
-        std::thread::spawn(move || {
+        let look = move || {
             spawn::wait_until_ended(pid);
             let _ = tell.send(());
-        });
+        };
+        let looks = thread(look).is_ok();
         let since = Instant::now();
         let mut asked = false;
-        while over.recv_timeout(Duration::from_millis(200)) == Err(RecvTimeoutError::Timeout) {
+        let runs = || {
+            if looks {
+                return over.recv_timeout(Duration::from_millis(200))
+                    == Err(RecvTimeoutError::Timeout);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            !spawn::has_ended(pid)
+        };
+        while runs() {
             let stop = self
                 .now()
                 .all
@@ -241,8 +324,11 @@ impl Runner {
         let cannot = |e| cannot_start(call, e);
         let (out, to_out) = std::io::pipe().map_err(cannot)?;
         let (err, to_err) = std::io::pipe().map_err(cannot)?;
+        // Before the tool is there: without a thread for them, nothing was done.
+        let out = Output::read(out).map_err(cannot)?;
+        let err = Output::read(err).map_err(cannot)?;
         let args: Vec<&str> = words.iter().map(String::as_str).collect();
-        let pid = spawn::start(&Program {
+        let pid = spawn::start_paused(&Program {
             path: &tool.program,
             args: &args,
             env,
@@ -256,8 +342,7 @@ impl Runner {
         .map_err(cannot)?;
         // The tool alone has them now.
         drop((lock, to_out, to_err));
-        self.started(key, pid);
-        let (out, err) = (Output::read(out), Output::read(err));
+        self.begin(call, key, pid)?;
         let (exit, stop) = self.ended(key, pid, false);
         if let Some(why) = stop {
             self.calls.stopped(call, &why);
@@ -290,8 +375,9 @@ impl Runner {
         env: &[(OsString, OsString)],
         (lock, until): (Lock, i64),
     ) -> Result<(), Refused> {
-        let server = Server::start(tool, env, lock).map_err(|e| cannot_start(call, e))?;
-        self.started(key, server.pid);
+        let server = Server::start(tool, env, lock, spawn::start_paused)
+            .map_err(|e| cannot_start(call, e))?;
+        self.begin(call, key, server.pid)?;
         let result = if server.hello(|| steady() < until).is_some() {
             let params = json!({ "name": with.0, "arguments": with.1 });
             // From here on it counts as done.
@@ -342,7 +428,7 @@ impl Runner {
                 return None;
             };
             let env = self.env(tool, None, swaps);
-            let server = Server::start(tool, &env, lock).ok()?;
+            let server = Server::start(tool, &env, lock, spawn::start).ok()?;
             let until = Instant::now() + AGENT_WAITS;
             let go_on = || Instant::now() < until;
             let result = |line: Line| -> Option<Value> {
@@ -366,7 +452,12 @@ impl Runner {
         };
         let all = std::thread::scope(|s| {
             let ask = &ask;
-            let each = self.tools.keys().map(|n| (n, s.spawn(move || ask(n))));
+            // One without a thread is left out.
+            let new = || std::thread::Builder::new();
+            let each = self
+                .tools
+                .keys()
+                .filter_map(|n| Some((n, new().spawn_scoped(s, move || ask(n)).ok()?)));
             let each: Vec<_> = each.collect();
             let done = each
                 .into_iter()
@@ -421,6 +512,58 @@ impl Runner {
     }
 }
 
+/// `std::thread::spawn` would end the whole app if macOS gives no thread.
+fn thread(f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new().spawn(f).map(|_| ())
+}
+
+/// Also on a joined Mac, which has a connection for each command that waits.
+pub(super) fn room_for_files() {
+    let mut l: libc::rlimit = unsafe { std::mem::zeroed() };
+    let known = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) } == 0;
+    if known && l.rlim_cur < FILES {
+        l.rlim_cur = FILES.min(l.rlim_max);
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) } != 0 {
+            let e = std::io::Error::last_os_error();
+            crate::tell!("This app may not open more files: {e}. Few calls can run at once.");
+        }
+    }
+}
+
+/// Gives what still runs after that and could take messages. `None` if nobody knows.
+fn end_what_is_left(tools: &BTreeMap<String, Tool>, calls: &Calls) -> Option<Vec<Process>> {
+    let known = calls.left().inspect_err(|e| {
+        crate::tell!(
+            "What was left running is not known: {e}. No command from another Mac can wait."
+        );
+    });
+    let all = known.ok()?;
+    let noted: Vec<Process> = all.iter().map(|(p, _)| p.clone()).collect();
+    let ours: Vec<&Path> = tools.values().map(|t| &*t.program).collect();
+    // Paused, they would not see SIGTERM.
+    for p in left::never_began(&ours, &noted) {
+        spawn::signal(p.pid, libc::SIGKILL);
+    }
+    // The others run to their end, as when a Mac is gone. The app can have ended just before it let one begin.
+    for (p, _) in all.iter().filter(|(p, waits)| !waits && p.runs()) {
+        spawn::signal(p.pid, libc::SIGCONT);
+    }
+    let wait = all.into_iter().filter(|(_, waits)| *waits);
+    let left = left::end(wait.map(|(p, _)| p).collect(), TO_END);
+    for p in noted.iter().filter(|p| !p.runs()) {
+        if let Err(e) = calls.gone(p) {
+            crate::tell!("The end of {} cannot be written down: {e}", p.program);
+        }
+    }
+    for p in &left {
+        crate::tell!(
+            "{} (pid {}) is from before this start, and cannot be ended. No command from another Mac can wait until it is gone.",
+            p.program, p.pid
+        );
+    }
+    Some(left)
+}
+
 fn stop_one(run: &mut Run, why: &str) -> bool {
     if run.waits {
         run.stop.get_or_insert_with(|| (why.into(), Instant::now()));
@@ -451,11 +594,11 @@ struct Output {
 }
 
 impl Output {
-    fn read(mut from: PipeReader) -> Output {
+    fn read(mut from: PipeReader) -> std::io::Result<Output> {
         let all = Arc::new(Mutex::new((vec![], 0)));
         let (tell, end) = channel();
         let to = all.clone();
-        std::thread::spawn(move || {
+        thread(move || {
             let mut part = vec![0; 1 << 16];
             loop {
                 match from.read(&mut part) {
@@ -473,8 +616,8 @@ impl Output {
                 }
             }
             let _ = tell.send(());
-        });
-        Output { all, end }
+        })?;
+        Ok(Output { all, end })
     }
 
     /// What it was, and how long. To be asked once the command has ended.
@@ -495,10 +638,21 @@ struct Server {
 }
 
 impl Server {
-    fn start(tool: &Tool, env: &[(OsString, OsString)], lock: Lock) -> std::io::Result<Server> {
+    fn start(
+        tool: &Tool,
+        env: &[(OsString, OsString)],
+        lock: Lock,
+        how: fn(&Program) -> std::io::Result<i32>,
+    ) -> std::io::Result<Server> {
         let (input, mut to_it) = std::io::pipe()?;
         let (from, output) = std::io::pipe()?;
-        let pid = spawn::start(&Program {
+        let (to, all) = channel::<Vec<u8>>();
+        // Apart, or a server that does not read would hold up its caller for good. It ends when the server has.
+        thread(move || {
+            all.iter().all(|l| to_it.write_all(&l).is_ok());
+        })?;
+        let from = lines(from)?;
+        let pid = how(&Program {
             path: &tool.program,
             args: &["mcp"],
             env,
@@ -509,10 +663,6 @@ impl Server {
                 (lock.as_fd(), LOCK),
             ],
         })?;
-        let (to, all) = channel::<Vec<u8>>();
-        // Apart, or a server that does not read would hold up its caller for good. It ends when the server has.
-        std::thread::spawn(move || all.iter().all(|l| to_it.write_all(&l).is_ok()));
-        let from = lines(from);
         Ok(Server { pid, to, from })
     }
 
@@ -566,9 +716,9 @@ fn has_failed(reply: &[u8]) -> bool {
 type Line = (i64, Option<Vec<u8>>);
 
 /// The lines of a server. Half a line at its end is none.
-fn lines(from: PipeReader) -> Receiver<Line> {
+fn lines(from: PipeReader) -> std::io::Result<Receiver<Line>> {
     let (send, all) = channel();
-    std::thread::spawn(move || {
+    thread(move || {
         let mut from = BufReader::new(from);
         let (mut line, mut size) = (vec![], 0);
         loop {
@@ -597,8 +747,8 @@ fn lines(from: PipeReader) -> Receiver<Line> {
                 size = 0;
             }
         }
-    });
-    all
+    })?;
+    Ok(all)
 }
 
 #[cfg(test)]
@@ -607,33 +757,18 @@ pub(super) mod tests {
     use super::super::check::{Approved, Check, Mac};
     use super::super::list::Lists;
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     const LAPTOP: &str = "3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a";
     const TOWER: &str = "c01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01d";
+    const DESK: &str = "d35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35cd35c";
     const LONG: Duration = Duration::from_secs(20);
 
     /// Plays the Floor. The text of `floor say` and of `floor_say` is what it does, as a line of shell. `floor inbox` runs the file
     /// `inbox`. Each start leaves a line in `starts`.
     ///
+    /// It is `bash`, because macOS turns `sh` into another program once it runs, which none of the four tools does.
     /// Its loops end with `kill -0 $PPID` once the test is gone. Otherwise they would go on after a run that was cut off.
-    const TOOL: &str = r#"#!/bin/sh
-cd "$PLACE"; echo x >> starts
-case $1 in
-  inbox) . ./inbox ;;
-  mcp)
-    while read -r line; do
-      case $line in
-        *'"initialize"'*) echo x >> hellos; [ -e mute ] && exit 1
-          echo '{"jsonrpc":"2.0","method":"notifications/message"}'
-          echo '{"jsonrpc":"2.0","id":"hello","result":{}}' ;;
-        *tools/list*) cat list ;;
-        *tools/call*) echo "$line" > asked; . ./call ;;
-      esac
-    done ;;
-  *) for last; do :; done; eval "$last" ;;
-esac
-"#;
+    const TOOL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/across/stand-in.sh");
 
     struct All;
     impl Approved for All {
@@ -648,19 +783,30 @@ esac
     /// Its tool is the one above, in the folder.
     pub(in crate::across) fn runner() -> (tempfile::TempDir, Runner) {
         let dir = tempfile::tempdir().unwrap();
-        let program = dir.path().join("floor");
-        std::fs::write(&program, TOOL).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let place = dir.path().to_str().unwrap().to_string();
+        let r = runner_in(dir.path());
+        (dir, r)
+    }
+
+    /// As at a start of the app, also for a folder that had one before.
+    fn runner_in(dir: &Path) -> Runner {
+        let program = dir.join("floor");
+        // Always the same file: macOS checks a new one before it runs, and that takes seconds on a busy Mac.
+        if !program.is_symlink() {
+            std::os::unix::fs::symlink(TOOL, &program).unwrap();
+        }
+        let place = dir.to_str().unwrap().to_string();
+        // macOS shows the environment of our tools and of this program, and not that of its own programs.
+        // By a name of its own in each folder, or tests that run at the same time would end each other's.
+        let shows = dir.join("shows");
+        let program = if shows.exists() { shows } else { program };
         let tool = Tool {
             program,
             env: [("PLACE".into(), place)].into(),
         };
-        let home = dir.path().join("home");
-        std::fs::create_dir(&home).unwrap();
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
         let calls = Arc::new(Calls::open(&home).unwrap());
-        let r = Runner::new(home, [("floor".into(), tool)].into(), calls);
-        (dir, r)
+        Runner::new(home, [("floor".into(), tool)].into(), calls)
     }
 
     struct Place {
@@ -692,10 +838,12 @@ esac
 
     impl Place {
         fn new() -> Place {
-            let (dir, r) = runner();
+            Place::at(tempfile::tempdir().unwrap())
+        }
+        fn at(dir: tempfile::TempDir) -> Place {
             Place {
+                r: runner_in(dir.path()),
                 dir,
-                r,
                 _in_time: in_time(),
             }
         }
@@ -710,32 +858,14 @@ esac
             self.read("starts").lines().count()
         }
 
-        fn note(&self, n: u32, mut call: Value) -> Result<Allowed, No> {
-            for (k, v) in [
-                ("number", json!(number(n))),
-                ("tool", json!("floor")),
-                ("from", json!({ "project": "bakery" })),
-            ] {
-                call[k] = v;
-            }
-            if call["start_within"].is_null() {
-                call["start_within"] = json!(20);
-            }
-            let check = Check {
-                lists: Lists::built_in(),
-                me: TOWER,
-                macs: &All,
-            };
-            let line = json!({ "call": call }).to_string();
-            check.call(LAPTOP, line.as_bytes(), |a| self.r.note(a))
+        fn note(&self, n: u32, call: Value) -> Result<Allowed, No> {
+            note(&self.r, n, call)
         }
         fn say(&self, n: u32, does: &str) -> Allowed {
-            let call = json!({ "kind": "command", "command": "say", "args": [["", does]] });
-            self.note(n, call).unwrap()
+            self.note(n, say(does)).unwrap()
         }
         fn inbox(&self, n: u32) -> Allowed {
-            let call = json!({ "kind": "command", "command": "inbox", "args": [["--wait"]] });
-            self.note(n, call).unwrap()
+            self.note(n, inbox(true)).unwrap()
         }
         fn tool(&self, n: u32) -> Allowed {
             let arguments = json!({ "body": "ein \"Brot\"" });
@@ -765,6 +895,7 @@ esac
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+        /// Ask with `until`: a program that another test starts at this moment has a copy of the lock's file for an instant.
         fn lock_is_free(&self) -> bool {
             Lock::open(&self.r.home).unwrap().try_alone().is_ok()
         }
@@ -777,6 +908,389 @@ esac
                 std::fs::remove_file(at).unwrap();
             }
         }
+    }
+
+    fn say(does: &str) -> Value {
+        json!({ "kind": "command", "command": "say", "args": [["", does]] })
+    }
+
+    fn inbox(waits: bool) -> Value {
+        let args = if waits {
+            json!([["--wait"]])
+        } else {
+            json!([])
+        };
+        json!({ "kind": "command", "command": "inbox", "args": args })
+    }
+
+    fn note(r: &Runner, n: u32, call: Value) -> Result<Allowed, No> {
+        note_from(r, LAPTOP, n, call)
+    }
+
+    fn note_from(r: &Runner, mac: &str, n: u32, mut call: Value) -> Result<Allowed, No> {
+        for (k, v) in [
+            ("number", json!(number(n))),
+            ("tool", json!("floor")),
+            ("from", json!({ "project": "bakery", "session": "a" })),
+        ] {
+            call[k] = v;
+        }
+        if call["start_within"].is_null() {
+            call["start_within"] = json!(20);
+        }
+        let check = Check {
+            lists: Lists::built_in(),
+            me: TOWER,
+            macs: &All,
+        };
+        let line = json!({ "call": call }).to_string();
+        check.call(mac, line.as_bytes(), |a| r.note(a))
+    }
+
+    fn app(dir: &Path, what: &str) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "across::run::tests::the_app"])
+            .env("MILLRYTE_TEST_APP", what)
+            .env("MILLRYTE_TEST_PLACE", dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Not a test by itself: the others start it, and kill it.
+    #[test]
+    #[ignore = "started by other tests"]
+    fn the_app() {
+        let (Some(what), Some(dir)) = (
+            std::env::var_os("MILLRYTE_TEST_APP"),
+            std::env::var_os("MILLRYTE_TEST_PLACE"),
+        ) else {
+            return;
+        };
+        let _in_time = in_time();
+        let dir = PathBuf::from(dir);
+        if what == "not noted" {
+            std::os::unix::fs::symlink(std::env::current_exe().unwrap(), dir.join("shows"))
+                .unwrap();
+        }
+        let r = runner_in(&dir);
+        if what == "runs" {
+            let waits = note(&r, 1, inbox(true)).unwrap();
+            let writes = note(&r, 2, say("echo $$ > writes; i=0; while [ ! -e go ] && [ $i -lt 2000 ]; do i=$((i+1)); sleep 0.02; done; echo x > wrote")).unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| r.run(&waits, steady()));
+                s.spawn(|| r.run(&writes, steady()));
+            });
+        }
+        // It ends between two steps of a start.
+        let call = note(&r, 3, say("echo x > began")).unwrap();
+        let (lock, swaps) = r.wait(&call, &key(&call), steady()).unwrap();
+        let tool = &r.tools["floor"];
+        let pid = spawn::start_paused(&Program {
+            path: &tool.program,
+            args: &["say", "--", "echo x > began"],
+            env: &r.env(tool, Some(&call), swaps),
+            dir: None,
+            fds: &[(lock.as_fd(), LOCK)],
+        })
+        .unwrap();
+        if what == "noted" {
+            r.calls.started(&call, &Process::of(pid).unwrap()).unwrap();
+        }
+        std::fs::write(dir.join("paused"), pid.to_string()).unwrap();
+        unsafe { libc::_exit(0) }
+    }
+
+    fn there(pid: &str) -> bool {
+        left::Process::of(pid.trim().parse().unwrap()).is_some()
+    }
+
+    /// The message of part 8 that an app leaves behind: taken by a command that nobody hears any more.
+    #[test]
+    fn what_a_killed_app_left_waiting_is_gone_before_anybody_is_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap_or_default();
+        // It takes a message, whether anybody hears it or not. Without `--wait` it gives out again what a lost call took.
+        write(
+            "inbox",
+            &format!(
+                r#"case "$*" in
+                *--wait*) echo $$ > waits; i=0
+                  while [ $i -lt 2000 ]; do i=$((i+1)); [ -e message ] && mv message taken && cat taken; sleep 0.02; done ;;
+                *) case $MILLRYTE_CALLER in *'"lost":["{}"]'*) cat taken ;; *) echo nothing ;; esac ;;
+                esac"#,
+                number(1)
+            ),
+        );
+        let _in_time = in_time();
+        let mut app = app(dir.path(), "runs");
+        let until = |what: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !what() {
+                assert!(start.elapsed() < LONG);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(&|| !read("waits").is_empty() && !read("writes").is_empty());
+        app.kill().unwrap();
+        app.wait().unwrap();
+        // Nobody is there, and it takes the next one all the same.
+        write("message", "the oven is on\n");
+        until(&|| !read("taken").is_empty());
+        let (waits, writes) = (read("waits"), read("writes"));
+        assert!(there(&waits));
+
+        let p = Place::at(dir);
+        assert!(!there(&waits));
+        // The one that ended is noted as gone. The other may still be there.
+        let left = p.r.calls.left().unwrap();
+        assert_eq!(left.iter().map(|(_, w)| *w).collect::<Vec<_>>(), [false]);
+        p.write("message", "a later one\n");
+        assert!(there(&writes), "one that writes runs to its end");
+        assert_eq!(
+            (p.became(1), p.became(2)),
+            (Became::Unknown, Became::Unknown)
+        );
+        p.r.calls.unwanted(LAPTOP, &number(1)).unwrap();
+        let next = p.note(4, inbox(false)).unwrap();
+        p.r.run(&next, steady()).unwrap();
+        assert_eq!(p.out(4), "the oven is on\n");
+        assert_eq!(p.read("message"), "a later one\n");
+        p.write("go", "");
+        p.until(|p| p.read("wrote") == "x\n");
+        assert_eq!(p.became(2), Became::Unknown);
+    }
+
+    #[test]
+    fn an_app_that_ends_between_two_steps_of_a_start_leaves_nothing_paused() {
+        let _in_time = in_time();
+        for (what, state) in [("not noted", Became::Never), ("noted", Became::Unknown)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = app(dir.path(), what);
+            app.wait().unwrap();
+            let pid = std::fs::read_to_string(dir.path().join("paused")).unwrap();
+            assert!(there(&pid));
+            if what == "not noted" {
+                let shows = dir.path().join("shows");
+                let p = Process::of(pid.parse().unwrap()).unwrap();
+                assert_eq!(left::never_began(&[&shows], std::slice::from_ref(&p)), []);
+                assert_eq!(left::never_began(&[&dir.path().join("floor")], &[]), []);
+                assert_eq!(left::never_began(&[&shows], &[]), [p]);
+            }
+            let q = Place::at(dir);
+            q.until(|_| !there(&pid));
+            q.until(Place::lock_is_free);
+            assert_eq!(q.became(3), state);
+            // If it was noted, it is not said that nothing was done. So it may go on.
+            let began = !q.read("began").is_empty();
+            assert_eq!(began, what == "noted");
+        }
+    }
+
+    /// Another app's, or one that this app is about to let begin.
+    #[test]
+    fn a_paused_program_whose_parent_runs_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let shows = dir.path().join("shows");
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &shows).unwrap();
+        let pid = spawn::start_paused(&Program {
+            path: &shows,
+            args: &["--list"],
+            env: &[("MILLRYTE_CALLER".into(), "{}".into())],
+            dir: None,
+            fds: &[],
+        })
+        .unwrap();
+        let found = left::never_began(&[&shows], &[]);
+        spawn::signal(pid, libc::SIGKILL);
+        spawn::reap(pid);
+        assert_eq!(found, []);
+    }
+
+    #[test]
+    fn a_program_from_before_that_does_not_listen_is_killed() {
+        let mut child = std::process::Command::new("/bin/bash")
+            .args([
+                "-c",
+                "trap '' TERM; echo; while kill -0 $PPID; do sleep 0.1; done",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        let p = Process::of(child.id() as i32).unwrap();
+        let left = left::end(vec![p], Duration::from_millis(300));
+        let ended = child.try_wait().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(left, []);
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(ended.and_then(|e| e.signal()), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn no_other_program_is_ended() {
+        let p = Place::new();
+        let mut other = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let real = Process::of(other.id() as i32).unwrap();
+        assert!(real.runs());
+        let (mut later, mut renamed) = (real.clone(), real.clone());
+        later.began += 1;
+        renamed.program = "floor".into();
+        assert_eq!(left::end(vec![later, renamed], LONG), []);
+        assert!(other.try_wait().unwrap().is_none());
+
+        // While one is there that cannot be ended, only commands that wait are refused.
+        *p.r.left.lock().unwrap() = Some(vec![real]);
+        let no = p.note(1, inbox(true)).unwrap_err();
+        assert!(matches!(no, No::Refused(r) if r.code == Code::Unavailable));
+        assert!(p.note(2, inbox(false)).is_ok());
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(p.note(1, inbox(true)).is_ok());
+        // Nor while nobody knows.
+        *p.r.left.lock().unwrap() = None;
+        assert!(p.note(3, inbox(true)).is_err());
+    }
+
+    #[test]
+    fn one_mac_cannot_take_the_place_of_another() {
+        let mut p = Place::new();
+        (p.r.waiting, p.r.others) = ((2, 3), (1, 2));
+        let note = |mac: &str, n, call| match note_from(&p.r, mac, n, call) {
+            Ok(_) => "ok".to_string(),
+            Err(No::Refused(r)) => serde_json::to_value(r).unwrap()["code"]
+                .as_str()
+                .unwrap()
+                .into(),
+            Err(No::Known(_, b)) => format!("{b:?}"),
+        };
+        for n in [1, 2] {
+            assert_eq!(note(LAPTOP, n, inbox(true)), "ok");
+        }
+        assert_eq!(note(LAPTOP, 3, inbox(true)), "unavailable");
+        // Those that wait take no place of the others, and none of another Mac.
+        assert_eq!(note(LAPTOP, 4, say("a")), "ok");
+        assert_eq!(note(LAPTOP, 5, say("a")), "unavailable");
+        assert_eq!(note(DESK, 1, inbox(true)), "ok");
+        assert_eq!(note(DESK, 2, inbox(true)), "unavailable");
+        // A number that is known gets its answer, and one that was refused was not noted.
+        assert_eq!(note(LAPTOP, 2, inbox(true)), "Running");
+        let first = p.r.now().all.keys().next().unwrap().clone();
+        p.r.now().all.remove(&first);
+        assert_eq!(note(DESK, 2, inbox(true)), "ok");
+    }
+
+    #[test]
+    fn a_stop_just_before_the_tool_is_noted_ends_it() {
+        let p = Place::new();
+        p.write("inbox", "echo x > began; exec sleep 60");
+        let c = p.inbox(1);
+        let tool = &p.r.tools["floor"];
+        let pid = spawn::start_paused(&Program {
+            path: &tool.program,
+            args: &["inbox"],
+            env: &p.r.env(tool, Some(&c), 0),
+            dir: None,
+            fds: &[],
+        })
+        .unwrap();
+        assert!(p.r.stop(LAPTOP, &number(1), "gone"));
+        p.r.begin(&c, &key(&c), pid).unwrap();
+        let (exit, why) = p.r.ended(&key(&c), pid, false);
+        assert_eq!(
+            (exit, why),
+            (Exit::Signal(libc::SIGTERM), Some("gone".into()))
+        );
+    }
+
+    #[test]
+    fn a_tool_that_cannot_be_noted_never_begins() {
+        let p = Place::new();
+        let c = p.say(1, "echo x > began");
+        // It is over in the store.
+        p.r.calls.given_up(&c);
+        let no = p.r.run(&c, steady()).unwrap_err();
+        assert_eq!((no.code, p.starts()), (Code::Unavailable, 0));
+        p.until(Place::lock_is_free);
+    }
+
+    #[test]
+    fn a_call_that_waits_for_an_update_is_refused_when_the_app_closes() {
+        let p = Place::new();
+        p.updating(true);
+        let c = p.say(1, "echo a");
+        let why = Refused::new(Code::Moving, "The records are being moved");
+        std::thread::scope(|s| {
+            let runs = s.spawn(|| p.r.run(&c, steady()));
+            std::thread::sleep(Duration::from_millis(100));
+            let start = Instant::now();
+            assert!(p.r.close(why.clone(), "moved", LONG));
+            assert!(start.elapsed() < Duration::from_secs(5));
+            assert_eq!(runs.join().unwrap().unwrap_err(), why);
+        });
+    }
+
+    #[test]
+    fn a_number_that_has_run_gets_its_answer_while_the_app_closes() {
+        let p = Place::new();
+        p.r.run(&p.say(1, "echo a"), steady()).unwrap();
+        p.r.close(updating(), "", Duration::ZERO);
+        let again = p.note(1, say("echo a")).unwrap_err();
+        assert!(matches!(again, No::Known(_, Became::Ended(e)) if e.exit == 0));
+        assert_eq!(
+            p.note(2, say("echo a")).unwrap_err(),
+            No::Refused(updating())
+        );
+    }
+
+    #[test]
+    fn a_server_that_does_not_end_is_killed() {
+        let p = Place::new();
+        p.write("call", &format!(r#"echo '{{"id":"{}","result":{{}}}}'; trap '' TERM; while kill -0 $PPID; do sleep 0.1; done"#, number(1)));
+        let start = Instant::now();
+        p.r.run(&p.tool(1), steady()).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(30));
+        assert!(matches!(p.became(1), Became::Ended(_)));
+        // What it had started itself ends a moment later.
+        p.until(Place::lock_is_free);
+    }
+
+    /// Alone, because it counts what the whole process has open: `cargo test --lib -- --ignored --exact` and its name.
+    #[test]
+    #[ignore = "counts the files of the whole process"]
+    fn all_calls_that_may_run_have_room_for_their_files() {
+        let p = Place::new();
+        p.write(
+            "inbox",
+            "echo $$ >> waits; while kill -0 $PPID; do sleep 0.2; done",
+        );
+        let open = || std::fs::read_dir("/dev/fd").unwrap().count();
+        let before = open();
+        let calls: Vec<_> = (1..=20).map(|n| p.inbox(n)).collect();
+        std::thread::scope(|s| {
+            for c in &calls {
+                s.spawn(|| p.r.run(c, steady()));
+            }
+            p.until(|p| p.read("waits").lines().count() == 20);
+            let each = (open() - before).div_ceil(20);
+            println!("{each} files for each command that waits");
+            p.r.close(updating(), "", LONG);
+            let mut l: libc::rlimit = unsafe { std::mem::zeroed() };
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) };
+            assert!(((WAITING.1 + OTHERS.1) * (each + 2)) as u64 * 2 < l.rlim_cur);
+        });
     }
 
     #[test]
@@ -794,7 +1308,7 @@ esac
         p.r.run(&p.say(2, "kill -9 $$"), steady()).unwrap();
         assert!(matches!(p.became(2), Became::Ended(e) if e.exit == 137));
         assert_eq!(p.starts(), 2);
-        assert!(p.lock_is_free());
+        p.until(Place::lock_is_free);
     }
 
     #[test]
@@ -867,7 +1381,7 @@ esac
         std::fs::remove_file(p.dir.path().join("floor")).unwrap();
         assert_eq!(p.r.run(&c, steady()).unwrap_err().code, Code::Unavailable);
         assert_eq!(p.became(1), Became::Never);
-        assert!(p.lock_is_free());
+        p.until(Place::lock_is_free);
     }
 
     #[test]
@@ -947,7 +1461,7 @@ esac
         let params = json!({ "name": "floor_say", "arguments": { "body": "ein \"Brot\"" } });
         assert_eq!(asked["params"], params);
         assert!(p.read("no").contains("-32601"));
-        assert!(p.lock_is_free());
+        p.until(Place::lock_is_free);
     }
 
     #[test]
@@ -992,7 +1506,7 @@ esac
         assert_eq!(p.r.offers(Lists::built_in()), want);
         assert_eq!(p.r.offers(Lists::built_in()), want);
         assert_eq!(p.starts(), 1);
-        assert!(p.lock_is_free());
+        p.until(Place::lock_is_free);
         // Not while an update goes on, and never something from before it.
         p.updating(true);
         assert_eq!(p.r.offers(Lists::built_in()), json!({}));
@@ -1027,6 +1541,6 @@ esac
         p.r.run(&c, steady()).unwrap();
         assert!(start.elapsed() < Duration::from_secs(20));
         assert_eq!(p.out(1), "a\n");
-        assert!(p.lock_is_free());
+        p.until(Place::lock_is_free);
     }
 }
