@@ -186,6 +186,8 @@ struct Machine {
     put_off: bool,
     /// The app's last line in the tool's log, so that a port that stays taken is not written every 10 seconds.
     logged: RefCell<String>,
+    /// The Mac with the records, while this one has joined it. The tool does not run then.
+    elsewhere: Option<String>,
 }
 
 impl Runner {
@@ -286,6 +288,7 @@ impl Machine {
             still: None,
             put_off: false,
             logged: RefCell::default(),
+            elsewhere: None,
         }
     }
 
@@ -321,6 +324,9 @@ impl Machine {
     }
 
     fn act(&mut self, a: Act) {
+        if self.is_elsewhere() {
+            return;
+        }
         self.wanted = a != Act::Stop;
         if a != Act::Stop {
             // The user asks for it, so it gets its five tries again.
@@ -365,6 +371,7 @@ impl Machine {
             Phase::Up(_) => self.stop(Then::Start),
             // Puts the start off, and says so.
             Phase::Shell | Phase::Wait(_) => self.launch(),
+            Phase::Down if self.is_elsewhere() => self.launch(),
             // One that is stopping gets there when it has ended. The app keeps its port, or keeps trying for it.
             Phase::Stopping { .. } | Phase::Port { .. } | Phase::Down => {}
         }
@@ -479,7 +486,14 @@ impl Machine {
 
     fn not_running(&mut self) {
         if let (Some(l), None) = (&self.ports, &self.placeholder) {
-            match Placeholder::start(l, &self.r.tool.title) {
+            let title = &self.r.tool.title;
+            let says = match &self.elsewhere {
+                Some(mac) => format!(
+                    "This Mac has joined {mac}, and {title} uses the records there. Open {title} on that Mac.\n"
+                ),
+                None => format!("{title} is not running. Start it from the Millryte menu.\n"),
+            };
+            match Placeholder::start(l, says) {
                 Ok(p) => self.placeholder = Some(p),
                 Err(e) => crate::tell!(
                     "millryte: {}: cannot answer on its port: {e}",
@@ -487,6 +501,22 @@ impl Machine {
                 ),
             }
         }
+    }
+
+    fn is_elsewhere(&self) -> bool {
+        self.r.shared.lock().unwrap().status.state == State::Elsewhere
+    }
+
+    /// Whether this Mac has joined another one. Then no tool starts (A12 of the agreement between two Macs), and its port says why. A file
+    /// that cannot be read is for `launch_with`, which starts nothing with it and says so.
+    fn is_away(&mut self) -> bool {
+        let to = keep::away(&self.r.home).ok().flatten().map(|a| a.to);
+        if self.elsewhere != to {
+            self.elsewhere = to;
+            self.placeholder = None;
+            self.not_running();
+        }
+        self.elsewhere.is_some()
     }
 
     // ------------------------------------------------------------ the process
@@ -504,6 +534,15 @@ impl Machine {
                 next: now,
             };
             return self.set(State::Starting, "Starting", None);
+        }
+        if self.is_away() {
+            self.phase = Phase::Down;
+            let mac = self.elsewhere.as_deref().unwrap_or_default();
+            return self.set(
+                State::Elsewhere,
+                &format!("Uses the records on {mac}"),
+                None,
+            );
         }
         if !self.r.tool.program.is_file() {
             self.phase = Phase::Down;

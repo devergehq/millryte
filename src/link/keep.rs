@@ -76,6 +76,40 @@ pub struct Book {
     pub more: Map<String, Value>,
 }
 
+/// The name of the folder with this Mac's own records, while it has joined another one: see `old_records`.
+const ARCHIVE: &str = "old_records";
+
+impl Book {
+    pub fn archive(&self) -> Option<&str> {
+        self.more.get(ARCHIVE)?.as_str()
+    }
+
+    pub(super) fn set_archive(&mut self, name: &str) {
+        self.more.insert(ARCHIVE.into(), name.into());
+    }
+
+    pub(super) fn no_archive(&mut self) {
+        self.more.remove(ARCHIVE);
+    }
+}
+
+/// The Mac that this one has joined, and where its own records are meanwhile.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Away {
+    pub to: String,
+    /// `None`: nobody has set them aside yet.
+    pub archive: Option<String>,
+}
+
+/// What the file says at this moment. `None`: this Mac uses its own records.
+pub fn away(home: &Path) -> Result<Option<Away>> {
+    let b = book(home).map_err(named(file(home)))?;
+    Ok(b.filter(|b| b.role == Role::Joined).map(|b| Away {
+        archive: b.archive().map(Into::into),
+        to: b.records.map(|r| r.name).unwrap_or_default(),
+    }))
+}
+
 /// What a start finds.
 // There is one of it at a time.
 #[allow(clippy::large_enum_variant)]

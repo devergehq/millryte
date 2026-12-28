@@ -6,6 +6,8 @@ use budget::Budget;
 use millryte::link::keep;
 use serde_json::Value;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -38,7 +40,11 @@ impl Mac {
         let ports: Vec<u16> = tools.iter().map(|_| free()).collect();
         let tool = ports[0];
         let all = tools.iter().zip(&ports).map(|(name, port)| {
-            serde_json::json!({ "name": name, "title": name, "port": port, "program": env!("CARGO_BIN_EXE_stand-in") })
+            // As with the real tools: a folder of its own for each, which goes along when this Mac joins another one.
+            let store = dir.path().join(name).join("store.db");
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            serde_json::json!({ "name": name, "title": name, "port": port, "program": env!("CARGO_BIN_EXE_stand-in"),
+                "store": { "variable": "STAND_IN_DB", "path": store }, "env": { "STAND_IN_DB": store } })
         });
         let table = serde_json::json!({ "identifier": "test", "home": dir.path().join("home"), "tools": all.collect::<Vec<_>>() });
         std::fs::write(dir.path().join("table.json"), table.to_string()).unwrap();
@@ -112,10 +118,15 @@ impl Mac {
         self.until(want, |s| s["link"]["joined"]["state"] == want);
     }
 
-    fn click(&self, line: &str) {
+    fn click_only(&self, line: &str) {
         let at = self.dir.path().join("home/test-link");
         std::fs::write(at.with_extension("new"), line).unwrap();
         std::fs::rename(at.with_extension("new"), &at).unwrap();
+    }
+
+    fn click(&self, line: &str) {
+        let at = self.dir.path().join("home/test-link");
+        self.click_only(line);
         let end = Instant::now() + Duration::from_secs(10);
         while at.exists() {
             assert!(Instant::now() < end, "{line} was not taken");
@@ -186,6 +197,11 @@ impl Drop for Mac {
         self.signal(libc::SIGCONT);
         self.signal(libc::SIGTERM);
         let _ = self.child.wait();
+        // Or the folder could not be deleted.
+        for t in TOOLS {
+            let _ =
+                std::fs::set_permissions(self.dir.path().join(t), PermissionsExt::from_mode(0o700));
+        }
     }
 }
 
@@ -316,7 +332,7 @@ fn killed_at_any_step_of_the_first_approval_the_tools_run_with_what_the_file_say
         mac.signal(libc::SIGTERM);
         let _ = mac.child.wait();
         mac.child = run(mac.dir.path(), mac.link);
-        mac.until("it is back", |s| s["tools"][0]["state"] == "running");
+        mac.all_run();
         hub.child = run(hub.dir.path(), hub.link);
         hub.all_run();
         assert_eq!(hub.file("journal.json")["state"], "none", "{step}");
@@ -381,4 +397,325 @@ fn while_a_copied_list_cannot_get_a_new_id_no_tool_starts_and_the_menu_says_why(
             assert_eq!(m.ids(t), [Value::Null, id.clone()], "{stuck}: {t}");
         }
     }
+}
+
+// ---------------------------------------------------------------- this Mac's own records
+
+impl Mac {
+    fn store(&self, tool: &str) -> PathBuf {
+        self.dir.path().join(tool).join("store.db")
+    }
+
+    /// So that a store that was made anew is not taken for the old one.
+    fn mark_records(&self, tools: &[&str]) {
+        for t in tools {
+            let c = rusqlite::Connection::open(self.store(t)).unwrap();
+            c.busy_timeout(Duration::from_secs(10)).unwrap();
+            c.execute("INSERT INTO notes VALUES (?1)", [format!("mine, {t}")])
+                .unwrap();
+        }
+    }
+
+    fn all_elsewhere(&self) -> Value {
+        self.until("a tool is not elsewhere", |s| {
+            let all = s["tools"].as_array();
+            all.is_some_and(|a| a.iter().all(|t| t["state"] == "elsewhere"))
+        })
+    }
+
+    fn joined_as_file(&self) -> bool {
+        self.file("mac.json")["role"] == "joined"
+    }
+
+    fn archive(&self) -> PathBuf {
+        let name = self.file("mac.json")["old_records"].clone();
+        let name = name.as_str().expect("mac.json names no archive").to_owned();
+        self.dir.path().join("home/old-records").join(name)
+    }
+
+    fn are_aside(&self, tools: &[&str]) {
+        self.until("not all are set aside", |s| {
+            s["link"]["old"]["waits"].is_null() && {
+                let about = std::fs::read(self.archive().join("about.json")).unwrap_or_default();
+                let about: Value = serde_json::from_slice(&about).unwrap_or_default();
+                about["finished"] == true
+                    && tools.iter().all(|t| {
+                        let m = self.dir.path().join(t).metadata();
+                        m.is_ok_and(|m| m.permissions().mode() & 0o777 == 0o500)
+                    })
+            }
+        });
+        for t in tools {
+            assert!(!self.store(t).exists(), "{t} has a store in the old place");
+            assert_eq!(notes(&self.archive().join(t).join("store.db"), t), 1, "{t}");
+        }
+    }
+
+    fn are_back(&self, tools: &[&str]) {
+        for t in tools {
+            assert_eq!(notes(&self.store(t), t), 1, "{t}");
+        }
+        let left = std::fs::read_dir(self.dir.path().join("home/old-records"));
+        assert_eq!(left.map_or(0, Iterator::count), 0, "an archive stays");
+    }
+
+    fn was_killed(&mut self, mark: &Path, step: &str) {
+        let end = Instant::now() + Duration::from_secs(60);
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "{step}: it was not killed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(mark.exists(), "{step}");
+    }
+
+    fn ends(&mut self) {
+        self.signal(libc::SIGTERM);
+        let _ = self.child.wait();
+    }
+
+    fn port_says(&self) -> String {
+        use std::io::{Read, Write};
+        let mut c = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, self.tool)).unwrap();
+        let host = format!("{}.localhost:{}", TOOLS[0], self.tool);
+        write!(c, "GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+        let mut text = String::new();
+        let _ = c.read_to_string(&mut text);
+        text
+    }
+}
+
+/// How often this Mac's own note is there. A copy is read, because opening a store changes it.
+fn notes(store: &Path, tool: &str) -> i64 {
+    let dir = tempfile::tempdir_in(budget::short()).unwrap();
+    for end in ["", "-wal"] {
+        let from = format!("{}{end}", store.display());
+        if Path::new(&from).exists() {
+            std::fs::copy(from, dir.path().join(format!("x.db{end}"))).unwrap();
+        }
+    }
+    let c = rusqlite::Connection::open(dir.path().join("x.db")).unwrap();
+    let ask = "SELECT count(*) FROM notes WHERE text = ?1";
+    c.query_row(ask, [format!("mine, {tool}")], |r| r.get(0))
+        .unwrap()
+}
+
+/// A8 and A12 of the agreement between two Macs, in the app.
+#[test]
+fn a_mac_that_joins_runs_no_tool_and_has_its_own_records_again_when_it_leaves() {
+    let _budget = Budget::take(9);
+    let (hub, mut mac) = (Mac::new(), Mac::with(&TOOLS, &[]));
+    mac.mark_records(&TOOLS);
+    for round in 1..=2 {
+        mac.joins(&hub);
+        let now = mac.all_elsewhere();
+        assert_eq!(now["tools"][0]["needs_attention"], false);
+        let says = now["tools"][0]["summary"].as_str().unwrap().to_owned();
+        assert!(says.starts_with("Uses the records on "), "{says}");
+        let page = mac.port_says();
+        assert!(
+            page.contains("503") && page.contains("has joined"),
+            "{page}"
+        );
+        mac.are_aside(&TOOLS);
+        // Nobody can start one here, and an app that starts again starts none either.
+        mac.command(&["start", "floor"]);
+        mac.ends();
+        mac.child = run(mac.dir.path(), mac.link);
+        mac.state("connected");
+        mac.all_elsewhere();
+        mac.are_aside(&TOOLS);
+
+        mac.click("leave");
+        mac.until("still joined", |s| s.get("link").is_none());
+        mac.all_run();
+        mac.are_back(&TOOLS);
+        hub.until("still on the list", |s| s.get("link").is_none());
+        let id = mac.file("mac.json")["id"].clone();
+        for t in TOOLS {
+            let mut want = vec![Value::Null];
+            want.extend(vec![id.clone(); round]);
+            assert_eq!(mac.ids(t), want, "{t}: no start while it was joined");
+        }
+        assert_eq!(mac.file("mac.json").get("old_records"), None);
+        assert_eq!(mac.file("journal.json")["state"], "none");
+    }
+}
+
+fn killed_while_joining(steps: &[(&str, bool)]) {
+    let _budget = Budget::take(9);
+    let hub = Mac::new();
+    for (kill, joined) in steps {
+        let marks = tempfile::tempdir().unwrap();
+        let mark = marks.path().join("killed");
+        let env = [
+            ("MILLRYTE_TEST_KILL", *kill),
+            ("MILLRYTE_TEST_KILLED", mark.to_str().unwrap()),
+        ];
+        let mut mac = Mac::with(&TOOLS, &env);
+        mac.mark_records(&TOOLS);
+        mac.says_yes(&hub);
+        mac.was_killed(&mark, kill);
+        assert_eq!(mac.joined_as_file(), *joined, "{kill}");
+        mac.child = run(mac.dir.path(), mac.link);
+        if *joined {
+            // The other Mac let it in, and the kill was no goodbye.
+            mac.state("connected");
+            mac.all_elsewhere();
+            mac.are_aside(&TOOLS);
+            mac.click("leave");
+            mac.until("still joined", |s| s.get("link").is_none());
+        }
+        mac.all_run();
+        mac.are_back(&TOOLS);
+        assert_eq!(mac.file("journal.json")["state"], "none", "{kill}");
+        for t in TOOLS {
+            assert_eq!(mac.ids(t).len(), 2, "{kill}: {t} ran while it was joined");
+        }
+        // The hub keeps an entry of a Mac that was killed before it had joined. The user can remove it.
+        let macs = hub.now()["link"]["macs"].clone();
+        for m in macs.as_array().into_iter().flatten() {
+            hub.click(&format!("remove {}", m["name"].as_str().unwrap()));
+        }
+        hub.until("still on the list", |s| s.get("link").is_none());
+    }
+}
+
+#[test]
+fn killed_before_it_has_joined_a_mac_has_its_own_records() {
+    killed_while_joining(&[
+        ("role:holding", false),
+        ("role:locked", false),
+        ("own:prepared", false),
+    ]);
+}
+
+#[test]
+fn killed_after_it_has_joined_the_next_start_sets_the_rest_aside() {
+    killed_while_joining(&[
+        ("own:joined", true),
+        ("old-records:drafting-desk", true),
+        ("old-records:floor", true),
+        ("old-records:rulebook", true),
+        ("old-records:finished", true),
+        ("role:cleared", true),
+    ]);
+}
+
+#[test]
+fn killed_while_it_leaves_a_mac_is_joined_or_has_all_its_records_back() {
+    let _budget = Budget::take(9);
+    let hub = Mac::new();
+    for (kill, joined) in [
+        ("records-back:drafting-desk", true),
+        ("records-back:floor", true),
+        ("own:back", true),
+        ("own:left", false),
+    ] {
+        let marks = tempfile::tempdir().unwrap();
+        let mark = marks.path().join("killed");
+        let env = [
+            ("MILLRYTE_TEST_KILL", kill),
+            ("MILLRYTE_TEST_KILLED", mark.to_str().unwrap()),
+        ];
+        let mut mac = Mac::with(&TOOLS, &env);
+        mac.mark_records(&TOOLS);
+        mac.joins(&hub);
+        mac.are_aside(&TOOLS);
+        mac.click_only("leave");
+        mac.was_killed(&mark, kill);
+        assert_eq!(mac.joined_as_file(), joined, "{kill}");
+        mac.child = run(mac.dir.path(), mac.link);
+        if joined {
+            mac.state("connected");
+            mac.are_aside(&TOOLS);
+            mac.click("leave");
+        }
+        mac.until("still joined", |s| s.get("link").is_none());
+        mac.all_run();
+        mac.are_back(&TOOLS);
+        hub.until("still on the list", |s| {
+            s["link"]["macs"][0]["connected"] != true
+        });
+        if !joined {
+            // It could not say goodbye.
+            let name = hub.now()["link"]["macs"][0]["name"].clone();
+            if let Some(name) = name.as_str() {
+                hub.click(&format!("remove {name}"));
+            }
+        }
+        hub.until("still on the list", |s| s.get("link").is_none());
+    }
+}
+
+/// A damaged store, and one that somebody has open: this Mac does not join, says why, and goes on as before. The other one has no entry.
+#[test]
+fn a_mac_whose_records_cannot_be_set_aside_does_not_join_and_says_why() {
+    let _budget = Budget::take(9);
+    let (hub, mac) = (Mac::new(), Mac::with(&TOOLS, &[]));
+    mac.mark_records(&TOOLS[..3]);
+    let fails = |why: &str| {
+        mac.says_yes(&hub);
+        let s = mac.until("it does not say why", |s| {
+            s["link"]["joining"]["step"] == "failed"
+        });
+        let text = s["link"]["joining"]["why"]["own_records"].clone();
+        let text = text.as_str().unwrap_or_else(|| panic!("{s:#}"));
+        assert!(text.contains(why), "{text}");
+        assert_ne!(mac.file("mac.json")["role"], "joined");
+        hub.until("still on the list", |s| {
+            s["link"]["macs"].as_array().is_none_or(Vec::is_empty)
+                && s["link"]["asking"].as_array().is_none_or(Vec::is_empty)
+        });
+        mac.until("the others do not run", |s| {
+            (0..3).all(|n| s["tools"][n]["state"] == "running")
+        });
+        hub.click("stop");
+    };
+    // It knows nothing of the lock, as an old tool that was started by hand.
+    let open = rusqlite::Connection::open(mac.store("floor")).unwrap();
+    open.query_row("SELECT count(*) FROM notes", [], |_| Ok(()))
+        .unwrap();
+    fails("still has a tool's data open");
+    drop(open);
+
+    mac.command(&["stop", "rulebook"]);
+    for end in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", mac.store("rulebook").display()));
+    }
+    std::fs::write(mac.store("rulebook"), "no store at all, but long enough").unwrap();
+    fails("The records of rulebook could not be counted, because they are damaged");
+    for t in &TOOLS[..3] {
+        assert_eq!(notes(&mac.store(t), t), 1, "{t}");
+    }
+}
+
+/// It was killed right after it had joined, and at the next start somebody has a store open.
+#[test]
+fn an_open_store_at_a_start_is_named_and_the_mac_stays_joined() {
+    let _budget = Budget::take(9);
+    let marks = tempfile::tempdir().unwrap();
+    let mark = marks.path().join("killed");
+    let env = [
+        ("MILLRYTE_TEST_KILL", "own:joined"),
+        ("MILLRYTE_TEST_KILLED", mark.to_str().unwrap()),
+    ];
+    let (hub, mut mac) = (Mac::new(), Mac::with(&TOOLS, &env));
+    mac.mark_records(&TOOLS);
+    mac.says_yes(&hub);
+    mac.was_killed(&mark, "own:joined");
+    let open = rusqlite::Connection::open(mac.store("floor")).unwrap();
+    open.query_row("SELECT count(*) FROM notes", [], |_| Ok(()))
+        .unwrap();
+    mac.child = run(mac.dir.path(), mac.link);
+    let s = mac.until("it names nobody", |s| s["link"]["old"]["waits"].is_string());
+    let why = s["link"]["old"]["waits"].as_str().unwrap();
+    let me = format!("(pid {}) still has a tool's data open", std::process::id());
+    assert!(why.contains(&me), "{why}");
+    mac.state("connected");
+    mac.all_elsewhere();
+    assert!(mac.store("floor").exists(), "nothing is moved under it");
+    let text = mac.command(&["status"]).1;
+    assert!(text.contains("not all set aside yet"), "{text}");
+    drop(open);
+    mac.are_aside(&TOOLS);
 }

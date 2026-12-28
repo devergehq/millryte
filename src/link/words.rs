@@ -2,10 +2,44 @@
 
 use super::wire;
 use super::{Approved, Asking, Joined, Joining, LinkState, LinkStatus, NotJoined, Update};
+use crate::old_records::Old;
 
 /// Follows "It could not be saved: ".
 pub const NOT_READY: &str =
     "calls of other Macs on this one did not end in time. Try again in a minute";
+
+/// Without the last full stop, as with every reason.
+pub const KEEPS_RECORDS: &str =
+    "This Mac keeps the records of others, so it cannot join another one. Remove those Macs first";
+
+/// Before anything has begun.
+pub fn own_records(why: &str) -> String {
+    format!("This Mac's own records could not be set aside, so it cannot join. {why}")
+}
+
+/// What the user has to know about this Mac's own records, a paragraph each.
+pub fn old(o: &Old) -> Vec<String> {
+    let mut all = vec![];
+    if let Some(why) = &o.waits {
+        all.push(format!(
+            "This Mac's own records are not all set aside yet: {why}. Millryte keeps trying, and everything else works meanwhile."
+        ));
+    }
+    if !o.differs.is_empty() {
+        all.push(format!(
+            "The records of {} changed while they were set aside. They are kept as they are, and nothing was deleted.",
+            crate::update::helper::and(&o.differs)
+        ));
+    }
+    all
+}
+
+pub fn leaving(j: &Joined) -> (String, String) {
+    (
+        format!("Leaving {}…", j.name),
+        "The tools start again once this Mac's own records are back.".into(),
+    )
+}
 
 pub const TOO_MANY: &str =
     "Another device asked to join too many times, so Millryte has stopped letting Macs join. Compare the numbers with care if you try again.";
@@ -174,6 +208,10 @@ pub fn joining(j: &Joining) -> (String, String) {
             format!("Waiting for approval on {name}"),
             format!("Approve {number} there."),
         ),
+        Joining::SettingAside { name, .. } => (
+            format!("Joining {name}…"),
+            "The tools stop, and this Mac's own records are set aside.".into(),
+        ),
         Joining::Failed { host, why } => (format!("Could not join {host}"), not_joined(why, host)),
     }
 }
@@ -201,6 +239,7 @@ fn not_joined(why: &NotJoined, host: &str) -> String {
             "The other end did not answer as Millryte does. Nothing was joined.".into()
         }
         NotJoined::NotSaved(why) => format!("It could not be saved: {why}."),
+        NotJoined::OwnRecords(why) => format!("{why}."),
     }
 }
 
@@ -216,7 +255,13 @@ pub fn letting(minutes: u64, host: &str) -> (String, String) {
 pub fn lines(l: &LinkStatus) -> Vec<String> {
     let one = |(a, b): (String, String)| if b.is_empty() { a } else { format!("{a}. {b}") };
     let mut all: Vec<String> = l.wrong.iter().cloned().collect();
-    all.extend(l.joined.as_ref().map(|j| one(joined(j))));
+    all.extend(l.joined.as_ref().map(|j| {
+        one(match l.leaving {
+            true => leaving(j),
+            false => joined(j),
+        })
+    }));
+    all.extend(l.old.iter().flat_map(old));
     all.extend(l.joining.as_ref().map(|j| match j {
         // It is a question for the user, and only the menu can take the answer.
         Joining::Compare { .. } => format!("{}. Answer in the menu.", joining(j).0),

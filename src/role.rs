@@ -7,7 +7,7 @@
 use crate::supervisor::Supervisor;
 use crate::update::hold::alone;
 use crate::update::journal::{Change, Owner, Pen};
-use crate::update::lock::Lock;
+use crate::update::lock::{Alone, Lock};
 use crate::update::{clear, Patience};
 use std::io::{Error, ErrorKind};
 use std::path::Path;
@@ -35,6 +35,23 @@ pub fn change(
     patience: &Patience,
     write: impl FnOnce(),
 ) -> Result<(), String> {
+    let until = Instant::now() + patience.stop + patience.hold;
+    held(home, tools, patience, until, |_| {
+        write();
+        Ok(())
+    })
+}
+
+/// The same for whoever needs the lock while all is still, such as to look who has a store open: see `own`. An error of `f` is passed on.
+/// Not begun any more after `until`. How long `f` takes is up to it.
+pub(crate) fn held<T>(
+    home: &Path,
+    tools: &Supervisor,
+    patience: &Patience,
+    until: Instant,
+    f: impl FnOnce(&Alone) -> Result<T, String>,
+) -> Result<T, String> {
+    let left = || until.saturating_duration_since(Instant::now());
     let step = |s: &str| crate::kill_here("role", s, || {});
     let pen = Pen::take(home, Owner::App).map_err(|e| text(&e))?;
     let lock = Lock::open(home).map_err(|e| text(&e))?;
@@ -54,28 +71,32 @@ pub fn change(
         return Err(text(&e));
     }
     step("holding");
-    let held = if tools.hold(patience.stop, WHY) {
+    let held = if tools.hold(patience.stop.min(left()), WHY) {
         step("tools stopped");
-        let l = alone(lock, Instant::now() + patience.hold);
+        let l = alone(lock, Instant::now() + patience.hold.min(left()));
         l.ok_or("a command was still running after 30 seconds")
     } else {
         Err("a tool could not be stopped")
     };
-    if held.is_ok() {
+    let done = held.map(|lock| {
         step("locked");
-        write();
+        let done = f(&lock);
         step("written");
-    }
+        (lock, done)
+    });
     // Before the journal is clear. From then on an update can hold them, and this would let them go in the middle of it.
     tools.release();
     let cleared = pen.clear_mine();
     step("cleared");
-    let done = held.map(|lock| drop(lock.unlock()));
+    let done = done.map(|(lock, done)| {
+        drop(lock.unlock());
+        done
+    });
     if let Err(e) = cleared {
         crate::tell!("millryte: the journal could not be cleared, trying again: {e}");
         later(pen);
     }
-    done.map_err(Into::into)
+    done?
 }
 
 /// The tools are of use meanwhile, and whoever waits for the change is told. Only the commands wait.

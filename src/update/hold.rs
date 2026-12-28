@@ -3,7 +3,7 @@
 
 use super::journal::{Change, Pen};
 use super::lock::{self, Alone, Lock};
-use super::look::{Looker, Named, NotQuiet, LIMIT};
+use super::look::{Looker, Named, NotQuiet, Quiet, LIMIT};
 use super::store;
 use super::trial::Tried;
 use super::{CalledOff, Patience, Step};
@@ -139,6 +139,32 @@ pub(crate) fn alone(mut lock: Lock, until: Instant) -> Option<Alone> {
     }
 }
 
+/// Looks again and again, until nobody has one of these stores open. The error is about the last look that had its full time.
+pub(crate) fn quiet<'a>(
+    alone: &'a Alone,
+    stores: &[PathBuf],
+    looker: &Looker,
+    until: Instant,
+) -> Result<Quiet<'a>, NotQuiet> {
+    let left = || until.saturating_duration_since(Instant::now());
+    let mut last = None;
+    let mut named = Named::default();
+    loop {
+        let limit = LIMIT.min(left());
+        let answer = looker.look(alone, stores, limit);
+        let cut_short = limit < LIMIT && matches!(answer, Err(NotQuiet::NoAnswer(_)));
+        match answer {
+            Ok(q) => return Ok(q),
+            Err(e) if !cut_short || last.is_none() => last = named.of(&e).or(Some(e)),
+            Err(_) => {}
+        }
+        if left() <= AGAIN {
+            return Err(last.unwrap_or(NotQuiet::NoAnswer(None)));
+        }
+        std::thread::sleep(AGAIN);
+    }
+}
+
 /// The error: the lock, if there was one, and who has a store open. `None`: a command runs on.
 fn still(
     lock: Lock,
@@ -147,27 +173,11 @@ fn still(
     until: Instant,
     step: Step,
 ) -> Result<Alone, (Option<Alone>, Option<NotQuiet>)> {
-    let left = || until.saturating_duration_since(Instant::now());
     let alone = alone(lock, until).ok_or((None, None))?;
     step("locked");
-    // The last answer to a look that had its full time.
-    let mut last = None;
-    let mut named = Named::default();
-    loop {
-        let limit = LIMIT.min(left());
-        let answer = looker.look(&alone, stores, limit).map(|_| ());
-        let cut_short = limit < LIMIT && matches!(answer, Err(NotQuiet::NoAnswer(_)));
-        match answer {
-            Ok(()) => {
-                step("nobody has them open");
-                return Ok(alone);
-            }
-            Err(e) if !cut_short || last.is_none() => last = named.of(&e).or(Some(e)),
-            Err(_) => {}
-        }
-        if left() <= AGAIN {
-            return Err((Some(alone), last.or(Some(NotQuiet::NoAnswer(None)))));
-        }
-        std::thread::sleep(AGAIN);
+    if let Err(e) = quiet(&alone, stores, looker, until).map(|_| ()) {
+        return Err((Some(alone), Some(e)));
     }
+    step("nobody has them open");
+    Ok(alone)
 }

@@ -4,12 +4,13 @@
 //! records were. It can only be read, so a tool that was started by hand finds no store there and cannot make one.
 //!
 //! **`mac.json` decides, and nothing here does.** The records are out of their place only while it says `joined`, and it names the folder.
-//! So `put_aside` can be called again after any stop, and does what is left to do. See "Old records" in docs/app.md.
+//! So `put_aside` can be called again after any stop, and does what is left to do. `put_back` comes before `mac.json` says otherwise, and
+//! after a stop in the middle of it `put_aside` undoes it. See "Old records" in docs/app.md.
 
 use crate::config::Config;
 use crate::update::look::Quiet;
 use crate::update::release::sha256;
-use crate::update::store;
+use crate::update::store::{self, Problem};
 use crate::update::swap::exchange;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -17,7 +18,7 @@ use std::ffi::{CString, OsStr, OsString};
 use std::fs::{File, Permissions};
 use std::io::{Error, ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const FORMAT: u32 = 1;
@@ -72,8 +73,23 @@ pub struct About {
     pub tools: Vec<Kept>,
 }
 
+/// What the menu and `millryte status` say about them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Old {
+    pub folder: PathBuf,
+    /// Why they are not all set aside yet. This Mac has joined all the same.
+    pub waits: Option<String>,
+    /// The titles of the tools whose records were not the same after they had been set aside.
+    pub differs: Vec<String>,
+}
+
 fn all(home: &Path) -> PathBuf {
     home.join("old-records")
+}
+
+/// Where the stores are copied to be counted.
+fn copies(home: &Path) -> PathBuf {
+    home.join("old-records.counting")
 }
 
 /// The folder with this name, as `mac.json` has it. The name is only a name, and leads nowhere else.
@@ -225,7 +241,7 @@ pub fn prepare(home: &Path, places: &[Place], quiet: &Quiet) -> Result<String> {
     for p in places {
         quiet.covers(&p.store()).map_err(|e| e.to_string())?;
         let had_folder = there(&p.folder).map_err(cannot)?.is_some();
-        let (rows, files) = contents(home, &p.store()).map_err(|e| format!("{}: {e}", p.title))?;
+        let (rows, files) = contents(home, &p.store()).map_err(|e| uncounted(p, &e))?;
         tools.push(Kept {
             tool: p.tool.clone(),
             from: p.folder.clone(),
@@ -264,6 +280,21 @@ pub fn prepare(home: &Path, places: &[Place], quiet: &Quiet) -> Result<String> {
     }
 }
 
+/// The user reads this instead of having joined, so it says what to do.
+fn uncounted(p: &Place, e: &Problem) -> String {
+    let title = &p.title;
+    match e {
+        Problem::Refused(_) => format!(
+            "The records of {title} could not be counted, because they are damaged: {e}. Nothing was changed. Put a copy that is whole in \
+             the place of {}, such as one from Time Machine, and join again",
+            p.store().display()
+        ),
+        _ => format!(
+            "The records of {title} could not be counted: {e}. Nothing was changed. Try again in a minute"
+        ),
+    }
+}
+
 /// Not read-only yet: macOS does not exchange such a folder.
 fn placeholder(at: &Path, title: &str, archive: &Path) -> std::io::Result<()> {
     store::folder(at)?;
@@ -299,36 +330,40 @@ fn is_placeholder(at: &Path) -> std::io::Result<bool> {
 /// The rows of each table and the hash of each file. The store itself is only read as a file, and SQLite sees a clone of it: opening the
 /// store would change it.
 #[allow(clippy::type_complexity)]
-fn contents(home: &Path, at: &Path) -> Result<(BTreeMap<String, u64>, BTreeMap<String, String>)> {
-    let copies = home.join("old-records.counting");
-    let clean = || match std::fs::remove_dir_all(&copies) {
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    };
-    let io = |e: Error| format!("its records could not be counted: {e}");
+fn contents(
+    home: &Path,
+    at: &Path,
+) -> std::result::Result<(BTreeMap<String, u64>, BTreeMap<String, String>), Problem> {
+    let copies = copies(home);
     let name = at.file_name().unwrap_or_default();
     let mut files = BTreeMap::new();
-    clean().map_err(io)?;
-    store::folder(&copies).map_err(io)?;
+    remove(&copies)?;
+    store::folder(&copies)?;
     let mut count = || {
         for part in PARTS {
             let from = beside(at, part);
-            if there(&from).map_err(io)?.is_none() {
+            if there(&from)?.is_none() {
                 continue;
             }
-            clone(&from, &beside(&copies.join(name), part)).map_err(io)?;
+            clone(&from, &beside(&copies.join(name), part))?;
             let named = from.file_name().unwrap_or_default().to_string_lossy();
-            files.insert(named.into_owned(), sha256(&from).map_err(io)?);
+            files.insert(named.into_owned(), sha256(&from)?);
         }
-        if there(at).map_err(io)?.is_none() {
+        if there(at)?.is_none() {
             return Ok(BTreeMap::new());
         }
-        let rows = store::rows_of_copy(&copies.join(name));
-        rows.map_err(|e| format!("its records could not be counted: {e}"))
+        store::rows_of_copy(&copies.join(name))
     };
     let rows = count();
-    let _ = clean();
+    let _ = remove(&copies);
     Ok((rows?, files))
+}
+
+fn remove(folder: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(folder) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 fn clone(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -341,8 +376,9 @@ fn clone(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Deletes the archives that were prepared and never used. `named` is the one in `mac.json`. **One with a folder of the user in it stays**,
-/// whatever its `about.json` says.
+/// whatever its `about.json` says. Not while one is being prepared.
 pub fn clear_unused(home: &Path, named: Option<&str>) -> std::io::Result<()> {
+    remove(&copies(home))?;
     let found = match std::fs::read_dir(all(home)) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         other => other?,
@@ -385,12 +421,10 @@ pub fn stores(places: &[Place], archive: &Path) -> Vec<PathBuf> {
 /// A difference is no error. It is in what this gives, and nothing is changed or put back because of it.
 pub fn put_aside(home: &Path, places: &[Place], archive: &Path, quiet: &Quiet) -> Result<About> {
     let mut a = about(archive)?;
-    if a.finished && places.iter().all(|p| is_done(p, archive)) {
+    if is_finished(&a, places, archive) {
         return Ok(a);
     }
-    for s in stores(places, archive) {
-        quiet.covers(&s).map_err(|e| e.to_string())?;
-    }
+    covered(places, archive, quiet)?;
     for p in places {
         let of = |e: Error| format!("{} could not be set aside: {e}", p.folder.display());
         one(p, archive).map_err(of)?;
@@ -407,7 +441,7 @@ pub fn put_aside(home: &Path, places: &[Place], archive: &Path, quiet: &Quiet) -
                 Ok((rows, files)) if rows == k.rows && files == k.files => None,
                 Ok((rows, _)) if rows != k.rows => Some("the numbers of rows are others".into()),
                 Ok(_) => Some("the numbers of rows are the same, but not the files".into()),
-                Err(e) => Some(e),
+                Err(e) => Some(format!("they could not be counted: {e}")),
             };
         }
         a.finished = true;
@@ -415,6 +449,21 @@ pub fn put_aside(home: &Path, places: &[Place], archive: &Path, quiet: &Quiet) -
         crate::kill_here("old-records", "finished", || {});
     }
     Ok(a)
+}
+
+/// Somebody has looked who has these stores open. One that is not there needs no look.
+fn covered(places: &[Place], archive: &Path, quiet: &Quiet) -> Result<()> {
+    for s in stores(places, archive) {
+        if there(&s).map_err(|e| e.to_string())?.is_some() {
+            quiet.covers(&s).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether nothing is left to do for `put_aside`.
+pub fn is_finished(a: &About, places: &[Place], archive: &Path) -> bool {
+    a.finished && places.iter().all(|p| is_done(p, archive))
 }
 
 fn is_done(p: &Place, archive: &Path) -> bool {
@@ -433,11 +482,7 @@ fn one(p: &Place, archive: &Path) -> std::io::Result<()> {
             (true, true) => exchange(&p.folder, &kept)?,
             (false, true) => put(&kept, &p.folder)?,
             // Somebody has deleted the placeholder. The records are in the archive, or there never were any.
-            (false, false) => {
-                let new = archive.join(format!("{}.new", p.tool));
-                placeholder(&new, &p.title, archive)?;
-                put(&new, &p.folder)?;
-            }
+            (false, false) => new_placeholder(p, archive)?,
             // Deleted, and then a tool has made new records. They are not the old ones, and nobody has said what is to become of them.
             (true, false) => {
                 return Err(Error::other(
@@ -446,8 +491,23 @@ fn one(p: &Place, archive: &Path) -> std::io::Result<()> {
             }
         }
     }
-    std::fs::set_permissions(&p.folder, Permissions::from_mode(0o500))?;
-    File::open(&p.folder)?.sync_all()
+    mode(&p.folder, 0o500)
+}
+
+fn new_placeholder(p: &Place, archive: &Path) -> std::io::Result<()> {
+    let new = archive.join(format!("{}.new", p.tool));
+    placeholder(&new, &p.title, archive)?;
+    put(&new, &p.folder)
+}
+
+/// Of the folder that is there, and never of one that a link leads to.
+fn mode(folder: &Path, to: u32) -> std::io::Result<()> {
+    let f = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(folder)?;
+    f.set_permissions(Permissions::from_mode(to))?;
+    f.sync_all()
 }
 
 /// Rename, but never over something.
@@ -463,4 +523,78 @@ fn put(from: &Path, to: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------- this Mac leaves the other one
+
+enum Way {
+    /// They are in their place, or there never were any.
+    Nothing,
+    Exchange,
+    /// There were none, so only the placeholder goes.
+    Remove,
+}
+
+/// Puts each folder back into its place. **Before `mac.json` says `records`:** killed in between, this Mac is still joined, and `put_aside`
+/// sets them aside again. After an error, too, that has to be called.
+///
+/// Every tool is looked at before the first one is moved. New records in an old place are never moved or overwritten.
+pub fn put_back(places: &[Place], archive: &Path, quiet: &Quiet) -> Result<()> {
+    covered(places, archive, quiet)?;
+    let a = about(archive);
+    // Without `about.json`, a folder that is missing counts as lost.
+    let had = |p: &Place| match &a {
+        Ok(a) => a.tools.iter().any(|k| k.tool == p.tool && k.had_folder),
+        Err(_) => true,
+    };
+    let ways: Vec<_> = places
+        .iter()
+        .map(|p| way(p, archive, had(p)))
+        .collect::<Result<_>>()?;
+    for (p, way) in places.iter().zip(ways) {
+        let kept = archive.join(&p.tool);
+        let go = || match way {
+            Way::Nothing => Ok(()),
+            Way::Exchange => {
+                if there(&p.folder)?.is_none() {
+                    new_placeholder(p, archive)?;
+                }
+                // macOS does not move a folder that can only be read.
+                mode(&p.folder, 0o700)?;
+                exchange(&p.folder, &kept)
+            }
+            Way::Remove => {
+                mode(&p.folder, 0o700)?;
+                put(&p.folder, &kept)
+            }
+        };
+        go().map_err(|e| format!("{} could not be put back: {e}", p.folder.display()))?;
+        crate::kill_here("records-back", &p.tool, || {});
+    }
+    Ok(())
+}
+
+fn way(p: &Place, archive: &Path, had: bool) -> Result<Way> {
+    let kept = archive.join(&p.tool);
+    let (title, folder) = (&p.title, p.folder.display());
+    let io = |e: Error| format!("{title}: {folder} cannot be read: {e}");
+    let here = there(&p.folder).map_err(io)?.is_some();
+    let ours = is_placeholder(&p.folder).map_err(io)?;
+    let aside = there(&kept).map_err(io)?.is_some_and(|m| m.is_dir())
+        && !is_placeholder(&kept).map_err(io)?;
+    match (here, ours, aside) {
+        (_, true, true) | (false, _, true) => Ok(Way::Exchange),
+        (_, true, false) if !had => Ok(Way::Remove),
+        (_, true, false) => Err(format!(
+            "The old records of {title} are not in {} any more. Put them back there. Or delete the folder {folder}, and {title} begins with \
+             none. Then leave again",
+            kept.display()
+        )),
+        // The user has deleted the placeholder as well, or put the records back.
+        (_, false, false) => Ok(Way::Nothing),
+        (true, false, true) => Err(format!(
+            "{title} has new records in {folder}, and the old ones are in {}. Move the new ones to another place, and leave again",
+            kept.display()
+        )),
+    }
 }

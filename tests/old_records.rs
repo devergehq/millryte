@@ -107,6 +107,11 @@ impl World {
         old::put_aside(self.home(), &p, archive, &q)
     }
 
+    fn put_back(&self, archive: &Path) -> Result<(), String> {
+        let p = self.places();
+        old::put_back(&p, archive, &self.quiet(&old::stores(&p, archive)))
+    }
+
     /// Every file of the tools' folders, with what is in it.
     fn files(&self, under: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut all = BTreeMap::new();
@@ -346,7 +351,19 @@ fn what_cannot_be_exchanged_is_known_before() {
         let e = old::check(w.home(), &p).err().unwrap_or_else(|| {
             assert_eq!(why, "could not be counted");
             let stores: Vec<_> = p.iter().map(Place::store).collect();
-            old::prepare(w.home(), &p, &w.quiet(&stores)).unwrap_err()
+            let e = old::prepare(w.home(), &p, &w.quiet(&stores)).unwrap_err();
+            // The user reads this instead of having joined.
+            let place = p[2].store().display().to_string();
+            for part in [
+                "floor",
+                "damaged",
+                "Nothing was changed",
+                "Time Machine",
+                &place,
+            ] {
+                assert!(e.contains(part), "{part}: {e}");
+            }
+            e
         });
         assert!(e.contains(why) && e.contains("floor"), "{why}: {e}");
         let left = std::fs::read_dir(w.home().join("old-records"));
@@ -399,4 +416,118 @@ fn a_name_in_mac_json_leads_nowhere_else() {
         assert!(old::folder(at, wrong).is_err(), "{wrong}");
     }
     assert_eq!(old::folder(at, "x").unwrap(), Path::new("/m/old-records/x"));
+}
+
+/// As they were, and a tool can write there again.
+fn is_back(w: &World, before: &BTreeMap<PathBuf, Vec<u8>>) {
+    assert_eq!(&w.files(w.dir.path()), before);
+    for t in TOOLS {
+        let at = w.dir.path().join(t);
+        if at.exists() {
+            assert_eq!(at.metadata().unwrap().mode() & 0o700, 0o700, "{t}");
+        }
+    }
+}
+
+#[test]
+fn every_file_comes_back_and_nothing_of_ours_stays() {
+    // With all the tools, and on a Mac that had only some of them.
+    for left in [&TOOLS[..], &TOOLS[..2], &[]] {
+        let w = World::full();
+        for t in TOOLS.iter().filter(|t| !left.contains(t)) {
+            std::fs::remove_dir_all(w.dir.path().join(t)).unwrap();
+        }
+        let before = w.files(w.dir.path());
+        let (_, archive) = w.prepare();
+        w.put_aside(&archive).unwrap();
+        w.put_back(&archive).unwrap();
+        is_back(&w, &before);
+        for t in TOOLS {
+            assert_eq!(w.dir.path().join(t).exists(), left.contains(&t), "{t}");
+        }
+        // Again, as after an error that came late.
+        w.put_back(&archive).unwrap();
+        is_back(&w, &before);
+        old::clear_unused(w.home(), None).unwrap();
+        assert!(!archive.exists(), "it holds only placeholders");
+    }
+}
+
+/// `mac.json` still says that this Mac has joined: whatever is back already is set aside again, and after that all of it can come back.
+#[test]
+fn stopped_on_the_way_back_all_are_set_aside_again() {
+    for done in 0..=4 {
+        for left in [4, 2] {
+            let w = World::full();
+            for t in &TOOLS[left..] {
+                std::fs::remove_dir_all(w.dir.path().join(t)).unwrap();
+            }
+            let before = w.files(w.dir.path());
+            let (name, archive) = w.prepare();
+            w.put_aside(&archive).unwrap();
+            // Only the first ones.
+            let some = &w.places()[..done];
+            let q = w.quiet(&old::stores(some, &archive));
+            old::put_back(some, &archive, &q).unwrap();
+            old::clear_unused(w.home(), Some(&name)).unwrap();
+            assert!(w.put_aside(&archive).unwrap().finished);
+            is_aside(&w, &archive, &before);
+            w.put_back(&archive).unwrap();
+            is_back(&w, &before);
+        }
+    }
+}
+
+#[test]
+fn what_is_in_the_way_is_said_before_any_folder_comes_back() {
+    let w = World::full();
+    let (_, archive) = w.prepare();
+    w.put_aside(&archive).unwrap();
+    let floor = w.dir.path().join("floor");
+    let everything = || (w.files(w.dir.path()), w.files(&archive));
+    let delete = |at: &Path| {
+        mode(at, 0o700).unwrap();
+        std::fs::remove_dir_all(at).unwrap();
+    };
+
+    // A tool has made new records after the placeholder was deleted.
+    delete(&floor);
+    std::fs::create_dir(&floor).unwrap();
+    fill(&floor.join("store.db"), 1);
+    let before = everything();
+    let e = w.put_back(&archive).unwrap_err();
+    assert!(e.contains("new records") && e.contains("floor"), "{e}");
+    assert_eq!(everything(), before);
+
+    // The user has moved the new ones away, and the placeholder is gone.
+    delete(&floor);
+    std::fs::rename(archive.join("floor"), w.dir.path().join("moved")).unwrap();
+    std::fs::create_dir(&floor).unwrap();
+    std::fs::write(floor.join("Where these records are.txt"), "").unwrap();
+    let before = everything();
+    let e = w.put_back(&archive).unwrap_err();
+    assert!(e.contains("are not in") && e.contains("floor"), "{e}");
+    assert_eq!(everything(), before, "the others did not move either");
+
+    // As the text says: put back into the archive.
+    std::fs::rename(w.dir.path().join("moved"), archive.join("floor")).unwrap();
+    w.put_back(&archive).unwrap();
+    assert_eq!(w.files(w.dir.path()).len(), 9);
+}
+
+/// Somebody has put a link into the old place. What it leads to is not ours.
+#[test]
+fn a_link_in_the_old_place_is_never_followed() {
+    let w = World::full();
+    let (_, archive) = w.prepare();
+    w.put_aside(&archive).unwrap();
+    let (floor, other) = (w.dir.path().join("floor"), w.dir.path().join("other"));
+    mode(&floor, 0o700).unwrap();
+    std::fs::rename(&floor, &other).unwrap();
+    mode(&other, 0o750).unwrap();
+    symlink(&other, &floor).unwrap();
+    assert!(w.put_aside(&archive).is_err());
+    assert!(w.put_back(&archive).is_err());
+    assert_eq!(other.metadata().unwrap().mode() & 0o777, 0o750);
+    assert!(archive.join("floor/store.db").exists());
 }

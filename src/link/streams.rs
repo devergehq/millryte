@@ -547,6 +547,7 @@ mod tests {
     fn link(home: &std::path::Path) -> (Link, Arc<Notes>) {
         let notes = Arc::new(Notes::default());
         let link = Link::start(With {
+            own: None,
             home: home.into(),
             real: false,
             port: 0,

@@ -24,6 +24,8 @@ const PACE: Pace = Pace {
     window: Duration::from_secs(60),
     people: Duration::from_secs(30),
     line: Duration::from_secs(5),
+    aside: Duration::from_secs(20),
+    waits: Duration::from_secs(30),
     silence: Duration::from_secs(15),
     again: Duration::from_millis(100),
     again_at_most: Duration::from_millis(400),
@@ -204,6 +206,7 @@ fn start_all(
     desk: Option<Desk>,
 ) -> Link {
     Link::start(With {
+        own: None,
         near,
         home: home.into(),
         real: false,
@@ -1506,6 +1509,7 @@ fn a_mac_that_is_still_on_the_list_joins_again_and_is_there_once() {
     use std::os::unix::fs::PermissionsExt;
     let quick = Pace {
         line: Duration::from_secs(2),
+        waits: Duration::from_secs(2),
         ..PACE
     };
     let hub = Mac::with("Studio", quick);
@@ -1513,6 +1517,7 @@ fn a_mac_that_is_still_on_the_list_joins_again_and_is_there_once() {
     // Its name is asked for between the last look at the clock and saving.
     let slow = Arc::new(AtomicBool::new(false));
     let link = Link::start(With {
+        own: None,
         near: find::at_home,
         home: dir.path().into(),
         real: false,
@@ -1580,6 +1585,10 @@ fn a_mac_that_stays_joined_after_a_join_that_failed_stays_on_the_list() {
     mac.number();
     let closed =
         |m| std::fs::set_permissions(mac.dir.path(), PermissionsExt::from_mode(m)).unwrap();
+    // Something else is in the file, so it has to be written.
+    let at = mac.dir.path().join("mac.json");
+    let text = std::fs::read_to_string(&at).unwrap();
+    std::fs::write(&at, text.replacen('{', "{\"later\": 1,", 1)).unwrap();
     closed(0o500);
     hub.link.answer(q.ticket, true);
     mac.same(true);
@@ -1750,4 +1759,43 @@ fn while_the_tools_stop_for_the_first_mac_both_users_can_still_say_no() {
     other.joins(&h);
     assert_eq!(h.now().macs.len(), 2);
     assert!(begins.try_recv().is_err());
+}
+
+/// The file says it already, so the next start would, too. A failure to write the same once more is none.
+#[test]
+fn what_the_file_says_already_counts_as_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    mac.joins(&hub);
+    joins_while_the_old_link_comes_back(&mut hub, &mac, None);
+    let q = hub.question();
+    mac.number();
+    let closed =
+        |m| std::fs::set_permissions(mac.dir.path(), PermissionsExt::from_mode(m)).unwrap();
+    closed(0o500);
+    hub.link.answer(q.ticket, true);
+    mac.same(true);
+    mac.until("still joining", |s| s.joining.is_none().then_some(()));
+    closed(0o700);
+    mac.state(LinkState::Connected);
+    assert_eq!(hub.now().macs.len(), 1);
+}
+
+/// Its records are the ones that others use, so they cannot be set aside.
+#[test]
+fn a_mac_that_others_have_joined_does_not_join_one_itself() {
+    let (hub, mac, new) = (
+        Mac::new("Studio"),
+        Mac::new("Laptop"),
+        Mac::new("New Studio"),
+    );
+    mac.joins(&hub);
+    new.link.let_join();
+    let why = hub.link.join(&new.at()).unwrap_err();
+    assert!(why.contains("keeps the records of others"), "{why}");
+    assert!(hub.now().joining.is_none() && new.now().asking.is_empty());
+    mac.state(LinkState::Connected);
+    // Once they are gone, it can.
+    hub.link.remove(&hub.now().macs[0].id);
+    hub.joins(&new);
 }
