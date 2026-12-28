@@ -62,7 +62,14 @@ impl<A: Approved + Sync> Records<A> {
         stream: &mut Reader,
     ) {
         let known = |number: &str, became| self.answer(mac, number, became);
-        let answer = match self.make(mac, line, came, stream) {
+        // One that is known can have been made, whatever is wrong with its line now.
+        let change = match self.check().change(mac, &line) {
+            Ok(change) => change,
+            Err(r) => return self.refuse(mac, &line, stream, r),
+        };
+        let weight = line.len();
+        drop(line);
+        let answer = match self.make(mac, change, weight, came, stream) {
             Ok(Made::Cut) => return,
             Ok(Made::Known(number, became)) => known(&number, became),
             Ok(Made::Answered(number, page)) => {
@@ -87,14 +94,12 @@ impl<A: Approved + Sync> Records<A> {
     fn make(
         &self,
         mac: &str,
-        line: Vec<u8>,
+        change: Change,
+        weight: usize,
         came: i64,
         stream: &mut Reader,
     ) -> Result<Made, Refused> {
-        let check = self.check();
-        let change = check.change(mac, &line)?;
-        let (weight, number) = (line.len(), change.number().to_string());
-        drop(line);
+        let number = change.number().to_string();
         // **Before anything else can refuse it.** It can have been made, and a refusal says that nothing was done.
         if let Err(no) = self.runner.calls.known_change(mac, &change) {
             return known(no);
@@ -104,7 +109,8 @@ impl<A: Approved + Sync> Records<A> {
             Ok(Some(it)) => it,
             Ok(None) => return Ok(Made::Cut),
             // The same number can have come over another stream meanwhile.
-            Err(No::Refused(r)) if r.code != Code::NotApproved => {
+            // A Mac that was removed while the body arrived hears nothing of it.
+            Err(No::Refused(r)) if self.macs.while_approved(mac, |_| ()).is_some() => {
                 let now = self.runner.calls.known_change(mac, &again);
                 return now.map_or_else(known, |()| Err(r));
             }
@@ -514,6 +520,8 @@ mod tests {
             let kept = "SELECT count(*), count(sum), count(folder) FROM calls";
             let get = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
             assert_eq!(db.query_row(kept, [], get), Ok((1, 0, 0)));
+            let folders = std::fs::read_dir(place.dir.path().join("home/calls"));
+            assert_eq!(folders.map_or(0, |all| all.count()), 0);
             for f in all {
                 let has = std::fs::read(&f).unwrap();
                 let found = has.windows(11).any(|w| w == b"marked-word");
@@ -731,9 +739,44 @@ mod tests {
         late.write_all(b"{}").unwrap();
         assert_eq!(line_of(late), known(1));
 
+        // Whatever is wrong with its line.
+        let mut wrong = vec![change(1, "floor", "/new", ""), confirm(1), confirm(1)];
+        wrong[1]["call"]["files"][0]["size"] = json!((4 << 20) + 1);
+        wrong[2]["call"]["path"] = json!("x".repeat(100_000));
+        for line in wrong {
+            assert_eq!(p.say(&line, "").0, known(1));
+        }
+
+        until(|| p.records.held.lock().unwrap().get(LAPTOP).is_none());
         let _all = Share::of(&p.records.held, LAPTOP, HELD, HELD).unwrap();
         assert_eq!(p.say(&confirm(1), "{}").0, known(1));
         assert_eq!(p.refused(&close(2), CLOSE), "unavailable");
+        assert!(made.try_recv().is_err());
+    }
+
+    /// Its body took too long, and the same number was made over another stream meanwhile.
+    #[test]
+    fn a_mac_that_is_removed_while_a_body_arrives_hears_nothing_of_the_change() {
+        let (port, made) = answers(DONE);
+        let mut p = Place::new(port);
+        let pages = &mut Arc::get_mut(&mut p.records).unwrap().pages;
+        pages.bodies = Duration::from_secs(2);
+        for (n, removed) in [(1, false), (2, true)] {
+            let mut late = p.open();
+            write!(late, "{}\n{{", close(n)).unwrap();
+            until(|| p.records.held.lock().unwrap().contains_key(LAPTOP));
+            assert_eq!(p.say(&close(n), CLOSE).1, "hello");
+            made.recv_timeout(LONG).unwrap();
+            std::thread::sleep(Duration::from_millis(2100));
+            p.removed(removed);
+            late.write_all(b"\"").unwrap();
+            let said = line_of(late);
+            if removed {
+                assert_eq!(said["refused"]["code"], "unavailable", "{said}");
+            } else {
+                assert_eq!(said["answer"]["status"], 200, "{said}");
+            }
+        }
         assert!(made.try_recv().is_err());
     }
 

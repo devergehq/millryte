@@ -6,7 +6,7 @@ This is version **1** of the link.
 
 - **The Mac with the records** has the four stores. **A joined Mac** has none in use, and passes every call on.
 - *Must* means a test fails without it. The design says why; `D-` and `R-` numbers point there.
-- It is the text that the app and the tools are built from. Not built yet: pictures for an agent tool and files that come back (DEV-1996), notices (DEV-1997), of the pages (DEV-1998) everything on the joined Mac, and moving the records (DEV-2006).
+- It is the text that the app and the tools are built from. Not built yet: files that come back (DEV-1996), notices (DEV-1997), of the pages (DEV-1998) everything on the joined Mac, and moving the records (DEV-2006).
 - A Mac that never joined another one is in **normal mode**. For it, [nothing changes](#10-normal-mode).
 
 | Part | The answer in one line |
@@ -137,7 +137,7 @@ after one at most 64 MB together. A call that is larger is refused. [An answer t
 | `files` | What follows the line, in this order: name, size in bytes, and when it was last changed, in Unix seconds |
 
 - **A file stands in `args` by its number in `files`:** `{"file":0}` for a file, `{"files":[1,2]}` for a folder, also for an empty one. Each file is in exactly one argument, or is `stdin`. Anything else is `malformed`. A path
-  as text, where the list has a file, is refused with `file`.
+  as text, where the list has a file, is refused with `file`. In the `arguments` of an agent tool it is the same: `"png":{"file":0}`.
 - The files can be refused before they have all arrived. So whoever sends them reads the answer also when it cannot write any more.
 - For `tool`, `command` is the tool's name, such as `floor_say`, and `arguments` takes the place of `args`: the object that the session sent.
 - For `page`, `method`, `path` and `headers` take the place of `command` and `args`, and the body is file 0. Its `name` and `modified` say nothing. Without a body `files` is empty. `from` is not needed and not read: the browser has asked, and no agent.
@@ -201,7 +201,7 @@ on one line and without the characters that [a name may not have](#the-names-in-
 | `file`, `too_large`, `unknown_kind`, `malformed` | 64 |
 | `unavailable`: the tool cannot be started there, or the call cannot be noted | 69 |
 
-An unknown `code` is shown with its text and ends with 77. **Refused always means that nothing was done.**
+An unknown `code` is shown with its text and ends with 77. **Refused always means that nothing was done**, with [one exception](#5-call-numbers): the number of the call was not read. That text says so.
 
 ### From the agent to the Millryte on its own Mac
 
@@ -551,6 +551,7 @@ memory, on both Macs, and nothing of it is written to a file, a log or an error 
 
 
 - **A number that is known never runs again.** Whatever arrives under it gets the answer that an `ask` would get. If its arguments have another SHA-256, which only a command and an agent tool have, it is refused as `malformed`, because it is another call.
+- **A number that is known is answered before anything else is refused**, for every kind of call: what is not on the list, too large, without room, or with files that did not arrive. So nobody hears that nothing was done when it was. Only two refusals come first: the Mac is not approved, or the line was not read to its end. A line that is too long never ran. But one that is refused because too many long ones of that Mac are there can have run before: the text says that this call was not taken now, and that `millryte call <number>` says what became of it.
 - **Results are kept for 24 hours, numbers for 30 days.** An `ask` for an older one is answered `too_old`.
 - **A number that is not known counts as never arrived only if the numbers are whole since it was made.** `calls.db` says from when on it is whole, and the app writes the time into it once a minute while it runs. When the app opens it and
   that time is missing, in the future or more than five minutes ago, it is whole only from now on. That is so for a new one, for one that was put back from a copy, and after a longer pause. An `ask` whose `age` reaches
@@ -654,13 +655,12 @@ If the JSON that names them cannot be read, only that file is sent, and the tool
   by its content, of at most 8 MiB. What is behind its end does not matter. The real path counts, after all links. The open file is asked again where it is, and the bytes that were checked are the bytes that are sent. Drafting Desk has the same rule for its own Mac, and both are tested with the same cases. Where they differ, the stricter one is right.
 - **Contents go straight to the disk**: 64 MB for a call, and 512 MB for all calls of one Mac together. A call that finds too little room is refused, and the message says so. At least 100 MB stay free on the disk, and what was promised to other calls that are still arriving, of every Mac, counts as used. At most 1,000 files go with one call.
 - **Folders are limited, too**: a `name` has at most 1,024 bytes and 16 parts, the files of a call are in at most 2,000 folders, and those of all calls of one Mac together in at most 10,000. This is looked at before anything is made.
-- **A call that is refused for its files, and whose number is there already, hears what became of it**, and not that nothing was done.
 - **The files may take as long as they need, but not stand still.** If nothing arrives for 30 seconds, or they are not all there after 15 minutes, the call is refused with `updating`. So 64 MB arrive over a link of 0.6 Mbit/s, and a Mac that sends one byte now and then does not hold room for ever.
-  For an agent tool they have to be there within its `start_within`, because the agent gives up then.
+  For an agent tool they have to be there within its `start_within`, because the agent gives up then. The refusal comes by that time, also if the link stands still, and names the way in the shell: `drafting-desk figure add`. The tool was not started, so nothing of the call was added.
 - **What an app that was killed left behind** is deleted at the next start and once a minute after it, but for the folder of a tool that still runs. Only folders with such random names in `~/.millryte/calls` are deleted, and never by a path that came from the other Mac.
-- For a command, the Mac with the records writes them into a folder made for this call, with random letters in its name and mode 0700, and puts those paths
-  into the tool's words. **A `name` is one or more plain parts with `/` between.** One that is empty, begins with `/`, or has a part
-  `.` or `..` or a control character is refused. **Each argument has a folder of its own**, named after its place in `args`, and the files of one folder
+- The Mac with the records writes them into a folder made for this call, with random letters in its name and mode 0700, and puts those paths
+  into the tool's words, or into the arguments of the agent tool. **A `name` is one or more plain parts with `/` between.** One that is empty, begins with `/`, or has a part
+  `.` or `..` or a control character is refused. **Each argument has a folder of its own**, named after its place in `args`, or for an agent tool after its place among the files that `arguments` names, and the files of one folder
   argument share it, so two files with the same name do not meet. Two names in one folder that differ only in capitals are refused. The time of the last change is set as sent, because
   `drafting-desk linear refresh` takes it for the time of fetching.
 - The folder is the tool's working folder too, for an agent tool as well, and is empty except for these. `HOME` is the user's home folder on that Mac, so the tool, `git` and `gh` find what is theirs. **No tool may use its working folder for anything else** when `here` is `false`.
@@ -676,7 +676,7 @@ the agent said. It knows the place, `docs/desk/*` or `docs/solution/*` below `--
 - **For an agent tool, `drafting_export`**, Drafting Desk leaves out its check for `.git` only when `here` is `false`. The joined Mac makes it in its place, with the one for links in `docs/desk/<session>`: before it sends, and again directly before it exchanges the folder.
 - `verify` runs on the joined Mac, as a command and as an argument of `drafting_export`. No folder is sent for it.
 
-**In outputs**, the joined Mac replaces the path of the call's folder with the path that the agent gave. The answer has it as `"folder"`. In an output that is JSON the path is written as JSON has it. A path in the folder that belongs to no argument becomes one in the agent's own folder.
+**In outputs**, the joined Mac replaces the path of the call's folder with the path that the agent gave. The answer has it as `"folder"`. In an output that is JSON the path is written as JSON has it. A path in the folder that belongs to no argument becomes one in the agent's own folder. In the answer of an agent tool this is done in each text by itself.
 
 *Example.* `review-desk evidence put --review 7 --file run/evidence.json` on the laptop. `--dir` was left out, so it is `run`. The joined Mac reads the JSON and
 finds `shots/login.png` in it, sends both files, and Review Desk shows the picture. Any other file in `run` stays where it is.
@@ -778,12 +778,13 @@ allowed as on the Mac with the records, they hold for all Macs, and they decide 
 ### Agent tools
 
 `agent-tools.txt` has 44 tools: 19 of the Floor, 9 of the rulebook, 8 of Drafting Desk and 8 of Review Desk. That list was made so that none of
-them signs off, answers for the user or changes what the user decided. **They are allowed from a joined Mac, except where one names a file or a folder**.
+them signs off, answers for the user or changes what the user decided. **They are allowed from a joined Mac, except where one names a folder**.
 The path would be one on the wrong Mac. The list marks such an argument, and the check goes by the mark:
 
-| Mark | What it is | From a joined Mac, until these can be sent |
+| Mark | What it is | From a joined Mac |
 |---|---|---|
-| `=<`, `=<*` | A file or a folder that is read: `figures[].png` of `drafting_add`, `verify` of `drafting_export` | A call with this argument is refused: `file` |
+| `=<` | A file that is read: `figures[].png` of `drafting_add` | [The picture is sent](#6-files). A path in its place is refused: `file` |
+| `=<*` | A folder that is read: `verify` of `drafting_export` | A call with this argument is refused: `file` |
 | `=>docs/desk/*` | A folder that is written to: `repo` of `drafting_export` | The whole tool is refused, also without the argument: `file` |
 
 A tool that names a file later needs its mark in that list first. A mark that cannot be read makes the whole list invalid.

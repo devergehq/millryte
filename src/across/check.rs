@@ -45,7 +45,7 @@ pub enum Code {
     Versions,
 }
 
-/// Nothing was done, and the text says so.
+/// Nothing was done, and the text says so. Only where the number of a call was not read, it says that this call was not taken now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Refused {
     pub code: Code,
@@ -108,8 +108,6 @@ struct Named(#[serde(deserialize_with = "object")] Sent);
 /// named after its place in `args`, so that no two of them meet.
 #[derive(Debug, Default)]
 pub struct Incoming {
-    /// Of the call.
-    pub number: String,
     /// These have to be there, also without a file in them.
     pub folders: Vec<String>,
     /// In the order in which they come, each with its path in the folder.
@@ -120,6 +118,10 @@ pub struct Incoming {
     stdin: Option<String>,
     /// The words of the command that name one of these: which word, and where in it the folder of the call belongs.
     words: Vec<(usize, usize)>,
+    /// An agent tool. Its agent gives up after `start_within`, also while files are still coming.
+    pub for_an_agent: bool,
+    /// The paths for the arguments of an agent tool that are files, in their order.
+    arguments: Vec<String>,
 }
 
 impl Incoming {
@@ -300,6 +302,18 @@ pub(super) fn kind(line: &[u8]) -> Option<String> {
     Some(line.0)
 }
 
+/// The number in a call, whatever else is wrong with it. `None` if there is none that can be one.
+pub(super) fn number_in(line: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Of {
+        number: String,
+    }
+    #[derive(Deserialize)]
+    struct Named(#[serde(deserialize_with = "object")] Of);
+    let Line(_, Named(of)) = serde_json::from_slice::<Line<Named>>(line).ok()?;
+    is_number(&of.number).then_some(of.number)
+}
+
 /// Whether a call is a change on a page. If that cannot be read, it is none, and the check of a call says what is wrong.
 pub(super) fn changes_a_page(line: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -424,7 +438,8 @@ impl Allowed {
     }
 }
 
-/// See [`Allowed::sum`]. In the words are the paths inside the folder of the call: that one has another name each time.
+/// See [`Allowed::sum`]. In the words are the paths inside the folder of the call, and in arguments the numbers of the files: that folder has
+/// another name each time.
 fn sum(tool: &str, what: &What, all: &Incoming, sums: &[String]) -> Option<String> {
     // As JSON, or two calls with their words divided in another way would be the same.
     let all = match what {
@@ -434,8 +449,11 @@ fn sum(tool: &str, what: &What, all: &Incoming, sums: &[String]) -> Option<Strin
         What::Command(words) => {
             serde_json::to_string(&(tool, "command", words, &all.stdin, &all.files, sums))
         }
-        What::AgentTool { name, arguments } => {
+        What::AgentTool { name, arguments } if all.files.is_empty() => {
             serde_json::to_string(&(tool, "tool", name, arguments))
+        }
+        What::AgentTool { name, arguments } => {
+            serde_json::to_string(&(tool, "tool", name, arguments, &all.files, sums))
         }
         What::Page(..) => return None,
     };
@@ -567,14 +585,24 @@ impl<A: Approved> Check<'_, A> {
         // The rest of 4.
         let folder = bring(&incoming)?;
         let sum = sum(tool, &what, &incoming, folder.sums());
-        if let What::Command(words) = &mut what {
-            let at = folder.at().to_str().ok_or_else(|| {
-                let why = "The folder of Millryte there has a name that is no text";
-                Refused::new(Code::Unavailable, why)
-            })?;
-            for (word, from) in &incoming.words {
-                words[*word].insert_str(*from, &format!("{at}/"));
+        let at = folder.at().to_str().ok_or_else(|| {
+            let why = "The folder of Millryte there has a name that is no text";
+            Refused::new(Code::Unavailable, why)
+        })?;
+        match &mut what {
+            What::Command(words) => {
+                for (word, from) in &incoming.words {
+                    words[*word].insert_str(*from, &format!("{at}/"));
+                }
             }
+            What::AgentTool { name, arguments } => {
+                let files = self.lists.files_of(name, arguments);
+                for (v, path) in files.into_iter().zip(&incoming.arguments) {
+                    *v = json!(format!("{at}/{path}"));
+                }
+            }
+            // It does not come this way, and has no paths.
+            What::Page(..) => {}
         }
         // 5. and 6. The name and the right to sign off are those of this moment.
         let noted = self.macs.while_approved(mac, |approved| {
@@ -751,18 +779,12 @@ impl<A: Approved> Check<'_, A> {
         let mut call = read(line)?;
         let tool = tool_named(&call.tool)?;
         let mut incoming = Incoming {
-            number: call.number.clone(),
             start_within: call.start_within.min(START_WITHIN),
             ..Incoming::default()
         };
         let (what, waits) = match call.kind.as_str() {
             "command" => self.command(tool, &call, &mut incoming)?,
-            "tool" => {
-                if !call.files.is_empty() || call.stdin.is_some() {
-                    return Err(no_file_for_a_tool());
-                }
-                (self.agent_tool(tool, &mut call)?, false)
-            }
+            "tool" => (self.agent_tool(tool, &mut call, &mut incoming)?, false),
             // Only by [`Check::change`], which reads nothing of it into a message or a file.
             "page" => {
                 let why = "A change on a page cannot be made in this way";
@@ -891,25 +913,49 @@ impl<A: Approved> Check<'_, A> {
         Ok((What::Command(all), waits))
     }
 
-    fn agent_tool(&self, tool: &'static str, call: &mut Call) -> Result<What, Refused> {
+    /// Where a file belongs, its number still stands.
+    fn agent_tool(
+        &self,
+        tool: &'static str,
+        call: &mut Call,
+        incoming: &mut Incoming,
+    ) -> Result<What, Refused> {
+        incoming.for_an_agent = true;
+        let mut arguments = call.arguments.take().unwrap_or_else(|| json!({}));
         let (Some(name), None) = (&call.command, &call.args) else {
             return Err(malformed("The call is not one of an agent tool"));
         };
-        let arguments = call.arguments.take().unwrap_or_else(|| json!({}));
         if !arguments.is_object() {
             return Err(malformed("The arguments are not an object"));
         }
         let not_allowed = |why| Refused::new(Code::NotAllowed, why);
         match self.lists.agent_tool(tool, name, &arguments) {
-            Ok(()) => Ok(What::AgentTool {
-                name: name.clone(),
-                arguments,
-            }),
+            Ok(()) => {
+                if call.stdin.is_some() {
+                    return Err(do_not_fit());
+                }
+                let mut files = Files::of(call)?;
+                for (n, v) in self
+                    .lists
+                    .files_of(name, &mut arguments)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let path = files.take(index(only(v, "file")?), n)?;
+                    incoming.arguments.push(path);
+                }
+                incoming.files = files.all()?;
+                Ok(What::AgentTool {
+                    name: name.clone(),
+                    arguments,
+                })
+            }
             Err(Unlisted::Tool) => {
                 let why = format!("Millryte has no tool {} for agents", named(name));
                 Err(not_allowed(why))
             }
-            Err(Unlisted::File) => Err(no_file_for_a_tool()),
+            Err(Unlisted::Path) => Err(no_path()),
+            Err(Unlisted::Folder) => Err(no_export()),
             Err(Unlisted::Argument(a)) => {
                 let a = named(&a);
                 Err(not_allowed(format!(
@@ -1089,14 +1135,9 @@ fn no_path() -> Refused {
     Refused::new(Code::File, why)
 }
 
-// Both are still to come: DEV-1996.
+// Still to come: DEV-1996.
 fn no_export() -> Refused {
     let why = "This writes a folder, and that does not work from another Mac yet. Run it on the Mac with the records";
-    Refused::new(Code::File, why)
-}
-
-fn no_file_for_a_tool() -> Refused {
-    let why = "This agent tool cannot use a file or a folder from another Mac yet. For a picture, run `drafting-desk figure add --png=<file>` in the shell. An export has to be made on the Mac with the records";
     Refused::new(Code::File, why)
 }
 
@@ -1559,9 +1600,6 @@ mod tests {
             desk("linear refresh", json!([["--project", "x"]])),
             Code::NotAllowed,
         );
-        let mut tool = agent_tool("floor", "floor_who", json!({}));
-        tool["files"] = json!([file("a", 1)]);
-        refused(tool, Code::File);
     }
 
     fn file(name: &str, size: u64) -> Value {
@@ -1612,6 +1650,61 @@ mod tests {
         assert!(
             matches!(allowed.what(), What::Command(w) if w[..] == ["brief", "put", "--review=7", "--file=-"])
         );
+    }
+
+    fn figures(all: Value, files: Value) -> Value {
+        let arguments = json!({ "session": "a", "figures": all });
+        let mut c = agent_tool("drafting-desk", "drafting_add", arguments);
+        c["files"] = files;
+        c
+    }
+
+    #[test]
+    fn a_picture_of_an_agent_tool_becomes_a_path_in_the_folder_of_the_call() {
+        let one = |n: u32| json!({ "title": "a", "png": { "file": n } });
+        // The same name twice, in another order than they came, and one without a picture.
+        let all = json!([one(1), { "title": "a", "png": null }, one(0)]);
+        let call = figures(all, json!([file("a.png", 1), file("a.png", 2)]));
+        let allowed = ask(call).unwrap();
+        let at = allowed.folder().unwrap().to_str().unwrap().to_string();
+        let What::AgentTool { arguments, .. } = allowed.what() else {
+            panic!()
+        };
+        let png = |n: usize| arguments["figures"][n]["png"].clone();
+        assert_eq!(png(0), format!("{at}/0/a.png"));
+        assert_eq!(png(1), json!(null));
+        assert_eq!(png(2), format!("{at}/1/a.png"));
+    }
+
+    #[test]
+    fn pictures_that_do_not_fit_are_refused() {
+        let a = || json!([file("a.png", 1)]);
+        let png = |v: Value| json!([{ "png": v }]);
+        let mut input = figures(png(json!({ "file": 0 })), a());
+        input["stdin"] = json!(0);
+        for call in [
+            input,
+            figures(png(json!({ "file": 1 })), a()),
+            figures(png(json!({ "file": "0" })), a()),
+            figures(png(json!({ "file": 0, "name": "x" })), a()),
+            figures(png(json!({ "files": [0] })), a()),
+            figures(png(json!([0])), a()),
+            figures(png(json!(0)), a()),
+            figures(
+                json!([{ "png": { "file": 0 } }, { "png": { "file": 0 } }]),
+                a(),
+            ),
+            // Nobody asked for it.
+            figures(json!([]), a()),
+        ] {
+            refused(call, Code::Malformed);
+        }
+        let png = png(json!({ "file": 0 }));
+        for name in ["../a.png", "/a.png", "a\nb.png"] {
+            refused(figures(png.clone(), json!([file(name, 1)])), Code::File);
+        }
+        let large = json!([file("a.png", (64 << 20) + 1)]);
+        refused(figures(png, large), Code::TooLarge);
     }
 
     /// Looked at in the line, before anything is made.
@@ -1763,6 +1856,10 @@ mod tests {
         ] {
             assert_ne!(other, one);
         }
+        let picture = || figures(json!([{ "png": { "file": 0 } }]), json!([file("a", 1)]));
+        let one = sum(picture(), b"x");
+        assert_eq!(sum(picture(), b"x"), one);
+        assert_ne!(sum(picture(), b"y"), one);
     }
 
     #[test]
