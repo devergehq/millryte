@@ -127,6 +127,8 @@ struct Answer {
     too_large: bool,
     #[serde(default)]
     gone: bool,
+    #[serde(default)]
+    no_room: bool,
     text: Option<String>,
 }
 
@@ -272,7 +274,7 @@ impl Far {
 
     /// `None` if it is not whole, or makes no sense.
     fn answer(&self, line: &Value, mut files: Files, c: &Call) -> Option<End> {
-        let a: Answer = serde_json::from_value(line["answer"].clone()).ok()?;
+        let a: Answer = object(line, "answer")?;
         let there = &self.there;
         let text = a.text.unwrap_or_default();
         let say = |code, text: String| Some(End::Said(said(code, text)));
@@ -282,6 +284,9 @@ impl Far {
                 let large = u128::from(a.stdout) + u128::from(a.stderr);
                 if a.too_large || large > BYTES.into() {
                     return say(RAN_BUT, format!("This ran on {there} and ended with {exit}, but its output is too large to send: {large} bytes. Do not run it again for that."));
+                }
+                if a.no_room {
+                    return say(RAN_BUT, format!("This ran on {there} and ended with {exit}, but {there} had no room to keep its output: {large} bytes. Do not run it again for that."));
                 }
                 if a.gone {
                     return say(RAN_BUT, format!("This ran on {there} and ended with {exit}, but its output is not kept there any more."));
@@ -457,8 +462,14 @@ fn line(from: &mut Files, most: u64) -> Result<Value, Error> {
     serde_json::from_slice(&line).map_err(Into::into)
 }
 
+/// By itself serde takes a list, too, with the values in the order of the fields. Nobody agreed on that.
+fn object<T: serde::de::DeserializeOwned>(line: &Value, name: &str) -> Option<T> {
+    let v = line.get(name).filter(|v| v.is_object())?;
+    serde_json::from_value(v.clone()).ok()
+}
+
 fn refusal(line: &Value) -> Option<Refusal> {
-    serde_json::from_value(line.get("refused")?.clone()).ok()
+    object(line, "refused")
 }
 
 /// The table in "The answer" of part 1.

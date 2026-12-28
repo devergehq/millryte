@@ -325,10 +325,13 @@ impl Inner {
 fn beat<A: Approved + Send + Sync + 'static>(records: &Arc<Records<A>>) {
     let weak: Weak<Records<A>> = Arc::downgrade(records);
     let beats = move || {
-        for n in 1u32.. {
-            std::thread::sleep(LOOK);
+        for n in 0u32.. {
+            if n > 0 {
+                std::thread::sleep(LOOK);
+            }
             let Some(r) = weak.upgrade() else { return };
             r.look();
+            // At once, too: an app before this one can have left a lot behind.
             if n % TICK == 0 {
                 if let Err(e) = r.runner.calls.tick() {
                     crate::tell!("millryte: calls.db cannot be written: {e}");
