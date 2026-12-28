@@ -249,31 +249,41 @@ impl Place {
 
     fn exchange(&self, desk: &File, name: &str, new: &str) -> Io<()> {
         self.may_go(desk, name)?;
-        // Not every disk can do it in one step.
-        let cannot = |e: &Error| {
-            matches!(
-                e.raw_os_error(),
-                Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSYS)
-            )
-        };
-        if is(desk, name)? == Is::Nothing {
-            return match rename(desk, new, name, libc::RENAME_EXCL) {
-                // Then this takes nothing's place but an empty folder's.
-                Err(e) if cannot(&e) => rename(desk, new, name, 0),
-                done => done,
-            };
+        if is(desk, name)? != Is::Nothing {
+            return self.swap(desk, name, new);
         }
-        rename(desk, new, name, libc::RENAME_SWAP).map_err(|e| match cannot(&e) {
-            true => Error::other(
-                "this disk cannot exchange two folders in one step, so move the old one away first, or rename it",
-            ),
-            false => e,
-        })?;
-        // It can have become something else after the look. Then it gets its place back.
+        match rename(desk, new, name, libc::RENAME_EXCL) {
+            // Then this takes nothing's place but an empty folder's.
+            Err(e) if in_two_steps_only(&e) => rename(desk, new, name, 0),
+            done => done,
+        }
+    }
+
+    /// What is there can have become something else after the look. Then it gets its place back.
+    fn swap(&self, desk: &File, name: &str, new: &str) -> Io<()> {
+        rename(desk, new, name, libc::RENAME_SWAP).map_err(why_no_swap)?;
         self.may_go(desk, new).or_else(|e| {
             rename(desk, new, name, libc::RENAME_SWAP)?;
             Err(e)
         })
+    }
+}
+
+/// Not every disk can exchange two folders, or say that a name must be free.
+fn in_two_steps_only(e: &Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSYS)
+    )
+}
+
+/// An agent does what this says, and something of the user's can be in the old folder. So it never says to delete it.
+fn why_no_swap(e: Error) -> Error {
+    match in_two_steps_only(&e) {
+        true => Error::other(
+            "this disk cannot exchange two folders in one step, so move the old one away first, or rename it",
+        ),
+        false => e,
     }
 }
 
@@ -636,6 +646,35 @@ mod tests {
         fs::write(there.join("bread"), "mine").unwrap();
         assert!(command(&at).write("bread", &new(), &mut || {}).is_err());
         assert_eq!(all(&there), ["bread: mine"]);
+    }
+
+    /// Between the last look and the exchange there is a moment in which another program can still be quicker.
+    #[test]
+    fn what_came_there_at_the_last_moment_gets_its_place_back() {
+        let (_dir, at) = repo();
+        let desk = at.join("repo/docs/desk");
+        fs::create_dir_all(desk.join("new")).unwrap();
+        fs::write(desk.join("new/a"), "new").unwrap();
+        let place = tool(&at).unwrap();
+        let open = place.desk().unwrap();
+        fs::write(desk.join("bread"), "a note").unwrap();
+        assert!(place.swap(&open, "bread", "new").is_err());
+        assert_eq!(all(&desk), ["bread: a note", "new/a: new"]);
+        fs::remove_file(desk.join("bread")).unwrap();
+        symlink(at.join("away"), desk.join("bread")).unwrap();
+        assert!(place.swap(&open, "bread", "new").is_err());
+        assert_eq!(all(&desk), ["bread ->", "new/a: new"]);
+    }
+
+    #[test]
+    fn a_disk_that_cannot_exchange_folders_says_to_move_the_old_one_and_never_to_delete_it() {
+        for cannot in [libc::ENOTSUP, libc::EINVAL, libc::ENOSYS] {
+            let says = why_no_swap(Error::from_raw_os_error(cannot)).to_string();
+            assert!(says.contains("move the old one away first, or rename it"));
+            assert!(!says.contains("delete") && !says.contains("remove"));
+        }
+        let full = why_no_swap(Error::from_raw_os_error(libc::ENOSPC));
+        assert_eq!(full.raw_os_error(), Some(libc::ENOSPC));
     }
 
     #[test]

@@ -3183,7 +3183,10 @@ fn nothing_is_written_that_was_not_asked_for_or_that_leads_elsewhere() {
         assert_eq!((holds(repo).len(), holds(t.at("work")).len()), (0, 0));
     }
     let t = Two::alone();
-    plays(&t, vec![App::Says(0, answer(&["docs/desk"]))]);
+    // They are not even waited for: this one never comes.
+    let answer = answer(&["docs/desk"]);
+    let without = answer.strip_suffix('x').unwrap().to_owned();
+    plays(&t, vec![App::Says(0, without)]);
     let s = t.say("x");
     assert_eq!((s.code, &*s.out, &*s.err), (Some(0), "ok\n", ""));
     assert!(holds(t.at("work")).is_empty());
