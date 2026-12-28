@@ -26,6 +26,8 @@ pub enum Code {
     UnknownKind,
     Malformed,
     Unavailable,
+    /// The Millrytes of the two Macs do not fit together.
+    Versions,
 }
 
 /// Nothing was done, and the text says so.
@@ -355,6 +357,7 @@ impl<A: Approved> Check<'_, A> {
                 let why = format!("Millryte has no tool {} for agents", named(name));
                 Err(not_allowed(why))
             }
+            Err(Unlisted::File) => Err(no_files()),
             Err(Unlisted::Argument(a)) => {
                 let a = named(&a);
                 Err(not_allowed(format!(
@@ -788,6 +791,16 @@ mod tests {
             refused(agent_tool(tool, name, with), Code::NotAllowed);
         }
         refused(agent_tool("floor", "floor_say", json!([])), Code::Malformed);
+        for (name, with) in [
+            ("drafting_add", json!({ "figures": [{ "png": "/a.png" }] })),
+            ("drafting_export", json!({ "session": "a" })),
+            ("drafting_export", json!({ "repo": "/a" })),
+            ("drafting_export", json!({ "verify": "/a" })),
+        ] {
+            refused(agent_tool("drafting-desk", name, with), Code::File);
+        }
+        let figure = json!({ "session": "a", "figures": [{ "title": "a" }] });
+        assert!(ask(agent_tool("drafting-desk", "drafting_add", figure)).is_ok());
     }
 
     #[test]

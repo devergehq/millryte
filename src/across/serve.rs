@@ -4,7 +4,7 @@
 
 use super::calls::{steady, Became, No};
 use super::check::{is_number, Approved, Check, Code, Refused, LINE};
-use super::link::Stream;
+use super::link::{Answers, Stream};
 use super::list::Lists;
 use super::run::Runner;
 use serde::Deserialize;
@@ -287,6 +287,21 @@ impl<A: Approved + Sync> Records<A> {
             let why = "The connection broke and nobody asked for this command for two minutes, so it was ended. Start it again";
             self.runner.stop(&mac, &number, why);
         }
+    }
+}
+
+impl<A: Approved + Send + Sync> Answers for Records<A> {
+    fn connected(&self, connection: u64) {
+        Records::connected(self, connection)
+    }
+    fn serve(&self, mac: &str, connection: u64, stream: Box<dyn Stream>) {
+        Records::serve(self, mac, connection, stream)
+    }
+    fn broke(&self, connection: u64) {
+        Records::broke(self, connection)
+    }
+    fn removed(&self, mac: &str) {
+        Records::removed(self, mac)
     }
 }
 
