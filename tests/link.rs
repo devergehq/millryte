@@ -25,13 +25,18 @@ const PACE: Pace = Pace {
     again_at_most: Duration::from_millis(400),
 };
 
-/// None twice in this program, and none that macOS gives to a connection by itself (from 49152). Programs that run at once have a
-/// hundred each, below those that `program.rs` takes.
+/// How many ports one run of this program may use. It takes more than 200.
+const PORTS: u16 = 500;
+
+/// None twice in this program: a port that a test keeps closed on purpose would lead it to another test's Mac. And none that macOS gives
+/// to a connection by itself (from 49152). Programs that run at once have a range each, below those that `program.rs` takes.
 fn free() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let from = 10000 + (std::process::id() % 95) as u16 * 100;
+    let from = 10000 + (std::process::id() % 19) as u16 * PORTS;
     loop {
-        let port = from + NEXT.fetch_add(1, Relaxed) % 100;
+        let n = NEXT.fetch_add(1, Relaxed);
+        assert!(n < PORTS, "no port is left: raise PORTS");
+        let port = from + n;
         // Also none where a program listens on this one address only: it would get what is meant for the test.
         if !taken(port) && TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
             return port;
