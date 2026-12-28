@@ -652,5 +652,5 @@ The tests in `together::` are about `millryte mcp`, which a launcher up to 0.13.
 
 Putting the commands on PATH.
 
-Using the tools of another Mac, as [mac-agreement.md](mac-agreement.md) describes it. So far there are the fixed list and the one check, in
-`src/across/`, and nothing uses them. Files, changes on pages and the link itself are missing.
+Using the tools of another Mac, as [mac-agreement.md](mac-agreement.md) describes it. What passes calls on and answers them is in `src/across/`, and the
+launcher uses it on a joined Mac, but the app starts none of it yet: the link has no streams for calls. Files and changes on pages are missing, too.
