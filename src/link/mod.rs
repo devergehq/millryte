@@ -35,6 +35,7 @@ pub mod wire;
 pub mod words;
 
 use crate::across::link::{Answers, Calls};
+use crate::across::wired::Wired;
 use crate::config::Config;
 use crate::supervisor::Supervisor;
 use crate::update::healthy::Time;
@@ -535,7 +536,7 @@ impl Link {
                 let all = all.unwrap_or_default().into_iter();
                 all.filter_map(|t| Some((t.name, t.version?))).collect()
             }),
-            calls: None,
+            calls: Some(Box::new(Wired::of(config))),
         })
     }
 

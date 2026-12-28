@@ -79,6 +79,11 @@ fn ends() -> (Refused, &'static str) {
     (Refused::new(Code::Unavailable, why), stopped)
 }
 
+/// For tests.
+fn step(at: &str) {
+    crate::kill_here("side", at, || {});
+}
+
 impl Side {
     /// `role` reads `mac.json` anew each time.
     pub fn new(
@@ -129,6 +134,7 @@ impl Side {
         let Some(runner) = runner else { return Ok(()) };
         let (why, stopped) = joins();
         if runner.close(why, stopped, TO_END) {
+            step("closed");
             return Ok(());
         }
         self.0.open();
@@ -211,7 +217,9 @@ impl Inner {
                         r.close(why, stopped, Duration::ZERO);
                     }
                 }
+                step("written");
                 self.remove_answers();
+                step("removed");
             }
             Ok(_) => self.open(),
             // Not taken for anything. What was closed stays so.

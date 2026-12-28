@@ -1,0 +1,376 @@
+//! Commands of one Mac on another, with everything in between as it is: the launcher, two whole apps without their menu, and the link.
+//!
+//! The apps connect over `localhost`, and nothing is announced. Each has a folder, a key and ports of its own.
+
+mod budget;
+
+use budget::Budget;
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{json, Value};
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const LONG: Duration = Duration::from_secs(45);
+
+fn free() -> u16 {
+    loop {
+        let a = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = a.local_addr().unwrap().port();
+        let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok();
+        if udp && TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+struct Mac {
+    /// The HOME of its agents.
+    dir: tempfile::TempDir,
+    app: Option<Child>,
+    port: u16,
+    tool: u16,
+}
+
+/// Whether nobody has this port, on any of the addresses that the app and its tool use.
+fn is_free(port: u16) -> bool {
+    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
+        && TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+        && TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_ok()
+}
+
+impl Mac {
+    fn new() -> Mac {
+        let dir = tempfile::tempdir_in(budget::short()).unwrap();
+        let at = |p: &str| dir.path().join(p);
+        for d in [".millryte", "bin", "M.app/Contents/Helpers", "place"] {
+            std::fs::create_dir_all(at(d)).unwrap();
+        }
+        // As the app of a bundle does it.
+        std::fs::copy(env!("CARGO_BIN_EXE_launcher"), at(".millryte/launcher")).unwrap();
+        symlink(at("M.app"), at(".millryte/app")).unwrap();
+        let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/across/tool.sh");
+        let program = at("M.app/Contents/Helpers/floor");
+        symlink(tool, &program).unwrap();
+        symlink(at(".millryte/launcher"), at("bin/floor")).unwrap();
+        // macOS checks a new program at its first start.
+        assert_eq!(
+            Command::new(at(".millryte/launcher"))
+                .output()
+                .unwrap()
+                .status
+                .code(),
+            Some(64)
+        );
+        let tool_port = free();
+        let table = json!({ "identifier": "test", "home": at(".millryte"), "tools": [
+            { "name": "floor", "title": "Floor", "port": tool_port, "program": program,
+              "env": { "PLACE": at("place"), "SERVES": env!("CARGO_BIN_EXE_stand-in") } }] });
+        std::fs::write(at("table.json"), table.to_string()).unwrap();
+        let mut m = Mac {
+            dir,
+            app: None,
+            port: free(),
+            tool: tool_port,
+        };
+        m.starts_its_app(None);
+        m
+    }
+
+    fn at(&self, p: &str) -> PathBuf {
+        self.dir.path().join(p)
+    }
+
+    /// It kills itself at this step.
+    fn starts_its_app(&mut self, killed_at: Option<&str>) {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_headless"));
+        c.arg(self.at("table.json"))
+            .env("MILLRYTE_LINK_PORT", self.port.to_string())
+            .stdin(Stdio::null())
+            .stderr(std::fs::File::create(self.at("app.log")).unwrap());
+        if let Some(step) = killed_at {
+            c.env("MILLRYTE_TEST_KILL", format!("side:{step}"))
+                .env("MILLRYTE_TEST_KILLED", self.at("killed"));
+        }
+        self.app = Some(c.spawn().unwrap());
+        self.until("the tool does not run", |s| {
+            s["tools"][0]["state"] == "running"
+        });
+    }
+
+    /// Only ever the one that this test has started.
+    fn kills_its_app(&mut self) {
+        let mut app = self.app.take().unwrap();
+        app.kill().unwrap();
+        app.wait().unwrap();
+    }
+
+    fn now(&self) -> Value {
+        let o = Command::new(env!("CARGO_BIN_EXE_millryte"))
+            .args(["status", "--json"])
+            .env("MILLRYTE_SAFE_MODE", "1")
+            .env("MILLRYTE_HOME", self.at(".millryte"))
+            .output()
+            .unwrap();
+        serde_json::from_slice(&o.stdout).unwrap_or_default()
+    }
+
+    #[track_caller]
+    fn until(&self, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+        let end = Instant::now() + LONG;
+        loop {
+            let now = self.now();
+            if f(&now) {
+                return now;
+            }
+            let log = || std::fs::read_to_string(self.at("app.log")).unwrap_or_default();
+            assert!(Instant::now() < end, "{what}: {now:#}\n{}", log());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[track_caller]
+    fn waits_for(&self, what: &str, f: impl Fn() -> bool) {
+        let end = Instant::now() + LONG;
+        while !f() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn click(&self, line: &str) {
+        let at = self.at(".millryte/test-link");
+        std::fs::write(at.with_extension("new"), line).unwrap();
+        std::fs::rename(at.with_extension("new"), &at).unwrap();
+        self.waits_for(line, || !at.exists());
+    }
+
+    /// Up to the last click. What comes of it is not waited for.
+    fn asks_to_join(&self, hub: &Mac) {
+        hub.click("let");
+        hub.until("does not let", |s| s["link"]["letting"].is_array());
+        std::thread::sleep(Duration::from_millis(500));
+        self.click(&format!("join localhost:{}", hub.port));
+        let s = self.until("no number", |s| s["link"]["joining"]["step"] == "compare");
+        let number = s["link"]["joining"]["number"].as_str().unwrap().to_owned();
+        hub.until("no question", |s| s["link"]["asking"][0].is_object());
+        hub.click(&format!("approve {number}"));
+        self.click("yes");
+    }
+
+    fn is_connected(&self) {
+        self.until("not connected", |s| {
+            s["link"]["joined"]["state"] == "connected"
+        });
+    }
+
+    fn joins(&self, hub: &Mac) {
+        self.asks_to_join(hub);
+        self.is_connected();
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(self.at("bin/floor"));
+        c.args(args)
+            .env_clear()
+            .env("HOME", self.dir.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("PLACE", self.at("place"))
+            .env("CLAUDE_CODE_SESSION_ID", "one")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c
+    }
+
+    /// `floor say`: what it does, and what came of it.
+    fn say(&self, does: &str) -> (Option<i32>, String, String) {
+        said(self.command(&["say", does]).spawn().unwrap())
+    }
+
+    /// Of its own Floor.
+    fn starts(&self) -> usize {
+        let all = std::fs::read_to_string(self.at("place/starts"));
+        all.unwrap_or_default().lines().count()
+    }
+
+    fn role(&self) -> Value {
+        let text = std::fs::read(self.at(".millryte/mac.json")).unwrap();
+        serde_json::from_slice::<Value>(&text).unwrap()["role"].take()
+    }
+
+    /// How many numbers `calls.db` has, and how many answers.
+    fn kept(&self) -> (i64, i64) {
+        let at = self.at(".millryte/calls.db");
+        let db = Connection::open_with_flags(at, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        db.busy_timeout(LONG).unwrap();
+        let count = "SELECT count(*), count(out) FROM calls WHERE tool IS NOT NULL";
+        db.query_row(count, [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+    }
+}
+
+impl Mac {
+    /// Its programs, by the folder in their command line, and its ports.
+    fn left(&self) -> Vec<String> {
+        let o = Command::new("/bin/ps")
+            .args(["-axo", "pid=,command="])
+            .output()
+            .unwrap();
+        let here = self.dir.path().to_str().unwrap();
+        let all = String::from_utf8_lossy(&o.stdout).into_owned();
+        let programs = all.lines().filter(|l| l.contains(here)).map(str::to_owned);
+        let ports = [self.port, self.tool].into_iter().filter(|p| !is_free(*p));
+        programs.chain(ports.map(|p| format!("port {p}"))).collect()
+    }
+}
+
+/// Also after a check that failed.
+impl Drop for Mac {
+    fn drop(&mut self) {
+        if let Some(mut app) = self.app.take() {
+            // It ends its tool first. If it has ended by itself, its number may be somebody else's by now.
+            if matches!(app.try_wait(), Ok(None)) {
+                unsafe { libc::kill(app.id() as i32, libc::SIGTERM) };
+            }
+            let _ = app.wait();
+        }
+        let end = Instant::now() + Duration::from_secs(15);
+        while !self.left().is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // A second failure on the way out would end the whole program, and nothing after it would be cleaned up.
+        if !std::thread::panicking() {
+            assert_eq!(self.left(), Vec::<String>::new(), "this is left behind");
+        }
+    }
+}
+
+fn said(c: Child) -> (Option<i32>, String, String) {
+    let o = c.wait_with_output().unwrap();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    (o.status.code(), text(&o.stdout), text(&o.stderr))
+}
+
+#[test]
+fn a_command_of_a_joined_mac_runs_on_the_one_with_the_records() {
+    let _budget = Budget::take(8);
+    let (hub, mac) = (Mac::new(), Mac::new());
+    // Before that each is a Mac alone, and has nothing of all this.
+    for m in [&hub, &mac] {
+        assert_eq!(m.say("echo here").1, "here\n");
+        assert_eq!(m.starts(), 1);
+        for f in ["mac.json", "calls.db", "calls.sock"] {
+            assert!(!m.at(".millryte").join(f).exists(), "{f}");
+        }
+    }
+    mac.joins(&hub);
+    let all = mac.say("echo out; echo err >&2; exit 3");
+    assert_eq!(all, (Some(3), "out\n".into(), "err\n".into()));
+    assert_eq!((hub.starts(), mac.starts()), (2, 1));
+    let caller = std::fs::read(hub.at("place/caller")).unwrap();
+    let caller: Value = serde_json::from_slice(&caller).unwrap();
+    assert_eq!(
+        (&caller["here"], &caller["session"]),
+        (&json!(false), &json!("one"))
+    );
+
+    // More than the link takes at once.
+    let (code, out, _) = mac.say("head -c 20000000 /dev/zero | tr '\\0' a");
+    assert_eq!((code, out.len()), (Some(0), 20_000_000));
+    assert!(out.bytes().all(|b| b == b'a'));
+
+    // The Mac with the records uses its own as before.
+    assert_eq!(hub.say("echo own").1, "own\n");
+
+    // The other one is removed, and hears so.
+    let name = hub.now()["link"]["macs"][0]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    hub.click(&format!("remove {name}"));
+    let before = hub.starts();
+    mac.until("still connected", |s| {
+        s["link"]["joined"]["state"] == "removed"
+    });
+    let (code, _, err) = mac.say("echo no");
+    assert_eq!(code, Some(77), "{err}");
+    assert_eq!((hub.starts(), mac.starts()), (before, 1));
+}
+
+#[test]
+fn a_call_survives_the_end_of_the_app_here_and_is_not_run_again_after_the_end_of_the_one_there() {
+    let _budget = Budget::take(8);
+    let (mut hub, mut mac) = (Mac::new(), Mac::new());
+    mac.joins(&hub);
+    // The numbers are whole only from the start of the other app on, and an age is rounded up.
+    std::thread::sleep(Duration::from_millis(2500));
+    let waits = "touch runs; while [ ! -e go ] && kill -0 $PPID; do sleep 0.05; done; echo done";
+    let c = mac.command(&["say", waits]).spawn().unwrap();
+    hub.waits_for("it does not run", || hub.at("place/runs").exists());
+    mac.kills_its_app();
+    mac.starts_its_app(None);
+    mac.is_connected();
+    std::fs::write(hub.at("place/go"), "").unwrap();
+    assert_eq!(said(c), (Some(0), "done\n".into(), String::new()));
+    assert_eq!(hub.starts(), 1);
+
+    let c = mac
+        .command(&["say", "touch again; sleep 3; echo late"])
+        .spawn()
+        .unwrap();
+    hub.waits_for("it does not run", || hub.at("place/again").exists());
+    hub.kills_its_app();
+    hub.starts_its_app(None);
+    let (code, out, err) = said(c);
+    assert_eq!((code, &*out), (Some(76), ""), "{err}");
+    assert!(err.contains("may have been done"), "{err}");
+    assert_eq!((hub.starts(), mac.starts()), (2, 0));
+}
+
+/// Killed, and not only told to end. The next start finds a Mac with records and all answers, or a joined one without any.
+#[test]
+fn an_app_that_is_killed_while_it_joins_has_all_answers_or_none() {
+    let _budget = Budget::take(12);
+    let guest = Mac::new();
+    let hub = Mac::new();
+    for step in ["closed", "written", "removed"] {
+        let mut mac = Mac::new();
+        mac.app
+            .as_mut()
+            .map(|a| unsafe { libc::kill(a.id() as i32, libc::SIGTERM) });
+        mac.app.take().unwrap().wait().unwrap();
+        mac.starts_its_app(Some(step));
+        guest.joins(&mac);
+        assert_eq!(guest.say("echo Kuchen").1, "Kuchen\n");
+        assert_eq!(mac.kept(), (1, 1), "{step}");
+        // It can only join when none is joined to it.
+        let name = mac.now()["link"]["macs"][0]["name"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        mac.click(&format!("remove {name}"));
+        guest.click("leave");
+        guest.until("has not left", |s| s["link"]["joined"].is_null());
+
+        mac.asks_to_join(&hub);
+        mac.waits_for("it was not killed", || mac.at("killed").exists());
+        mac.app.take().unwrap().wait().unwrap();
+        let joined = step != "closed";
+        let role = if joined { "joined" } else { "records" };
+        assert_eq!(mac.role(), role, "{step}");
+        assert_eq!(mac.kept(), (1, i64::from(step != "removed")), "{step}");
+
+        mac.starts_its_app(None);
+        if joined {
+            mac.waits_for("the answers are still there", || mac.kept() == (1, 0));
+            mac.is_connected();
+            assert_eq!(mac.say("echo there").1, "there\n", "{step}");
+        } else {
+            assert_eq!(mac.kept(), (1, 1), "{step}");
+            assert_eq!(mac.say("echo own").1, "own\n", "{step}");
+        }
+    }
+}
