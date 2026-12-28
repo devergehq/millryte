@@ -5,8 +5,9 @@
 //!
 //! For an agent tool these are pictures, and `figures.rs` says which.
 
+use super::export::Place;
 use super::figures;
-use super::list::{Lists, Takes};
+use super::list::{out, Lists, Takes};
 use super::words::Sent;
 use serde::de::IgnoredAny;
 use serde_json::{json, Value};
@@ -28,6 +29,8 @@ pub struct Files {
     /// Which of them is standard input.
     pub stdin: Option<usize>,
     pub places: Places,
+    /// Where what comes back is written.
+    pub export: Option<Place>,
     left: u64,
     there: String,
 }
@@ -58,6 +61,7 @@ impl Files {
             contents: vec![],
             stdin: None,
             places: Places::default(),
+            export: None,
             left: BYTES,
             there: there.into(),
         }
@@ -67,7 +71,25 @@ impl Files {
     /// everywhere.
     pub fn of_a_tool(name: &str, arguments: &mut Value, there: &str) -> Result<Files, Not> {
         let mut all = Files::none(there);
-        let marked = Lists::built_in().files_of(name, arguments);
+        let lists = Lists::built_in();
+        // Only this program says this, below. An agent that does would get files for a place that nobody has looked at. The other Mac can have a
+        // tool that this list does not, so it is looked for in all of them.
+        let marks = arguments.as_object().into_iter().flatten();
+        if let Some((at, _)) = marks.into_iter().find(|(_, v)| v.get("out").is_some()) {
+            return Err(nothing(format!("`{}` cannot be used like this", shown(at))));
+        }
+        let export = match lists.out_of(name) {
+            Some((at, which)) => Some((at, of_an_export(arguments, at, which)?)),
+            None => None,
+        };
+        if let Some((at, place)) = export {
+            // Behind those of its files, as the other Mac counts them.
+            let many = lists.files_of(name, arguments).len();
+            all.places.0.insert(many, place.before());
+            all.export = Some(place);
+            arguments[at] = out();
+        }
+        let marked = lists.files_of(name, arguments);
         if marked.is_empty() {
             return Ok(all);
         }
@@ -122,7 +144,13 @@ impl Files {
                     texts.insert(name.into(), i);
                 }
                 Takes::Folder(which) => folders.push((*n, path, which.clone())),
-                // One to write to. The other Mac says that this cannot be done yet.
+                // `which` is that of this app's own list, or `apart` would have said no. The path itself goes nowhere.
+                Takes::Out(which) => {
+                    let place = Place::of_a_command(&path, which)?;
+                    all.places.0.insert(*n, place.before());
+                    all.export = Some(place);
+                    sent.args[*n][1] = out();
+                }
                 _ => {}
             }
         }
@@ -290,6 +318,18 @@ impl Files {
             shown(path),
             self.there
         ))
+    }
+}
+
+/// What an agent has to name for an export, as Drafting Desk says it.
+fn of_an_export(arguments: &Value, at: &str, which: &str) -> Result<Place, Not> {
+    let session = arguments["session"].as_str().filter(|s| !s.is_empty());
+    match &arguments[at] {
+        Value::String(path) if session.is_some() => Place::of_a_tool(path, which, session),
+        Value::String(_) | Value::Null => Err(nothing(format!(
+            "give `session` and `{at}`, or `verify` alone"
+        ))),
+        _ => Err(nothing(format!("`{at}` has to be a full path"))),
     }
 }
 

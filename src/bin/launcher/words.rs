@@ -103,8 +103,9 @@ pub fn apart(lists: &Lists, tool: &str, args: &[String]) -> Result<Words, Not> {
     }
     let what = format!("`{tool} {}`", c.words);
     let ours = Lists::built_in().command(tool, &c.words);
+    let of_ours = |name: &str| ours.and_then(|c| c.options.get(name));
     let is_ours = |name: &str, takes: &Takes| {
-        let ours = ours.and_then(|c| c.options.get(name));
+        let ours = of_ours(name);
         if ours.is_some_and(|ours| ours.opens_the_same(takes)) {
             return Ok(());
         }
@@ -151,19 +152,33 @@ pub fn apart(lists: &Lists, tool: &str, args: &[String]) -> Result<Words, Not> {
                 .filter(|v| !v.starts_with('-') || *v == "-")
                 .ok_or_else(|| Not::Wrong(format!("{name} of {what} needs a value")))?,
         };
-        if *takes != Takes::Text {
+        // Also if only this app knows that something is written there. As a text the path would leave this Mac.
+        if *takes != Takes::Text || matches!(of_ours(name), Some(Takes::Out(_))) {
             is_ours(name, takes)?;
+            if matches!(takes, Takes::Out(_)) && marked.iter().any(|(_, t)| t == takes) {
+                return Err(Not::Wrong(format!("{name} of {what} is given twice")));
+            }
             marked.push((sent.len(), takes.clone()));
         }
         sent.push(json!([name, value]));
     }
     let named = |name: &String| sent.iter().any(|a| a[0] == **name);
     let mut left_out = vec![];
+    let mut folder_left_out = None;
     for (name, takes) in &c.options {
         if let (Takes::Folder(which), false) = (takes, named(name)) {
             is_ours(name, takes)?;
             left_out.push((name.clone(), which.clone()));
         }
+        if let (Takes::Out(_), false) = (takes, named(name)) {
+            // As the tool does it: into the folder that the agent works in.
+            is_ours(name, takes)?;
+            folder_left_out = Some((name.clone(), takes.clone()));
+        }
+    }
+    if let Some((name, takes)) = folder_left_out {
+        marked.push((sent.len(), takes));
+        sent.push(json!([name, "."]));
     }
     Ok(Words::There(Sent {
         command: c.words.clone(),

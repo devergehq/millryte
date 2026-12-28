@@ -6,7 +6,7 @@ This is version **1** of the link.
 
 - **The Mac with the records** has the four stores. **A joined Mac** has none in use, and passes every call on.
 - *Must* means a test fails without it. The design says why; `D-` and `R-` numbers point there.
-- It is the text that the app and the tools are built from. Not built yet: files that come back (DEV-1996), notices (DEV-1997), of the pages (DEV-1998) everything but reading them there, and moving the records (DEV-2006).
+- It is the text that the app and the tools are built from. Not built yet: notices (DEV-1997), of the pages (DEV-1998) everything but reading them there, and moving the records (DEV-2006).
 - A Mac that never joined another one is in **normal mode**. For it, [nothing changes](#10-normal-mode).
 
 | Part | The answer in one line |
@@ -163,6 +163,11 @@ output is its reply. For a page there are `status` and `headers`, and standard o
 | `"gone":true` | The result is older than 24 hours, or [made room for others](#what-is-kept-of-an-output) | "This ran on Tower and ended with 0, but its output is not kept there any more." |
 | `"gone":true,"no_room":true` | There was [no room](#what-is-kept-of-an-output) for it while the call ran, also on a full disk | "This ran on Tower and ended with 0, but Tower had no room to keep its output: 70000000 bytes. Do not run it again for that." |
 
+**`files`** names what an [export](#files-that-come-back) has written, each with `name`, `size` and `modified` as in [the call](#the-call), and their bytes follow in this order. Only a call that said it can take them gets any. The sizes of all bytes behind the line are in the line, so a file is never taken for output.
+
+**`"files_gone":true`** stands in the answer of an export that ended with 0, wherever its files do not come. They are not kept, so only the call itself gets them, on its own stream, and whoever asks later gets the outputs and this word. Two more say why the call itself gets none: `"files_bytes":70000000` that they are too large,
+and `"no_export":true` that what the tool wrote is not one folder in its place.
+
 **`folder`** is the path of [the call's folder](#6-files) on the Mac with the records, with every output that is there. It is deleted once this answer was sent, so whoever reads it takes it only for a word in the outputs.
 
 The launcher ends with 74, and not with the call's own code: a script would take that for a success with nothing to say. An agent tool says the same as a result with `isError`. A reader that does not know `no_room` says that the output is not kept
@@ -180,7 +185,7 @@ command that ran, with 75 and 78 as in the other agreement:
 |---|---|---|
 | 64 | Words that the fixed list cannot read, such as an option without its value. **The one difference in exit codes:** on the Mac with the records the tool itself says so, with 2, or 1 for Review Desk | No |
 | 69 | The Mac with the records cannot be reached, or Millryte does not run on this Mac | No |
-| 74 | It ran, but [its files could not be written here](#6-files), and it has to be exported again. Or its output [is not there](#the-answer), and then nothing gets it | Yes |
+| 74 | It ran, but [its files could not be written here](#files-that-come-back), and it has to be exported again. Or its output [is not there](#the-answer), and then nothing gets it | Yes |
 | 75 | Not now: an update, a move of the records, a call that never arrived, or a waiting command that was ended | No |
 | 76 | **The end is not known** | Perhaps. The message says how to look |
 | 77 | Not allowed from another Mac, or this Mac is no longer approved | No |
@@ -621,14 +626,50 @@ If the JSON that names them cannot be read, only that file is sent, and the tool
 - **When the tool has ended and its answer was sent, or could not be, what came in is deleted.** A tool that needs a file later makes a copy beside its store, so that it moves with the records. Review Desk does this for
   evidence, whole, before the row is written. Drafting Desk already keeps its pictures in its store.
 
-**Out.** Some commands write a folder. The tool writes it into the call's folder, and the joined Mac gets the files and writes them where
-the agent said. It knows the place, `docs/desk/*` or `docs/solution/*` below `--repo`, from its list, and takes nothing else.
+### Files that come back
 
-- `--repo` is always filled in on the joined Mac, with the agent's folder if it was left out, and must be a folder there, before the call is sent.
-- It writes a new folder beside the old one and then exchanges them, as Drafting Desk does. If that fails, the old one stays, and the command ends with 74. The message also says that Drafting Desk shows the session as exported although the files are not there, and that exporting again settles it.
-- **Files that come out are not kept.** After a break, `millryte call <number>` shows the outputs and says that the export has to be made again. Millryte never repeats it by itself (D-14).
-- **For an agent tool, `drafting_export`**, Drafting Desk leaves out its check for `.git` only when `here` is `false`. The joined Mac makes it in its place, with the one for links in `docs/desk/<session>`: before it sends, and again directly before it exchanges the folder.
-- `verify` runs on the joined Mac, as a command and as an argument of `drafting_export`. No folder is sent for it.
+**Out.** Two commands and one agent tool write a folder: `drafting-desk export`, `drafting-desk project export` and `drafting_export`. The tool writes it into the call's folder, and the joined Mac gets the files and writes them where the agent said.
+
+**Whether and where a file is written on the joined Mac is decided by that Mac's own list and by what the user named, never by the other Mac.** It knows the place, `docs/desk/*` or `docs/solution/*` below `--repo`, from the list built into its own app. From the other Mac come the name of the one folder and what is in it, and
+nothing else is taken. If the other Mac's list has another mark for `--repo`, it is the refusal with 77 as for files that go out.
+
+**The call says that files may come back**, in the place of the path:
+
+```json
+"args":[["--session","bread"],["--repo",{"out":true}]]
+"arguments":{"session":"bread","repo":{"out":true}}
+```
+
+- **Only the launcher and the agent's connection say this**, each for a path that it has looked at. If an agent itself passes an object with `out` to any tool, its connection refuses that before anything is sent.
+- **The path that the user named stays on the joined Mac.** It is in no message, no log and no refusal on the other one.
+- A path as a text, or nothing at all, comes from a program that cannot take files yet. It is refused with `file` before its number is noted and before the tool starts, because Drafting Desk would note an export that nobody gets. The text says to update Millryte on that Mac. **A number that is known gets
+  its own first answer before that**, as with every refusal. Any other value is refused like a wrong argument.
+- `link` stays 1. That number is between the two apps, and the program that writes the files can be older than its app.
+
+**On the Mac with the records:**
+
+- It puts a folder of the call in the place of `{"out":true}`: `<place in args>`, or for an agent tool the first number behind those of its files.
+- 64 MB are set aside **before the tool starts**, in the same step as for files that come in, so an export never fails for room after Drafting Desk has noted it. So at most 8 exports of one Mac run at once, and the ninth is refused with `unavailable`.
+- When the tool has ended with 0, exactly one folder may be in its place, with nothing beside it: plain files only and no link, at most 1,000 files in 2,000 folders and 64 MB. Their names follow the rule for a `name`, begin with that one folder, have no part that begins with a dot, and no two differ only in capitals.
+- If the tool ended with another code, or an agent tool answered with an error, its outputs come as ever, and no files.
+- **Files that come back are not kept.** They are deleted once this answer was sent, or could not be.
+
+**On the joined Mac:**
+
+- `--repo` is always filled in, with the agent's folder if it was left out, and must be a folder there, before the call is sent. Given twice, it is refused.
+- **For `drafting_export`** the path must be a full one and the root of a git repository, and neither `docs`, nor `docs/desk`, nor the session's folder in it may be a link. Drafting Desk leaves out its check for `.git` when `here` is `false`, so the connection makes it: before it sends, and again directly before the exchange. It runs outside the
+  sandbox that the agent may have. A command has the rights of whoever typed it, and follows links as it does without another Mac.
+- The names and the limits are looked at here again.
+- It writes a new folder beside the old one, `.<name>.millryte-<process>`, and exchanges both in one step. At every moment the old one is there or the new one, and each is whole. What one that was killed has left there is deleted by the next export. A disk that cannot exchange two folders in one step gets the first export, and for the next one the
+  message says to delete the old one first.
+- **It writes first, then gives the outputs, and then says `got`.** If it cannot write, or the files did not arrive, the old folder stays and nothing goes to standard output, because the tool's own words there say that the export is written. The command ends with 74, without a `got`. The message says that Drafting Desk shows the session as exported although the files are not there, and that
+  exporting again settles it. `project export` notes nothing there, and then only the last part is said.
+- After a break, `millryte call <number>` shows the outputs, says that the files are not kept, and ends with 74. Millryte never repeats an export by itself (D-14).
+- `verify` runs on the joined Mac, as a command and as an argument of `drafting_export`: the Drafting Desk there answers, and nothing is sent. It opens no store for that.
+
+*Test.* Each of the three, with `dir` in a plain and a JSON output. Cut the link before and inside the files, fill the disk, take the right to write away: 74, no `got`, and the old folder is whole. Plant a link after the first look: nothing is written through it. Send a known number again with a path as a text: its first answer, and no second run.
+
+### Paths in outputs
 
 **In outputs**, the joined Mac replaces the path of the call's folder with the path that the agent gave. The answer has it as `"folder"`. In an output that is JSON the path is written as JSON has it. A path in the folder that belongs to no argument becomes one in the agent's own folder. In the answer of an agent tool this is done in each text by itself.
 
@@ -671,7 +712,7 @@ Each line has how it is run, the tool, the words of the command, and then every 
 | `--file=<!` | A file to send, and the command is allowed only with it |
 | `--dir=<*/linear-links.jsonl` | A folder, of which the files that match are sent, and no others |
 | `--dir=<@--file:evidence[].file,evidence[].thumb` | A folder, of which those files are sent that the JSON in `--file` names in these two places. Left out, it is the folder of that file |
-| `--repo=>docs/desk/*` | A folder to write to. What may come out is one folder of this name in it |
+| `--repo=>docs/desk/*` | A folder to write to. What may come out is one folder in this place. It is sent as [`{"out":true}`](#files-that-come-back) |
 | `waits:--in` | With this argument it is a [command that waits](#8-commands-that-wait) |
 
 `--json` is allowed for every command of the Floor, the rulebook and Review Desk, before the words or after them. `--db`, `--help`, `-h`, `-V` and the word `help` are never sent, and
@@ -720,14 +761,14 @@ allowed as on the Mac with the records, they hold for all Macs, and they decide 
 ### Agent tools
 
 `agent-tools.txt` has 44 tools: 19 of the Floor, 9 of the rulebook, 8 of Drafting Desk and 8 of Review Desk. That list was made so that none of
-them signs off, answers for the user or changes what the user decided. **They are allowed from a joined Mac, except where one names a folder**.
-The path would be one on the wrong Mac. The list marks such an argument, and the check goes by the mark:
+them signs off, answers for the user or changes what the user decided. **They are allowed from a joined Mac.**
+A path would be one on the wrong Mac, so no path is sent. The list marks an argument that is one, and the check goes by the mark:
 
 | Mark | What it is | From a joined Mac |
 |---|---|---|
 | `=<` | A file that is read: `figures[].png` of `drafting_add` | [The picture is sent](#6-files). A path in its place is refused: `file` |
-| `=<*` | A folder that is read: `verify` of `drafting_export` | A call with this argument is refused: `file` |
-| `=>docs/desk/*` | A folder that is written to: `repo` of `drafting_export` | The whole tool is refused, also without the argument: `file` |
+| `=<*` | A folder that is read: `verify` of `drafting_export` | [Done on the joined Mac](#files-that-come-back), and never sent. A call with this argument is refused: `file` |
+| `=>docs/desk/*` | A folder that is written to: `repo` of `drafting_export` | [`{"out":true}` is sent](#files-that-come-back), and the files come back. A path in its place, or a call without the argument, is refused: `file` |
 
 A tool that names a file later needs its mark in that list first. A mark that cannot be read makes the whole list invalid.
 
@@ -840,6 +881,8 @@ A `got` also says that the Mac with the records may take that answer out when [i
 | Of a call that marks messages as read | Always, once all of it was written |
 | Of any other call, 64 KB or more, both outputs together | Once it was given to the agent. Also if whoever reads it stops before the end, as with `head`: nobody wants the rest. It then sends `"all":false` |
 | Of any other call, less than that | The same, but only if it says [`confirm`](#the-answer). Otherwise each small command would need one exchange more |
+| Of an export, with its files | Always, once they are written there |
+| Of an export whose files did not come or could not be written | Never |
 | Without its output: `too_large`, `gone` or `no_room` | Never |
 | Cut off on its way, or not written because of any other error | Never |
 | Fetched with `millryte call` | Never: nobody there knows whether that call marked messages as read |
@@ -942,7 +985,7 @@ These numbers are a first choice. Nobody has measured them between two real Macs
 | Streams of one Mac at once, and of all together | 512, and 1,536. The next one is refused as `unavailable` | DEV-1995 |
 | [Calls at once, and outputs that are kept](#what-is-kept-of-an-output) | 200 and 50 for one Mac, 512 MB. In a week of real use on one Mac, 5,825 calls said 18 MB together, half of them less than 0.7 KB, and the largest 1.6 MB | DEV-2097 |
 | The files of one call, or of one answer | 64 MB together, and 1,000 files | DEV-1996 |
-| The files of all calls of one Mac at once | 512 MB | DEV-1996 |
+| The files of all calls of one Mac at once, with 64 MB for each export | 512 MB | DEV-1996 |
 | Until files that are on their way are given up | 30 seconds without a byte, 15 minutes for all | DEV-1996 |
 | The answer to a notice, and the first new try | 60 seconds, 5 seconds | DEV-1997 |
 

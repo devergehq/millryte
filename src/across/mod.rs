@@ -6,6 +6,7 @@
 //! | `check.rs` | The one check on the Mac with the records, part 3 |
 //! | `calls.rs` | The numbers of the calls, and what became of each, part 5 |
 //! | `folder.rs` | The folder of a call, with the files that came with it, part 6 |
+//! | `out.rs` | What an export has written there, for the way back, part 6 |
 //! | `left.rs` | Ends what an app that was killed has left running, part 8 |
 //! | `link.rs` | One stream to the other Mac, whatever makes the connection |
 //! | `socket.rs` | Reads a socket so that its end is always noticed |
@@ -27,6 +28,7 @@ pub mod folder;
 pub mod left;
 pub mod link;
 pub mod list;
+mod out;
 pub mod pages;
 pub mod pass;
 mod reply;

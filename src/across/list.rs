@@ -3,7 +3,7 @@
 //! **One line that cannot be read, and there is no list.** A reader that skipped it could take a mark such as "a file" for nothing, and
 //! let the argument through as text.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -125,10 +125,16 @@ enum Holds {
     Of(Vec<String>),
     /// The path of a file that is read. From another Mac the file itself is sent.
     Read,
-    /// The path of a folder that is read. None is sent for an agent tool.
+    /// The path of a folder that is read. None is sent for an agent tool: its own Mac looks at it.
     Folder,
-    /// The path of a folder to write to. Without it the tool may take the folder that the agent works in, so the whole tool is refused.
-    Written,
+    /// The path of a folder to write to, and which one may come out. Without it the tool may take the folder that the agent works in.
+    Written(String),
+}
+
+/// In the place of a folder to write to. **Only a program that writes there itself what comes back may say this**, and it does so for the user's
+/// path, which stays on its Mac.
+pub fn out() -> Value {
+    json!({ "out": true })
 }
 
 /// Each argument of an agent tool.
@@ -249,10 +255,38 @@ impl Lists {
             .get(name)
             .filter(|_| begins.is_some_and(|b| name.starts_with(b)))
             .ok_or(Unlisted::Tool)?;
-        if listed.values().any(|v| *v == Holds::Written) {
-            return Err(Unlisted::Folder);
+        inside(name, listed, "", with)?;
+        let written = listed
+            .iter()
+            .filter(|(_, v)| matches!(v, Holds::Written(_)));
+        for (at, _) in written {
+            if with[at.as_str()].is_null() {
+                return Err(Unlisted::Folder);
+            }
         }
-        inside(name, listed, "", with)
+        Ok(())
+    }
+
+    /// The argument of an agent tool that is a folder to write to: its name, and which folder may come out.
+    pub fn out_of(&self, name: &str) -> Option<(&str, &str)> {
+        let mut all = self.agent_tools.get(name)?.iter();
+        all.find_map(|(at, v)| match v {
+            Holds::Written(which) => Some((at.as_str(), which.as_str())),
+            _ => None,
+        })
+    }
+
+    /// Whether this call of an agent tool is for the Mac that the agent works on: it names a folder to look at, and needs no store.
+    pub fn is_here(&self, name: &str, with: &Value) -> bool {
+        let all = self.agent_tools.get(name).into_iter().flatten();
+        let mut folders = all.filter(|(_, v)| **v == Holds::Folder);
+        folders.any(|(at, _)| !with[at.as_str()].is_null())
+    }
+
+    /// Whether this command or agent tool writes a folder.
+    pub fn exports(&self, tool: &str, name: &str) -> bool {
+        let writes = |c: &Command| c.options.values().any(|t| matches!(t, Takes::Out(_)));
+        self.command(tool, name).is_some_and(writes) || self.out_of(name).is_some()
     }
 
     /// The arguments of an agent tool that are a file to read, in their order. **Both Macs find them by this**, so that what one sends is
@@ -268,8 +302,8 @@ impl Lists {
 
 /// `None` if it cannot be read. A mark for a file that was taken for a word would let a path through.
 fn value(s: &str) -> Option<Holds> {
-    if s.starts_with('>') {
-        return Some(Holds::Written);
+    if let Some(which) = s.strip_prefix('>') {
+        return which.ends_with("/*").then(|| Holds::Written(which.into()));
     }
     if s == "<" {
         return Some(Holds::Read);
@@ -292,8 +326,10 @@ fn value(s: &str) -> Option<Holds> {
 pub enum Unlisted {
     Tool,
     Argument(String),
-    /// It is on the list, and names a folder.
+    /// It writes a folder, and here is a path in the place of what a program says that can take one, or nothing.
     Folder,
+    /// It looks at a folder, which is on the Mac of the agent.
+    Here,
     /// It is a file that is read, and here is its path in place of the file.
     Path,
 }
@@ -332,7 +368,12 @@ fn inside(name: &str, listed: &Arguments, at: &str, v: &Value) -> Result<(), Unl
         (Value::Null, _) => Ok(()),
         (Value::String(_), _) if listed.get(at) == Some(&Holds::Read) => Err(Unlisted::Path),
         _ if listed.get(at) == Some(&Holds::Read) => Ok(()),
-        _ if listed.get(at) == Some(&Holds::Folder) => Err(Unlisted::Folder),
+        _ if listed.get(at) == Some(&Holds::Folder) => Err(Unlisted::Here),
+        (v, _) if matches!(listed.get(at), Some(Holds::Written(_))) => match v {
+            Value::String(_) => Err(Unlisted::Folder),
+            v if *v == out() => Ok(()),
+            _ => Err(Unlisted::Argument(at.into())),
+        },
         (Value::Object(fields), Shape::Object) => fields.iter().try_for_each(|(field, v)| {
             let path = below(at, field);
             if !is_field(field) || !listed.contains_key(&path) {
@@ -696,6 +737,8 @@ mod tests {
             "floor_say a=b||c",
             "floor_say a=b|<",
             "floor_say a=!<",
+            "floor_say a=>",
+            "floor_say a=>docs",
         ] {
             assert!(Lists::read(good, bad).is_err(), "{bad}");
         }
@@ -713,7 +756,7 @@ mod tests {
         }
         for folder in [json!("/etc"), json!(["x"]), json!({ "files": [0] })] {
             let with = json!({ "dir": folder });
-            assert_eq!(ask("floor_say", with), Err(Unlisted::Folder), "{folder}");
+            assert_eq!(ask("floor_say", with), Err(Unlisted::Here), "{folder}");
         }
         for good in [
             json!({ "body": "x", "dir": null, "shots": [{ "png": null }] }),
@@ -722,8 +765,39 @@ mod tests {
             assert_eq!(ask("floor_say", good), Ok(()));
         }
         // It would write into the folder that it is started in.
-        let with = json!({ "body": "x" });
-        assert_eq!(ask("floor_ask", with), Err(Unlisted::Folder));
+        for with in [
+            json!({ "body": "x" }),
+            json!({ "to": null }),
+            json!({ "to": "/a" }),
+            json!({ "to": "" }),
+        ] {
+            assert_eq!(ask("floor_ask", with), Err(Unlisted::Folder));
+        }
+        // Only exactly this is said by a program that can take a folder.
+        assert_eq!(ask("floor_ask", json!({ "to": { "out": true } })), Ok(()));
+        for with in [
+            json!({ "out": false }),
+            json!({ "out": 1 }),
+            json!({ "out": true, "at": "/a" }),
+            json!({ "out": "/a" }),
+            json!({}),
+            json!([true]),
+            json!(true),
+        ] {
+            let bad = Err(Unlisted::Argument("to".into()));
+            assert_eq!(ask("floor_ask", json!({ "to": with })), bad, "{with}");
+        }
+        assert_eq!(l.out_of("floor_ask"), Some(("to", "docs/*")));
+        assert_eq!(l.out_of("floor_say"), None);
+        assert!(l.is_here("floor_say", &json!({ "dir": "/a" })));
+        assert!(!l.is_here("floor_say", &json!({ "dir": null, "body": "dir" })));
+        assert!(!l.is_here("floor_ask", &json!({ "dir": "/a" })));
+        assert!(l.exports("floor", "floor_ask") && !l.exports("floor", "floor_say"));
+        let own = Lists::built_in();
+        assert!(own.exports("drafting-desk", "export"));
+        assert!(own.exports("drafting-desk", "project export"));
+        assert!(own.exports("drafting-desk", "drafting_export"));
+        assert!(!own.exports("drafting-desk", "verify"));
     }
 
     #[test]

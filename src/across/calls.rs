@@ -122,6 +122,9 @@ impl Says {
     }
 }
 
+/// See [`Calls::about`].
+type About = (Option<String>, Option<String>, Option<String>);
+
 /// A Mac, and the number of a call.
 type Key = (String, String);
 
@@ -516,13 +519,16 @@ impl Calls {
         found
     }
 
-    /// The folder of a call, by its name. Its answer can have paths in it.
-    pub fn folder(&self, mac: &str, number: &str) -> rusqlite::Result<Option<String>> {
+    /// The folder of a call, by its name. Its answer can have paths in it. And the tool, with the words of the command or the name of the
+    /// agent tool.
+    pub fn about(&self, mac: &str, number: &str) -> rusqlite::Result<About> {
         let all = self.lock();
-        let folder = "SELECT folder FROM calls WHERE mac = ?1 AND number = ?2";
-        let mut q = all.db.prepare_cached(folder)?;
-        let found = q.query_row((mac, number), |r| r.get(0)).optional()?;
-        Ok(found.flatten())
+        let about = "SELECT folder, tool, command FROM calls WHERE mac = ?1 AND number = ?2";
+        let mut q = all.db.prepare_cached(about)?;
+        let one = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
+        Ok(q.query_row((mac, number), one)
+            .optional()?
+            .unwrap_or_default())
     }
 
     /// The folders of the tools in [`Calls::left`], by their names.

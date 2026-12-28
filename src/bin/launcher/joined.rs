@@ -1,6 +1,6 @@
 //! A command on a joined Mac: it runs on the Mac with the records, and here it looks as if it had run on this one.
 
-use super::far::{self, Call, End, Far, Said, Tries};
+use super::far::{self, Call, End, Export, Far, Said, Tries};
 use super::files::Files;
 use super::list::Lists;
 use super::mac::{self, Mac};
@@ -45,7 +45,7 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
             Ok(Words::There(mut sent)) => {
                 drop(held.take());
                 let marks_read = sent.marks_read;
-                let files = Files::of(&mut sent, &there.name, &mut input)
+                let mut files = Files::of(&mut sent, &there.name, &mut input)
                     .unwrap_or_else(|why| fail(name, &args, &far::wrong_words(why)));
                 // Whoever writes to standard input can take as long as they like.
                 let start = if files.contents.is_empty() {
@@ -53,8 +53,9 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
                 } else {
                     Instant::now()
                 };
-                let places = files.places.clone();
-                let call = call(name, sent, files, start);
+                let (places, export) = (files.places.clone(), files.export.take());
+                let mut call = call(name, sent, files, start);
+                call.takes_files = export.is_some();
                 let stopped = (!call.waits).then(|| Stopped::says(name, there, &call.number));
                 let end = far.call(&call);
                 // The answer is there. While it is written, nothing may be said about it.
@@ -66,7 +67,14 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
                         err,
                         confirm,
                         folder,
+                        export: came,
                     } => {
+                        // First, because the outputs say that the export is there. Without that the other Mac hears nothing either.
+                        if let Some(place) = export.filter(|_| exit == 0) {
+                            if let Err(why) = place.keep(came, &there.name) {
+                                fail(name, &args, &far::not_given(why))
+                            }
+                        }
                         let folder = folder.unwrap_or_default();
                         let [out, err] = [out, err].map(|o| places.put_back(&folder, o));
                         let all = give(name, exit, &out, &err);
@@ -130,8 +138,19 @@ pub fn look_up(home: &Path, there: &Mac) -> ! {
     }
     match Far::new(home, &there.name).look_up(number) {
         // Not confirmed: nobody here knows whether that call marked messages as read.
-        End::Ran { exit, out, err, .. } => {
+        End::Ran {
+            exit,
+            out,
+            err,
+            export,
+            ..
+        } => {
             give(OURS, exit, &out, &err);
+            if exit == 0 && export != Export::Nothing {
+                let there = &there.name;
+                let s = far::not_given(format!("The files of this export are not kept on {there}. If they did not arrive, export again."));
+                super::fail(OURS, s.code, &s.text)
+            }
             std::process::exit(exit)
         }
         End::Said(s) => fail(OURS, &args, &s),
@@ -177,6 +196,7 @@ fn call(tool: &str, sent: Sent, files: Files, start: Instant) -> Call {
         // Its Mac ends one that waits after two minutes without a listener.
         tries: Tries::Each(patience(if sent.waits { 120 } else { 60 })),
         waits: sent.waits,
+        takes_files: false,
         look: look.into(),
     }
 }
