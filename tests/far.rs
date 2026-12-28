@@ -138,6 +138,9 @@ impl Stream for Cut {
     fn limit(&mut self, limit: Option<Duration>) -> std::io::Result<()> {
         self.0.limit(limit)
     }
+    fn gone(&mut self) -> bool {
+        self.0.gone()
+    }
 }
 
 impl Road for Link {

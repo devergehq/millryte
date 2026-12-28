@@ -234,7 +234,7 @@ fn waits_for(line: &[u8]) -> Option<(String, Option<u64>)> {
 }
 
 /// The program has closed all of its end. Before that it closes one direction, once it has said everything, and that is no reason to leave.
-fn is_gone(c: &UnixStream, wait: i32) -> bool {
+pub(super) fn is_gone(c: &UnixStream, wait: i32) -> bool {
     let mut p = libc::pollfd {
         fd: c.as_raw_fd(),
         events: 0,
@@ -707,6 +707,9 @@ mod tests {
             self.limits.lock().unwrap().push(limit);
             self.at("limit")?;
             self.ours.limit(limit)
+        }
+        fn gone(&mut self) -> bool {
+            self.ours.gone()
         }
     }
 

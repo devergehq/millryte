@@ -272,6 +272,22 @@ On a joined Mac, Millryte holds the tools' usual ports, on that Mac only, and pa
 The second line is the answer, and the body follows it. `stdout` is its size, or `null` if the tool sends it in chunks, so that only its end shows it. An answer with neither a length nor chunks is refused, but for `HEAD`, `204` and `304`, which have no body: nobody could tell its end from a break. **The Mac with the records finishes the stream only after the whole body.** So the other
 one never takes a page that was cut off for a whole one. A refusal comes in place of the answer, never after a part of it.
 
+**An answer to `HEAD`, a `204` and a `304` have no body**, so `stdout` is 0 there and no bytes follow. It is not the size of the page.
+
+| Answer | What the line says | What the browser gets |
+|---|---|---|
+| To `HEAD`, and the tool gives a `Content-Length` | `"length":412` beside `stdout`: how long the page would be | `Content-Length: 412` |
+| To `HEAD`, without one | No `length` | No `Content-Length` |
+| `204` and `304`, to `HEAD` too | No `length` | No `Content-Length` |
+
+A Millryte from before this field never sends it, and one that does not know it ignores it. `link` stays 1.
+
+**A page that is given up is let go of at once.** When the browser gives up a page, the joined Mac stops reading the stream. The Mac with the records hears that, also while the tool says nothing, closes its connection to the tool and has room for the next page.
+**This is only for reading.** With a change, it does not look whether the browser has left: the tool may still be at work on it.
+A Mac that falls asleep, or a link that breaks without a word, says no such thing. **After 15 seconds without a sign of life the connection ends**, and all its pages with it.
+
+*Test.* Open as many pages of a silent tool as one Mac may, and give them up: the next page is answered. Leave in the middle of the answer to a change: the tool can finish it. A tool that says nothing more after half of a page. A Mac that vanishes without a word. `HEAD` with a length, without one and with 0.
+
 #### A change on a page
 
 ```json
