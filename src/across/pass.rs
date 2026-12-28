@@ -72,20 +72,27 @@ fn one(c: UnixStream, hello: &Hello, road: &dyn Road) -> Option<()> {
         return None;
     }
     let first = line(&mut from, LINE as u64 + 1)?;
+    // The age in it counts from here. All that follows can take long.
+    let came = steady();
     let mut far = match road.open() {
         Ok(far) => far,
         Err(why) => return refuse(&c, &why),
     };
     // From here on, some of it can have arrived.
-    far.write_all(&first).ok()?;
-    let whole = pass(&mut from.take(BYTES + 1), |b| far.write_all(b)).ok()?;
-    if whole > BYTES {
-        return None;
+    // The other side answers as soon as it has read the line, and can have closed before the rest of this. Then each of these steps fails,
+    // and its answer can still be read.
+    let mut takes = far.write_all(&first).is_ok();
+    if takes {
+        let more = pass(&mut from.take(BYTES + 1), |b| {
+            far.write_all(b).inspect_err(|_| takes = false)
+        });
+        if takes && !more.is_ok_and(|n| n <= BYTES) {
+            return None;
+        }
     }
-    far.finish().ok()?;
-    // Some commands wait for hours. The link says when it is broken.
-    far.limit(None).ok()?;
-    let came = steady();
+    takes = takes && far.finish().is_ok();
+    // Some commands wait for hours. The link says when it is broken. One that took nothing more has its answer ready, or none.
+    let _ = far.limit(if takes { None } else { Some(SAYS) });
     let Some((number, age)) = waits_for(&first) else {
         return pass(&mut far, |b| (&c).write_all(b)).ok().map(|_| ());
     };
@@ -474,6 +481,35 @@ mod tests {
         (home, heard)
     }
 
+    /// Only the first time, or the way of the stop would count as well.
+    struct Slow(Ear, AtomicBool);
+
+    impl Road for Slow {
+        fn open(&self) -> std::result::Result<Box<dyn Stream>, Refused> {
+            if !self.1.swap(true, SeqCst) {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            self.0.open()
+        }
+    }
+
+    #[test]
+    fn a_stop_counts_the_time_that_the_way_to_the_other_mac_took() {
+        let (tell, heard) = std::sync::mpsc::channel();
+        let home = tempfile::tempdir().unwrap();
+        let road = Arc::new(Slow(Ear(Mutex::new(tell)), AtomicBool::new(false)));
+        serve(home.path(), Arc::new(hello), road).unwrap();
+        let ask = json!({ "ask": { "number": number_of(1), "age": 7, "wait": true } });
+        let c = send(&home, &format!("fits\n{ask}\n"));
+        let next = || heard.recv_timeout(Duration::from_secs(20)).unwrap().0;
+        next();
+        drop(c);
+        let stop: Value = serde_json::from_slice(&next()).unwrap();
+        // One more for the part of a second that is not seen.
+        let least = 7 + 2 + 1;
+        assert!(stop["stop"]["age"].as_u64().unwrap() >= least, "{stop}");
+    }
+
     #[test]
     fn a_stop_says_how_old_its_number_is_at_most() {
         let (home, heard) = ear();
@@ -502,6 +538,101 @@ mod tests {
                 age.is_none_or(|a| (2..30).contains(&(a - least.unwrap()))),
                 "{age:?}"
             );
+        }
+    }
+
+    /// The other side answers and closes just before this step, or takes nothing more and stays silent.
+    struct Early {
+        ours: Socket<UnixStream>,
+        theirs: Option<UnixStream>,
+        before: &'static str,
+        limits: Arc<Mutex<Vec<Option<Duration>>>>,
+    }
+
+    impl Early {
+        fn at(&mut self, step: &str) -> Result<()> {
+            if step == self.before {
+                if let Some(mut theirs) = self.theirs.take() {
+                    theirs.write_all(b"early\n")?;
+                }
+            }
+            if self.before == "silent" && step != "limit" {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            Ok(())
+        }
+    }
+
+    impl Read for Early {
+        fn read(&mut self, to: &mut [u8]) -> Result<usize> {
+            if self.before == "silent" {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            self.ours.read(to)
+        }
+    }
+
+    impl Write for Early {
+        fn write(&mut self, all: &[u8]) -> Result<usize> {
+            self.at(if all.starts_with(b"{") {
+                "line"
+            } else {
+                "more"
+            })?;
+            self.ours.write(all)
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Stream for Early {
+        fn finish(&mut self) -> Result<()> {
+            self.at("finish")?;
+            self.ours.finish()
+        }
+        fn limit(&mut self, limit: Option<Duration>) -> Result<()> {
+            self.limits.lock().unwrap().push(limit);
+            self.at("limit")?;
+            self.ours.limit(limit)
+        }
+    }
+
+    struct Quick(&'static str, Arc<Mutex<Vec<Option<Duration>>>>);
+
+    impl Road for Quick {
+        fn open(&self) -> std::result::Result<Box<dyn Stream>, Refused> {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            Ok(Box::new(Early {
+                ours: Socket(ours),
+                theirs: Some(theirs),
+                before: self.0,
+                limits: self.1.clone(),
+            }))
+        }
+    }
+
+    #[test]
+    fn an_answer_that_comes_before_everything_is_said_arrives() {
+        for (before, said, limit) in [
+            ("line", "ours\nearly\n", Some(SAYS)),
+            ("more", "ours\nearly\n", Some(SAYS)),
+            ("finish", "ours\nearly\n", Some(SAYS)),
+            ("limit", "ours\nearly\n", None),
+            // Without a limit this would wait for good.
+            ("silent", "ours\n", Some(SAYS)),
+        ] {
+            let limits = Arc::new(Mutex::new(vec![]));
+            let home = tempfile::tempdir().unwrap();
+            let road = Arc::new(Quick(before, limits.clone()));
+            serve(home.path(), Arc::new(hello), road).unwrap();
+            let call = json!({ "x": {} });
+            assert_eq!(
+                rest(send(&home, &format!("fits\n{call}\nmore"))),
+                said,
+                "{before}"
+            );
+            assert_eq!(*limits.lock().unwrap(), [limit], "{before}");
         }
     }
 

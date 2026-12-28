@@ -14,13 +14,15 @@ use std::time::Duration;
 pub trait Stream: Read + Write + Send {
     /// Nothing more comes from this side.
     fn finish(&mut self) -> Result<()>;
-    /// How long one read or write may take. `None` is without end.
+    /// How long one read or write may take. `None` is without end. It may fail once the other side has ended, and what that side said can
+    /// still be read then, also after a write or `finish` that failed.
     fn limit(&mut self, limit: Option<Duration>) -> Result<()>;
 }
 
 /// The way from a joined Mac to the one with the records.
 pub trait Road: Send + Sync {
-    /// Or why not, with the name of the other Mac. Then nothing was sent.
+    /// Or why not, with the name of the other Mac. Then nothing was sent. **It says so at once and does not wait for a connection:** an
+    /// `ask` goes on with the age that its program wrote, and one that is too young could count as never run.
     fn open(&self) -> std::result::Result<Box<dyn Stream>, Refused>;
 }
 
