@@ -1327,6 +1327,41 @@ fn a_join_that_cannot_be_saved_here_is_none_there_either() {
     becomes("still on the list", || hub.link.status().is_none());
 }
 
+/// Its key is gone, so it joins the same Mac with a new one, and that comes to nothing. The old entry stays: nobody can say goodbye for it.
+#[test]
+fn a_new_key_that_came_to_nothing_does_not_stay_on_the_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let (hub, mut mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    mac.joins(&hub);
+    let ids = || -> Vec<String> { hub.now().macs.iter().map(|m| m.id.clone()).collect() };
+    let before = ids();
+    assert_eq!(before.len(), 1);
+
+    mac.link.shut_down();
+    std::fs::remove_file(mac.dir.path().join("mac.key")).unwrap();
+    mac.restart();
+    mac.state(LinkState::JoinAgain);
+    hub.link.let_join();
+    mac.link.join(&hub.at()).unwrap();
+    let q = hub.question();
+    mac.number();
+    let closed =
+        |m| std::fs::set_permissions(mac.dir.path(), PermissionsExt::from_mode(m)).unwrap();
+    closed(0o500);
+    hub.link.answer(q.ticket, true);
+    mac.same(true);
+    // It is saved only after the other Mac has approved it.
+    mac.until("no word", |s| match &s.joining {
+        Some(Joining::Failed { why, .. }) => {
+            assert!(matches!(why, NotJoined::NotSaved(_)), "{why:?}");
+            Some(())
+        }
+        _ => None,
+    });
+    closed(0o700);
+    becomes("the new key stays on the list", || ids() == before);
+}
+
 #[test]
 fn somebody_with_this_macs_own_key_is_no_other_mac() {
     let (hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
