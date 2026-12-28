@@ -198,3 +198,38 @@ fn a_command_that_fills_the_disk_is_said_to_have_run() {
     calls.tick().unwrap();
     assert_eq!(said(4, "echo hi").1, 3);
 }
+
+/// An app that was killed has left more behind than there is room for. The next one can use the store all the same, and makes the room.
+#[test]
+#[ignore = "attaches a small disk image, which a stopped run would leave behind: cargo test --test full -- --ignored"]
+fn a_store_that_fills_the_disk_can_be_opened_again() {
+    use millryte::across::calls::Calls;
+    let d = Disk::new();
+    let home = d.at().join("home");
+    std::fs::create_dir(&home).unwrap();
+    drop(Calls::open(&home).unwrap());
+    let db = rusqlite::Connection::open(home.join("calls.db")).unwrap();
+    // The log stays small, or the disk would be full already now.
+    db.execute_batch(
+        "PRAGMA wal_autocheckpoint = 50;
+         INSERT INTO calls (id, mac, number, at, state) VALUES (1, 'a', 'b', 1, 'started');",
+    )
+    .unwrap();
+    for n in 0..64 {
+        db.execute("INSERT INTO said VALUES (1, 0, ?1, randomblob(65536))", [n])
+            .unwrap();
+    }
+    drop(db);
+    d.fill();
+    // So much is free, and four times as much has to go.
+    let filler = d.at().join("filler");
+    let size = filler.metadata().unwrap().len();
+    let f = std::fs::File::options().write(true).open(&filler).unwrap();
+    f.set_len(size - (1 << 20)).unwrap();
+    f.sync_all().unwrap();
+    let calls = Calls::open(&home).unwrap();
+    calls.tick().unwrap();
+    drop(calls);
+    let left = home.join("calls.db").metadata().unwrap().len();
+    assert!(left < 1 << 20, "{left}");
+}

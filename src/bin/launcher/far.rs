@@ -274,7 +274,7 @@ impl Far {
 
     /// `None` if it is not whole, or makes no sense.
     fn answer(&self, line: &Value, mut files: Files, c: &Call) -> Option<End> {
-        let a: Answer = serde_json::from_value(line["answer"].clone()).ok()?;
+        let a: Answer = object(line, "answer")?;
         let there = &self.there;
         let text = a.text.unwrap_or_default();
         let say = |code, text: String| Some(End::Said(said(code, text)));
@@ -462,8 +462,14 @@ fn line(from: &mut Files, most: u64) -> Result<Value, Error> {
     serde_json::from_slice(&line).map_err(Into::into)
 }
 
+/// By itself serde takes a list, too, with the values in the order of the fields. Nobody agreed on that.
+fn object<T: serde::de::DeserializeOwned>(line: &Value, name: &str) -> Option<T> {
+    let v = line.get(name).filter(|v| v.is_object())?;
+    serde_json::from_value(v.clone()).ok()
+}
+
 fn refusal(line: &Value) -> Option<Refusal> {
-    serde_json::from_value(line.get("refused")?.clone()).ok()
+    object(line, "refused")
 }
 
 /// The table in "The answer" of part 1.

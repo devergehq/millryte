@@ -508,20 +508,21 @@ memory, on both Macs, and nothing of it is written to a file, a log or an error 
 ### What is kept of an output
 
 **What a call says goes to `calls.db` in pieces of 64 KB while it runs**, an agent tool's answer too, so that no output is ever in memory as a whole. A piece is given out only once the call has `ended` and its output is kept. The pieces of any other call are taken out at once, and those that
-a killed app left at the next start.
+a killed app left right after the next start. **They always go in small steps**, because in one the log beside the store would need as much room as all that goes. Calls are taken meanwhile.
 
 | What | For one Mac | In all |
 |---|---|---|
 | Commands that wait, at once | 200 | 600 |
 | Other calls, at once | 50 | 150 |
 | Outputs that are kept, those of running calls included | 512 MB | 2 GB |
-| Numbers that were asked for or stopped and never had a call | 10,000 | |
+| Numbers that were asked for or stopped and never had a call | 10,000. For more, the answer is `unknown` and nothing is written | |
 
 - **When there is no more room, answers that were confirmed with `got` go first**, the oldest first. They are then `gone`. If that is not enough, the command that goes over loses its output and runs on: [`no_room`](#the-answer).
 - **A large output never costs another call its small one.** What is written only at the end, less than 64 KB of each output, is kept over the limit, too. That is at most 32 MB more for one Mac. Otherwise an `inbox` could lose messages that are marked as read by then.
 - **An answer that nobody has confirmed stays for its 24 hours.** If one Mac has 512 MB of only such ones, its next call is refused before its tool starts: `unavailable`, with the reason. A `got` makes room at once. If all together have 2 GB, only a Mac with more than its share
   is refused.
-- Over any limit a call is refused before its number is noted, so nothing was done. A number that is known gets its answer all the same, also while the app closes.
+- **When the end of a call cannot be written down**, whoever asks hears of it all the same, with its exit code and as [`no_room`](#the-answer). It is tried again each minute and before each new call. So messages that such an `inbox` marked as read are given out again without a new start of the app.
+- Over any limit for calls or outputs a call is refused before its number is noted, so nothing was done. A number that is known gets its answer all the same, also while the app closes.
 - **What was taken out is in no file any more** within a minute, the log beside the store included.
 
 *Test.* One command takes all the room while an `inbox` gets a message: the message arrives. Kill the app while a command speaks: nothing of it is in a file after the next start. Fill the disk while a command speaks: it is said to have run, and the app goes on.
@@ -585,7 +586,7 @@ If the JSON that names them cannot be read, only that file is sent, and the tool
 - `-` means standard input, where the list allows it, and for one argument only. A command that does not take it gets an empty one.
 - **A file named by a command is opened by the command's own process**, with the rights of the agent that started it, also in a sandbox. That process never asks the app or the agent's connection to open one, and the app takes contents only, never a path.
 - **An agent tool may send pictures only** (`figures[].png` of `drafting_add`). The joined Mac reads one only from the folder that the session works in, a temporary folder, or the home folder without `~/Library` and without what lies below a folder whose name begins with a dot. It has to be a PNG
-  by its content, of at most 8 MiB. The real path counts, after all links. The open file is asked again where it is, and the bytes that were checked are the bytes that are sent. Drafting Desk has the same rule for its own Mac, and both are tested with the same cases. Where they differ, the stricter one is right.
+  by its content, of at most 8 MiB. What is behind its end does not matter. The real path counts, after all links. The open file is asked again where it is, and the bytes that were checked are the bytes that are sent. Drafting Desk has the same rule for its own Mac, and both are tested with the same cases. Where they differ, the stricter one is right.
 - **Contents go straight to the disk**: 64 MB for a call, and 512 MB for all calls of one Mac together. A call that finds too little room is refused, and the message says so. What a stopped app left behind is deleted at the next start.
 - For a command, the Mac with the records writes them into a folder made for this call, with random letters in its name and mode 0700, and puts those paths
   into the tool's words. **A `name` is one or more plain parts with `/` between.** One that is empty, begins with `/`, or has a part
