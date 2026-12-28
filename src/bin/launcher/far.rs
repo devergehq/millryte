@@ -3,11 +3,15 @@
 //!
 //! **A call is sent once.** Whatever happens after that, only its number is asked for, so it never runs twice. If nobody can tell what
 //! became of it, that is what the agent hears.
+//!
+//! **All of it goes to the Mac that the call was for**, and to no other that this one has joined meanwhile. The app looks at that when it
+//! passes something on.
 
 use super::asks::{hidden, LINE};
+use super::mac::Other;
 use super::patience;
 use super::socket::Socket;
-use super::speaks::{fits, Fit, Hello, HELLO, SPEAKS};
+use super::speaks::{fits, Between, Fit, Hello, HELLO, SPEAKS};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Write};
@@ -23,6 +27,9 @@ const RAN_BUT: i32 = 74;
 const UNKNOWN: i32 = 76;
 const NOT_ALLOWED: i32 = 77;
 const DOES_NOT_FIT: i32 = 78;
+
+/// This Mac has joined another one than the one that something is for. The app here says so, and has passed nothing on.
+const OTHER_MAC: &str = "other_mac";
 
 /// What follows a line at most, and a line itself. That of the lists has the descriptions of all agent tools in it.
 const BYTES: u64 = 64 << 20;
@@ -200,13 +207,19 @@ pub struct Far {
     pub home: PathBuf,
     /// What the Mac with the records is called.
     pub there: String,
+    /// Nothing goes to any other.
+    between: Between,
 }
 
 impl Far {
-    pub fn new(home: &Path, there: &str) -> Far {
+    pub fn new(home: &Path, there: &Other) -> Far {
         Far {
             home: home.into(),
-            there: there.into(),
+            there: there.name.clone(),
+            between: Between {
+                this: there.this.clone(),
+                records: there.id.clone(),
+            },
         }
     }
 
@@ -246,7 +259,13 @@ impl Far {
     /// What the answer to the call itself says.
     fn first(&self, c: &Call, (line, files, _): Came) -> End {
         if let Some(r) = refusal(&line) {
-            return End::Said(refused(r));
+            // It is sent again only if the app never had its whole line, and the app passes on no other. So no byte of it has left.
+            let other = r.code == OTHER_MAC;
+            return End::Said(if other {
+                self.never_arrived()
+            } else {
+                refused(r)
+            });
         }
         match self.end(&line, files, c) {
             Some(end) => end,
@@ -266,8 +285,11 @@ impl Far {
             let held = match self.exchange("ask", ask, None) {
                 Ok((line, files, held)) => match refusal(&line) {
                     Some(r) if r.code == "unavailable" => Duration::ZERO,
-                    Some(r) if r.code == "not_approved" && c.waits => return End::Said(refused(r)),
-                    // This says nothing about the call.
+                    // The one that knows cannot be asked any more.
+                    Some(r) if r.code == OTHER_MAC => {
+                        return End::Said(self.nobody_knows(c, &self.broke()))
+                    }
+                    // This says nothing about the call, also if this Mac was removed meanwhile.
                     Some(r) => {
                         let why = r.text.trim_end_matches("Nothing was done.").trim_end();
                         return End::Said(self.nobody_knows(c, why));
@@ -295,12 +317,20 @@ impl Far {
                     let why = format!("{there} could not be reached for two minutes. Start this again when it is back.");
                     said(super::TRY_AGAIN, why)
                 } else {
-                    let why = format!("The link to {there} broke.");
-                    self.nobody_knows(c, &why)
+                    self.nobody_knows(c, &self.broke())
                 });
             }
             std::thread::sleep(AGAIN);
         }
+    }
+
+    fn broke(&self) -> String {
+        format!("The link to {} broke.", self.there)
+    }
+
+    fn never_arrived(&self) -> Said {
+        let there = &self.there;
+        said(super::TRY_AGAIN, format!("The link to {there} broke before the call arrived. Nothing was done. You can run it again."))
     }
 
     fn nobody_knows(&self, c: &Call, why: &str) -> Said {
@@ -340,7 +370,11 @@ impl Far {
                     return say(RAN_BUT, format!("This ran on {there} and ended with {exit}, but {there} had no room to keep its output: {large} bytes. {then}"));
                 }
                 if a.gone {
-                    let then = if a.files_gone { format!(" {then}") } else { String::new() };
+                    let then = if a.files_gone {
+                        format!(" {then}")
+                    } else {
+                        String::new()
+                    };
                     return say(RAN_BUT, format!("This ran on {there} and ended with {exit}, but its output is not kept there any more.{then}"));
                 }
                 let mut piece = |size: u64| {
@@ -375,17 +409,35 @@ impl Far {
                     export,
                 })
             }
-            "never" => say(super::TRY_AGAIN, format!("The link to {there} broke before the call arrived. Nothing was done. You can run it again.")),
+            "never" => Some(End::Said(self.never_arrived())),
             "stopped" => say(super::TRY_AGAIN, text),
-            "running" => say(UNKNOWN, format!("This is still running on {there}. Ask again later.")),
-            "too_old" => say(UNKNOWN, format!("{there} does not know this call any more. Nobody can say whether it was done.")),
+            "running" => say(
+                UNKNOWN,
+                format!("This is still running on {there}. Ask again later."),
+            ),
+            "too_old" => say(
+                UNKNOWN,
+                format!(
+                    "{there} does not know this call any more. Nobody can say whether it was done."
+                ),
+            ),
             // Also a word that only a newer Millryte knows.
-            _ => say(UNKNOWN, format!("{there} cannot tell how this ended. It may have been done. {}", c.look)),
+            _ => say(
+                UNKNOWN,
+                format!(
+                    "{there} cannot tell how this ended. It may have been done. {}",
+                    c.look
+                ),
+            ),
         }
     }
 
-    /// For `millryte call`: what is known of it now.
+    /// For `millryte call`: what is known of it now. Why it cannot be asked for says nothing about the call.
     pub fn look_up(&self, number: &str) -> End {
+        let about_this = |mut s: Said| {
+            s.text = s.text.replace(" Nothing was done.", "");
+            End::Said(s)
+        };
         let nothing = Call {
             number: number.into(),
             made: 0,
@@ -402,12 +454,13 @@ impl Far {
             let ask = json!({ "number": number, "age": null, "wait": false });
             let end = match self.exchange("ask", ask, Some(patience(60))) {
                 Ok((line, files, _)) => match refusal(&line) {
-                    Some(r) => return End::Said(refused(r)),
+                    Some(r) if r.code == OTHER_MAC => None,
+                    Some(r) => return about_this(refused(r)),
                     None => self.answer(&line, files, &nothing),
                 },
-                Err(Broke::Misfit) => return End::Said(misfit()),
+                Err(Broke::Misfit) => return about_this(misfit()),
                 Err(Broke::NotSent(e)) if e.kind() == ErrorKind::PermissionDenied => {
-                    return End::Said(self.no_app(&e))
+                    return about_this(self.no_app(&e))
                 }
                 Err(_) => None,
             };
@@ -456,6 +509,7 @@ impl Far {
             let left = until.saturating_duration_since(Instant::now());
             let e = match self.exchange("list", json!({}), Some(left.max(AGAIN))) {
                 Ok((mut line, _, _)) => match refusal(&line) {
+                    Some(r) if r.code == OTHER_MAC => return Err(self.never_arrived()),
                     Some(r) => return Err(refused(r)),
                     None => return Ok(line["list"].take()),
                 },
@@ -519,11 +573,14 @@ impl Far {
             let line = format!("{line}\n");
             from.get_mut().write_all(line.as_bytes())
         };
-        to(&mut from, json!({ "hello": hello })).map_err(not_sent)?;
+        let first = json!({ "hello": hello, "between": self.between });
+        to(&mut from, first).map_err(not_sent)?;
         let mut theirs = line(&mut from, HELLO as u64).map_err(not_sent)?;
+        // An older app passes everything on to whichever Mac is joined.
+        let looks = theirs["between"] == true;
         let theirs: Option<Hello> = serde_json::from_value(theirs["hello"].take()).ok();
         let theirs = theirs.ok_or(Broke::Misfit)?;
-        if !matches!(fits(SPEAKS, theirs.speaks), Fit::Fits(_)) {
+        if !looks || !matches!(fits(SPEAKS, theirs.speaks), Fit::Fits(_)) {
             return Err(Broke::Misfit);
         }
         if kind == "call" {

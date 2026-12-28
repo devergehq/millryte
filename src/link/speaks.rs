@@ -43,6 +43,15 @@ pub fn fits(mine: Speaks, theirs: Speaks) -> Fit {
     }
 }
 
+/// Between which two Macs something is said, by their ids. **Both count**: a Mac that has joined again with a new key is another one to the
+/// Mac with the records, which then does not know the numbers from before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Between {
+    /// The one that has joined.
+    pub this: String,
+    pub records: String,
+}
+
 /// The first line on an approved connection, in both directions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hello {

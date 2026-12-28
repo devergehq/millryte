@@ -41,6 +41,8 @@ pub enum Code {
     Unavailable,
     /// The Millrytes of the two Macs do not fit together.
     Versions,
+    /// Only between two programs of one Mac: it has joined another one than the one this is for.
+    OtherMac,
 }
 
 /// Nothing was done, and the text says so. Only where the number of a call was not read, it says that this call was not taken now.

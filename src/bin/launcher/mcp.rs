@@ -23,7 +23,7 @@ use super::files::Files;
 use super::journal::{self, Commands};
 use super::list::{Lists, READS};
 use super::lock::{self, Lock};
-use super::mac::{self, Mac, Role};
+use super::mac::{self, Other, Role};
 use super::theirs;
 use super::{
     app, cannot_be_started, lock_cannot_be_opened, never_opened, patience, waited, CALLER, OURS,
@@ -408,7 +408,7 @@ struct There {
 enum Asked {
     Here(Server),
     /// The Mac with the records, and how often this app had been swapped then.
-    There(Mac, u64),
+    There(Other, u64),
 }
 
 struct Server {
@@ -709,8 +709,8 @@ impl Mcp {
     }
 
     /// Asks the Mac with the records, which starts a server there for a call. It is passed on once there, too.
-    fn ask_there(&self, r: &Request, mac: &Mac, swaps: u64) -> Result<Answer, No> {
-        let far = Far::new(&self.home, &mac.name);
+    fn ask_there(&self, r: &Request, mac: &Other, swaps: u64) -> Result<Answer, No> {
+        let far = Far::new(&self.home, mac);
         let there = |got| {
             let (far, mac) = (far.clone(), mac.id.clone());
             Some(There { far, mac, got })

@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -69,6 +70,7 @@ impl Mac {
         let desk = at("M.app/Contents/Helpers/review-desk");
         symlink(tool, &desk).unwrap();
         symlink(at(".millryte/launcher"), at("bin/review-desk")).unwrap();
+        symlink(at(".millryte/launcher"), at("bin/millryte")).unwrap();
         // macOS checks a new program at its first start.
         assert_eq!(
             Command::new(at(".millryte/launcher"))
@@ -221,6 +223,21 @@ impl Mac {
     fn role(&self) -> Value {
         let text = std::fs::read(self.at(".millryte/mac.json")).unwrap();
         serde_json::from_slice::<Value>(&text).unwrap()["role"].take()
+    }
+
+    /// All numbers in `calls.db`, also those that never had a call.
+    fn numbers(&self) -> Vec<String> {
+        let at = self.at(".millryte/calls.db");
+        let db = Connection::open_with_flags(at, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        db.busy_timeout(LONG).unwrap();
+        let mut all = db.prepare("SELECT number FROM calls").unwrap();
+        let all = all.query_map([], |r| r.get(0)).unwrap();
+        all.map(Result::unwrap).collect()
+    }
+
+    fn leaves(&self) {
+        self.click("leave");
+        self.until("has not left", |s| s["link"]["joined"].is_null());
     }
 
     /// How many numbers `calls.db` has, and how many answers.
@@ -716,4 +733,260 @@ fn an_app_that_is_killed_while_it_joins_has_all_answers_or_none() {
             assert_eq!(mac.say("echo own").1, "own\n", "{step}");
         }
     }
+}
+
+/// Joined to the first. The second one has run a command before, so its numbers are whole for longer than any call to the first, and of one
+/// that it does not know it says that it never arrived. A Mac that never ran any would only say that it cannot know.
+fn three() -> (Mac, Mac, Mac) {
+    let (first, second, mac) = (Mac::new(), Mac::new(), Mac::new());
+    mac.joins(&second);
+    assert_eq!(mac.say("echo there").1, "there\n");
+    mac.leaves();
+    mac.joins(&first);
+    // An age is rounded up.
+    std::thread::sleep(Duration::from_millis(2500));
+    (first, second, mac)
+}
+
+/// For which two Macs a program on this one speaks now.
+fn between(mac: &Mac) -> Value {
+    let book = std::fs::read(mac.at(".millryte/mac.json")).unwrap();
+    let book: Value = serde_json::from_slice(&book).unwrap();
+    json!({ "this": book["id"], "records": book["records"]["id"] })
+}
+
+/// What a program hears that says one line to the app on this Mac.
+#[track_caller]
+fn hears(mac: &Mac, between: &Value, line: &Value) -> Value {
+    let mut c = UnixStream::connect(mac.at(".millryte/calls.sock")).unwrap();
+    c.set_read_timeout(Some(LONG)).unwrap();
+    let hello = json!({ "link": 1, "oldest": 1, "millryte": "0" });
+    let hello = json!({ "hello": hello, "between": between });
+    write!(c, "{hello}\n{line}\n").unwrap();
+    c.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut from = BufReader::new(c);
+    let mut said = String::new();
+    from.read_line(&mut said).unwrap();
+    said.clear();
+    from.read_line(&mut said).unwrap();
+    serde_json::from_str(&said).expect(&said)
+}
+
+/// Without this the tests here would pass if anything were asked of the second Mac.
+#[track_caller]
+fn would_say_never(mac: &Mac, since: Instant) {
+    let age = since.elapsed().as_secs() + 1;
+    let ask = json!({ "ask": { "number": "e".repeat(32), "age": age } });
+    let said = hears(mac, &between(mac), &ask);
+    assert_eq!(said["answer"]["state"], "never", "{said}");
+}
+
+/// Joins the second Mac while a call to the first one runs. Only a Mac that cannot reach the other one can do that without leaving.
+#[track_caller]
+fn joins_another(mac: &Mac, first: &mut Mac, second: &Mac, leaves: bool) {
+    if leaves {
+        mac.leaves();
+    } else {
+        first.kills_its_app();
+        mac.until("still in reach", |s| {
+            s["link"]["joined"]["state"] == "cannot_reach"
+        });
+    }
+    mac.joins(second);
+}
+
+const SLOW: &str =
+    "touch runs; for i in {1..900}; do [ -e go ] && break; sleep 0.05; done; echo done";
+
+/// The number in "`millryte call <number>`".
+#[track_caller]
+fn number_in(err: &str) -> String {
+    let (_, after) = err.split_once("millryte call ").expect(err);
+    after[..32].into()
+}
+
+/// What came of a call to the first Mac, once this one has joined the second.
+#[track_caller]
+fn nobody_knows(all: &(Option<i32>, String, String)) {
+    let (code, out, err) = all;
+    assert_eq!((*code, &**out), (Some(76), ""), "{err}");
+    assert!(err.contains("The call may have been done."), "{err}");
+    assert!(!err.contains("Nothing was done"), "{err}");
+}
+
+#[test]
+fn a_command_asks_no_other_mac_what_became_of_it() {
+    let _budget = Budget::take(12);
+    for leaves in [true, false] {
+        let (mut first, second, mac) = three();
+        let before = second.numbers();
+        let since = Instant::now();
+        let c = mac.command(&["say", SLOW]).spawn().unwrap();
+        first.waits_for("it does not run", || first.at("place/runs").exists());
+        joins_another(&mac, &mut first, &second, leaves);
+        let all = said(c);
+        std::fs::write(first.at("place/go"), "").unwrap();
+        nobody_knows(&all);
+        assert_eq!(second.numbers(), before, "it has heard of the call");
+        assert_eq!((first.starts(), second.starts()), (1, 1));
+
+        // Asked for by hand, it goes to the second one, which does not know it. That is not the same as never done.
+        for _ in 0..2 {
+            let mut c = Command::new(mac.at("bin/millryte"));
+            c.args(["call", &number_in(&all.2)])
+                .env_clear()
+                .env("HOME", mac.dir.path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let (code, _, err) = said(c.spawn().unwrap());
+            assert_eq!(code, Some(76), "{err}");
+            assert!(!err.contains("Nothing was done"), "{err}");
+        }
+        would_say_never(&mac, since);
+    }
+}
+
+/// As a program says it that was started before.
+#[test]
+fn nothing_for_the_mac_before_reaches_the_one_that_is_joined_now() {
+    let _budget = Budget::take(12);
+    let (_first, second, mac) = three();
+    let old = between(&mac);
+    let since = Instant::now();
+    mac.leaves();
+    mac.joins(&second);
+    let before = second.numbers();
+    let of = json!({ "number": "a".repeat(32), "age": 1 });
+    // Whether the other Mac would take it is not looked at here.
+    let mut call = of.clone();
+    call["kind"] = json!("command");
+    for line in [
+        json!({ "call": call }),
+        json!({ "ask": of }),
+        json!({ "stop": of }),
+        json!({ "got": of }),
+    ] {
+        let said = hears(&mac, &old, &line);
+        assert_eq!(said["refused"]["code"], "other_mac", "{line} {said}");
+    }
+    assert_eq!(second.numbers(), before);
+    assert_eq!(second.starts(), 1);
+    would_say_never(&mac, since);
+}
+
+#[test]
+fn a_command_whose_mac_is_removed_while_it_runs_does_not_hear_that_nothing_was_done() {
+    let _budget = Budget::take(8);
+    let (hub, mac) = (Mac::new(), Mac::new());
+    mac.joins(&hub);
+    let c = mac.command(&["say", SLOW]).spawn().unwrap();
+    hub.waits_for("it does not run", || hub.at("place/runs").exists());
+    let name = hub.now()["link"]["macs"][0]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    hub.click(&format!("remove {name}"));
+    let all = said(c);
+    std::fs::write(hub.at("place/go"), "").unwrap();
+    nobody_knows(&all);
+    // One that begins after that is refused before anything is done.
+    let (code, _, err) = mac.say("touch wrong");
+    assert_eq!(code, Some(77), "{err}");
+    assert!(err.contains("Nothing was done."), "{err}");
+    assert_eq!(hub.starts(), 1);
+}
+
+/// The numbers belong to this Mac's id. With the same one, the other Mac says what became of the call. With a new key it does not know the
+/// number, and must not be believed.
+#[test]
+fn a_command_whose_mac_was_left_and_joined_again_has_its_answer_unless_the_key_is_new() {
+    let _budget = Budget::take(12);
+    for new_key in [false, true] {
+        let (hub, mac, other) = (Mac::new(), Mac::new(), Mac::new());
+        // So the hub goes on listening once the first one has left it.
+        other.joins(&hub);
+        mac.joins(&hub);
+        std::thread::sleep(Duration::from_millis(2500));
+        let id = || {
+            let text = std::fs::read(mac.at(".millryte/mac.json")).unwrap();
+            serde_json::from_slice::<Value>(&text).unwrap()["id"].take()
+        };
+        let before = id();
+        let c = mac.command(&["say", SLOW]).spawn().unwrap();
+        hub.waits_for("it does not run", || hub.at("place/runs").exists());
+        if new_key {
+            std::fs::remove_file(mac.at(".millryte/mac.key")).unwrap();
+        }
+        mac.leaves();
+        // For a while it is joined to none, and goes on asking.
+        std::thread::sleep(Duration::from_secs(1));
+        mac.joins(&hub);
+        assert_eq!(id() != before, new_key);
+        if new_key {
+            nobody_knows(&said(c));
+            assert_eq!(hub.numbers().len(), 1);
+            std::fs::write(hub.at("place/go"), "").unwrap();
+        } else {
+            std::fs::write(hub.at("place/go"), "").unwrap();
+            assert_eq!(said(c), (Some(0), "done\n".into(), String::new()));
+        }
+        assert_eq!(hub.starts(), 1);
+    }
+}
+
+#[test]
+fn an_agent_tool_asks_no_other_mac_what_became_of_it() {
+    let _budget = Budget::take(12);
+    for leaves in [true, false] {
+        let (mut first, second, mac) = three();
+        let before = second.numbers();
+        std::fs::write(first.at("place/call"), format!("{SLOW} >&2; TEXT=done")).unwrap();
+        std::fs::write(second.at("place/call"), "touch wrong; TEXT=wrong").unwrap();
+        let mut c = mac.command(&["mcp"]).stdin(Stdio::piped()).spawn().unwrap();
+        let mut to = c.stdin.take().unwrap();
+        let mut from = BufReader::new(c.stdout.take().unwrap()).lines();
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "floor_say", "arguments": { "body": "x" } } });
+        let since = Instant::now();
+        writeln!(to, "{call}").unwrap();
+        first.waits_for("it does not run", || first.at("place/runs").exists());
+        joins_another(&mac, &mut first, &second, leaves);
+        let said = from.next().unwrap().unwrap();
+        std::fs::write(first.at("place/go"), "").unwrap();
+        assert!(said.contains("may have been done"), "{said}");
+        assert!(!said.contains("Nothing was done"), "{said}");
+        assert_eq!(second.numbers(), before, "it has heard of the call");
+        assert!(!second.at("place/wrong").exists());
+        would_say_never(&mac, since);
+        drop(to);
+        assert!(c.wait().unwrap().success());
+    }
+}
+
+/// It was made for the first one, with the words and the files that this one takes.
+#[test]
+fn a_call_that_is_tried_again_goes_to_no_other_mac() {
+    let _budget = Budget::take(12);
+    let (first, second, mac) = three();
+    let before = second.numbers();
+    // As while the app starts again.
+    let (at, aside) = (mac.at(".millryte/calls.sock"), mac.at("calls.sock"));
+    std::fs::rename(&at, &aside).unwrap();
+    let mut c = mac.command(&["say", "touch wrong"]);
+    c.env("LAUNCHER_PATIENCE_MS", "40000");
+    let c = c.spawn().unwrap();
+    // It has read which Mac it is for by then.
+    std::thread::sleep(Duration::from_secs(1));
+    mac.leaves();
+    mac.joins(&second);
+    std::fs::rename(&aside, &at).unwrap();
+    let (code, _, err) = said(c);
+    assert_eq!(code, Some(75), "{err}");
+    let why = "broke before the call arrived. Nothing was done. You can run it again.";
+    assert!(err.contains(why), "{err}");
+    assert_eq!((first.starts(), second.starts()), (0, 1));
+    assert_eq!(second.numbers(), before, "it has heard of the call");
+    // A new one goes there.
+    assert_eq!(mac.say("echo there").1, "there\n");
 }

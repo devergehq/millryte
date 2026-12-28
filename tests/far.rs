@@ -12,6 +12,7 @@ use millryte::across::link::{Answers, Road, Socket, Stream};
 use millryte::across::pass;
 use millryte::across::run::{Runner, Tool};
 use millryte::across::serve::Records;
+use millryte::link::speaks::Between;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -145,7 +146,10 @@ impl Stream for Cut {
 }
 
 impl Road for Link {
-    fn open(&self) -> Result<Box<dyn Stream>, Refused> {
+    fn open_to(&self, only: Option<&Between>) -> Result<Box<dyn Stream>, Refused> {
+        if let Some(b) = only {
+            assert_eq!((&*b.this, &*b.records), (LAPTOP, TOWER));
+        }
         let id = self.opened.fetch_add(1, SeqCst);
         if self.down.load(SeqCst) {
             return Err(Refused::new(Code::Unavailable, "Tower cannot be reached"));
@@ -648,7 +652,10 @@ fn if_the_link_stays_away_nobody_knows_and_later_the_number_tells() {
     let (_, after) = s.err.split_once("millryte call ").unwrap();
     let number = &after[..32];
     let look = || said(t.command("millryte", &["call", number]).spawn().unwrap());
-    look().is(69, &["Tower cannot be reached"]);
+    let away = look();
+    away.is(69, &["Tower cannot be reached"]);
+    // That is about the question, and not about the call.
+    assert!(!away.err.contains("Nothing was done"), "{away:?}");
     t.link.up();
     look().is(76, &["still running"]);
     t.writes("go", "");
@@ -679,7 +686,13 @@ enum App {
     Hangs,
     /// Says this after so long.
     Says(u64, String),
+    /// Closes before it has the whole line.
+    Half,
+    /// From before a program said for which Mac it is. Whatever it is sent is put here.
+    Older(Arc<Mutex<Vec<u8>>>),
 }
+
+const OTHER_MAC: &str = "{\"refused\":{\"code\":\"other_mac\",\"text\":\"another one\"}}\n";
 
 /// It does the first with the first connection, and the last with all that are left.
 fn plays(t: &Two, mut does: Vec<App>) {
@@ -694,12 +707,24 @@ fn plays(t: &Two, mut does: Vec<App>) {
             }
             std::thread::spawn(move || {
                 let wait = |ms: &u64| std::thread::sleep(Duration::from_millis(*ms));
-                if !matches!(*does_it, App::Hangs) {
-                    let _ =
-                        c.write_all(b"{\"hello\":{\"link\":1,\"oldest\":1,\"millryte\":\"0\"}}\n");
+                let hello = json!({ "link": 1, "oldest": 1, "millryte": "0" });
+                let hello = match &*does_it {
+                    App::Hangs => String::new(),
+                    App::Older(_) => format!("{}\n", json!({ "hello": hello })),
+                    _ => format!("{}\n", json!({ "hello": hello, "between": true })),
+                };
+                let _ = c.write_all(hello.as_bytes());
+                let mut from = BufReader::new(Socket(&c));
+                let _ = from.read_line(&mut String::new());
+                if matches!(*does_it, App::Half) {
+                    return;
                 }
-                let _ = Socket(&c).read_to_end(&mut vec![]);
+                let mut line = vec![];
+                let _ = from.read_to_end(&mut line);
+                drop(from);
                 match &*does_it {
+                    App::Half => {}
+                    App::Older(sent) => sent.lock().unwrap().extend(line),
                     App::Cuts(ms) => wait(ms),
                     App::Hangs => {}
                     App::Says(ms, text) => {
@@ -710,6 +735,52 @@ fn plays(t: &Two, mut does: Vec<App>) {
             });
         }
     });
+}
+
+/// "Nothing was done" only if the app never had the whole line. It passes on no other, so then no byte has left this Mac.
+#[test]
+fn after_another_mac_was_joined_it_says_that_nothing_was_done_only_if_nothing_had_left() {
+    // More than a socket holds, so whoever writes it notices that nobody takes it.
+    let long = format!(": {}", "x".repeat(300_000));
+    let other = || App::Says(0, OTHER_MAC.into());
+    let never = ["The link to Tower broke before the call arrived. Nothing was done."];
+    let perhaps = ["The link to Tower broke. The call may have been done."];
+    for (does, code, says) in [
+        (vec![other()], 75, never),
+        (vec![App::Half, other()], 75, never),
+        (vec![App::Half, App::Half, other()], 75, never),
+        (vec![App::Cuts(0), other()], 76, perhaps),
+        // Once one of them had it, whatever comes before and after that.
+        (vec![App::Half, App::Cuts(0), other()], 76, perhaps),
+        (vec![App::Cuts(0), App::Half, other()], 76, perhaps),
+    ] {
+        let t = Two::alone();
+        plays(&t, does);
+        let s = t.say(&long);
+        s.is(code, &says);
+        assert_eq!(s.err.contains("Nothing was done"), code == 75, "{s:?}");
+    }
+}
+
+/// An app that is older than this program sends everything to whichever Mac is joined, and does not say so.
+#[test]
+fn an_older_app_is_sent_nothing() {
+    let t = Two::alone();
+    let sent = Arc::new(Mutex::new(vec![]));
+    plays(&t, vec![App::Older(sent.clone())]);
+    t.say(":")
+        .is(78, &["versions that do not fit", "Nothing was done."]);
+    let number = "0".repeat(32);
+    let look = said(t.command("millryte", &["call", &number]).spawn().unwrap());
+    look.is(78, &["versions that do not fit"]);
+    assert!(!look.err.contains("Nothing was done"), "{look:?}");
+    // It was put in the place of the newer one after that had the call.
+    let t = Two::alone();
+    plays(&t, vec![App::Cuts(0), App::Older(sent.clone())]);
+    let s = t.say(":");
+    s.is(76, &["The call may have been done."]);
+    assert!(!s.err.contains("Nothing was done"), "{s:?}");
+    assert_eq!(String::from_utf8_lossy(&sent.lock().unwrap()), "");
 }
 
 /// The words, and that a reader which does not know the newer one still says something true.
@@ -1152,33 +1223,67 @@ fn a_command_ends_as_it_did_whatever_becomes_of_the_confirmation() {
     }
 }
 
-/// It takes the new word for nothing, confirms no ordinary answer, and has the room that it had.
+/// It would ask any Mac for the number of its call, and believe the answer.
 #[test]
-#[ignore = "needs a launcher from before `confirm`, built for tests: OLD_LAUNCHER=<its path> cargo test --test far older -- --ignored"]
-fn an_older_launcher_works_with_this_app_as_before() {
+#[ignore = "needs a launcher from before it said for which Mac it is, such as that of 93b2584, built for tests: OLD_LAUNCHER=<its path> cargo test --test far older_launcher -- --ignored"]
+fn an_older_launcher_is_refused_and_nothing_runs() {
     let old = std::env::var_os("OLD_LAUNCHER").expect("OLD_LAUNCHER");
-    let t = Two::with(Path::new(&old));
+    let t = Two::of(Path::new(&old), &["floor", "drafting-desk"]);
     t.opens_the_app();
-    t.keeps(ROOM - 100_000);
-    for bytes in [30_000, 70_000] {
-        let s = t.say(&format!("head -c {bytes} /dev/zero; exit 3"));
-        assert_eq!((s.code, s.out.len(), &*s.err), (Some(3), bytes, ""));
+    let why = [&*pass::older().text];
+    t.say(":").is(78, &why);
+    let repo = t.repo("bakery");
+    t.exports("new", PLAIN);
+    for args in [&[&EXPORT[..], &["bakery"]].concat()[..], &EXPORT[..3]] {
+        t.drafts(args).is(78, &why);
     }
-    t.heard_of(&[]);
-    t.say(":").is(69, &["Too many answers for this Mac"]);
+    let mut s = Session::connected(&t, "floor");
+    let id = s.call("floor_say", json!({ "body": "x" }));
+    assert_eq!(s.text(id), format!("NO: {}", why[0]));
+    assert_eq!((t.starts(), t.folders(), holds(repo).len()), (0, 0, 0));
+    assert_eq!(t.link.opened.load(SeqCst), 0);
 }
 
-/// It sends the path of a file as a text.
+/// What an app says to a program that was started before its update, and to one whose Mac was removed. Before it has taken the call, nothing
+/// was done. After that nobody knows, whatever kind of call it was.
 #[test]
-#[ignore = "needs a launcher from before files, built for tests: OLD_LAUNCHER=<its path> cargo test --test far older -- --ignored"]
-fn an_older_launcher_hears_that_a_path_cannot_be_opened_there() {
-    let old = std::env::var_os("OLD_LAUNCHER").expect("OLD_LAUNCHER");
-    let t = Two::of(Path::new(&old), &["floor", "review-desk"]);
-    t.opens_the_app();
-    t.puts("a.md", "x");
-    let s = t.review(&["brief", "put", "--review", "7", "--file", "a.md"]);
-    s.is(64, &["Nothing was done."]);
-    assert_eq!((t.starts(), t.folders()), (0, 0));
+fn a_refusal_says_that_nothing_was_done_only_to_the_call_itself() {
+    let removed = Refused::new(
+        Code::NotApproved,
+        "Tower has removed this Mac. Join again, or use this Mac on its own",
+    );
+    for (refused, code, does) in [
+        (removed, 77, "Join again"),
+        (pass::older(), 78, "Open a new session."),
+    ] {
+        let says = || App::Says(0, format!("{}\n", refused.line()));
+        for (first, code) in [(true, code), (false, 76)] {
+            let app = || match first {
+                true => vec![says()],
+                false => vec![App::Cuts(0), says()],
+            };
+            for args in [&["say", ":"][..], &["inbox"], &["inbox", "--wait"]] {
+                let t = Two::alone();
+                plays(&t, app());
+                let s = t.floor(args);
+                s.is(code, &[does]);
+                assert_eq!(s.err.contains("Nothing was done"), first, "{args:?} {s:?}");
+                assert_eq!(
+                    s.err.contains("may have been done"),
+                    !first,
+                    "{args:?} {s:?}"
+                );
+            }
+            let t = Two::alone();
+            plays(&t, app());
+            let mut s = Session::connected(&t, "floor");
+            let id = s.call("floor_say", json!({ "body": "x" }));
+            let no = s.text(id);
+            assert!(no.starts_with("NO: ") && no.contains(does), "{no}");
+            assert_eq!(no.contains("Nothing was done"), first, "{no}");
+            assert_eq!(no.contains("may have been done"), !first, "{no}");
+        }
+    }
 }
 
 #[test]
@@ -1345,12 +1450,12 @@ fn only_the_own_list_starts_a_tool_on_this_mac() {
     assert_eq!(t.link.numbers("call"), before);
 }
 
-/// This word for a refusal ends a command that waits for hours, and says nothing about any other.
+/// While the other Mac stays away, one that waits for hours has other words than any other.
 #[test]
 fn what_the_user_hears_about_repeating_a_command_goes_by_the_own_list() {
     let again = "It changes nothing, so it can be run again.";
     let look = "Look with `floor search` before you repeat it.";
-    let ended = "No longer approved.";
+    let ended = "Start this again when it is back.";
     for (theirs, args, code, says) in [
         (
             "read floor say <BODY>\n",
@@ -1365,7 +1470,7 @@ fn what_the_user_hears_about_repeating_a_command_goes_by_the_own_list() {
             76,
             look,
         ),
-        ("read floor inbox --wait\n", &["inbox", "--wait"], 77, ended),
+        ("read floor inbox --wait\n", &["inbox", "--wait"], 75, ended),
         // Not known to this app, as a whole or in part.
         ("read floor shout <BODY>\n", &["shout", ":"], 76, look),
         (
@@ -1383,9 +1488,11 @@ fn what_the_user_hears_about_repeating_a_command_goes_by_the_own_list() {
     ] {
         let t = Two::alone();
         t.keeps_list(theirs);
-        let no = json!({ "refused": { "code": "not_approved", "text": ended } });
+        let no = json!({ "refused": { "code": "unavailable", "text": "away" } });
         plays(&t, vec![App::Cuts(0), App::Says(0, format!("{no}\n"))]);
-        let s = t.floor(args);
+        let mut c = t.command("floor", args);
+        c.env("LAUNCHER_PATIENCE_MS", "1000");
+        let s = said(c.spawn().unwrap());
         assert_eq!(s.code, Some(code), "{theirs} {s:?}");
         s.is(code, &[says]);
     }
@@ -3206,24 +3313,6 @@ fn on_a_mac_alone_an_export_is_the_same_as_ever() {
     let want = "export --session a --repo nowhere --repo=\n";
     assert_eq!((s.code, &*s.out, &*s.err), (Some(0), want, ""));
     assert_eq!(t.drafts(&["export"]).out, "export\n");
-}
-
-/// It sends the path as a text, and would take the files for something else.
-#[test]
-#[ignore = "needs a launcher from before exports, built for tests: OLD_LAUNCHER=<its path> cargo test --test far older -- --ignored"]
-fn an_older_launcher_exports_nothing_and_hears_what_to_do() {
-    let old = std::env::var_os("OLD_LAUNCHER").expect("OLD_LAUNCHER");
-    let t = Two::of(Path::new(&old), &["floor", "drafting-desk"]);
-    t.opens_the_app();
-    let repo = t.repo("bakery");
-    t.exports("new", PLAIN);
-    for args in [&[&EXPORT[..], &["bakery"]].concat()[..], &EXPORT[..3]] {
-        t.drafts(args).is(
-            64,
-            &["Update Millryte on your Mac, and open a new session. Nothing was done."],
-        );
-    }
-    assert_eq!((t.starts(), t.folders(), holds(repo).len()), (0, 0, 0));
 }
 
 /// With made-up homes on both Macs, and a store that is thrown away.
