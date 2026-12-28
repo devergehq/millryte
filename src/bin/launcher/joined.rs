@@ -70,13 +70,16 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
                         export: came,
                     } => {
                         // First, because the outputs say that the export is there. Without that the other Mac hears nothing either.
-                        if let Some(place) = export.filter(|_| exit == 0) {
-                            if let Err(why) = place.keep(came, &there.name) {
-                                fail(name, &args, &far::not_given(why))
-                            }
-                        }
+                        let kept = export.filter(|_| exit == 0).map(|place| {
+                            place
+                                .keep(came, &there.name)
+                                .unwrap_or_else(|why| fail(name, &args, &far::not_given(why)))
+                        });
                         let folder = folder.unwrap_or_default();
-                        let [out, err] = [out, err].map(|o| places.put_back(&folder, o));
+                        let [out, mut err] = [out, err].map(|o| places.put_back(&folder, o));
+                        if let Some(left) = kept.flatten() {
+                            err.extend(format!("{name}: {left}\n").bytes());
+                        }
                         let all = give(name, exit, &out, &err);
                         // Messages that nobody has read come again. Of anything else, whoever stopped reading wants no more.
                         let confirm = if marks_read { all } else { confirm };

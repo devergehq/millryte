@@ -3199,6 +3199,190 @@ fn nothing_is_written_that_was_not_asked_for_or_that_leads_elsewhere() {
     assert!(holds(t.at("work")).is_empty());
 }
 
+/// This Mac has the limits itself, whatever the other one sends.
+#[test]
+fn as_much_as_may_come_is_written_and_nothing_of_more() {
+    const MOST: usize = 64 << 20;
+    let few = |n: usize| vec![1; n];
+    for (sizes, fits) in [
+        (vec![MOST], true),
+        (few(1000), true),
+        (vec![MOST, 1], false),
+        (few(1001), false),
+    ] {
+        let t = Two::of(
+            Path::new(env!("CARGO_BIN_EXE_launcher")),
+            &["drafting-desk"],
+        );
+        let repo = t.repo("bakery");
+        let file = |(n, size)| json!({ "name": format!("bread/{n}"), "size": size, "modified": 1 });
+        let files: Vec<_> = sizes.iter().enumerate().map(file).collect();
+        let line = json!({ "answer": { "state": "ended", "exit": 0, "stdout": 3, "stderr": 0, "files": files } });
+        let all = "x".repeat(sizes.iter().sum());
+        plays(&t, vec![App::Says(0, format!("{line}\nok\n{all}"))]);
+        let s = t.drafts(&[&EXPORT[..], &["bakery"]].concat());
+        if fits {
+            assert_eq!((s.code, &*s.out, &*s.err), (Some(0), "ok\n", ""));
+            assert_eq!(holds(repo).len(), sizes.len());
+        } else {
+            s.is(74, &["what it wrote there is no export."]);
+            assert!(holds(repo).is_empty());
+        }
+    }
+}
+
+/// Writes 701 files that all say what is in the file `v`.
+const MANY: &str = r#"d="$r/$P/bread"; mkdir -p "$d/s"; V=$(cat v); i=0; while [ $i -lt 700 ]; do echo $V > "$d/s/$i"; i=$((i+1)); done; echo $V > "$d/README.md"; echo ok"#;
+
+impl Two {
+    /// The folder of the exports, with a first one.
+    fn many(&self) -> PathBuf {
+        let desk = PathBuf::from(self.repo("bakery")).join("docs/desk");
+        self.writes("does", &format!("P=docs/desk; {OF_A_COMMAND}{MANY}"));
+        self.writes("v", "0");
+        assert_eq!(self.many_again().code, Some(0));
+        assert_eq!(version(&desk), "0");
+        desk
+    }
+    fn many_again(&self) -> Said {
+        self.drafts(&[&EXPORT[..], &["bakery"]].concat())
+    }
+}
+
+/// What the files of the export say, which has to be all there and of one version.
+#[track_caller]
+fn version(desk: &Path) -> String {
+    let all = holds(desk.join("bread"));
+    assert_eq!(all.len(), 701);
+    assert!(all.iter().all(|f| f.1 == all[0].1), "of two versions");
+    all[0].1.trim().into()
+}
+
+fn beside(desk: &Path) -> Vec<String> {
+    let all = std::fs::read_dir(desk).unwrap().flatten();
+    let all = all.map(|e| e.file_name().into_string().unwrap());
+    all.filter(|n| n != "bread").collect()
+}
+
+#[test]
+fn an_export_that_is_killed_leaves_the_old_one_or_the_new_one_whole() {
+    let t = Two::desks();
+    let desk = t.many();
+    for n in 1..=20 {
+        t.writes("v", &n.to_string());
+        let before = version(&desk);
+        let args = [&EXPORT[..], &["bakery"]].concat();
+        let mut c = t.command("drafting-desk", &args).spawn().unwrap();
+        // From when the writing begins, each time a little later.
+        let begins = format!(".bread.millryte-{}-", c.id());
+        let start = Instant::now();
+        while !beside(&desk).iter().any(|n| n.starts_with(&begins)) {
+            if c.try_wait().unwrap().is_some() {
+                break;
+            }
+            assert!(start.elapsed() < LONG, "it does not begin to write");
+        }
+        std::thread::sleep(Duration::from_micros(n * n * 1000));
+        let _ = c.kill();
+        c.wait().unwrap();
+        let after = version(&desk);
+        assert!(after == before || after == n.to_string(), "{after}");
+    }
+    t.writes("v", "last");
+    assert_eq!(t.many_again().code, Some(0));
+    assert_eq!(version(&desk), "last");
+    assert_eq!(beside(&desk), Vec::<String>::new());
+}
+
+#[test]
+fn whoever_reads_an_export_while_others_replace_it_always_finds_one() {
+    let t = Two::desks();
+    let desk = t.many();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (stops, readme) = (stop.clone(), desk.join("bread/README.md"));
+    let reads = std::thread::spawn(move || {
+        let (mut looked, mut missing) = (0, 0);
+        while !stops.load(SeqCst) {
+            looked += 1;
+            missing += u64::from(!readme.exists());
+        }
+        (looked, missing)
+    });
+    for n in 1..4 {
+        t.writes("v", &n.to_string());
+        let args = [&EXPORT[..], &["bakery"]].concat();
+        let start = || t.command("drafting-desk", &args).spawn().unwrap();
+        let all: Vec<_> = (0..4).map(|_| start()).collect();
+        for c in all {
+            let s = said(c);
+            assert_eq!((s.code, &*s.err), (Some(0), ""), "{s:?}");
+        }
+        assert_eq!(version(&desk), n.to_string());
+    }
+    stop.store(true, SeqCst);
+    let (looked, missing) = reads.join().unwrap();
+    assert!(looked > 100, "{looked}");
+    assert_eq!(missing, 0);
+    assert_eq!(beside(&desk), Vec::<String>::new());
+}
+
+#[test]
+fn what_cannot_be_deleted_of_an_old_export_is_said_and_stops_no_other() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Two::desks();
+    let repo = t.repo("bakery");
+    let desk = PathBuf::from(&repo).join("docs/desk");
+    let mode = |folder: &Path, mode| {
+        std::fs::set_permissions(folder.join("mine"), PermissionsExt::from_mode(mode)).unwrap()
+    };
+    let lock = || {
+        t.puts("bakery/docs/desk/bread/mine/a", "mine");
+        mode(&desk.join("bread"), 0o555);
+    };
+    let one_left = |said: &str| {
+        let [left] = &beside(&desk)[..] else {
+            panic!("{:?}", beside(&desk))
+        };
+        assert!(
+            said.contains(&format!("The rest is in `{}/{left}`.", desk.display())),
+            "{said}"
+        );
+        let left = desk.join(left);
+        assert_eq!(
+            std::fs::read_to_string(left.join("mine/a")).unwrap(),
+            "mine"
+        );
+        mode(&left, 0o755);
+        std::fs::remove_dir_all(left).unwrap();
+    };
+    t.exports("old", PLAIN);
+    let args = [&EXPORT[..], &["bakery"]].concat();
+    assert_eq!(t.drafts(&args).code, Some(0));
+    lock();
+    let s = t.drafts(&args);
+    s.is(0, &["drafting-desk: The export is written, but "]);
+    assert!(s.out.starts_with("It is in "), "{s:?}");
+    // The next one tries again, and says the same.
+    let again = t.drafts(&args);
+    assert_eq!((again.code, &again.err), (Some(0), &s.err));
+    one_left(&s.err);
+
+    t.exports("new", "");
+    let mut agent = Session::new(&t, "millryte");
+    agent.open();
+    let with = json!({ "session": "bread", "repo": repo });
+    lock();
+    let id = agent.call("drafting_export", with.clone());
+    let r = agent.answer(id);
+    assert!(r["isError"] != true, "{r}");
+    assert_eq!(r["content"].as_array().unwrap().len(), 2, "{r}");
+    // With the rest still there.
+    let id = agent.call("drafting_export", with);
+    assert!(agent.text(id).starts_with("wrote "));
+    one_left(r["content"][1]["text"].as_str().unwrap());
+    assert_eq!(holds(&desk), package("new"));
+}
+
 /// The user has named the session or project, and only the folder of that is replaced.
 #[test]
 fn a_folder_that_was_not_named_stays_whatever_the_tool_wrote() {

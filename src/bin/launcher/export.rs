@@ -19,6 +19,10 @@ use std::io::{Error, ErrorKind, Result as Io, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// How many exports this process has begun. An agent's connection can write many, also two at once.
+static BEGUN: AtomicU64 = AtomicU64::new(0);
 
 /// Where an export goes.
 #[derive(Debug)]
@@ -132,7 +136,8 @@ impl Place {
     }
 
     /// Writes what has come. If that does not work, the text says so, and that the tool did its part all the same.
-    pub fn keep(&self, export: Export, there: &str) -> Result<(), String> {
+    /// If it does, there can be something to say, too: what is left of an old package.
+    pub fn keep(&self, export: Export, there: &str) -> Result<Option<String>, String> {
         let too_large = matches!(export, Export::TooLarge(_));
         let why = match export {
             Export::Files(files) => {
@@ -141,7 +146,7 @@ impl Place {
                 match one_folder(&names).filter(|n| self.name.as_deref() == Some(*n)) {
                     Some(name) => {
                         match self.write(name, &files, &mut || {}) {
-                            Ok(()) => return Ok(()),
+                            Ok(left) => return Ok(self.says_left(&left)),
                             Err(e) => {
                                 let (named, parts) =
                                     (self.named.trim_end_matches('/'), self.parts.join("/"));
@@ -173,6 +178,18 @@ impl Place {
         Err(format!(
             "This ran on {there}, {why}. What was there before is unchanged. {shows}{then}"
         ))
+    }
+
+    /// Something of the user's can be in it, so this never says just to delete it.
+    fn says_left(&self, left: &[String]) -> Option<String> {
+        let place = format!("{}{}", self.before(), self.parts.join("/"));
+        let left: Vec<_> = left.iter().map(|n| format!("`{place}/{n}`")).collect();
+        (!left.is_empty()).then(|| {
+            format!(
+                "The export is written, but not all of an older one could be deleted. The rest is in {}. Look into it before you delete it.",
+                left.join(" and ")
+            )
+        })
     }
 
     /// A folder, or a file in a worktree.
@@ -213,15 +230,28 @@ impl Place {
         }
     }
 
-    /// Whole, or not at all. A test can do something `between` the writing and the second look.
-    fn write(&self, name: &str, files: &[(String, Vec<u8>)], between: &mut dyn FnMut()) -> Io<()> {
+    /// Whole, or not at all. A test can do something `between` the writing and the second look. Gives the names of what is left of older ones
+    /// and cannot be deleted.
+    fn write(
+        &self,
+        name: &str,
+        files: &[(String, Vec<u8>)],
+        between: &mut dyn FnMut(),
+    ) -> Io<Vec<String>> {
         let desk = self.desk()?;
         self.may_go(&desk, name)?;
         let begins = format!(".{name}.millryte-");
-        remove_left(&desk, &begins);
-        let new = format!("{begins}{}", std::process::id());
-        remove(&desk, &new)?;
-        let written = make(&desk, &new).and_then(|()| {
+        let mut left = remove_left(&desk, &begins);
+        // One that is there already is not touched: it can be left from before, or another export of this process writes it.
+        let (new, made) = loop {
+            let n = BEGUN.fetch_add(1, Ordering::Relaxed);
+            let new = format!("{begins}{}-{n}", std::process::id());
+            match make(&desk, &new) {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                made => break (new, made),
+            }
+        };
+        let written = made.and_then(|()| {
             let to = open(&desk, &new, false)?;
             files.iter().try_for_each(|(name, all)| put(&to, name, all))
         });
@@ -230,11 +260,11 @@ impl Place {
             self.is_still(&desk)?;
             self.exchange(&desk, name, &new)
         });
-        // The old one, or what was begun. What cannot be deleted now is deleted by the next export. If it is neither, it stays.
-        if self.may_go(&desk, &new).is_ok() {
-            let _ = remove(&desk, &new);
+        // The old one, or what was begun. If it is neither, it stays.
+        if self.may_go(&desk, &new).is_ok() && remove(&desk, &new).is_err() {
+            left.push(new);
         }
-        done
+        done.map(|()| left)
     }
 
     /// The second look, at all that was looked at before anything was sent.
@@ -423,20 +453,23 @@ fn remove(folder: &File, name: &str) -> Io<()> {
     done(unsafe { libc::unlinkat(folder.as_raw_fd(), name.as_ptr(), flags) })
 }
 
-/// What one that was killed has left there.
-fn remove_left(desk: &File, begins: &str) {
+/// What processes that have ended have left there. Gives the names of what cannot be deleted.
+fn remove_left(desk: &File, begins: &str) -> Vec<String> {
+    let mut left = vec![];
     for name in entries(desk).unwrap_or_default() {
-        let id = name
-            .strip_prefix(begins)
-            .and_then(|id| id.parse::<i32>().ok());
+        let ours = name.strip_prefix(begins).and_then(|n| n.split_once('-'));
+        let id = ours.filter(|(_, n)| n.parse::<u64>().is_ok());
+        let id = id.and_then(|(id, _)| id.parse::<i32>().ok());
         let Some(id) = id.filter(|id| *id > 0) else {
             continue;
         };
         let gone = done(unsafe { libc::kill(id, 0) });
-        if gone.is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH)) {
-            let _ = remove(desk, &name);
+        let gone = gone.is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH));
+        if gone && remove(desk, &name).is_err() {
+            left.push(name);
         }
     }
+    left
 }
 
 #[cfg(test)]
@@ -536,14 +569,51 @@ mod tests {
         let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
         let gone = child.id();
         child.wait().unwrap();
-        let left = |id: u32| desk.join(format!(".bread.millryte-{id}"));
+        let left = |id: u32| desk.join(format!(".bread.millryte-{id}-0"));
         let parent = std::os::unix::process::parent_id();
-        for folder in [left(gone), left(parent), desk.join(".bread.millryte-x")] {
+        // Not made by this app.
+        let other = desk.join(format!(".bread.millryte-{gone}-x"));
+        for folder in [&left(gone), &left(parent), &other] {
             fs::create_dir_all(folder.join("a")).unwrap();
         }
         command(&at).write("bread", &new(), &mut || {}).unwrap();
         assert!(!left(gone).exists());
-        assert!(left(parent).exists() && desk.join(".bread.millryte-x").exists());
+        assert!(left(parent).exists() && other.exists());
+    }
+
+    /// The process stays the same, as with an agent's connection.
+    #[test]
+    fn what_cannot_be_deleted_is_said_and_holds_up_no_later_export() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, at) = repo();
+        let desk = at.join("repo/docs/desk");
+        let locked = |folder: &Path, mode| {
+            fs::set_permissions(folder.join("mine"), fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let place = tool(&at).unwrap();
+        let keep = || place.keep(Export::Files(new()), "Tower").unwrap();
+        assert_eq!(keep(), None);
+        let mut said = vec![];
+        for _ in 0..2 {
+            fs::create_dir(desk.join("bread/mine")).unwrap();
+            fs::write(desk.join("bread/mine/a"), "mine").unwrap();
+            locked(&desk.join("bread"), 0o555);
+            let text = keep().unwrap();
+            let folder = PathBuf::from(text.split('`').nth(1).unwrap());
+            assert_eq!(folder.parent(), Some(&*desk));
+            assert!(all(&folder).contains(&"mine/a: mine".to_string()));
+            assert!(text.ends_with("Look into it before you delete it."));
+            assert_eq!(text.lines().count(), 1);
+            said.push(folder);
+            assert_eq!(
+                all(&desk.join("bread")),
+                ["README.md: new", "sheets/S-1.md: one"]
+            );
+            // Said once by this process.
+            assert_eq!(keep(), None);
+        }
+        assert_ne!(said[0], said[1]);
+        said.iter().for_each(|folder| locked(folder, 0o755));
     }
 
     #[test]
