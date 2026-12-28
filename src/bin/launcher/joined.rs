@@ -9,6 +9,7 @@ use super::{become_it, patience, wait, Lock, CALLER, OURS, WRONG_USE};
 use serde_json::{json, Value};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicPtr, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 /// How long a command may wait for its start, both Macs together.
@@ -41,7 +42,11 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
                 drop(held.take());
                 let marks_read = sent.marks_read;
                 let call = call(name, sent, start);
-                match far.call(&call) {
+                let stopped = (!call.waits).then(|| Stopped::says(name, there, &call.number));
+                let end = far.call(&call);
+                // The answer is there. While it is written, nothing may be said about it.
+                drop(stopped);
+                match end {
                     End::Ran { exit, out, err } => {
                         give(name, exit, &out, &err);
                         if marks_read {
@@ -143,6 +148,53 @@ fn call(tool: &str, sent: Sent, start: Instant) -> Call {
         tries: Tries::Each(patience(if sent.waits { 120 } else { 60 })),
         waits: sent.waits,
         look: look.into(),
+    }
+}
+
+/// While it is there, Ctrl-C says that the command may go on without this one. One that waits is ended by its own Mac.
+struct Stopped;
+
+/// Made before, and never given back: a signal can come at any moment.
+static STOPPED: AtomicPtr<String> = AtomicPtr::new(std::ptr::null_mut());
+
+extern "C" fn stopped(signal: libc::c_int) {
+    // Only what is allowed while anything else is interrupted: no memory is taken, and no lock.
+    if far::SENT.load(SeqCst) {
+        if let Some(s) = unsafe { STOPPED.load(SeqCst).as_ref() } {
+            unsafe { libc::write(2, s.as_ptr().cast(), s.len()) };
+        }
+    }
+    // It ends as it would have without this.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
+impl Stopped {
+    fn says(name: &str, there: &Mac, number: &str) -> Stopped {
+        let there = &there.name;
+        let text = format!("{name}: Stopped waiting. The command may still be running on {there}. `millryte call {number}` says what became of it.\n");
+        STOPPED.store(Box::leak(Box::new(text)), SeqCst);
+        far::SENT.store(false, SeqCst);
+        let ours = stopped as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        unsafe {
+            // Whoever started this can have switched it off, as `nohup` does for another one.
+            if libc::signal(libc::SIGINT, ours) == libc::SIG_IGN {
+                libc::signal(libc::SIGINT, libc::SIG_IGN);
+            }
+        }
+        Stopped
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        unsafe {
+            if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_IGN {
+                libc::signal(libc::SIGINT, libc::SIG_IGN);
+            }
+        }
     }
 }
 

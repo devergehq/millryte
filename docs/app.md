@@ -205,7 +205,10 @@ the link to the app, and notices a command that was replaced. Nothing puts the c
 
 - The words are read by the list that the other Mac sent the last time, in `~/.millryte/mcp/commands.json`, or by that of this app. Only if a command is not in it, or is
   refused there, is the list asked for, and the command tried once more. A refusal means that nothing was done.
-- It takes in `list.rs`, `socket.rs` and `speaks.rs` of the library as files, too, so that each rule is written once.
+- After Ctrl-C it says that the command may go on over there, if it was sent and does not wait for anything.
+- If the app hangs after it has taken a call, that looks the same as a command that runs long, and the launcher waits on.
+- It takes in `asks.rs`, `list.rs`, `socket.rs` and `speaks.rs` of the library as files, too, so that each rule is written once. By `asks.rs` it refuses a
+  call that is too long, and leaves out a name that the other Mac would refuse.
 - `tests/far.rs` has both Macs in two folders, and a link between them that breaks where a test wants it to. `tests/across.rs` has two whole apps
   and the real link, and kills an app at each step.
 
