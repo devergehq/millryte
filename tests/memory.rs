@@ -148,8 +148,8 @@ fn one_mac_can_only_take_so_much_memory() {
     );
     std::fs::write(p.dir.path().join("call"), script).unwrap();
     let of = |n| {
-        let body = json!({ "body": vec![0; 58_000] });
-        let of = json!({ "kind": "tool", "command": "floor_say", "arguments": body });
+        let body = json!({ "follow": vec![0; 58_000] });
+        let of = json!({ "kind": "tool", "command": "floor_join", "arguments": body });
         call(n, of).to_string()
     };
     let all: Vec<String> = (10..18).map(of).collect();
