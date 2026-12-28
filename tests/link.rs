@@ -4,7 +4,8 @@
 use millryte::link::net::{self, Endpoint, Id, Key};
 use millryte::link::wire::{self, why, Line, Lines};
 use millryte::link::{
-    find, keep, words, Asking, Joining, Link, LinkState, LinkStatus, NotJoined, Pace, Update, With,
+    find, keep, words, Answered, Asking, Joining, Link, LinkState, LinkStatus, NotJoined, Pace,
+    Update, With,
 };
 use quinn::{Connection, SendStream};
 use std::io::Read;
@@ -101,6 +102,10 @@ impl Mac {
         })
     }
 
+    fn same(&self, yes: bool) {
+        assert_eq!(self.link.same_number(&self.number(), yes), Answered::InTime);
+    }
+
     fn failed(&self) -> NotJoined {
         self.until("it did not fail", |s| match &s.joining {
             Some(Joining::Failed { why, .. }) => Some(why.clone()),
@@ -123,7 +128,7 @@ impl Mac {
         assert_eq!(q.number, n);
         assert_eq!(q.name, self.name);
         other.link.answer(q.ticket, true);
-        self.link.same_number(true);
+        self.same(true);
         self.state(LinkState::Connected);
         other.until("not on the list", |s| {
             s.macs
@@ -374,6 +379,14 @@ fn removing_cuts_off_also_when_it_cannot_be_saved() {
     hub.link.remove(&mac.id());
     mac.state(LinkState::Removed);
     assert!(hub.now().wrong.unwrap().contains("could not be saved"));
+    hub.link.seen();
+    assert!(
+        hub.now().wrong.is_some(),
+        "it cannot be put away while it is still so"
+    );
+    hub.link.let_join();
+    assert!(hub.now().stays && hub.now().wrong.is_some());
+    hub.link.stop_letting();
     closed(0o700);
     becomes("not saved later", || {
         !std::fs::read_to_string(keep::file(hub.dir.path()))
@@ -381,6 +394,15 @@ fn removing_cuts_off_also_when_it_cannot_be_saved() {
             .contains("Laptop")
     });
     becomes("still says so", || hub.link.status().is_none());
+}
+
+#[test]
+fn a_list_that_cannot_be_read_is_said_and_stays() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(keep::file(d.path()), "not a list").unwrap();
+    let link = start(d.path(), free(), "Studio", PACE);
+    let now = link.status().unwrap();
+    assert!(now.broken && now.stays && now.wrong.is_some() && !now.listens);
 }
 
 #[test]
@@ -427,13 +449,13 @@ fn it_needs_a_yes_on_both_screens() {
         hub.now().macs.is_empty() && mac.now().joined.is_none(),
         "one yes is not enough"
     );
-    mac.link.same_number(false);
+    mac.same(false);
     hub.until("still asks", |s| s.asking.is_empty().then_some(()));
     assert!(hub.now().macs.is_empty());
     // Yes here, and refused there.
     mac.link.join(&hub.at()).unwrap();
     mac.number();
-    mac.link.same_number(true);
+    mac.same(true);
     hub.link.answer(hub.question().ticket, false);
     assert_eq!(mac.failed(), NotJoined::Refused);
     // Whoever was refused cannot ask again this time.
@@ -458,8 +480,8 @@ fn two_macs_that_ask_at_once_have_a_number_each_and_one_click_answers_one() {
         (&of("First").number, &of("Second").number),
         (&a.number(), &b.number())
     );
-    a.link.same_number(true);
-    b.link.same_number(true);
+    a.same(true);
+    b.same(true);
     hub.link.answer(of("Second").ticket, true);
     b.state(LinkState::Connected);
     assert_eq!(hub.now().macs.len(), 1);
@@ -481,14 +503,159 @@ fn a_second_request_takes_the_place_of_the_first_and_an_old_click_does_not_count
     hub.until("still asks", |s| s.asking.is_empty().then_some(()));
     mac.link.join(&hub.at()).unwrap();
     let new = hub.question();
+    mac.number();
+    assert_eq!(
+        mac.link.same_number(&old.number, true),
+        Answered::Over,
+        "the number of before"
+    );
     assert_ne!((old.ticket, &old.number), (new.ticket, &new.number));
     mac.number();
-    mac.link.same_number(true);
-    hub.link.answer(old.ticket, true);
+    mac.same(true);
+    assert_eq!(hub.link.answer(old.ticket, true), Answered::Over);
     std::thread::sleep(Duration::from_millis(300));
     assert!(hub.now().macs.is_empty());
     hub.link.answer(new.ticket, true);
     mac.state(LinkState::Connected);
+}
+
+/// The rows of an open menu are as old as the menu. A no that comes after both have said yes has not kept the other Mac out, and "nothing
+/// was changed" would be wrong.
+#[test]
+fn a_no_that_comes_after_the_approval_says_that_the_mac_is_in() {
+    let (hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    hub.link.let_join();
+    mac.link.join(&hub.at()).unwrap();
+    let q = hub.question();
+    mac.number();
+    assert_eq!(hub.link.answer(q.ticket, true), Answered::InTime);
+    mac.same(true);
+    mac.state(LinkState::Connected);
+    let laptop = Answered::Already("Laptop".into());
+    assert_eq!(hub.link.answer(q.ticket, false), laptop);
+    let studio = Answered::Already("Studio".into());
+    assert_eq!(mac.link.stop_joining(), studio);
+    assert_eq!(mac.link.same_number(&q.number, false), studio);
+    assert_eq!(hub.now().macs.len(), 1);
+    // Taken off since: then nothing has come of it.
+    hub.link.remove(&hub.now().macs[0].id);
+    assert_eq!(hub.link.answer(q.ticket, false), Answered::Over);
+}
+
+#[test]
+fn a_yes_to_the_number_can_be_taken_back_until_the_other_mac_has_approved() {
+    let (hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    hub.link.let_join();
+    mac.link.join(&hub.at()).unwrap();
+    let q = hub.question();
+    mac.same(true);
+    assert_eq!(mac.link.same_number(&q.number, false), Answered::InTime);
+    hub.until("still asks", |s| s.asking.is_empty().then_some(()));
+    assert_eq!(hub.link.answer(q.ticket, true), Answered::Over);
+    assert!(hub.now().macs.is_empty() && mac.link.status().is_none());
+}
+
+/// How this Mac gives up a join after the user has said that the numbers are the same.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GivesUp {
+    AnotherNumber,
+    StopJoining,
+    TimeIsUp,
+}
+
+/// Laptop gives up at the moment when `hub` approves it: first a little before, and later with each round. It is on its way to join, and
+/// nobody has answered yet. Whether it has joined all the same.
+fn gives_up_while_it_is_approved(mac: &Mac, hub: &Mac, how: GivesUp, round: u32) -> bool {
+    let q = hub.question();
+    mac.number();
+    let shown = Instant::now();
+    mac.same(true);
+    let said = std::thread::scope(|t| {
+        if how == GivesUp::TimeIsUp {
+            // It counts from the moment when the number was shown there.
+            let end = shown + mac.pace.people + Duration::from_millis(2) * round;
+            let before = Duration::from_millis(15);
+            std::thread::sleep(end.saturating_duration_since(Instant::now() + before));
+            hub.link.answer(q.ticket, true);
+            return None;
+        }
+        t.spawn(|| hub.link.answer(q.ticket, true));
+        // Saving and the way over the network take a few milliseconds.
+        std::thread::sleep(Duration::from_micros(700) * round);
+        Some(match how {
+            GivesUp::AnotherNumber => mac.link.same_number(&q.number, false),
+            _ => mac.link.stop_joining(),
+        })
+    });
+    becomes("it does not end", || {
+        let now = mac.link.status().and_then(|s| s.joining);
+        matches!(now, None | Some(Joining::Failed { .. }))
+    });
+    // What is still on its way arrives.
+    std::thread::sleep(Duration::from_millis(300));
+    let to = mac.link.status().and_then(|s| s.joined);
+    let joined = to.is_some_and(|j| j.name == hub.name && j.host == hub.at());
+    match said {
+        Some(Answered::Already(name)) => assert!(joined && name == hub.name, "{how:?} {round}"),
+        // Before, it can have been joined to this very Mac.
+        Some(Answered::InTime) => {}
+        Some(Answered::Over) => panic!("{how:?} {round}: over"),
+        None => {}
+    }
+    joined
+}
+
+fn each_way(rounds: u32, f: impl Fn(GivesUp, u32, Pace) + Sync) {
+    let short = Pace {
+        people: Duration::from_secs(3),
+        ..PACE
+    };
+    std::thread::scope(|t| {
+        let f = &f;
+        t.spawn(move || (0..rounds).for_each(|n| f(GivesUp::AnotherNumber, n, PACE)));
+        t.spawn(move || (0..rounds).for_each(|n| f(GivesUp::StopJoining, n, PACE)));
+        t.spawn(move || (0..rounds.min(4)).for_each(|n| f(GivesUp::TimeIsUp, n, short)));
+    });
+}
+
+/// Whoever comes first, both Macs have to agree in the end.
+#[test]
+fn giving_up_at_the_moment_of_the_approval_leaves_both_macs_agreed() {
+    each_way(12, |how, round, pace| {
+        let (hub, mac) = (Mac::new("Studio"), Mac::with("Laptop", pace));
+        hub.link.let_join();
+        mac.link.join(&hub.at()).unwrap();
+        let joined = gives_up_while_it_is_approved(&mac, &hub, how, round);
+        let on = hub.link.status().is_some_and(|s| !s.macs.is_empty());
+        assert_eq!(on, joined, "{how:?} {round}");
+    });
+}
+
+/// It is still joined by its old entry, so the other Mac must not take it off the list.
+#[test]
+fn giving_up_a_second_join_to_the_same_mac_keeps_the_first() {
+    each_way(4, |how, round, pace| {
+        let (mut hub, mac) = (Mac::new("Studio"), Mac::with("Laptop", pace));
+        mac.joins(&hub);
+        joins_while_the_old_link_comes_back(&mut hub, &mac, None);
+        gives_up_while_it_is_approved(&mac, &hub, how, round);
+        assert_eq!(hub.now().macs.len(), 1, "{how:?} {round}");
+        mac.state(LinkState::Connected);
+    });
+}
+
+#[test]
+fn giving_up_a_join_to_another_mac_keeps_the_link_to_the_first() {
+    each_way(4, |how, round, pace| {
+        let (mut old, new) = (Mac::new("Studio"), Mac::new("Mini"));
+        let mac = Mac::with("Laptop", pace);
+        mac.joins(&old);
+        joins_while_the_old_link_comes_back(&mut old, &mac, Some(&new));
+        let joined = gives_up_while_it_is_approved(&mac, &new, how, round);
+        let has = |m: &Mac| m.link.status().is_some_and(|s| !s.macs.is_empty());
+        assert_eq!((has(&new), has(&old)), (joined, !joined), "{how:?} {round}");
+        mac.state(LinkState::Connected);
+    });
 }
 
 /// Without a limit, somebody in the middle could begin again and again until the number is the one on the other screen, and hang up
@@ -965,6 +1132,8 @@ fn a_port_that_another_program_has_is_said_also_if_only_the_greeting_needs_it() 
     hub.link.let_join();
     let wrong = hub.until("not a word", |s| s.wrong.clone());
     assert_eq!(wrong, words::port_taken(hub.port));
+    let now = hub.now();
+    assert!(now.port_taken && now.stays && !now.broken);
     drop(other);
     hub.until("still says so", |s| s.wrong.is_none().then_some(()));
     greeting(hub.port);
@@ -1047,7 +1216,7 @@ fn joining_the_same_mac_again_while_the_old_link_comes_back_keeps_it_joined() {
     let (q, n) = (hub.question(), mac.number());
     assert_eq!(q.number, n);
     hub.link.answer(q.ticket, true);
-    mac.link.same_number(true);
+    mac.same(true);
     mac.until("still joining", |s| s.joining.is_none().then_some(()));
     let end = Instant::now() + Duration::from_secs(3);
     while Instant::now() < end {
@@ -1068,7 +1237,7 @@ fn joining_another_mac_says_goodbye_to_the_one_before() {
     mac.joins(&hub);
     joins_while_the_old_link_comes_back(&mut hub, &mac, Some(&new));
     new.link.answer(new.question().ticket, true);
-    mac.link.same_number(true);
+    mac.same(true);
     new.until("not on the list", |s| s.macs.first().map(|_| ()));
     becomes("still on the list of the one before", || {
         hub.link.status().is_none()
@@ -1088,7 +1257,7 @@ fn a_join_that_cannot_be_saved_here_is_none_there_either() {
         |m| std::fs::set_permissions(mac.dir.path(), PermissionsExt::from_mode(m)).unwrap();
     closed(0o500);
     hub.link.answer(q.ticket, true);
-    mac.link.same_number(true);
+    mac.same(true);
     mac.until("no word", |s| match &s.joining {
         Some(Joining::Failed { why, .. }) => {
             assert!(matches!(why, NotJoined::NotSaved(_)), "{why:?}");
@@ -1250,7 +1419,7 @@ fn a_mac_that_stays_joined_after_a_join_that_failed_stays_on_the_list() {
         |m| std::fs::set_permissions(mac.dir.path(), PermissionsExt::from_mode(m)).unwrap();
     closed(0o500);
     hub.link.answer(q.ticket, true);
-    mac.link.same_number(true);
+    mac.same(true);
     mac.until("no word", |s| {
         matches!(
             &s.joining,
