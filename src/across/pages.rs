@@ -25,7 +25,8 @@ const LINE: usize = 64 << 10;
 /// How much is read ahead, in pieces. The rulebook answers one after the other, and a slow link must not hold it up.
 const PIECE: usize = 64 << 10;
 const AHEAD: usize = 16;
-/// Until a tool has taken a request. That is no wait for its answer.
+/// Until a tool has taken a request. That is no wait for its answer. **No test sees this limit or the next one:** a tool on the same Mac
+/// takes a request at once, and macOS loses such an end only now and then.
 const TAKES: Duration = Duration::from_secs(30);
 /// Between two looks whether the tool has closed a connection. macOS does not always wake one that waits for that.
 const LOOK: Duration = Duration::from_secs(5);
@@ -209,8 +210,6 @@ fn ask(reading: &Reading, at: &At) -> Io<TcpStream> {
 enum Body {
     Of(u64),
     Chunked,
-    /// The tool closes the connection.
-    ToEnd,
 }
 
 /// What the tool says, up to its body. **By the same rules as a request.** An answer that breaks one is an error as a whole.
@@ -230,22 +229,23 @@ fn answer(from: &mut impl BufRead, method: &str) -> Io<(u16, Vec<Header>, Body)>
         let same = headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name));
         same.map(|(_, v)| v.as_str()).collect()
     };
+    let none = method == "HEAD" || status == 204 || status == 304;
     let body = match (&all("transfer-encoding")[..], &all("content-length")[..]) {
-        ([], []) => Body::ToEnd,
+        ([], []) if none => Body::Of(0),
         ([], [n]) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
             Body::Of(n.parse().map_err(|_| wrong())?)
         }
         ([how], []) if how.eq_ignore_ascii_case("chunked") => Body::Chunked,
-        // Two that contradict each other, or one that is not known.
+        // Two that contradict each other, or one that is not known. Or none: where such a body ends, only the end of the connection would
+        // show, and that is the same if the tool has crashed in the middle. The four tools always say it.
         _ => return Err(wrong()),
     };
-    let none = method == "HEAD" || status == 204 || status == 304;
     let headers = headers.into_iter().filter(|(n, _)| !is_ours(n)).collect();
     Ok((status, headers, if none { Body::Of(0) } else { body }))
 }
 
 impl Body {
-    /// `None` if only its end shows it.
+    /// `None` if it comes in chunks: then only its end shows it.
     fn size(self) -> Option<u64> {
         match self {
             Body::Of(n) => Some(n),
@@ -257,15 +257,6 @@ impl Body {
     fn pass(self, from: &mut impl BufRead, mut to: impl FnMut(&[u8]) -> Io<()>) -> Io<()> {
         match self {
             Body::Of(n) => pieces(from, n, &mut to),
-            Body::ToEnd => loop {
-                let piece = from.fill_buf()?;
-                if piece.is_empty() {
-                    return Ok(());
-                }
-                let n = piece.len();
-                to(piece)?;
-                from.consume(n);
-            },
             Body::Chunked => loop {
                 let wrong = || Error::from(ErrorKind::InvalidData);
                 let size = line(from, &mut 1024)?;
@@ -367,7 +358,7 @@ mod tests {
     fn a_page_comes_from_the_tool_as_it_says_it() {
         let (floor, asked) = says(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: a=1; HttpOnly\r\nset-cookie: b=2\r\n\
-             Content-Length: 5\r\nConnection: close\r\nMillryte-Says: done\r\n\r\nhello and more",
+             Content-Length: 5\r\nConnection: close\r\nMillryte-Says: done\r\nmillryte-later: a\r\n\r\nhello and more",
         );
         let p = Place::showing(floor);
         let (said, body) = p.ask(get("GET", "/wall?a=1"));
@@ -389,7 +380,6 @@ mod tests {
     #[test]
     fn a_body_is_read_to_its_end_however_that_is_shown() {
         for (method, says_it, size, body) in [
-            ("GET", "200 OK\r\n\r\nto the end", None, "to the end"),
             (
                 "GET",
                 "404 No\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\nA;x=y\r\n0123456789\r\n0\r\nX: y\r\n\r\nmore",
@@ -425,6 +415,9 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: +1\r\n\r\na",
             "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
+            // Nobody could tell this from one that was cut off.
+            "HTTP/1.1 200 OK\r\n\r\nhalf of a pa",
+            "HTTP/1.1 200 OK\r\n\r\n",
         ] {
             let (floor, asked) = says(bad);
             let p = Place::showing(floor);
@@ -508,9 +501,10 @@ mod tests {
         let (go, wait) = channel::<()>();
         let wait = Mutex::new(wait);
         let (floor, _asked) = tool(move |c| {
-            c.write_all(b"HTTP/1.1 200 OK\r\n\r\nfirst\n").unwrap();
+            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            write!(c, "{head}6\r\nfirst\n\r\n").unwrap();
             let _ = wait.lock().unwrap().recv_timeout(LONG);
-            let _ = c.write_all(b"second\n");
+            let _ = c.write_all(b"7\r\nsecond\n\r\n0\r\n\r\n");
         });
         let p = Place::showing(floor);
         let mut s = p.open(LAPTOP);
@@ -584,6 +578,57 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_is_let_go_of_when_nobody_reads_its_page_any_more() {
+        let (go, wait) = channel::<()>();
+        let (tell, closed) = channel();
+        let wait = Mutex::new(wait);
+        let (floor, _asked) = tool(move |c| {
+            let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            write!(c, "{head}6\r\nfirst\n\r\n").unwrap();
+            let _ = wait.lock().unwrap().recv_timeout(LONG);
+            // Only this shows that the reader is gone. After it the tool is silent for good.
+            let _ = c.write_all(b"7\r\nsecond\n\r\n");
+            c.set_read_timeout(Some(LONG / 2)).unwrap();
+            let n = c.read(&mut [0; 1]);
+            let _ = tell
+                .send(matches!(n, Ok(0)) || n.is_err_and(|e| e.kind() != ErrorKind::WouldBlock));
+        });
+        let p = Place::showing(floor);
+        let mut s = p.open(LAPTOP);
+        s.set_read_timeout(Some(LONG)).unwrap();
+        writeln!(s, "{}", get("GET", "/")).unwrap();
+        let mut lines = BufReader::new(s).lines();
+        lines.next().unwrap().unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "first");
+        drop(lines);
+        go.send(()).unwrap();
+        assert!(closed.recv_timeout(LONG).unwrap(), "it is still held");
+    }
+
+    /// The rulebook answers one after the other, writes all at once and gives up after two seconds.
+    #[test]
+    fn a_slow_reader_does_not_hold_up_a_tool() {
+        const SIZE: usize = 1_500_000;
+        let (tell, wrote) = channel();
+        let (floor, _asked) = tool(move |c| {
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n");
+            c.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+            let all = head + &"a".repeat(SIZE);
+            let _ = tell.send(c.write_all(all.as_bytes()).is_ok());
+        });
+        let p = Place::showing(floor);
+        let mut s = p.open(LAPTOP);
+        s.set_read_timeout(Some(LONG)).unwrap();
+        writeln!(s, "{}", get("GET", "/")).unwrap();
+        // Nothing is read before the tool is done.
+        assert!(wrote.recv_timeout(LONG).unwrap(), "it was held up");
+        let mut all = vec![];
+        let _ = super::super::socket::Socket(s).read_to_end(&mut all);
+        let head = all.iter().position(|b| *b == b'\n').unwrap() + 1;
+        assert_eq!(all.len() - head, SIZE);
+    }
+
+    #[test]
     fn nothing_reaches_a_tool_that_does_not_run_or_may_not_be_asked() {
         let refused = |p: &Place, line: Value| {
             let (said, _) = p.ask(line);
@@ -608,6 +653,10 @@ mod tests {
         ] {
             assert_eq!(refused(&p, line.clone()), code, "{:.80}", line.to_string());
         }
+        // This Mac has joined another one, and the records there count now.
+        p.records.runner.give_answers(false);
+        assert_eq!(refused(&p, get("GET", "/")), "not_approved");
+        p.records.runner.give_answers(true);
         p.removes_all();
         assert_eq!(refused(&p, get("GET", "/")), "not_approved");
         let long = get("GET", &"a".repeat(LINE));

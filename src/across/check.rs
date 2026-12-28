@@ -833,15 +833,25 @@ mod tests {
         let mut body = floor("GET", "/");
         body["files"] = json!([{ "name": "body", "size": 1 }]);
         assert_eq!(code(body), Code::Malformed);
-        assert_eq!(code(page("bash", "GET", "/", none)), Code::NotAllowed);
+        assert_eq!(
+            code(page("bash", "GET", "/", none.clone())),
+            Code::NotAllowed
+        );
         // The last of two could be another one for the next reader.
         let twice =
             r#"{"page":{"tool":"floor","method":"GET","path":"/a","path":"/b","headers":[]}}"#;
         let said = read_with(&macs(), LAPTOP, twice).unwrap_err();
         assert_eq!(said.code, Code::Malformed);
-        // Nothing of what was sent is in the message.
-        let said = read_page(floor("GET", "/a b?secret")).unwrap_err();
-        assert!(!said.text.contains("secret"), "{}", said.text);
+        // Nothing of what was sent is in the message, also if it is not even the right JSON.
+        for bad in [
+            floor("GET", "/a b?secret"),
+            page("floor", "GET", "/", json!("secret")),
+            page("floor", "GET", "/", json!([["secret"]])),
+            page("floor", "secret", "/", none.clone()),
+        ] {
+            let said = read_page(bad).unwrap_err();
+            assert!(!said.text.contains("secret"), "{}", said.text);
+        }
     }
 
     #[test]

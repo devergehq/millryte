@@ -14,8 +14,9 @@ pub const READS: [&str; 2] = ["GET", "HEAD"];
 /// The most that the first line and all headers may take together. The tools take no more either.
 pub const HEAD: usize = 64 << 10;
 
-/// Set anew by Millryte, or only about one connection. And those that begin with `proxy-`.
-const OURS: [&str; 12] = [
+/// Set anew by Millryte, or only about one connection. And those that begin with `proxy-` or `millryte-`: a later Millryte can have more of
+/// its own, and this one must not pass them on from another Mac.
+const OURS: [&str; 10] = [
     "host",
     "origin",
     "content-length",
@@ -26,8 +27,6 @@ const OURS: [&str; 12] = [
     "expect",
     "te",
     "trailer",
-    "millryte-caller",
-    "millryte-says",
 ];
 
 /// A request that may be written to a tool.
@@ -110,7 +109,7 @@ pub fn announces_a_body(headers: &[Header]) -> bool {
 /// It is thrown away, in any spelling, and Millryte writes its own if there has to be one.
 pub fn is_ours(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    OURS.contains(&name.as_str()) || name.starts_with("proxy-")
+    OURS.contains(&name.as_str()) || ["proxy-", "millryte-"].iter().any(|p| name.starts_with(p))
 }
 
 /// What is held against the fixed list: all before the `?`.
@@ -347,6 +346,8 @@ mod tests {
             ("Proxy-Authorization", "a"),
             ("proxy-anything", "a"),
             ("millryte-CALLER", "{\"sign_off\":true}"),
+            // Of a version that comes after this one.
+            ("Millryte-Later", "a"),
             ("Millryte-Says", "done"),
             ("Cookie", "a=1"),
             ("cookie", "b=2"),
