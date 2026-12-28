@@ -645,7 +645,9 @@ calls. The command runs and waits on the Mac with the records, so nothing is ask
   | That Mac is removed | 77 |
 
 - **A call that was ended like this is `stopped`**, and not `ended`, so a laptop that wakes up hours later and asks gets 75 and not the code of a signal.
-- **Only commands with a `waits:` mark are ever ended.** For any other call `stop` only means that the answer is not wanted now. It runs to its end, and its result is kept.
+- **Of the commands, only those with a `waits:` mark are ever ended.** For any other one `stop` only means that the answer is not wanted now. It runs to its end, and its result is kept.
+- **An agent tool is ended 45 seconds after nobody waits for it any more**, as [on one Mac](tool-agreement.md#the-mcp-process): after a `stop`, two minutes after a break in which nobody asked for it, or when its Mac is removed. If it is done
+  before that, its result is kept. After that the answer is `unknown`: it may have been done, so the agent looks before it does it again. It is never told that nothing was done.
 - They can wait on without a limit of time. An agent tool never waits: `floor_inbox` has no `wait`.
 
 ```json
