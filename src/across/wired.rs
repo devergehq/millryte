@@ -1,14 +1,18 @@
 //! Puts the link and [`Side`] together. The app gives one of these to its link.
 
+use super::check::{Code, Refused};
 use super::link::{Answers, Calls};
+use super::pages::{At, Site};
 use super::pass;
 use super::run::Tool;
 use super::side::{Is, Side};
 use crate::config::Config;
 use crate::link::keep::{self, Role};
 use crate::link::Handle;
+use crate::status::State;
+use crate::supervisor::Supervisor;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 /// Until it is tried again to answer at `calls.sock`, after a full disk for example.
@@ -22,9 +26,33 @@ pub struct Wired {
     passes: Arc<Mutex<bool>>,
 }
 
+/// The page servers of this app.
+struct Pages(Weak<Supervisor>);
+
+impl Site for Pages {
+    fn at(&self, tool: &str) -> Result<At, Refused> {
+        let no = |why| Refused::new(Code::Unavailable, why);
+        let t = self.0.upgrade().and_then(|s| s.tool(tool));
+        let t = t.ok_or_else(|| no(format!("{tool} is not in Millryte there")))?;
+        // While it runs, the app has its port. At any other time that could be somebody else's.
+        if t.state != State::Running {
+            let why = format!("{} does not run there at the moment", t.title);
+            return Err(no(why));
+        }
+        let host = t.address.strip_prefix("http://");
+        let at = host.and_then(|host| {
+            Some(At {
+                port: host.rsplit_once(':')?.1.parse().ok()?,
+                host: host.into(),
+            })
+        });
+        at.ok_or_else(|| no(format!("{} has no address there", t.title)))
+    }
+}
+
 impl Wired {
     /// Makes nothing yet.
-    pub fn of(config: &Config) -> Wired {
+    pub(crate) fn of(config: &Config, tools: &Arc<Supervisor>) -> Wired {
         let tool = |t: &crate::config::ToolConfig| {
             let (program, env) = (t.program.clone(), t.env.clone());
             (t.name.clone(), Tool { program, env })
@@ -43,6 +71,7 @@ impl Wired {
                 config.home.clone(),
                 config.tools.iter().map(tool).collect(),
                 role,
+                Some(Arc::new(Pages(Arc::downgrade(tools)))),
             ),
             passes: Arc::default(),
         }

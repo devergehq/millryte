@@ -622,6 +622,7 @@ impl Link {
         let port = std::env::var("MILLRYTE_LINK_PORT").ok();
         let port = port.and_then(|p| p.parse().ok()).unwrap_or(PORT + 1);
         let own = Box::new(own::Records::of(config, tools));
+        let calls = Box::new(Wired::of(config, tools));
         let tools = Arc::downgrade(tools);
         let (all, home) = (tools.clone(), config.home.clone());
         Link::start(With {
@@ -640,7 +641,7 @@ impl Link {
                 let all = all.unwrap_or_default().into_iter();
                 all.filter_map(|t| Some((t.name, t.version?))).collect()
             }),
-            calls: Some(Box::new(Wired::of(config))),
+            calls: Some(calls),
             own: Some(own),
         })
     }
