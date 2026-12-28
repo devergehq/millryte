@@ -273,10 +273,15 @@ impl Calls {
         // Messages of a lost one among them may be what this call is about to ask for.
         all.write_ends();
         let key = (call.mac(), call.number());
+        let in_doubt = all.not_written.contains_key(&(key.0.into(), key.1.into()));
         let t = all.db.transaction().map_err(cannot)?;
         if let Some(known) = sum_of(&t, key).map_err(cannot)? {
             drop(t);
             return Err(all.known_call(call, known));
+        }
+        if in_doubt {
+            drop(t);
+            return Err(all.known_call(call, None));
         }
         let reads = READS
             .iter()
@@ -420,9 +425,7 @@ impl Calls {
         let output = if sizes.0 + sizes.1 > ANSWER {
             Output::TooLarge
         } else {
-            let all = self.lock();
-            let lost = all.says.get(&key).and_then(|s| s.lost);
-            lost.unwrap_or(Output::Kept)
+            Output::Kept
         };
         let ended = Ended {
             exit,
@@ -510,11 +513,17 @@ impl Calls {
         self.end(call, Became::Stopped(why.into()), [&[], &[]]);
     }
 
-    /// `last` is for an answer that is kept.
+    /// `last` is for an answer that is kept. Whether it can be is seen here, in one step with writing it down.
     fn end(&self, call: &Allowed, mut became: Became, last: [&[u8]; 2]) {
         let key = (call.mac().to_string(), call.number().to_string());
         let mut all = self.lock();
         let now = (self.clock)();
+        let lost = all.says.get(&key).and_then(|s| s.lost);
+        if let (Became::Ended(e), Some(why)) = (&mut became, lost) {
+            if e.output == Output::Kept {
+                e.output = why;
+            }
+        }
         let mut written = all.write_end(&key, &became, now, last).or_else(|_| {
             // On a full disk, the room that the log takes may be all there is.
             forget(&all.db)?;
@@ -962,9 +971,19 @@ impl Inner {
     }
 
     /// Tries again to write down the ends that could not be.
+    ///
+    /// **None may stay here once its row is not one that waits for it.** A call whose number could not be noted has no row, and nothing of
+    /// it ran. If its number came again, the old end would hit the new call while that runs.
     fn write_ends(&mut self) {
         for (key, (became, at)) in std::mem::take(&mut self.not_written) {
-            if self.write_end(&key, &became, at, [&[], &[]]) != Ok(1) {
+            let waits = "SELECT EXISTS (SELECT 1 FROM calls WHERE mac = ?1 AND number = ?2 AND state IN ('arrived', 'started'))";
+            let done = self.write_end(&key, &became, at, [&[], &[]]).and_then(|n| {
+                Ok(n == 1
+                    || !self
+                        .db
+                        .query_row(waits, (&key.0, &key.1), |r| r.get::<_, bool>(0))?)
+            });
+            if done != Ok(true) {
                 self.not_written.insert(key, (became, at));
             }
         }
@@ -2090,6 +2109,35 @@ mod tests {
         assert!(c.lock().not_written.is_empty());
         drop(c);
         assert_eq!(ask(&p.open(), 2, 0), Became::Ended(lost));
+    }
+
+    /// Its old end must not hit the call that runs now.
+    #[test]
+    fn a_number_that_could_not_be_noted_can_come_again() {
+        let p = Place::new();
+        let c = p.open();
+        let key = (LAPTOP.to_string(), number(1));
+        // As `note` leaves it if the commit fails.
+        let end = (Became::Unknown, p.now.load(SeqCst));
+        c.lock().not_written.insert(key, end);
+        // While nothing can be written, nobody knows, and it does not run.
+        c.lock().db.execute_batch("PRAGMA query_only = ON").unwrap();
+        assert!(matches!(
+            send(&c, LAPTOP, 1, "a"),
+            Err(No::Known(_, Became::Unknown))
+        ));
+        c.lock()
+            .db
+            .execute_batch("PRAGMA query_only = OFF")
+            .unwrap();
+        let a = runs(&c, LAPTOP, 1, 2, "Kuchen");
+        assert_eq!(ask(&c, 1, 0), Became::Running);
+        send(&c, LAPTOP, 2, "a").unwrap();
+        p.run(&c, MINUTE);
+        assert_eq!(pieces(&c), 2);
+        assert_eq!(c.left().unwrap().len(), 1, "the next app has to find it");
+        c.ended(&a, 0, (2 * PAGE, 0), [b"", b""]);
+        assert_eq!(output(&c, LAPTOP, 1), Output::Kept);
     }
 
     /// The messages that it marked as read are given out again, without a new start of the app.
