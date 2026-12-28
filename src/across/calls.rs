@@ -445,16 +445,34 @@ impl Calls {
     /// The answer to an `ask`. `age` is how many seconds ago the number was made, by a clock that goes on during sleep. With `wait`, a call
     /// that runs is waited for, for that long.
     pub fn became(&self, mac: &str, number: &str, age: Option<u64>, wait: Duration) -> Became {
+        self.became_while(mac, number, age, wait, || true)
+    }
+
+    /// The same, and it waits only while somebody `listens`. That is asked at each `look_again`, with the lock of the store held.
+    pub fn became_while(
+        &self,
+        mac: &str,
+        number: &str,
+        age: Option<u64>,
+        wait: Duration,
+        listens: impl Fn() -> bool,
+    ) -> Became {
         let until = Instant::now() + wait;
         let mut all = self.lock();
         loop {
             let became = all.ask(mac, number, age, (self.clock)());
             let left = until.saturating_duration_since(Instant::now());
-            if became != Became::Running || left.is_zero() {
+            if became != Became::Running || left.is_zero() || !listens() {
                 return became;
             }
             all = self.news.wait_timeout(all, left).unwrap().0;
         }
+    }
+
+    /// Those that wait see whether anybody still listens. The lock is taken, so that none misses it between its look and its wait.
+    pub fn look_again(&self) {
+        drop(self.lock());
+        self.news.notify_all();
     }
 }
 
