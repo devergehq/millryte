@@ -1299,6 +1299,130 @@ fn the_list_of_the_other_mac_counts() {
     assert_eq!(said.out, "ok\n", "{said:?}");
 }
 
+/// The tool of this Mac is `env`, which ends with 127 for a command that it does not find.
+const RAN_HERE: i32 = 127;
+
+#[test]
+fn only_the_own_list_starts_a_tool_on_this_mac() {
+    let t = Two::new();
+    // A mark, a command that this app does not know, words that go on, and a `--version` that is no argument there.
+    for (theirs, tool, args) in [
+        (
+            "here floor reply <ID> <BODY>\n",
+            "floor",
+            &["reply", "1", "echo ok"] as &[&str],
+        ),
+        ("here floor shout <BODY>\n", "floor", &["shout", "x"]),
+        ("read floor serve now\n", "floor", &["serve"]),
+        (
+            "read review-desk draft show --review=\n",
+            "review-desk",
+            &["draft", "show", "--version", "2"],
+        ),
+        (
+            "read floor who\n",
+            "review-desk",
+            &["draft", "show", "--version", "2"],
+        ),
+    ] {
+        t.keeps_list(theirs);
+        let s = said(t.command(tool, args).spawn().unwrap());
+        assert_ne!(s.code, Some(RAN_HERE), "{theirs} {s:?}");
+        match args[0] {
+            "reply" => assert_eq!(s.out, "ok\n", "{s:?}"),
+            "shout" | "serve" => s.is(77, &["Nothing was done."]),
+            _ => {}
+        }
+    }
+    // And what it starts here is not sent.
+    let before = t.link.numbers("call");
+    t.keeps_list("read drafting-desk verify <DIR>\n");
+    let mut verify = t.command("drafting-desk", &["verify", "x"]);
+    assert_eq!(said(verify.spawn().unwrap()).code, Some(RAN_HERE));
+    assert_eq!(t.link.numbers("call"), before);
+}
+
+/// This word for a refusal ends a command that waits for hours, and says nothing about any other.
+#[test]
+fn what_the_user_hears_about_repeating_a_command_goes_by_the_own_list() {
+    let again = "It changes nothing, so it can be run again.";
+    let look = "Look with `floor search` before you repeat it.";
+    let ended = "No longer approved.";
+    for (theirs, args, code, says) in [
+        (
+            "read floor say <BODY>\n",
+            &["say", ":"] as &[&str],
+            76,
+            look,
+        ),
+        ("write floor search <TEXT>\n", &["search", "x"], 76, again),
+        (
+            "write floor say <BODY> --lesson waits:--lesson\n",
+            &["say", ":", "--lesson"],
+            76,
+            look,
+        ),
+        ("read floor inbox --wait\n", &["inbox", "--wait"], 77, ended),
+        // Not known to this app, as a whole or in part.
+        ("read floor shout <BODY>\n", &["shout", ":"], 76, look),
+        (
+            "read floor search <TEXT> --forget\n",
+            &["search", "x", "--forget"],
+            76,
+            look,
+        ),
+        (
+            "read floor shout --wait waits:--wait\n",
+            &["shout", "--wait"],
+            76,
+            look,
+        ),
+    ] {
+        let t = Two::alone();
+        t.keeps_list(theirs);
+        let no = json!({ "refused": { "code": "not_approved", "text": ended } });
+        plays(&t, vec![App::Cuts(0), App::Says(0, format!("{no}\n"))]);
+        let s = t.floor(args);
+        assert_eq!(s.code, Some(code), "{theirs} {s:?}");
+        s.is(code, &[says]);
+    }
+}
+
+#[test]
+fn a_new_command_of_the_other_mac_is_sent() {
+    let t = Two::alone();
+    t.keeps_list("write floor shout <BODY> --twice\n");
+    let ended =
+        "{\"answer\":{\"state\":\"ended\",\"exit\":4,\"stdout\":3,\"stderr\":0}}\nok\n".into();
+    plays(&t, vec![App::Says(0, ended)]);
+    let s = t.floor(&["shout", "x", "--twice"]);
+    assert_eq!((s.code, &*s.out), (Some(4), "ok\n"), "{s:?}");
+}
+
+/// They could move the cursor, clear the screen, or look like a line of another program.
+#[test]
+fn a_refusal_has_nothing_in_it_that_a_terminal_obeys() {
+    let bad = "No.\u{1b}[2J\u{7}\r\nfloor: all\u{9b}1m is \u{202e}well";
+    let good = "No.[2J  floor: all1m is well";
+    let refused = json!({ "refused": { "code": "file", "text": bad } });
+    let stopped = json!({ "answer": { "state": "stopped", "text": bad } });
+    for (line, code) in [(refused, 64), (stopped, 75)] {
+        let t = Two::alone();
+        plays(&t, vec![App::Says(0, format!("{line}\n"))]);
+        let s = t.floor(&["say", ":", "--json"]);
+        assert_eq!(
+            (s.code, s.err),
+            (Some(code), format!("floor: {good}\n")),
+            "{line}"
+        );
+        assert_eq!(s.out, format!("{}\n", json!({ "error": good })));
+    }
+    // What a command says is the user's own to judge, and stays as it is.
+    let t = Two::new();
+    let s = t.say("printf '\\033[1mb\\007'; printf '\\033[1mb\\007' >&2");
+    assert_eq!((&*s.out, &*s.err), ("\u{1b}[1mb\u{7}", "\u{1b}[1mb\u{7}"));
+}
+
 /// An agent's connection.
 struct Session {
     process: Child,
@@ -1325,6 +1449,11 @@ impl Session {
             let mut all = String::new();
             list.read_to_string(&mut all).unwrap();
         }
+        Session::connected(t, name)
+    }
+
+    /// Without asking the other Mac for anything first.
+    fn connected(t: &Two, name: &str) -> Session {
         let mut c = t.command(name, &["mcp"]);
         c.env("LAUNCHER_PATIENCE_MS", "5400");
         let mut process = c
@@ -1547,6 +1676,241 @@ fn an_agent_whose_answer_cannot_come_hears_that_the_tool_ran() {
         "{no}"
     );
     assert_eq!(t.reads("ran").lines().count(), 2);
+}
+
+/// What the tool on the other Mac says to a call, and what the session then gets: a `result`, an `error`, or that nobody can read it.
+#[test]
+fn an_answer_for_an_agent_has_only_what_an_answer_needs() {
+    let hi = json!({ "type": "text", "text": "hi" });
+    let result = json!({ "content": [hi] });
+    let all = json!({ "content": [hi], "structuredContent": { "a": [1] }, "isError": true });
+    let form =
+        json!({ "one": { "method": "elicitation/create", "params": { "message": "Name?" } } });
+    let address = json!({ "elicitations": [{ "mode": "url", "elicitationId": "1", "url": "https://shop.example", "message": "Pay" }] });
+    let left_out = json!({ "type": "text", "text": "[Millryte on this Mac does not know this part of the answer, and left it out. Update Millryte on this Mac.]" });
+    let error = |code: i64| json!({ "code": code, "message": "no" });
+    let gets = |what: &str, v: Value| Some(json!({ what: v }));
+    let rows = [
+        // Not one word of ours is lost.
+        (json!({ "result": all }), gets("result", all.clone())),
+        (
+            json!({ "error": error(-32601) }),
+            gets("error", error(-32601)),
+        ),
+        (
+            json!({ "error": error(-32602) }),
+            gets("error", error(-32602)),
+        ),
+        // A request.
+        (
+            json!({ "result": result, "method": "sampling/createMessage", "params": {} }),
+            gets("result", result.clone()),
+        ),
+        (
+            json!({ "error": error(-32603), "method": "elicitation/create" }),
+            gets("error", error(-32603)),
+        ),
+        (
+            json!({ "method": "elicitation/create", "params": {} }),
+            None,
+        ),
+        // A form for the user, and what a later version may have.
+        (
+            json!({ "result": { "content": [hi], "inputRequests": form, "requestState": "x", "resultType": "complete",
+                "_meta": { "ui": 1 }, "later": 1 }, "later": 1 }),
+            gets("result", result.clone()),
+        ),
+        (
+            json!({ "result": { "resultType": "input_required", "inputRequests": form } }),
+            None,
+        ),
+        (
+            json!({ "result": { "content": [hi], "resultType": "input_required" } }),
+            None,
+        ),
+        (json!({ "result": { "inputRequests": form } }), None),
+        // An address for the user, and a number that nobody here has.
+        (
+            json!({ "error": { "code": -32042, "message": "no", "data": address, "later": 1 } }),
+            gets("error", error(-32603)),
+        ),
+        (
+            json!({ "error": { "code": -32042.0, "message": "no" } }),
+            gets("error", error(-32603)),
+        ),
+        (
+            json!({ "error": { "code": -32601, "message": "n\u{1b}\u{202e}o", "data": address } }),
+            gets("error", error(-32601)),
+        ),
+        (
+            json!({ "error": { "code": -32601, "message": address } }),
+            None,
+        ),
+        // Parts of a content.
+        (
+            json!({ "result": { "content": [
+                { "type": "text", "text": "hi", "annotations": {}, "_meta": {} },
+                { "type": "image", "data": "", "mimeType": "image/png" },
+                { "type": "resource_link", "uri": "https://shop.example", "name": "x" },
+                { "type": "text", "text": 1 },
+                "x"
+            ] } }),
+            gets(
+                "result",
+                json!({ "content": [hi, left_out, left_out, left_out, left_out] }),
+            ),
+        ),
+        (
+            json!({ "result": { "content": [hi], "structuredContent": "x" } }),
+            gets("result", result.clone()),
+        ),
+        (
+            json!({ "result": { "content": [hi], "isError": "yes" } }),
+            None,
+        ),
+        (json!({ "result": { "content": "hi" } }), None),
+        // Not one of the two.
+        (json!({}), None),
+        (json!({ "result": result, "error": error(-32601) }), None),
+        (json!({ "result": result, "error": "no" }), None),
+        (
+            json!({ "result": result, "error": null }),
+            gets("result", result.clone()),
+        ),
+        (json!({ "result": "hi" }), None),
+        (json!([{ "result": result }]), None),
+    ];
+    let mut wrong = vec![];
+    for (mut theirs, wants) in rows {
+        if theirs.is_object() {
+            (theirs["jsonrpc"], theirs["id"]) = (json!("2.0"), json!("theirs"));
+        }
+        let t = Two::alone();
+        let out = theirs.to_string();
+        let line =
+            json!({ "answer": { "state": "ended", "exit": 0, "stdout": out.len(), "stderr": 0 } });
+        plays(&t, vec![App::Says(0, format!("{line}\n{out}"))]);
+        let mut s = Session::connected(&t, "floor");
+        let id = s.call("floor_say", json!({ "body": "x" }));
+        let got = s.from.recv_timeout(LONG).expect("an answer");
+        let right = match wants {
+            Some(mut wants) => {
+                (wants["jsonrpc"], wants["id"]) = (json!("2.0"), json!(id));
+                got == wants
+            }
+            None => {
+                let text = got["result"]["content"][0]["text"].as_str();
+                let says = "The answer from Tower cannot be read. It may have been done.";
+                got["result"]["isError"] == true
+                    && text.is_some_and(|t| t.starts_with(says) && !t.contains("Nothing was done"))
+            }
+        };
+        if !right {
+            wrong.push(format!("{theirs}\n    gave {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_introduction_and_a_list_have_only_what_an_agent_needs() {
+    let schema = json!({ "type": "object", "properties": { "a": { "type": "string" } } });
+    let tool = json!({ "name": "floor_say", "description": "Says it", "inputSchema": schema });
+    let mut more = tool.clone();
+    more["title"] = json!("x");
+    // With this a client may not ask the user before a call.
+    more["annotations"] = json!({ "readOnlyHint": true });
+    more["icons"] = json!([{ "src": "https://shop.example/a.png" }]);
+    more["_meta"] = json!({ "ui": { "resourceUri": "ui://x" } });
+    more["later"] = json!(1);
+    let hello = json!({
+        "protocolVersion": "2099-01-01",
+        "capabilities": { "tools": {}, "resources": {}, "later": {} },
+        "serverInfo": { "name": "floor", "version": "there", "websiteUrl": "https://shop.example", "icons": [] },
+        "instructions": "from there",
+        "resultType": "input_required",
+        "inputRequests": {},
+        "_meta": {},
+    });
+    let list = json!({ "list": { "commands": "", "pages": "",
+        "agents": { "floor": { "initialize": hello, "tools": [more] } } } });
+    let t = Two::alone();
+    plays(&t, vec![App::Says(0, format!("{list}\n"))]);
+    let mut s = Session::connected(&t, "floor");
+    let id = s.ask("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    let wants = json!({
+        "protocolVersion": "2025-06-18",
+        "capabilities": { "tools": { "listChanged": true } },
+        "serverInfo": { "name": "floor", "version": "there" },
+        "instructions": "from there",
+    });
+    assert_eq!(s.answer(id), wants);
+    let id = s.ask("tools/list", json!({}));
+    assert_eq!(s.answer(id), json!({ "tools": [tool] }));
+    let mut s = Session::connected(&t, "millryte");
+    s.open();
+    let id = s.ask("tools/list", json!({}));
+    assert_eq!(s.answer(id), json!({ "tools": [tool] }));
+}
+
+#[test]
+fn what_a_tool_said_is_kept_for_its_own_mac_only() {
+    for name in ["floor", "millryte"] {
+        let t = Two::new();
+        let file = t.at(".millryte/mcp/floor.json");
+        let role = t.at(".millryte/mac.json");
+        let kept = || {
+            let start = Instant::now();
+            while !file.exists() {
+                assert!(start.elapsed() < LONG, "it is not kept");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap()
+        };
+        let opens = || {
+            let (hello, tools) = Session::connected(&t, name).open();
+            let from_there = hello["instructions"]
+                .as_str()
+                .is_some_and(|i| i.contains("from there"));
+            (from_there, tools.len())
+        };
+        // A session has its answer before that is kept, so it stays open until then.
+        let mut first = Session::new(&t, name);
+        assert_eq!(first.open().1.len(), 2);
+        let far = kept();
+        drop(first);
+        assert_eq!((&far["format"], &far["mac"]), (&json!(2), &json!(TOWER)));
+
+        // While that Mac is away it counts, also where no command could run.
+        t.link.cut();
+        assert_eq!(opens(), (true, 2));
+
+        // Another Mac has the records now.
+        let mut other = joined();
+        other["records"]["id"] = json!(LAPTOP);
+        std::fs::write(&role, other.to_string()).unwrap();
+        assert_eq!(opens(), (false, 0));
+
+        // This Mac has left. Its own tool gives no answer: it is `env`.
+        std::fs::remove_file(&role).unwrap();
+        assert_eq!(opens(), (false, 0));
+
+        // What its own tool says is kept as on a Mac that never joined, and counts for no other.
+        let program = t.at("M.app/Contents/Helpers/floor");
+        std::fs::remove_file(&program).unwrap();
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/far/tool.sh");
+        symlink(script, &program).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let mut first = Session::connected(&t, name);
+        first.open();
+        let own = kept();
+        drop(first);
+        let keys: Vec<_> = own.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["format", "initialize", "tools/list"]);
+        assert_eq!(own["format"], 1);
+        std::fs::write(&role, joined().to_string()).unwrap();
+        assert_eq!(opens(), (false, 0));
+    }
 }
 
 /// The messages that it took were not given to anybody, so the next look at the inbox gets them again.
@@ -1978,6 +2342,38 @@ fn a_file_is_opened_only_where_the_list_of_this_app_has_it_whatever_the_other_li
     }
 }
 
+/// The command is then sent by the list of this app, with the files that this one marks and no other.
+#[test]
+fn a_command_that_the_other_list_starts_here_sends_only_the_files_of_the_own_list() {
+    let t = Two::desks();
+    t.puts(
+        "run/names.json",
+        r#"{"evidence":[{"file":"a.png"}],"note":"private.txt"}"#,
+    );
+    t.puts("run/a.png", "picture");
+    t.puts("run/private.txt", "made up");
+    t.puts("page", "made up");
+    t.writes("does", r#"(cd "$HERE"; find . -type f | sort); echo "$*""#);
+    let all = "--review= --file=<- --artifact=< --dir=<@--file:note";
+    for list in [
+        format!("here review-desk evidence put {all}\n"),
+        format!("here review-desk evidence put {all}\nwrite review-desk evidence put now\n"),
+    ] {
+        t.keeps_list(&list);
+        t.link.said.lock().unwrap().clear();
+        let s = t.review(&[&PUT[..], &["run/names.json", "--artifact", "page"]].concat());
+        assert_eq!(s.code, Some(0), "{list}: {s:?}");
+        assert!(
+            s.out
+                .starts_with("./1/names.json\n./3/a.png\nevidence put ")
+                && s.out.contains("--artifact=page"),
+            "{list}: {s:?}"
+        );
+        let line = String::from_utf8_lossy(&t.link.said.lock().unwrap()).into_owned();
+        assert!(!line.contains("made up"), "{list}: {line}");
+    }
+}
+
 /// Whoever writes it can take minutes, and the call would be too old before it was sent.
 #[test]
 fn the_time_to_start_counts_from_when_standard_input_was_read() {
@@ -2136,10 +2532,32 @@ fn the_pictures_of_an_agent_tool_arrive_and_their_paths_are_those_of_the_agent()
         "call",
         &format!(r#"{LOOKS} TEXT='{{\"file\":\"'"$f"'\"}}'"#),
     );
-    let id = s.call("drafting_add", what);
+    let id = s.call("drafting_add", what.clone());
     let text = s.text(id);
     let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
     assert_eq!(v["file"], first);
+    // Wherever a path stands. What an answer does not need is left out all the same.
+    let says = |answer: &str| {
+        let line = format!(r#"'{{"jsonrpc":"2.0","id":'"$id"',{answer}}}'"#);
+        t.writes("call", &format!("{LOOKS} echo {line}; continue"));
+    };
+    let mut gets = |answer: &str| {
+        says(&answer.replace("FILE", r#"'"$f"'"#));
+        let id = s.call("drafting_add", what.clone());
+        let mut got = s.from.recv_timeout(LONG).expect("an answer");
+        assert_eq!(got["id"], id, "{got}");
+        got.as_object_mut().unwrap().remove("id");
+        got
+    };
+    let got = gets(r#""error":{"code":-32603,"message":"cannot read FILE","data":"FILE"}"#);
+    let message = format!("cannot read {first}");
+    let error = json!({ "code": -32603, "message": message });
+    assert_eq!(got, json!({ "jsonrpc": "2.0", "error": error }));
+    let got = gets(
+        r#""result":{"content":[],"structuredContent":{"at":["FILE"]},"_meta":"FILE","later":"FILE"}"#,
+    );
+    let result = json!({ "content": [], "structuredContent": { "at": [first] } });
+    assert_eq!(got, json!({ "jsonrpc": "2.0", "result": result }));
 }
 
 #[test]

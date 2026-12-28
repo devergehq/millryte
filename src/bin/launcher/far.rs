@@ -4,7 +4,7 @@
 //! **A call is sent once.** Whatever happens after that, only its number is asked for, so it never runs twice. If nobody can tell what
 //! became of it, that is what the agent hears.
 
-use super::asks::LINE;
+use super::asks::{hidden, LINE};
 use super::patience;
 use super::socket::Socket;
 use super::speaks::{fits, Fit, Hello, HELLO, SPEAKS};
@@ -322,7 +322,7 @@ impl Far {
     fn answer(&self, line: &Value, mut files: Files, c: &Call) -> Option<End> {
         let a: Answer = object(line, "answer")?;
         let there = &self.there;
-        let text = a.text.unwrap_or_default();
+        let text = shown(&a.text.unwrap_or_default());
         let say = |code, text: String| Some(End::Said(said(code, text)));
         match a.state.as_str() {
             "ended" => {
@@ -583,7 +583,17 @@ fn object<T: serde::de::DeserializeOwned>(line: &Value, name: &str) -> Option<T>
 }
 
 fn refusal(line: &Value) -> Option<Refusal> {
-    object(line, "refused")
+    let r: Refusal = object(line, "refused")?;
+    let text = shown(&r.text);
+    Some(Refusal { text, ..r })
+}
+
+/// What the other Mac wrote for a person, on one line and without anything that a terminal obeys. The outputs of a tool are not touched.
+pub fn shown(text: &str) -> String {
+    let one_line = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c });
+    one_line.filter(|c| !hidden(*c)).collect()
 }
 
 /// The table in "The answer" of part 1.
