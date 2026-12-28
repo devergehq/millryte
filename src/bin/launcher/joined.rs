@@ -57,7 +57,7 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
                         // Messages that nobody has read come again. Of anything else, whoever stopped reading wants no more.
                         let confirm = if marks_read { all } else { confirm };
                         if confirm {
-                            far.got(&call.number);
+                            far.got(&call.number, all);
                         }
                         std::process::exit(exit)
                     }

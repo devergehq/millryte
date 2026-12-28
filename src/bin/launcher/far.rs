@@ -15,6 +15,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 /// As in part 1. The three that a tool can end with, too, are `NO_APP`, `TRY_AGAIN` and `WRONG_USE`.
@@ -358,9 +359,23 @@ impl Far {
 
     /// The agent was given the whole answer. If this does not arrive, it gets the same messages once more, and an answer without any
     /// takes up room there for a day.
-    pub fn got(&self, number: &str) {
-        let limit = Some(Duration::from_secs(5));
-        let _ = self.exchange("got", json!({ "number": number }), limit);
+    ///
+    /// Not `all` if whoever read it stopped before its end. The other Mac knows whether that matters.
+    pub fn got(&self, number: &str, all: bool) {
+        let mut got = json!({ "number": number });
+        if !all {
+            got["all"] = json!(false);
+        }
+        let limit = Duration::from_secs(5);
+        let (far, (tx, done)) = (self.clone(), channel());
+        let tell = move || {
+            let _ = far.exchange("got", got, Some(limit));
+            let _ = tx.send(());
+        };
+        // The agent waits for this. An app that hangs before its first word has a longer limit of its own.
+        if std::thread::Builder::new().spawn(tell).is_ok() {
+            let _ = done.recv_timeout(limit);
+        }
     }
 
     /// Nobody waits for this call any more.

@@ -137,8 +137,15 @@ struct Ask {
 }
 
 #[derive(Deserialize)]
-struct Of {
+struct Got {
     number: String,
+    /// `false` if whoever read it stopped before its end.
+    #[serde(default = "whole")]
+    all: bool,
+}
+
+fn whole() -> bool {
+    true
 }
 
 /// A line, and what follows it: both outputs of the kept answer to this number, of so many bytes.
@@ -366,9 +373,9 @@ impl<A: Approved + Sync> Records<A> {
                 json!({ "stopped": self.runner.stop(mac, &of.number, why) })
             }
             "got" => {
-                let of: Of = read(&line)?;
+                let of: Got = read(&line)?;
                 number(&of.number)?;
-                calls.got(mac, &of.number).map_err(cannot)?;
+                calls.got(mac, &of.number, of.all).map_err(cannot)?;
                 json!({ "got": true })
             }
             "list" => {
@@ -1052,6 +1059,39 @@ pub(super) mod tests {
         assert_eq!(lost(2), json!([number_of(1)]));
         assert_eq!(of("got", 2), json!({ "got": true }));
         assert_eq!(lost(3), json!([]));
+    }
+
+    /// The launcher can be older than a command that marks messages as read, and take it for any other.
+    #[test]
+    fn an_inbox_that_was_not_read_to_its_end_stays_lost_whatever_the_other_mac_takes_it_for() {
+        let p = Place::new();
+        p.write("inbox", "echo $MILLRYTE_CALLER");
+        let lost = |n: u32| {
+            let (_, out) = p.ask(command(n, "inbox", json!([])));
+            serde_json::from_str::<Value>(&out).unwrap()["lost"].clone()
+        };
+        let got = |n: u32, all: bool| {
+            let line = json!({ "got": { "number": number_of(n), "all": all } });
+            assert_eq!(p.ask(line).0, json!({ "got": true }));
+        };
+        assert_eq!(lost(1), json!([]));
+        p.ask(json!({ "stop": { "number": number_of(1) } }));
+        got(1, false);
+        assert_eq!(lost(2), json!([number_of(1)]));
+        // This one carried the first, and was not read to its end either.
+        got(2, false);
+        assert_eq!(lost(3), json!([number_of(1)]));
+        got(3, true);
+        assert_eq!(lost(4), json!([]));
+        // Any other answer is got all the same, and never fills the room.
+        got(2, true);
+        got(4, true);
+        let calls = &p.records.runner.calls;
+        calls.keep_at_most(100);
+        for n in 10..20 {
+            assert_eq!(p.ask(say(n, "printf %030d 0")).1.len(), 30);
+            got(n, false);
+        }
     }
 
     #[test]

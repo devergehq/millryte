@@ -522,7 +522,7 @@ a killed app left right after the next start. **They always go in small steps**,
 - **When there is no more room, answers that were confirmed with `got` go first**, the oldest first. They are then `gone`. If that is not enough, the command that goes over loses its output and runs on: [`no_room`](#the-answer).
 - **100 MB of the disk stay free.** With less than that left, a command that says 64 KB or more loses its output, as [`no_room`](#the-answer), and runs on. What it had said so far can only be taken out while there is still room to do it.
 - **A large output never costs another call its small one.** What is written only at the end, less than 64 KB of each output, is kept over the limit, too. That is at most 32 MB more for one Mac. Otherwise an `inbox` could lose messages that are marked as read by then.
-- **From half of that room on, every answer asks to be confirmed**: once those that nobody has confirmed take 256 MB for one Mac, or 1 GB for all and this Mac has at least its share of that. So small answers that arrive cannot fill it either, however many there are.
+- **From half of that room on, every answer asks to be confirmed**: once those that nobody has confirmed take 256 MB for this Mac, or 1 GB for all together. So small answers that arrive cannot fill it either, however many there are.
 - **An answer that nobody has confirmed stays for its 24 hours.** If one Mac has 512 MB of only such ones, its next call is refused before its tool starts: `unavailable`, with the reason. A `got` makes room at once. If all together have 2 GB, only a Mac with more than its share
   is refused.
 - **When the end of a call cannot be written down**, whoever asks hears of it all the same, with its exit code and as [`no_room`](#the-answer). It is tried again each minute and before each new call. So messages that such an `inbox` marked as read are given out again without a new start of the app.
@@ -818,13 +818,14 @@ A `got` also says that the Mac with the records may take that answer out when [i
 | The answer | Is confirmed |
 |---|---|
 | Of a call that marks messages as read | Always, once all of it was written |
-| Of any other call, 64 KB or more, both outputs together | Once it was given to the agent. Also if whoever reads it stops before the end, as with `head`: nobody wants the rest |
+| Of any other call, 64 KB or more, both outputs together | Once it was given to the agent. Also if whoever reads it stops before the end, as with `head`: nobody wants the rest. It then sends `"all":false` |
 | Of any other call, less than that | The same, but only if it says [`confirm`](#the-answer). Otherwise each small command would need one exchange more |
 | Without its output: `too_large`, `gone` or `no_room` | Never |
 | Cut off on its way, or not written because of any other error | Never |
 | Fetched with `millryte call` | Never: nobody there knows whether that call marked messages as read |
 
-- **What becomes of a `got` changes nothing for the command.** Its output is written before, and its exit code stays. A `got` that hangs is given up after five seconds.
+- **What becomes of a `got` changes nothing for the command.** Its output is written before, and its exit code stays. It is given up after five seconds, whatever hangs.
+- **`"all":false` in a `got` says that whoever read the answer stopped before its end.** The Mac with the records then leaves a call that marks messages as read unconfirmed. It decides that, and not the launcher, which can be older than such a command and take it for any other. An app that did not know `all` would confirm it, but there is none: no release before this one could join another Mac.
 - `confirm` never makes an exception to the first row.
 - **A launcher that does not know `confirm`** ignores it, and confirms the first row only. Its other answers stay for 24 hours. An app that does not send it still takes each `got`.
 

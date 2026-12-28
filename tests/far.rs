@@ -961,6 +961,9 @@ fn a_large_answer_is_confirmed_whatever_it_was_for() {
     let s = nobody_reads(t.command("floor", &["say", "head -c 70000 /dev/zero; exit 3"]));
     assert_eq!((s.code, &*s.err), (Some(3), ""));
     t.heard_of(&[1, 2]);
+    // The other Mac hears that, because it alone surely knows which commands mark messages as read.
+    let said = String::from_utf8(t.link.said.lock().unwrap().clone()).unwrap();
+    assert_eq!(said.matches("\"all\":false").count(), 1, "{said}");
     t.writes("inbox", "head -c 70000 /dev/zero");
     nobody_reads(t.command("floor", &["inbox"]));
     t.heard_of(&[1, 2]);
@@ -1050,8 +1053,11 @@ fn a_command_ends_as_it_did_whatever_becomes_of_the_confirmation() {
         let line = json!({ "answer": { "state": "ended", "exit": 4, "stdout": 70_000, "stderr": 2, "files": [] } });
         let all = format!("{line}\n{}e\n", "x".repeat(70_000));
         plays(&t, vec![App::Says(0, all), then]);
+        let mut c = t.command("floor", &["say", ":"]);
+        // So that nothing else ends it.
+        c.env("LAUNCHER_PATIENCE_MS", LONG.as_millis().to_string());
         let start = Instant::now();
-        let s = t.say(":");
+        let s = said(c.spawn().unwrap());
         assert_eq!((s.code, s.out.len(), &*s.err), (Some(4), 70_000, "e\n"));
         assert!(start.elapsed() < LONG / 2, "{:?}", start.elapsed());
     }

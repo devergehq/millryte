@@ -513,7 +513,7 @@ impl Mcp {
         }
         let tell = move || {
             if written.recv_timeout(limit()).is_ok() {
-                far.got(&n);
+                far.got(&n, true);
             }
         };
         self.telling.retain(|t| !t.is_finished());
