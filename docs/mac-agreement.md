@@ -161,7 +161,7 @@ output is its reply. For a page there are `status` and `headers`, and standard o
 | `"gone":true` | The result is older than 24 hours, or [made room for others](#what-is-kept-of-an-output) | "This ran on Tower and ended with 0, but its output is not kept there any more." |
 | `"gone":true,"no_room":true` | There was [no room](#what-is-kept-of-an-output) for it while the call ran, also on a full disk | "This ran on Tower and ended with 0, but Tower had no room to keep its output: 70000000 bytes. Do not run it again for that." |
 
-**`folder`** is the path of [the call's folder](#6-files) on the Mac with the records, with every output that is there. It is deleted by then, and only stands in the outputs.
+**`folder`** is the path of [the call's folder](#6-files) on the Mac with the records, with every output that is there. It is deleted once this answer was sent, so whoever reads it takes it only for a word in the outputs.
 
 The launcher ends with 74, and not with the call's own code: a script would take that for a success with nothing to say. An agent tool says the same as a result with `isError`. A reader that does not know `no_room` says that the output is not kept
 there any more, which is true as well.
@@ -589,6 +589,8 @@ Deliver a call late, after its `ask`: it does not run. Let a call run, put an ol
 **The Mac with the records never reads or writes a path that the other Mac names** (D-11). It gets names and contents.
 
 **In.** The joined Mac reads the files that the agent named in the arguments that the fixed list marks, or that such a folder holds by the pattern in the list, and no others.
+**What leaves a Mac, and what is written on it, is decided by that Mac alone:** it opens or writes a file only where the list built into its own app marks that argument of that command, with the same pattern, and never because the other Mac's list says so. If that list wants more, the command is refused with 77
+before anything is opened, and the message says to update Millryte on this Mac. The same holds for the pictures of an agent tool, and for the place where a command writes a folder.
 If the JSON that names them cannot be read, only that file is sent, and the tool says what is wrong with it.
 
 - It opens them all and checks the sizes before it sends anything. One that is missing, is no plain file, cannot be read, or makes the call too
@@ -597,7 +599,9 @@ If the JSON that names them cannot be read, only that file is sent, and the tool
 - **A file named by a command is opened by the command's own process**, with the rights of the agent that started it, also in a sandbox. That process never asks the app or the agent's connection to open one, and the app takes contents only, never a path.
 - **An agent tool may send pictures only** (`figures[].png` of `drafting_add`). The joined Mac reads one only from the folder that the session works in, a temporary folder, or the home folder without `~/Library` and without what lies below a folder whose name begins with a dot. It has to be a PNG
   by its content, of at most 8 MiB. What is behind its end does not matter. The real path counts, after all links. The open file is asked again where it is, and the bytes that were checked are the bytes that are sent. Drafting Desk has the same rule for its own Mac, and both are tested with the same cases. Where they differ, the stricter one is right.
-- **Contents go straight to the disk**: 64 MB for a call, and 512 MB for all calls of one Mac together. A call that finds too little room is refused, and the message says so. At least 100 MB stay free on the disk. At most 1,000 files go with one call.
+- **Contents go straight to the disk**: 64 MB for a call, and 512 MB for all calls of one Mac together. A call that finds too little room is refused, and the message says so. At least 100 MB stay free on the disk, and what was promised to other calls that are still arriving, of every Mac, counts as used. At most 1,000 files go with one call.
+- **Folders are limited, too**: a `name` has at most 1,024 bytes and 16 parts, the files of a call are in at most 2,000 folders, and those of all calls of one Mac together in at most 10,000. This is looked at before anything is made.
+- **A call that is refused for its files, and whose number is there already, hears what became of it**, and not that nothing was done.
 - **The files may take as long as they need, but not stand still.** If nothing arrives for 30 seconds, or they are not all there after 15 minutes, the call is refused with `updating`. So 64 MB arrive over a link of 0.6 Mbit/s, and a Mac that sends one byte now and then does not hold room for ever.
   For an agent tool they have to be there within its `start_within`, because the agent gives up then.
 - **What an app that was killed left behind** is deleted at the next start and once a minute after it, but for the folder of a tool that still runs. Only folders with such random names in `~/.millryte/calls` are deleted, and never by a path that came from the other Mac.
@@ -607,7 +611,7 @@ If the JSON that names them cannot be read, only that file is sent, and the tool
   argument share it, so two files with the same name do not meet. Two names in one folder that differ only in capitals are refused. The time of the last change is set as sent, because
   `drafting-desk linear refresh` takes it for the time of fetching.
 - The folder is the tool's working folder too, for an agent tool as well, and is empty except for these. `HOME` is the user's home folder on that Mac, so the tool, `git` and `gh` find what is theirs. **No tool may use its working folder for anything else** when `here` is `false`.
-- **When the tool has ended, what came in is deleted.** A tool that needs a file later makes a copy beside its store, so that it moves with the records. Review Desk does this for
+- **When the tool has ended and its answer was sent, or could not be, what came in is deleted.** A tool that needs a file later makes a copy beside its store, so that it moves with the records. Review Desk does this for
   evidence, whole, before the row is written. Drafting Desk already keeps its pictures in its store.
 
 **Out.** Some commands write a folder. The tool writes it into the call's folder, and the joined Mac gets the files and writes them where

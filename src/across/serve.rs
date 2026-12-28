@@ -302,9 +302,15 @@ impl<A: Approved + Sync> Records<A> {
         };
         // A command with files has its time to start from when they are there. Whoever started it waits for as long as they need.
         let ready = Cell::new(came);
+        let known = Cell::new(None);
         let bring = |all: &Incoming| {
             let until = steady() + FILES.as_millis() as i64;
-            let folder = self.runner.folders.bring(mac, all, stream, until)?;
+            let folder = self.runner.folders.bring(mac, all, stream, until);
+            let folder = folder.inspect_err(|_| {
+                // The same call can have run before, and then nobody may hear that nothing was done.
+                let became = self.runner.calls.knows(mac, &all.number);
+                known.set(became.map(|b| (all.number.clone(), b)));
+            })?;
             if !all.files.is_empty() {
                 ready.set(steady());
             }
@@ -315,7 +321,13 @@ impl<A: Approved + Sync> Records<A> {
         drop(line);
         let call = match call {
             Ok(call) => call,
-            Err(No::Refused(r)) => return self.send(mac, stream, refused(r)),
+            Err(No::Refused(r)) => {
+                let said = match known.take() {
+                    Some((number, became)) => self.answer(mac, &number, became),
+                    None => refused(r),
+                };
+                return self.send(mac, stream, said);
+            }
             // As if it had asked.
             Err(No::Known(number, became)) => {
                 return self.send(mac, stream, self.answer(mac, &number, became))
@@ -702,6 +714,38 @@ pub(super) mod tests {
         Socket(&s).read_to_string(&mut said).unwrap();
         assert!(said.contains(r#""state":"ended""#), "{said}");
         assert_eq!(p.starts(), 1);
+    }
+
+    /// Whatever is in the way of its files the second time.
+    #[test]
+    fn a_call_that_ran_and_comes_again_never_hears_that_nothing_was_done() {
+        let p = Place::with_a_desk();
+        let line = |n| {
+            let mut call = command(
+                n,
+                "brief put",
+                json!([["--review", "7"], ["--file", { "file": 0 }]]),
+            );
+            call["call"]["tool"] = json!("review-desk");
+            call["call"]["files"] = json!([{ "name": "a.md", "size": 4, "modified": 1 }]);
+            format!("{call}\n")
+        };
+        let said = |n, bytes: &str| {
+            let all = p.raw(LAPTOP, format!("{}{bytes}", line(n)).as_bytes());
+            let end = all.iter().position(|b| *b == b'\n').unwrap();
+            serde_json::from_slice::<Value>(&all[..end]).unwrap()
+        };
+        assert_eq!(said(1, "text")["answer"]["state"], "ended");
+        // This time not all of it arrives.
+        assert_eq!(said(1, "te")["answer"]["state"], "ended");
+        // One that never ran does hear so, and it is not known after that.
+        let no = said(2, "te");
+        let text = no["refused"]["text"].as_str().unwrap();
+        assert!(text.ends_with("Nothing was done."), "{no}");
+        assert_eq!(said(2, "text")["answer"]["state"], "ended");
+        // With other contents it is another call.
+        assert_eq!(said(1, "TEXT")["refused"]["code"], "malformed");
+        assert_eq!(p.starts(), 2);
     }
 
     #[test]

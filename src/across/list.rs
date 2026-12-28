@@ -83,6 +83,16 @@ pub enum Takes {
     Out(String),
 }
 
+impl Takes {
+    /// Whether it reads or writes the same files as this one.
+    pub fn opens_the_same(&self, other: &Takes) -> bool {
+        match (self, other) {
+            (Takes::File { stdin: a, .. }, Takes::File { stdin: b, .. }) => a == b,
+            _ => self == other,
+        }
+    }
+}
+
 /// A command that may be run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Command {

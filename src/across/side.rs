@@ -443,7 +443,8 @@ mod tests {
         let r = r.clone();
         std::thread::spawn(move || r.serve(LAPTOP, 1, Box::new(Socket(theirs))));
         ours.write_all(format!("{line}\n").as_bytes()).unwrap();
-        ours.shutdown(std::net::Shutdown::Write).unwrap();
+        // It can have answered and closed by now, and macOS refuses this then.
+        let _ = ours.shutdown(std::net::Shutdown::Write);
         let mut all = String::new();
         Socket(ours).read_to_string(&mut all).unwrap();
         let (line, rest) = all.split_once('\n').expect("a line");

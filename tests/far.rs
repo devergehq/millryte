@@ -42,6 +42,8 @@ impl Approved for Macs {
 
 /// The link. It answers as the real one: at once, with a stream or with why there is none.
 struct Link {
+    /// The commands that it says it has. It takes no call then.
+    lists: Mutex<Option<String>>,
     records: Arc<dyn Answers>,
     down: AtomicBool,
     connection: AtomicU64,
@@ -138,6 +140,20 @@ impl Road for Link {
             return Err(Refused::new(Code::Unavailable, "Tower cannot be reached"));
         }
         let (ours, theirs) = UnixStream::pair().unwrap();
+        if let Some(commands) = self.lists.lock().unwrap().clone() {
+            std::thread::spawn(move || {
+                let mut asked = String::new();
+                let _ = Socket(&theirs).read_to_string(&mut asked);
+                let list = json!({ "list": { "commands": commands, "tools": [] } });
+                let _ = (&theirs).write_all(format!("{list}\n").as_bytes());
+            });
+            return Ok(Box::new(Cut(
+                Socket(ours),
+                None,
+                Some(self.said.clone()),
+                None,
+            )));
+        }
         if self.loses_next.swap(false, SeqCst) {
             // What is written goes nowhere.
             std::thread::spawn(move || {
@@ -285,6 +301,7 @@ impl Two {
             takes: Mutex::default(),
             said: Arc::default(),
             loses_next: false.into(),
+            lists: Mutex::default(),
         };
         Two {
             here,
@@ -1849,9 +1866,8 @@ fn standard_input_arrives_also_when_the_list_had_to_be_fetched_after_it_was_read
     let brief = ["brief", "put", "--review", "7", "--file", "-"];
     let s = t.review_with(&brief, "from here\n");
     assert_eq!(s.out, "from here\n--file=-\n", "{s:?}");
-    // The kept list takes the address for a file, so the first call is refused.
-    t.puts("page", "x");
-    t.keeps_list("write review-desk evidence put --review= --file=<- --artifact=< --dir=<@--file:evidence[].file\n");
+    // The kept list takes the address for one that has no value, so the first call is refused.
+    t.keeps_list("write review-desk evidence put --review= --file=<- --artifact --dir=<@--file:evidence[].file,evidence[].thumb [PAGE]\n");
     t.puts("run/a.png", "picture");
     t.writes("does", r#"cat; echo "$5"; cat "$HERE"/*/a.png"#);
     let evidence = [
@@ -1874,6 +1890,97 @@ fn standard_input_arrives_also_when_the_list_had_to_be_fetched_after_it_was_read
     let mut c = t.command("floor", &["say", "cat; echo end"]);
     let s = said(c.stdin(Stdio::piped()).spawn().unwrap());
     assert_eq!(s.out, "end\n");
+}
+
+/// The other Mac could otherwise have any file of the user: it says which command it takes, and by which list.
+#[test]
+fn a_file_is_opened_only_where_the_list_of_this_app_has_it_whatever_the_other_list_says() {
+    let t = Two::desks();
+    t.puts("bakery/app/.env", "made up");
+    t.puts("run/names.json", r#"{"evidence":[],"note":"private.txt"}"#);
+    t.puts("run/private.txt", "made up");
+    t.puts("page", "made up");
+    t.writes("does", "echo ran");
+    let evidence = "write review-desk evidence put --review= --file=<-";
+    let new = ["session", "new", "--title", "x", "--project", "bakery"];
+    let project = "write drafting-desk session new --title= --project=";
+    let put = [&PUT[..], &["run/names.json"]].concat();
+    let artifact = [&put[..], &["--artifact", "page"]].concat();
+    let input = [&PUT[..], &["-", "--artifact", "-"]].concat();
+    let own = "--artifact= --dir=<@--file:evidence[].file,evidence[].thumb";
+    for (list, tool, args) in [
+        // A text that would be a folder, or a file.
+        (format!("{project}<*/.env"), "drafting-desk", &new[..]),
+        (format!("{project}<"), "drafting-desk", &new),
+        (
+            format!("{evidence} --artifact=< {own}").replace(" --artifact= ", " "),
+            "review-desk",
+            &artifact,
+        ),
+        (
+            format!("{evidence} --artifact=<- {own}").replace(" --artifact= ", " "),
+            "review-desk",
+            &input,
+        ),
+        // Another pattern, for a folder that was named and for one that was not.
+        (
+            format!("{evidence} --dir=<@--file:note"),
+            "review-desk",
+            &put,
+        ),
+        (
+            format!("{evidence} --dir=<@--file:note"),
+            "review-desk",
+            &[&put[..], &["--dir", "run"]].concat(),
+        ),
+        // A command that this app does not have.
+        (
+            "write review-desk evidence burn --file=<".into(),
+            "review-desk",
+            &["evidence", "burn", "--file", "page"],
+        ),
+    ] {
+        t.keeps_list(&format!("{list}\n"));
+        t.link.said.lock().unwrap().clear();
+        let before = t.starts();
+        let s = said(t.command(tool, args).spawn().unwrap());
+        // The other Mac had a new list, and with that one the command is an ordinary one.
+        let calls = t.link.numbers("call").len();
+        assert_eq!(calls, usize::from(s.code != Some(77)), "{list}: {s:?}");
+        assert_eq!(t.starts() - before, calls, "{list}: {s:?}");
+        let line = String::from_utf8(t.link.said.lock().unwrap().clone()).unwrap();
+        for name in [".env", "private.txt", "\"name\":\"page\""] {
+            assert!(!line.contains(name), "{list}: {line}");
+        }
+        // If it still says so when it is asked, nothing is sent at all.
+        *t.link.lists.lock().unwrap() = Some(format!("{list}\n"));
+        t.keeps_list(&format!("{list}\n"));
+        t.link.said.lock().unwrap().clear();
+        let s = said(t.command(tool, args).spawn().unwrap());
+        s.is(77, &["Update Millryte on this Mac. Nothing was done."]);
+        assert_eq!(t.link.numbers("call"), Vec::<String>::new());
+        *t.link.lists.lock().unwrap() = None;
+    }
+}
+
+/// Whoever writes it can take minutes, and the call would be too old before it was sent.
+#[test]
+fn the_time_to_start_counts_from_when_standard_input_was_read() {
+    let t = Two::desks();
+    t.writes("does", "cat");
+    let args = ["brief", "put", "--review", "7", "--file", "-"];
+    let mut c = t.command("review-desk", &args);
+    let mut c = c.stdin(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+    c.stdin.take().unwrap().write_all(b"slowly").unwrap();
+    assert_eq!(said(c).out, "slowly");
+    let line = String::from_utf8(t.link.said.lock().unwrap().clone()).unwrap();
+    let calls = line
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap());
+    let within = calls.filter_map(|l| l["call"]["start_within"].as_u64());
+    // Of 60, and rounded down.
+    assert!(within.min().unwrap() > 56, "{line}");
 }
 
 #[test]
@@ -1922,10 +2029,11 @@ fn a_command_that_is_ended_while_it_sends_files_never_runs() {
 fn a_refusal_is_heard_although_the_files_were_not_all_taken() {
     let t = Two::desks();
     t.puts("run/a.json", vec![b'x'; 30 << 20]);
-    let known = "write review-desk evidence burn --file=<\n";
-    t.keeps_list(known);
-    let s = t.review(&["evidence", "burn", "--file", "run/a.json"]);
-    s.is(77, &["cannot be run from another Mac. Nothing was done."]);
+    // A list from another day has an option that the other Mac does not know.
+    t.keeps_list("write review-desk evidence put --review= --file=<- --burn\n");
+    let s = t.review(&[&PUT[..], &["run/a.json", "--burn"]].concat());
+    s.is(77, &["Nothing was done."]);
+    assert_eq!(t.link.numbers("call").len(), 1);
     assert_eq!((t.starts(), t.folders()), (0, 0));
 }
 

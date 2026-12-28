@@ -370,15 +370,15 @@ fn files_go_over_the_link_and_a_refusal_does_not_wait_for_them() {
     };
     hub.waits_for("the files are left", || folders() == 0);
 
-    // A list from another day has a command that the other Mac never allowed.
+    // A list from another day has an option that the other Mac never allowed.
     let kept = mac.at(".millryte/mcp/commands.json");
     let role: Value =
         serde_json::from_slice(&std::fs::read(mac.at(".millryte/mac.json")).unwrap()).unwrap();
-    let old = json!({ "format": 1, "mac": role["records"]["id"], "commands": "write review-desk evidence burn --file=<\n" });
+    let old = json!({ "format": 1, "mac": role["records"]["id"], "commands": "write review-desk evidence put --review= --file=<- --burn\n" });
     std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
     std::fs::write(&kept, old.to_string()).unwrap();
     let start = Instant::now();
-    let (code, out, err) = review(&["evidence", "burn", "--file", "large.bin"]);
+    let (code, out, err) = review(&[&put[..5], &["large.bin", "--burn"]].concat());
     assert_eq!((code, &*out), (Some(77), ""), "{err}");
     assert!(err.contains("Nothing was done."), "{err}");
     // Before anybody's patience of 30 seconds is over.
@@ -388,6 +388,44 @@ fn files_go_over_the_link_and_a_refusal_does_not_wait_for_them() {
         start.elapsed()
     );
     assert_eq!((hub.starts(), folders()), (1, 0));
+}
+
+/// With an app that was killed, whichever of the two it was, nothing is run, and the next one deletes what had arrived.
+#[test]
+fn an_app_that_is_killed_inside_the_files_of_a_call_leaves_nothing_and_runs_nothing() {
+    let _budget = Budget::take(8);
+    let (mut hub, mut mac) = (Mac::new(), Mac::new());
+    mac.joins(&hub);
+    // The numbers are whole only from the start of the other app on, and an age is rounded up.
+    std::thread::sleep(Duration::from_millis(2500));
+    std::fs::write(mac.at("place/large.bin"), vec![b'x'; 60 << 20]).unwrap();
+    let folders = |hub: &Mac| std::fs::read_dir(hub.at(".millryte/calls")).map_or(0, |d| d.count());
+    for the_hub in [false, true] {
+        let c = mac.command(&["brief", "put", "--review", "7", "--file", "large.bin"]);
+        let mut desk = Command::new(mac.at("bin/review-desk"));
+        desk.args(c.get_args()).env_clear();
+        desk.envs(c.get_envs().filter_map(|(k, v)| Some((k, v?))));
+        desk.current_dir(mac.at("place"));
+        desk.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let c = desk.spawn().unwrap();
+        let start = Instant::now();
+        while folders(&hub) == 0 {
+            assert!(start.elapsed() < LONG, "nothing arrives");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let killed = if the_hub { &mut hub } else { &mut mac };
+        killed.kills_its_app();
+        killed.starts_its_app(None);
+        let (code, out, err) = said(c);
+        // 75 if it is known that it never ran, and 76 if the app that would know has just begun.
+        assert!(matches!(code, Some(75 | 76)), "{code:?} {err}");
+        assert_eq!(out, "");
+        hub.waits_for("the files are left", || folders(&hub) == 0);
+        assert_eq!((hub.starts(), mac.starts()), (0, 0), "{err}");
+        mac.is_connected();
+    }
 }
 
 /// One session, as an agent's program has it.

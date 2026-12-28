@@ -10,12 +10,17 @@ use super::list::{How, Lists, Takes, Unlisted};
 use serde::de::{Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// The longest that a call may wait for its start. An agent has given up by then.
 const START_WITHIN: u64 = 60;
 /// The files of one call: how many bytes together, and how many files.
 const FILES: (u64, usize) = (64 << 20, 1000);
+/// The folders that these are in.
+const FOLDERS: usize = 2000;
+/// The name of a file: how many bytes, and how many parts.
+const NAME: (usize, usize) = (1024, 16);
 
 /// The words for programs, part 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -98,6 +103,8 @@ struct Named(#[serde(deserialize_with = "object")] Sent);
 /// named after its place in `args`, so that no two of them meet.
 #[derive(Debug, Default)]
 pub struct Incoming {
+    /// Of the call.
+    pub number: String,
     /// These have to be there, also without a file in them.
     pub folders: Vec<String>,
     /// In the order in which they come, each with its path in the folder.
@@ -108,6 +115,23 @@ pub struct Incoming {
     stdin: Option<String>,
     /// The words of the command that name one of these: which word, and where in it the folder of the call belongs.
     words: Vec<(usize, usize)>,
+}
+
+impl Incoming {
+    /// How many folders have to be made for it.
+    pub fn many_folders(&self) -> usize {
+        let mut all: BTreeSet<&str> = self.folders.iter().map(String::as_str).collect();
+        for (mut at, _) in self.files.iter().map(|(at, f)| (at.as_str(), f)) {
+            while let Some(end) = at.rfind('/') {
+                at = &at[..end];
+                // Then those that it is in are there, too.
+                if !all.insert(at) {
+                    break;
+                }
+            }
+        }
+        all.len()
+    }
 }
 
 /// A line: an object with one field, its kind, and what that has. **What a type does not name is passed over and never kept.** Read into
@@ -478,6 +502,7 @@ impl<A: Approved> Check<'_, A> {
         let tool = super::list::tool_named(&call.tool)
             .ok_or_else(|| Refused::new(Code::NotAllowed, "There is no such tool"))?;
         let mut incoming = Incoming {
+            number: call.number.clone(),
             start_within: call.start_within.min(START_WITHIN),
             ..Incoming::default()
         };
@@ -501,6 +526,10 @@ impl<A: Approved> Check<'_, A> {
                 ))
             }
         };
+        if incoming.many_folders() > FOLDERS {
+            let why = "The files of this call are in more than 2,000 folders, and no more can be made at once";
+            return Err(Refused::new(Code::TooLarge, why));
+        }
         Ok((call, tool, what, waits, incoming))
     }
 
@@ -710,10 +739,11 @@ impl Files<'_> {
     }
 }
 
-/// One or more plain parts with `/` between them. So it can only be inside the folder that it is put in.
+/// One or more plain parts with `/` between them, and not too many. So it can only be inside the folder that it is put in.
 fn can_be_a_name(name: &str) -> bool {
     let plain = |part: &str| !["", ".", ".."].contains(&part) && !part.contains(char::is_control);
-    name.split('/').all(plain)
+    let (bytes, parts) = NAME;
+    name.len() <= bytes && name.split('/').count() <= parts && name.split('/').all(plain)
 }
 
 /// A path as a text comes from a launcher that cannot send files yet.
@@ -1129,6 +1159,42 @@ mod tests {
         assert!(
             matches!(allowed.what(), What::Command(w) if w[..] == ["brief", "put", "--review=7", "--file=-"])
         );
+    }
+
+    /// Looked at in the line, before anything is made.
+    #[test]
+    fn a_call_makes_only_so_many_folders() {
+        let deep = |n: usize| format!("{}a", "a/".repeat(n - 1));
+        let evidence = |names: Vec<String>| {
+            let mut all = vec![file("a", 1)];
+            all.extend(names.iter().map(|n| file(n, 0)));
+            let which: Vec<usize> = (1..all.len()).collect();
+            let args = json!([["--review", "7"], ["--file", { "file": 0 }], ["--dir", { "files": which }]]);
+            with("review-desk", "evidence put", args, json!(all))
+        };
+        assert!(ask(evidence(vec![deep(NAME.1)])).is_ok());
+        refused(evidence(vec![deep(NAME.1 + 1)]), Code::File);
+        assert!(ask(evidence(vec!["a".repeat(NAME.0)])).is_ok());
+        refused(evidence(vec!["a".repeat(NAME.0 + 1)]), Code::File);
+        // 0 and 1 are the folders of the two arguments.
+        let names = |n: usize| -> Vec<String> {
+            let two = |i| format!("{i}/x/f");
+            (0..n).map(two).collect()
+        };
+        assert!(ask(evidence(names(FOLDERS / 2 - 1))).is_ok());
+        refused(evidence(names(FOLDERS / 2)), Code::TooLarge);
+        // Files that share a folder do not count it twice.
+        assert!(ask(evidence((0..999).map(|n| format!("x/y/{n}")).collect())).is_ok());
+        // Arguments without a file in them have a folder, too.
+        let mut args = vec![json!(["--review", "7"]), json!(["--file", { "file": 0 }])];
+        args.extend((0..FOLDERS).map(|_| json!(["--dir", { "files": [] }])));
+        let call = with(
+            "review-desk",
+            "evidence put",
+            json!(args),
+            json!([file("a", 1)]),
+        );
+        refused(call, Code::TooLarge);
     }
 
     #[test]

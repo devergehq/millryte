@@ -1,7 +1,7 @@
 //! The folder of a call from another Mac: part 6. What came with the call is in it, and its tool works there.
 //!
 //! It is in `~/.millryte/calls`, with random letters for a name, and is deleted when its [`Folder`] is dropped, which is when the tool has
-//! ended. What an app that was killed has left there is deleted by the next one: [`Folders::tidy`]. **Only names that this file could have
+//! ended and its answer has been sent, or could not be. What an app that was killed has left there is deleted by the next one: [`Folders::tidy`]. **Only names that this file could have
 //! made are ever deleted, and only there.**
 
 use super::calls::steady;
@@ -18,13 +18,17 @@ use std::time::{Duration, SystemTime};
 
 /// Bytes of files that calls of one Mac may have here at once.
 const HELD: u64 = 512 << 20;
+/// And the folders that these files are in.
+const FOLDERS: usize = 10_000;
 
 #[derive(Debug, Default)]
 struct All {
     /// The names of the folders whose calls are here.
     used: BTreeSet<String>,
-    /// Bytes of files, by their Mac.
-    held: BTreeMap<String, u64>,
+    /// Bytes of files, and the folders that they are in, by their Mac.
+    held: BTreeMap<String, (u64, usize)>,
+    /// Bytes that all calls of all Macs may still write. They are not on the disk yet, and it has to have room for them.
+    to_come: u64,
 }
 
 #[derive(Debug)]
@@ -32,6 +36,16 @@ pub struct Folders {
     at: PathBuf,
     all: Arc<Mutex<All>>,
     held: u64,
+    /// Whether the disk has room for half as many bytes as this, and what has to stay free: [`store::room`].
+    room: fn(&Path, u64) -> Result<(), Problem>,
+}
+
+/// Whether the disk has room for so many bytes, and 100 MB more.
+fn has_room(folders: &Folders, bytes: u64) -> Result<(), Refused> {
+    match (folders.room)(&folders.at, bytes.div_ceil(2)) {
+        Err(Problem::NoSpace { .. }) => Err(full()),
+        _ => Ok(()),
+    }
 }
 
 /// Deleted when it is dropped.
@@ -42,7 +56,9 @@ pub struct Folder {
     /// The SHA-256 of each file.
     sums: Vec<String>,
     mac: String,
-    bytes: u64,
+    holds: (u64, usize),
+    /// Of [`All::to_come`], what is still this one's.
+    to_come: u64,
     all: Arc<Mutex<All>>,
 }
 
@@ -95,6 +111,7 @@ impl Folders {
             at: home.join("calls"),
             all: Arc::default(),
             held: HELD,
+            room: store::room,
         }
     }
 
@@ -113,9 +130,8 @@ impl Folders {
         from: &mut dyn Read,
         until: i64,
     ) -> Result<Folder, Refused> {
-        let bytes = all.files.iter().map(|(_, f)| f.size).sum();
-        let mut folder = self.take(mac, bytes)?;
         store::folder(&self.at).map_err(cannot_write)?;
+        let mut folder = self.take(mac, all)?;
         folder.at = self.path(&folder.name);
         let new = DirBuilder::new().mode(0o700).create(&folder.at);
         new.map_err(cannot_write)?;
@@ -123,35 +139,46 @@ impl Folders {
             make(&folder.at.join(name)).map_err(cannot_write)?;
         }
         for (at, file) in &all.files {
-            // Of everything that came meanwhile, too, 100 MB have to stay. `room` asks for twice what it is given.
-            if let Err(Problem::NoSpace { .. }) = store::room(&self.at, file.size.div_ceil(2)) {
-                return Err(full());
-            }
-            let sum = write(&folder.at.join(at), file, from, until)?;
+            // Something else than a call can have filled it meanwhile.
+            has_room(self, file.size)?;
+            let sum = write(&folder.at.join(at), file, from, until, |n| {
+                let n = n.min(folder.to_come);
+                folder.to_come -= n;
+                folder.all.lock().unwrap().to_come -= n;
+            })?;
             folder.sums.push(sum);
         }
         Ok(folder)
     }
 
-    /// The name, and the room for so many bytes. Nothing is on the disk yet.
-    fn take(&self, mac: &str, bytes: u64) -> Result<Folder, Refused> {
+    /// The name, and the room for its files. Nothing of it is on the disk yet, so **what others were promised counts, too, and all of this is
+    /// one step.**
+    fn take(&self, mac: &str, files: &Incoming) -> Result<Folder, Refused> {
+        let bytes = files.files.iter().map(|(_, f)| f.size).sum::<u64>();
+        let folders = files.many_folders();
         let mut all = self.all.lock().unwrap();
-        let held = all.held.get(mac).copied().unwrap_or_default() + bytes;
-        if bytes > 0 && held > self.held {
+        let held = all.held.get(mac).copied().unwrap_or_default();
+        let held = (held.0 + bytes, held.1 + folders);
+        if bytes > 0 && held.0 > self.held || folders > 0 && held.1 > FOLDERS {
             let why =
                 "Files of other calls of this Mac take all the room there. Try again in a minute";
             return Err(unavailable(why));
+        }
+        if !files.files.is_empty() {
+            has_room(self, all.to_come + bytes)?;
         }
         let name = new_name();
         // Before it is there, or `tidy` could take it for one that was left.
         all.used.insert(name.clone());
         all.held.insert(mac.into(), held);
+        all.to_come += bytes;
         Ok(Folder {
             at: self.at.join(&name),
             name,
             sums: vec![],
             mac: mac.into(),
-            bytes,
+            holds: (bytes, folders),
+            to_come: bytes,
             all: self.all.clone(),
         })
     }
@@ -184,7 +211,7 @@ impl Folder {
     #[cfg(test)]
     pub fn none() -> Folder {
         let folders = Folders::new(Path::new("/nowhere"));
-        folders.take("", 0).unwrap()
+        folders.take("", &Incoming::default()).unwrap()
     }
 }
 
@@ -198,9 +225,10 @@ impl Drop for Folder {
         }
         let mut all = self.all.lock().unwrap();
         all.used.remove(&self.name);
+        all.to_come -= self.to_come;
         if let Some(held) = all.held.get_mut(&self.mac) {
-            *held -= self.bytes;
-            if *held == 0 {
+            *held = (held.0 - self.holds.0, held.1 - self.holds.1);
+            if *held == (0, 0) {
                 all.held.remove(&self.mac);
             }
         }
@@ -208,15 +236,17 @@ impl Drop for Folder {
 }
 
 /// What is read from it goes to the disk, too.
-struct Copies<'a, R> {
+struct Copies<'a, R, F> {
     from: std::io::Take<R>,
     to: &'a File,
+    /// Hears how many bytes have been written.
+    wrote: F,
     until: i64,
     /// Why it stopped.
     wrong: Option<Refused>,
 }
 
-impl<R: Read> Read for Copies<'_, R> {
+impl<R: Read, F: FnMut(u64)> Read for Copies<'_, R, F> {
     fn read(&mut self, some: &mut [u8]) -> std::io::Result<usize> {
         let n = match self.from.read(some) {
             Ok(n) if steady() < self.until => n,
@@ -232,12 +262,19 @@ impl<R: Read> Read for Copies<'_, R> {
             self.wrong = Some(cannot_write(e));
             Error::from(ErrorKind::Other)
         })?;
+        (self.wrote)(n as u64);
         Ok(n)
     }
 }
 
 /// Gives its SHA-256.
-fn write(at: &Path, file: &Sent, from: &mut dyn Read, until: i64) -> Result<String, Refused> {
+fn write(
+    at: &Path,
+    file: &Sent,
+    from: &mut dyn Read,
+    until: i64,
+    wrote: impl FnMut(u64),
+) -> Result<String, Refused> {
     if let Some(folder) = at.parent() {
         make(folder).map_err(cannot_write)?;
     }
@@ -250,6 +287,7 @@ fn write(at: &Path, file: &Sent, from: &mut dyn Read, until: i64) -> Result<Stri
     let mut copies = Copies {
         from: from.take(file.size),
         to: &to,
+        wrote,
         until,
         wrong: None,
     };
@@ -429,6 +467,76 @@ mod tests {
             .unwrap_err();
         assert!(no.text.contains("too full"), "{no:?}");
         assert_eq!(there(&f), 0);
+    }
+
+    /// Whatever comes together, also from two Macs, what has to stay free on the disk stays free.
+    #[test]
+    fn room_on_the_disk_that_was_promised_to_another_call_is_not_given_again() {
+        /// Gives what it has, and waits before the last byte until it may go on.
+        struct Waits<'a>(&'a [u8], &'a std::sync::Barrier);
+        impl Read for Waits<'_> {
+            fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.len() == 1 {
+                    self.1.wait();
+                    self.1.wait();
+                }
+                let n = self.0.len().saturating_sub(1).max(1).min(self.0.len());
+                to[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let mut f = Folders::new(home.path());
+        // This disk has room for 16 bytes, however much is written.
+        f.room = |_, half| match half {
+            0..=8 => Ok(()),
+            _ => Err(Problem::NoSpace { need: 0, free: 0 }),
+        };
+        let bring = |mac, n: u64, from: &mut dyn Read| {
+            f.bring(mac, &files(&[("0/a", n)]), from, steady() + LONG)
+        };
+        let ten = b"abcdefghij and more";
+        let wait = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let first = s.spawn(|| bring("m", 10, &mut Waits(&ten[..10], &wait)));
+            // Nine of ten are written, so one is still to come.
+            wait.wait();
+            assert_eq!(f.all.lock().unwrap().to_come, 1);
+            let no = bring("other", 16, &mut &ten[..]).unwrap_err();
+            assert!(no.text.contains("too full"), "{no:?}");
+            drop(bring("other", 10, &mut &ten[..]).unwrap());
+            wait.wait();
+            drop(first.join().unwrap().unwrap());
+        });
+        // Before a byte of it has arrived, all of it counts.
+        let all = files(&[("0/a", 10)]);
+        let promised = f.take("m", &all).unwrap();
+        assert!(bring("other", 10, &mut &ten[..]).is_err());
+        drop(promised);
+        drop(bring("other", 10, &mut &ten[..]).unwrap());
+        // One that ends early gives the rest back.
+        let no = bring("m", 16, &mut &ten[..10]).unwrap_err();
+        assert!(no.text.contains("did not all arrive"), "{no:?}");
+        assert_eq!(f.all.lock().unwrap().to_come, 0);
+    }
+
+    #[test]
+    fn the_folders_of_a_mac_are_counted_together() {
+        let home = tempfile::tempdir().unwrap();
+        let f = Folders::new(home.path());
+        let names: Vec<String> = (0..FOLDERS / 2).map(|n| format!("0/{n}/a")).collect();
+        let all: Vec<_> = names.iter().map(|n| (n.as_str(), 0)).collect();
+        let all = files(&all);
+        assert_eq!(all.many_folders(), FOLDERS / 2 + 1);
+        // Taken only, and none is made here.
+        let first = f.take("m", &all).unwrap();
+        let no = f.take("m", &all).unwrap_err();
+        assert!(no.text.contains("take all the room there"), "{no:?}");
+        drop(f.take("other", &all).unwrap());
+        drop(f.take("m", &Incoming::default()).unwrap());
+        drop(first);
+        drop(f.take("m", &all).unwrap());
     }
 
     #[test]

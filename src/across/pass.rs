@@ -717,6 +717,26 @@ mod tests {
         }
     }
 
+    /// It could take an error while it writes for a break, and not look at the answer.
+    #[test]
+    fn a_program_can_say_everything_although_it_was_refused_already() {
+        let home = tempfile::tempdir().unwrap();
+        let road = Arc::new(Quick("more", Arc::default()));
+        serve(home.path(), Arc::new(hello), road).unwrap();
+        let mut c = UnixStream::connect(home.path().join("calls.sock")).unwrap();
+        c.write_all(
+            format!("fits\n{}\n", json!({ "call": { "number": number_of(1) } })).as_bytes(),
+        )
+        .unwrap();
+        let piece = [b'a'; 64 * 1024];
+        for n in 0..64 {
+            let said = c.write_all(&piece);
+            assert!(said.is_ok(), "piece {n}: {said:?}");
+        }
+        c.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(rest(c), "ours\nearly\n");
+    }
+
     #[test]
     fn no_more_is_passed_on_than_a_call_may_have() {
         let (home, heard) = ear();
