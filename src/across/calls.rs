@@ -333,19 +333,9 @@ impl Calls {
     /// Takes out the pieces of a call that has not ended. One at a time, so that nobody waits long meanwhile, and because a full disk has no
     /// room for more.
     fn let_go(&self, key: &(String, String)) {
-        let last = "DELETE FROM said WHERE rowid =
-            (SELECT max(rowid) FROM said WHERE call = (SELECT id FROM calls WHERE mac = ?1 AND number = ?2))";
         loop {
             let mut all = self.lock();
-            let go = |db: &Connection| {
-                not_forced(db, |db| db.prepare_cached(last)?.execute((&key.0, &key.1)))
-            };
-            // On a full disk, the room that the log takes may be all there is.
-            let gone = go(&all.db).or_else(|_| {
-                forget(&all.db)?;
-                go(&all.db)
-            });
-            match gone {
+            match all.one_less((&key.0, &key.1)) {
                 Ok(0) => break,
                 Ok(_) => {
                     if let Some(says) = all.says.get_mut(key) {
@@ -401,7 +391,12 @@ impl Calls {
                     forget(&all.db)?;
                     end(output)
                 })
-                .or_else(|_| end(if output == Output::Kept { Output::NoRoom } else { output }))
+                .or_else(|_| {
+                    // On a full disk, taking them out all in one step with the end would fail as well.
+                    while all.one_less(key)? > 0 {}
+                    forget(&all.db)?;
+                    end(if output == Output::Kept { Output::NoRoom } else { output })
+                })
         });
         let mut all = self.lock();
         let made = all.make_room(None).and_then(|r| {
@@ -810,6 +805,18 @@ impl Inner {
         Ok(())
     }
 
+    /// Takes out the last piece of a call. 0 if there was none.
+    fn one_less(&self, key: (&str, &str)) -> rusqlite::Result<usize> {
+        let last = "DELETE FROM said WHERE rowid =
+            (SELECT max(rowid) FROM said WHERE call = (SELECT id FROM calls WHERE mac = ?1 AND number = ?2))";
+        let go = || not_forced(&self.db, |db| db.prepare_cached(last)?.execute(key));
+        // On a full disk, the room that the log takes may be all there is.
+        go().or_else(|_| {
+            forget(&self.db)?;
+            go()
+        })
+    }
+
     /// Takes out the oldest answers that were got when there are too many. What calls that run have said counts, too, and also what this Mac
     /// is about to get `more`.
     fn make_room(&mut self, more: Option<(&str, i64)>) -> rusqlite::Result<Room> {
@@ -1029,9 +1036,9 @@ mod tests {
 
     /// As a tool does it: full pieces while it runs, and the rest with its end.
     fn ends(c: &Calls, a: &Allowed, exit: i32, out: &[u8], err: &[u8]) {
-        let last = [out, err].map(|said| said.chunks_exact(PIECE).remainder());
+        let last = [out, err].map(|said| said.as_chunks::<PIECE>().1);
         for (o, said) in [out, err].into_iter().enumerate() {
-            for (n, piece) in said.chunks_exact(PIECE).enumerate() {
+            for (n, piece) in said.as_chunks::<PIECE>().0.iter().enumerate() {
                 c.says((a.mac(), a.number()), o as i64, n as i64, piece);
             }
         }
@@ -1377,6 +1384,21 @@ mod tests {
             };
             assert_eq!((e.exit, e.output), (exit, Output::NoRoom), "{n}");
         }
+    }
+
+    /// The disk is full just when it ends: there is room to take out one piece after the other, but not all of them in one step.
+    #[test]
+    fn a_large_output_whose_end_finds_no_room_is_said_to_have_run() {
+        let p = Place::new();
+        let c = p.open();
+        let a = runs(&c, LAPTOP, 1, 3, "Kuchen");
+        let no = "CREATE TEMP TRIGGER t BEFORE INSERT ON said BEGIN SELECT RAISE(ABORT, 'no'); END;
+            CREATE TEMP TRIGGER u BEFORE UPDATE OF state ON calls WHEN (SELECT count(*) FROM said WHERE call = old.id) > 1
+                BEGIN SELECT RAISE(ABORT, 'no'); END";
+        c.lock().db.execute_batch(no).unwrap();
+        c.ended(&a, 5, (3 * PAGE + 1, 0), [b"!", b""]);
+        assert_eq!((output(&c, LAPTOP, 1), pieces(&c)), (Output::NoRoom, 0));
+        assert!(!has(&on_the_disk(&p), b"Kuchen"));
     }
 
     /// The end of a call is really on the disk, whatever was written before it.
