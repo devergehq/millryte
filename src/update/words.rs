@@ -182,14 +182,40 @@ pub const CHECK: &str = "Check for updates…";
 /// Below what macOS did not show as a notification.
 pub const NOTIFICATIONS_OFF: &str = "Notifications are off. Turn them on…";
 
+/// Seconds since 1970 by this Mac's own time.
+fn local(s: u64) -> libc::tm {
+    let s = s as libc::time_t;
+    let mut t: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&s, &mut t) };
+    t
+}
+
+fn day_and_month(t: &libc::tm) -> String {
+    let months = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    format!("{} {}", t.tm_mday, months[t.tm_mon.clamp(0, 11) as usize])
+}
+
+/// The day by this Mac's own time, such as `28 December 2026`. `at` is in seconds since 1970.
+pub fn day(at: u64) -> String {
+    let t = local(at);
+    format!("{} {}", day_and_month(&t), t.tm_year + 1900)
+}
+
 /// Below it. Both are seconds since 1970, and the text has this Mac's own time.
 pub fn last_checked(at: u64, now: u64) -> String {
-    let local = |s: u64| {
-        let s = s as libc::time_t;
-        let mut t: libc::tm = unsafe { std::mem::zeroed() };
-        unsafe { libc::localtime_r(&s, &mut t) };
-        t
-    };
     let day = |t: &libc::tm| (t.tm_year, t.tm_yday);
     let t = local(at);
     // By the calendar, and not 24 hours ago: a day in spring is shorter.
@@ -202,25 +228,7 @@ pub fn last_checked(at: u64, now: u64) -> String {
     } else if day(&t) == day(&yesterday) {
         "yesterday".into()
     } else {
-        let months = [
-            "January",
-            "February",
-            "March",
-            "April",
-            "May",
-            "June",
-            "July",
-            "August",
-            "September",
-            "October",
-            "November",
-            "December",
-        ];
-        format!(
-            "on {} {}",
-            t.tm_mday,
-            months[t.tm_mon.clamp(0, 11) as usize]
-        )
+        format!("on {}", day_and_month(&t))
     };
     format!("Last checked {when} at {:02}:{:02}", t.tm_hour, t.tm_min)
 }
@@ -637,6 +645,33 @@ mod tests {
             last_checked(at(31, 8, 0), at(32, 7, 0)),
             "Last checked yesterday at 08:00"
         );
+    }
+
+    /// A quarter to three in the afternoon in UTC is the next day in Sydney.
+    #[test]
+    fn a_day_is_the_one_of_this_mac() {
+        const HERE: &str = "MILLRYTE_TEST_DAY";
+        if let Ok(is) = std::env::var(HERE) {
+            assert_eq!(day(1_798_469_399), is);
+            return;
+        }
+        // The time zone counts for a whole process, so each one gets its own.
+        for (zone, is) in [
+            ("UTC", "28 December 2026"),
+            ("Australia/Sydney", "29 December 2026"),
+            ("Pacific/Kiritimati", "29 December 2026"),
+            ("America/Los_Angeles", "28 December 2026"),
+        ] {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            c.args([
+                "--exact",
+                "update::words::tests::a_day_is_the_one_of_this_mac",
+            ]);
+            let out = c.env("TZ", zone).env(HERE, is).output().unwrap();
+            let says = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{zone}: {says}");
+            assert!(says.contains("1 passed"), "{zone}: it did not run: {says}");
+        }
     }
 
     #[test]

@@ -103,6 +103,7 @@ impl Records {
             let t = self.config.tools.iter().find(|t| t.name == tool);
             t.map_or(tool, |t| &t.title).to_owned()
         };
+        let set_aside = about.as_ref().ok().and_then(old::About::set_aside);
         let differ = about.iter().flat_map(|a| &a.tools);
         let differ = differ.filter(|k| k.differs.is_some());
         Old {
@@ -110,6 +111,7 @@ impl Records {
             folder: archive,
             waits,
             not_left: None,
+            set_aside,
         }
     }
 }

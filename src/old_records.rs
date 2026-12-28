@@ -76,6 +76,13 @@ pub struct About {
     pub tools: Vec<Kept>,
 }
 
+impl About {
+    /// When they were set aside, in seconds since 1970. `None`: it does not say.
+    pub fn set_aside(&self) -> Option<u64> {
+        store::seconds(&self.made)
+    }
+}
+
 /// What the menu and `millryte status` say about them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Old {
@@ -87,6 +94,10 @@ pub struct Old {
     /// Why leaving stopped after some had come back, until all are set aside again. This Mac is still joined.
     #[serde(default)]
     pub not_left: Option<String>,
+    /// When they were set aside for the first time, in seconds since 1970. Joining again, also another Mac, does not change it. `None`:
+    /// nobody knows.
+    #[serde(default)]
+    pub set_aside: Option<u64>,
 }
 
 impl Old {

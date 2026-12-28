@@ -701,16 +701,33 @@ pub(crate) fn now() -> String {
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
+    let s = second(t.as_secs() as libc::time_t);
+    format!("{s}.{:03}Z", t.subsec_millis())
+}
+
+/// UTC, such as `20261228T144959`.
+fn second(at: libc::time_t) -> String {
     let mut text = [0u8; 32];
     let n = unsafe {
-        let s = t.as_secs() as libc::time_t;
         let mut tm: libc::tm = std::mem::zeroed();
-        libc::gmtime_r(&s, &mut tm);
+        libc::gmtime_r(&at, &mut tm);
         let to = text.as_mut_ptr().cast();
         libc::strftime(to, text.len(), c"%Y%m%dT%H%M%S".as_ptr(), &tm)
     };
-    let s = String::from_utf8_lossy(&text[..n]).into_owned();
-    format!("{s}.{:03}Z", t.subsec_millis())
+    String::from_utf8_lossy(&text[..n]).into_owned()
+}
+
+/// What `now` has written, in seconds since 1970. `None` if it is not a time, such as one in month 13, or the one of a Mac without a clock.
+pub(crate) fn seconds(now: &str) -> Option<u64> {
+    let (s, _) = now.split_once('.')?;
+    let part = |from: usize, to: usize| s.get(from..to)?.parse::<i32>().ok();
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    (tm.tm_year, tm.tm_mon) = (part(0, 4)? - 1900, part(4, 6)? - 1);
+    (tm.tm_mday, tm.tm_hour) = (part(6, 8)?, part(9, 11)?);
+    (tm.tm_min, tm.tm_sec) = (part(11, 13)?, part(13, 15)?);
+    // It makes a day in January of month 13, so the way back has to give the same.
+    let at = unsafe { libc::timegm(&mut tm) };
+    (at > 0 && second(at) == s).then_some(at as u64)
 }
 
 /// Delete a folder that a program which is just ending may still be writing in.
@@ -730,6 +747,33 @@ pub(super) fn remove(folder: &Path, patience: Duration) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_real_time_is_read_back() {
+        assert_eq!(seconds("20261228T144959.633Z"), Some(1_798_469_399));
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let read = seconds(&now()).unwrap();
+        assert!((before..before + 60).contains(&read), "{read}, {before}");
+        for no in [
+            "",
+            "yesterday",
+            "20261228",
+            "20261228T144959",
+            "20261328T144959.633Z",
+            "20260230T144959.633Z",
+            "20261228T254959.633Z",
+            "2026+228T144959.633Z",
+            "20261228 144959.633Z",
+            "20261228T14495é.633Z",
+            // What `now` gives if this Mac's clock is before 1970.
+            "19700101T000000.000Z",
+        ] {
+            assert_eq!(seconds(no), None, "{no}");
+        }
+    }
 
     #[test]
     fn only_what_is_in_a_file_makes_it_damaged() {
