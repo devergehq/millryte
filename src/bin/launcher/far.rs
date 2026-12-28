@@ -4,6 +4,7 @@
 //! **A call is sent once.** Whatever happens after that, only its number is asked for, so it never runs twice. If nobody can tell what
 //! became of it, that is what the agent hears.
 
+use super::asks::LINE;
 use super::patience;
 use super::socket::Socket;
 use super::speaks::{fits, Fit, Hello, HELLO, SPEAKS};
@@ -13,6 +14,7 @@ use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 /// As in part 1. The three that a tool can end with, too, are `NO_APP`, `TRY_AGAIN` and `WRONG_USE`.
@@ -25,10 +27,16 @@ const DOES_NOT_FIT: i32 = 78;
 const BYTES: u64 = 64 << 20;
 /// Between two tries.
 const AGAIN: Duration = Duration::from_millis(200);
-/// A connection that held for so long was one. The time to connect again then begins anew.
+/// An `ask` that held for so long waited there for the end. The time to connect again then begins anew.
 const HELD: Duration = Duration::from_secs(1);
 
+/// A call is on its way, or was. Nobody can take it back.
+pub static SENT: AtomicBool = AtomicBool::new(false);
+
 type Files = BufReader<Socket<UnixStream>>;
+
+/// Its line, what follows it, and how long it took to come after all was sent.
+type Came = (Value, Files, Duration);
 
 #[derive(Debug)]
 pub enum End {
@@ -96,8 +104,8 @@ pub struct Call {
 enum Broke {
     /// Nothing of it has reached the app.
     NotSent(Error),
-    /// Perhaps it has.
-    Cut,
+    /// Perhaps it has. It held for so long after all was sent.
+    Cut(Duration),
     Misfit,
 }
 
@@ -166,6 +174,12 @@ impl Far {
             call["number"] = json!(c.number);
             // It counts from when the line arrives there. Rounded down, or it could start after the agent has given up.
             call["start_within"] = json!(left.as_secs());
+            let long = json!({ "call": call }).to_string().len();
+            if long > LINE {
+                let there = &self.there;
+                let why = format!("This is too large to send to {there}: {long} bytes, and at most {LINE} can go. Nothing was done.");
+                return End::Said(wrong_words(why));
+            }
             match self.exchange("call", call, None) {
                 Ok(end) => return self.first(c, end),
                 Err(Broke::NotSent(e)) => {
@@ -175,20 +189,20 @@ impl Far {
                     }
                 }
                 Err(Broke::Misfit) => return End::Said(misfit()),
-                Err(Broke::Cut) => return self.what_became(c),
+                Err(Broke::Cut(_)) => return self.what_became(c),
             }
             std::thread::sleep(AGAIN);
         }
     }
 
     /// What the answer to the call itself says.
-    fn first(&self, c: &Call, (line, files): (Value, Files)) -> End {
+    fn first(&self, c: &Call, (line, files, _): Came) -> End {
         if let Some(r) = refusal(&line) {
             return End::Said(refused(r));
         }
-        match self.answer(&line, files, c) {
+        match self.end(&line, files, c) {
             Some(end) => end,
-            // Cut off, or not understood.
+            // Cut off, not understood, or not the end.
             None => self.what_became(c),
         }
     }
@@ -197,13 +211,13 @@ impl Far {
     fn what_became(&self, c: &Call) -> End {
         let mut until = c.tries.end();
         loop {
-            let start = Instant::now();
             // Rounded up.
             let age = (steady() - c.made) / 1000 + 1;
             let ask = json!({ "number": c.number, "age": age, "wait": true });
-            match self.exchange("ask", ask, None) {
-                Ok((line, files)) => match refusal(&line) {
-                    Some(r) if r.code == "unavailable" => {}
+            // An app that hangs, and a refusal that takes its time, hold nothing.
+            let held = match self.exchange("ask", ask, None) {
+                Ok((line, files, held)) => match refusal(&line) {
+                    Some(r) if r.code == "unavailable" => Duration::ZERO,
                     Some(r) if r.code == "not_approved" && c.waits => return End::Said(refused(r)),
                     // This says nothing about the call.
                     Some(r) => {
@@ -211,19 +225,20 @@ impl Far {
                         return End::Said(self.nobody_knows(c, why));
                     }
                     None => {
-                        if let Some(end) = self.answer(&line, files, c) {
+                        if let Some(end) = self.end(&line, files, c) {
                             return end;
                         }
+                        held
                     }
                 },
                 Err(Broke::Misfit) => {
                     let why = "Millryte on this Mac was updated meanwhile.";
                     return End::Said(self.nobody_knows(c, why));
                 }
-                Err(Broke::NotSent(_) | Broke::Cut) => {}
-            }
-            // It waited there for the end, and then the connection broke once more.
-            if start.elapsed() >= HELD {
+                Err(Broke::NotSent(_)) => Duration::ZERO,
+                Err(Broke::Cut(held)) => held,
+            };
+            if held >= HELD {
                 until = c.tries.end();
             }
             if Instant::now() >= until {
@@ -246,6 +261,13 @@ impl Far {
             c.look, c.number
         );
         said(UNKNOWN, text)
+    }
+
+    /// The same for one that waits for the end. That it still runs is then no answer: the other Mac says so when it takes the connection
+    /// for one that is gone.
+    fn end(&self, line: &Value, files: Files, c: &Call) -> Option<End> {
+        let runs = line["answer"]["state"] == "running";
+        (!runs).then(|| self.answer(line, files, c))?
     }
 
     /// `None` if it is not whole, or makes no sense.
@@ -296,7 +318,7 @@ impl Far {
         loop {
             let ask = json!({ "number": number, "age": null, "wait": false });
             let end = match self.exchange("ask", ask, Some(patience(60))) {
-                Ok((line, files)) => match refusal(&line) {
+                Ok((line, files, _)) => match refusal(&line) {
                     Some(r) => return End::Said(refused(r)),
                     None => self.answer(&line, files, &nothing),
                 },
@@ -335,7 +357,7 @@ impl Far {
         loop {
             let left = until.saturating_duration_since(Instant::now());
             let e = match self.exchange("list", json!({}), Some(left.max(AGAIN))) {
-                Ok((mut line, _)) => match refusal(&line) {
+                Ok((mut line, _, _)) => match refusal(&line) {
                     Some(r) => return Err(refused(r)),
                     None => return Ok(line["list"].take()),
                 },
@@ -344,7 +366,7 @@ impl Far {
                     return Err(self.no_app(&e))
                 }
                 Err(Broke::NotSent(e)) => Some(e),
-                Err(Broke::Cut) => None,
+                Err(Broke::Cut(_)) => None,
             };
             if Instant::now() >= until {
                 return Err(match e {
@@ -371,12 +393,7 @@ impl Far {
 
     /// One exchange, on a connection of its own. `limit` is for the answer: some commands wait for hours, and a connection that breaks
     /// says so.
-    fn exchange(
-        &self,
-        kind: &str,
-        with: Value,
-        limit: Option<Duration>,
-    ) -> Result<(Value, Files), Broke> {
+    fn exchange(&self, kind: &str, with: Value, limit: Option<Duration>) -> Result<Came, Broke> {
         let not_sent = Broke::NotSent;
         let c = UnixStream::connect(self.home.join("calls.sock")).map_err(not_sent)?;
         // An app that hangs is as good as none.
@@ -400,16 +417,25 @@ impl Far {
         if !matches!(fits(SPEAKS, theirs.speaks), Fit::Fits(_)) {
             return Err(Broke::Misfit);
         }
+        if kind == "call" {
+            SENT.store(true, SeqCst);
+        }
         // The app passes on whole lines only, and the last byte of this one is its end.
         let sent = to(&mut from, json!({ kind: with }));
         let c = &from.get_ref().0;
         let _ = c.shutdown(Shutdown::Write);
         let _ = c.set_read_timeout(limit);
+        let all_sent = Instant::now();
         // Also after an error: the app can have refused it before it was all there.
         match (line(&mut from, BYTES), sent) {
-            (Ok(line), _) => Ok((line, from)),
-            (Err(_), Err(e)) => Err(not_sent(e)),
-            (Err(_), Ok(())) => Err(Broke::Cut),
+            (Ok(line), _) => Ok((line, from, all_sent.elapsed())),
+            (Err(_), Err(e)) => {
+                if kind == "call" {
+                    SENT.store(false, SeqCst);
+                }
+                Err(not_sent(e))
+            }
+            (Err(_), Ok(())) => Err(Broke::Cut(all_sent.elapsed())),
         }
     }
 }

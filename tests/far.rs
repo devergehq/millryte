@@ -4,7 +4,8 @@
 mod budget;
 
 use budget::Budget;
-use millryte::across::calls::Calls;
+use millryte::across::asks::LINE;
+use millryte::across::calls::{Became, Calls};
 use millryte::across::check::{Approved, Code, Mac as Of, Refused};
 use millryte::across::link::{Answers, Road, Socket, Stream};
 use millryte::across::pass;
@@ -14,6 +15,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
@@ -162,6 +164,8 @@ struct Two {
     /// The other one: its folder of Millryte, and the place of its Floor.
     there: tempfile::TempDir,
     link: Arc<Link>,
+    /// What the other Mac keeps of the calls.
+    calls: Arc<Calls>,
     _budget: Budget,
 }
 
@@ -203,7 +207,7 @@ impl Two {
         let home = there.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let calls = Arc::new(Calls::open(&home).unwrap());
-        let runner = Runner::new(home, [("floor".into(), tool)].into(), calls);
+        let runner = Runner::new(home, [("floor".into(), tool)].into(), calls.clone());
         let records = Records::new(runner, Macs, TOWER.into());
         let records: Arc<dyn Answers> = Arc::new(records);
         records.connected(1);
@@ -221,6 +225,7 @@ impl Two {
             here,
             there,
             link: Arc::new(link),
+            calls,
             _budget: Budget::take(4),
         }
     }
@@ -294,6 +299,16 @@ impl Two {
         let start = Instant::now();
         while !self.there.path().join(name).exists() {
             assert!(start.elapsed() < LONG, "no {name}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The app here saw that the program is gone, and said so.
+    #[track_caller]
+    fn hears_stop(&self, number: &str) {
+        let start = Instant::now();
+        while !self.link.numbers("stop").iter().any(|n| n == number) {
+            assert!(start.elapsed() < LONG, "no stop");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -530,6 +545,282 @@ fn if_the_link_stays_away_nobody_knows_and_later_the_number_tells() {
     assert_eq!(t.starts(), 1);
     let wrong = t.command("millryte", &["call", "12"]).spawn().unwrap();
     said(wrong).is(64, &["no number"]);
+}
+
+/// The last call has ended while nobody could be told, and then its answer is not kept any more.
+#[track_caller]
+fn its_answer_goes(t: &Two) {
+    let number = t.link.numbers("call").pop().unwrap();
+    let became = t.calls.became(LAPTOP, &number, None, LONG);
+    assert!(matches!(became, Became::Ended(_)), "{became:?}");
+    t.calls.take_out_all_answers().unwrap();
+}
+
+/// What the app on the joined Mac does with one connection, in place of the real one.
+enum App {
+    /// Takes the line, holds it for so long, and closes without a word.
+    Cuts(u64),
+    /// Not even a hello, as if it was stopped.
+    Hangs,
+    /// Says this after so long.
+    Says(u64, String),
+}
+
+/// It does the first with the first connection, and the last with all that are left.
+fn plays(t: &Two, mut does: Vec<App>) {
+    let app = UnixListener::bind(t.at(".millryte/calls.sock")).unwrap();
+    std::thread::spawn(move || {
+        does.reverse();
+        let mut now = Arc::new(does.pop().unwrap());
+        for c in app.incoming() {
+            let (mut c, does_it) = (c.unwrap(), now.clone());
+            if let Some(next) = does.pop() {
+                now = Arc::new(next);
+            }
+            std::thread::spawn(move || {
+                let wait = |ms: &u64| std::thread::sleep(Duration::from_millis(*ms));
+                if !matches!(*does_it, App::Hangs) {
+                    let _ =
+                        c.write_all(b"{\"hello\":{\"link\":1,\"oldest\":1,\"millryte\":\"0\"}}\n");
+                }
+                let _ = Socket(&c).read_to_end(&mut vec![]);
+                match &*does_it {
+                    App::Cuts(ms) => wait(ms),
+                    App::Hangs => {}
+                    App::Says(ms, text) => {
+                        wait(ms);
+                        let _ = c.write_all(text.as_bytes());
+                    }
+                }
+            });
+        }
+    });
+}
+
+const RUNS: &str = "{\"answer\":{\"state\":\"running\"}}\n";
+const ENDED: &str = "{\"answer\":{\"state\":\"ended\",\"exit\":4,\"stdout\":3,\"stderr\":0}}\nok\n";
+
+#[test]
+fn only_an_ask_that_was_held_gives_more_time() {
+    let away = "{\"refused\":{\"code\":\"unavailable\",\"text\":\"away\"}}\n";
+    for never_ends in [App::Hangs, App::Says(1500, away.into())] {
+        let t = Two::alone();
+        plays(&t, vec![App::Cuts(0), never_ends]);
+        let start = Instant::now();
+        t.say(":").is(76, &["The link to Tower broke."]);
+        let took = start.elapsed();
+        assert!(took < PATIENCE * 3, "{took:?}");
+    }
+    // Longer than the time to connect again. It begins anew then, and there is one more try.
+    let t = Two::alone();
+    let held = PATIENCE.as_millis() as u64 + 300;
+    plays(
+        &t,
+        vec![App::Cuts(0), App::Cuts(held), App::Says(0, ENDED.into())],
+    );
+    assert_eq!(t.say(":").out, "ok\n");
+}
+
+#[test]
+fn that_it_still_runs_does_not_end_a_command_that_waits_for_its_end() {
+    let t = Two::alone();
+    let does = vec![
+        App::Cuts(0),
+        App::Says(0, RUNS.into()),
+        App::Says(0, ENDED.into()),
+    ];
+    plays(&t, does);
+    let s = t.say(":");
+    assert_eq!((s.code, &*s.out), (Some(4), "ok\n"), "{s:?}");
+}
+
+#[test]
+fn a_call_that_is_too_large_is_not_sent() {
+    let t = Two::new();
+    // Each of these takes two bytes in the line.
+    t.say(&"\"".repeat(LINE * 6 / 10))
+        .is(64, &["too large to send to Tower", "Nothing was done."]);
+    assert_eq!(t.link.numbers("call").len(), 0);
+
+    t.writes("call", "TEXT=hi");
+    let mut s = Session::new(&t, "floor");
+    s.open();
+    let id = s.call("floor_say", json!({ "body": "" }));
+    assert_eq!(s.text(id), "hi");
+    let said = String::from_utf8(t.link.said.lock().unwrap().clone()).unwrap();
+    let empty = said.lines().rfind(|l| l.starts_with("{\"call\"")).unwrap();
+    let fits = "a".repeat(LINE - empty.len());
+    let id = s.call("floor_say", json!({ "body": fits }));
+    assert_eq!(s.text(id), "hi");
+    let id = s.call("floor_say", json!({ "body": fits + "a" }));
+    let no = s.text(id);
+    assert!(
+        no.starts_with("NO: This is too large") && no.contains("Nothing was done."),
+        "{no}"
+    );
+    assert_eq!(t.reads("calls").lines().count(), 2);
+}
+
+#[test]
+fn a_name_that_the_other_mac_would_refuse_is_left_out() {
+    let t = Two::new();
+    let at = t.at("u/.allele/sessions/ba\u{200b}kery/9f2c1a7b");
+    std::fs::create_dir_all(&at).unwrap();
+    let mut c = t.command("floor", &["say", "echo ok"]);
+    c.current_dir(at)
+        .env("FLOOR_AGENT", "a\u{202e}nn")
+        .env("RULEBOOK_AGENT", "\u{feff}bob")
+        .env("ALLELE_SESSION_ID", "another/two");
+    let s = said(c.spawn().unwrap());
+    assert_eq!(s.out, "ok\n", "{s:?}");
+    let c = t.caller();
+    // `CLAUDE_CODE_SESSION_ID` is set, and does not take the place of the other.
+    for of in [
+        &c["project"],
+        &c["session"],
+        &c["agent"]["floor"],
+        &c["agent"]["rulebook"],
+    ] {
+        assert_eq!(of, &Value::Null, "{c}");
+    }
+    assert_eq!(c["workspace"], "9f2c1a7b");
+}
+
+/// Ctrl-C, as in a terminal: whoever ran the tests can have switched it off.
+fn interrupted(mut c: Command, when: impl FnOnce()) -> (Option<i32>, Said) {
+    unsafe {
+        c.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        })
+    };
+    let mut c = c.spawn().unwrap();
+    when();
+    unsafe { libc::kill(c.id() as i32, libc::SIGINT) };
+    let start = Instant::now();
+    let signal = loop {
+        if let Some(s) = c.try_wait().unwrap() {
+            break s.signal();
+        }
+        if start.elapsed() > LONG {
+            let _ = c.kill();
+            panic!("it hangs");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    (signal, said(c))
+}
+
+#[test]
+fn after_ctrl_c_it_says_that_the_command_may_go_on() {
+    let t = Two::new();
+    let does =
+        "touch began; while [ ! -e go ]; do kill -0 $PPID || exit 1; sleep 0.02; done; touch done";
+    let c = t.command("floor", &["say", "--json", does]);
+    let (signal, s) = interrupted(c, || t.until("began"));
+    assert_eq!((signal, &*s.out), (Some(libc::SIGINT), ""));
+    let number = t.link.numbers("call").pop().unwrap();
+    let want = format!("floor: Stopped waiting. The command may still be running on Tower. `millryte call {number}` says what became of it.\n");
+    assert_eq!(s.err, want);
+    t.hears_stop(&number);
+    t.writes("go", "");
+    t.until("done");
+
+    // One that waits is ended there.
+    t.writes(
+        "inbox",
+        "touch waits; while kill -0 $PPID; do sleep 0.02; done",
+    );
+    let inbox = t.command("floor", &["inbox", "--wait"]);
+    let (signal, s) = interrupted(inbox, || t.until("waits"));
+    assert_eq!((signal, &*s.err), (Some(libc::SIGINT), ""));
+    t.hears_stop(&t.link.numbers("call").pop().unwrap());
+
+    // The answer is there, and more of it than anybody has read.
+    let much = t.command("floor", &["say", "head -c 1000000 /dev/zero; touch much"]);
+    let written = || {
+        t.until("much");
+        std::thread::sleep(Duration::from_millis(700));
+    };
+    let (signal, s) = interrupted(much, written);
+    assert_eq!((signal, &*s.err), (Some(libc::SIGINT), ""));
+    assert!(!s.out.is_empty(), "it was not writing yet");
+
+    // Nothing was sent.
+    let t = Two::alone();
+    let pause = || std::thread::sleep(Duration::from_millis(700));
+    let (signal, s) = interrupted(t.command("floor", &["say", ":"]), pause);
+    assert_eq!((signal, &*s.err), (Some(libc::SIGINT), ""));
+}
+
+#[test]
+fn ctrl_c_that_was_switched_off_stays_so() {
+    let t = Two::new();
+    let does =
+        "touch began; while [ ! -e go ]; do kill -0 $PPID || exit 1; sleep 0.02; done; echo done";
+    let mut c = t.command("floor", &["say", does]);
+    unsafe {
+        c.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+            Ok(())
+        })
+    };
+    let c = c.spawn().unwrap();
+    t.until("began");
+    unsafe { libc::kill(c.id() as i32, libc::SIGINT) };
+    std::thread::sleep(Duration::from_millis(100));
+    t.writes("go", "");
+    assert_eq!(said(c).out, "done\n");
+}
+
+#[test]
+fn a_command_whose_output_cannot_be_written_is_said_to_have_run() {
+    let t = Two::new();
+    let c = t.command("floor", &[]);
+    let program = c.get_program().to_owned();
+    // No file may grow, as on a full disk.
+    let mut limited = Command::new("/bin/bash");
+    limited
+        .args([
+            "-c",
+            "trap '' XFSZ; ulimit -f 0; exec \"$0\" say 'echo hi; exit 3'",
+        ])
+        .arg(program)
+        .env_clear()
+        .envs(c.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .current_dir(t.at("work"))
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(t.at("out")).unwrap())
+        .stderr(Stdio::piped());
+    said(limited.spawn().unwrap()).is(
+        74,
+        &[
+            "ran and ended with 3",
+            "cannot be written",
+            "Do not run it again",
+        ],
+    );
+    assert_eq!(t.starts(), 1);
+}
+
+#[test]
+fn a_command_whose_output_cannot_come_is_said_to_have_run() {
+    let t = Two::new();
+    t.say("head -c 68000000 /dev/zero; exit 3").is(
+        74,
+        &["ran on Tower", "ended with 3", "too large", "68000000"],
+    );
+    assert_eq!(t.starts(), 1);
+
+    let does = "touch began; while [ ! -e go ]; do kill -0 $PPID || exit 1; sleep 0.02; done; echo done; exit 5";
+    let c = t.begins(&["say", does]);
+    t.until("began");
+    t.link.breaks();
+    t.writes("go", "");
+    its_answer_goes(&t);
+    t.link.up();
+    said(c).is(74, &["ran on Tower", "ended with 5", "not kept"]);
+    assert_eq!(t.starts(), 2);
 }
 
 #[test]
@@ -892,6 +1183,40 @@ fn an_agent_tool_is_never_run_twice_and_the_agent_hears_what_became_of_it() {
         std::thread::sleep(Duration::from_millis(5));
     }
     std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(t.reads("ran").lines().count(), 2);
+}
+
+#[test]
+fn an_agent_whose_answer_cannot_come_hears_that_the_tool_ran() {
+    let t = Two::new();
+    t.writes(
+        "call",
+        r#"echo x >> ran; printf '{"jsonrpc":"2.0","id":%s,"x":"' "$id"; head -c 68000000 /dev/zero | tr '\0' a; echo '"}'"#,
+    );
+    let mut s = Session::new(&t, "floor");
+    s.open();
+    let id = s.call("floor_say", json!({ "body": "x" }));
+    let no = s.text(id);
+    assert!(
+        no.starts_with("NO: This ran on Tower") && no.contains("too large"),
+        "{no}"
+    );
+
+    t.writes(
+        "call",
+        "echo x >> ran; touch began; while [ ! -e go ]; do kill -0 $PPID || exit 1; sleep 0.02; done; TEXT=done",
+    );
+    let id = s.call("floor_say", json!({ "body": "x" }));
+    t.until("began");
+    t.link.breaks();
+    t.writes("go", "");
+    its_answer_goes(&t);
+    t.link.up();
+    let no = s.text(id);
+    assert!(
+        no.starts_with("NO: This ran on Tower") && no.contains("not kept"),
+        "{no}"
+    );
     assert_eq!(t.reads("ran").lines().count(), 2);
 }
 

@@ -2,13 +2,15 @@
 //! is in the app now, and keeps it out of an update's way until then. See "The launcher" in docs/tool-agreement.md.
 //!
 //! It lives outside the app, so it may be one version older or newer than the app. It starts with every command, so it
-//! takes in only the two files it needs, and neither SQLite nor AppKit.
+//! takes in only the few files it needs, and neither SQLite nor AppKit.
 //!
 //! Behind `millryte` it is an agent's connection to all of them, or becomes the app's own command.
 //!
 //! On a Mac that has joined another one it sends the command there: `launcher/joined.rs`, and docs/mac-agreement.md. On every other Mac all
 //! that is new is one look for `mac.json`.
 
+#[path = "../across/asks.rs"]
+mod asks;
 #[path = "launcher/far.rs"]
 mod far;
 #[path = "launcher/joined.rs"]
