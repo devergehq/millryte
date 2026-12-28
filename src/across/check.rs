@@ -26,6 +26,8 @@ pub enum Code {
     UnknownKind,
     Malformed,
     Unavailable,
+    /// The Millrytes of the two Macs do not fit together.
+    Versions,
 }
 
 /// Nothing was done, and the text says so.

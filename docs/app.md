@@ -193,10 +193,25 @@ the link to the app, and notices a command that was replaced. Nothing puts the c
 - One start costs about 2 ms more. A new launcher file costs more than 100 ms once, because macOS checks it at its first
   start. So the app writes it only when it has changed.
 
+**On a Mac that has joined another one** it sends the command there and shows the answer as if it had run here. The rules are in
+[the agreement between two Macs](mac-agreement.md). On every other Mac all that is new is one look for `mac.json`.
+
+| In `src/bin/launcher/` | What |
+|---|---|
+| `mac.rs` | What this Mac is to others, and who calls |
+| `joined.rs` | One command: from its words to its exit code. Also `millryte call <number>` |
+| `words.rs` | Takes the words apart by the fixed list. It decides nothing |
+| `far.rs` | One call, sent once. After a break it asks for the number |
+
+- The words are read by the list that the other Mac sent the last time, in `~/.millryte/mcp/commands.json`, or by that of this app. Only if a command is not in it, or is
+  refused there, is the list asked for, and the command tried once more. A refusal means that nothing was done.
+- It takes in `list.rs`, `socket.rs` and `speaks.rs` of the library as files, too, so that each rule is written once.
+- `tests/far.rs` has both Macs in two folders, and a link between them that breaks where a test wants it to.
+
 ### An agent's connection
 
 `src/bin/launcher/mcp.rs` is what `floor mcp` and `rulebook mcp` start: a process that stays with an agent's session, and
-starts the tool in the app anew for each request. See [part 4 of the agreement](tool-agreement.md#the-mcp-process).
+starts the tool in the app anew for each request. On a joined Mac it sends the request to the other one: `ask_there`. See [part 4 of the agreement](tool-agreement.md#the-mcp-process).
 
 What Claude Code did in headless sessions (2.1.357), which decided the design:
 

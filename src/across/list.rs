@@ -40,6 +40,16 @@ const LISTS: [&str; 23] = [
     "review_message answer.cites",
 ];
 
+/// What marks messages as read, and whether it asks for an inbox: part 8. Commands and agent tools.
+pub const READS: [(&str, &str, bool); 6] = [
+    ("floor", "inbox", true),
+    ("floor", "read", false),
+    ("floor", "floor_inbox", true),
+    ("floor", "floor_read", false),
+    ("drafting-desk", "inbox", true),
+    ("drafting-desk", "drafting_inbox", true),
+];
+
 /// Each tool, how the names of its agent tools begin, and whether all its commands take `--json`.
 const TOOLS: [(&str, &str, bool); 4] = [
     ("drafting-desk", "drafting_", false),

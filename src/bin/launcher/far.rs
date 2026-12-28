@@ -1,0 +1,478 @@
+//! The way from a joined Mac to the one with the records, through the Millryte that runs on this Mac: parts 1, 4 and 5 of
+//! docs/mac-agreement.md.
+//!
+//! **A call is sent once.** Whatever happens after that, only its number is asked for, so it never runs twice. If nobody can tell what
+//! became of it, that is what the agent hears.
+
+use super::patience;
+use super::socket::Socket;
+use super::speaks::{fits, Fit, Hello, HELLO, SPEAKS};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// As in part 1. The three that a tool can end with, too, are `NO_APP`, `TRY_AGAIN` and `WRONG_USE`.
+const RAN_BUT: i32 = 74;
+const UNKNOWN: i32 = 76;
+const NOT_ALLOWED: i32 = 77;
+const DOES_NOT_FIT: i32 = 78;
+
+/// What follows a line at most, and a line itself. That of the lists has the descriptions of all agent tools in it.
+const BYTES: u64 = 64 << 20;
+/// Between two tries.
+const AGAIN: Duration = Duration::from_millis(200);
+/// A connection that held for so long was one. The time to connect again then begins anew.
+const HELD: Duration = Duration::from_secs(1);
+
+type Files = BufReader<Socket<UnixStream>>;
+
+#[derive(Debug)]
+pub enum End {
+    /// It is as if it had run on this Mac.
+    Ran {
+        exit: i32,
+        out: Vec<u8>,
+        err: Vec<u8>,
+    },
+    Said(Said),
+}
+
+/// What this Mac says in place of the tool.
+#[derive(Debug)]
+pub struct Said {
+    pub code: i32,
+    pub text: String,
+    /// The other Mac refused it with this word, and did nothing.
+    pub refused: Option<String>,
+}
+
+fn said(code: i32, text: impl Into<String>) -> Said {
+    Said {
+        code,
+        text: text.into(),
+        refused: None,
+    }
+}
+
+/// How long to try to connect again after a break.
+#[derive(Clone, Copy)]
+pub enum Tries {
+    /// For so long after each.
+    Each(Duration),
+    /// An agent has given up by then.
+    Until(Instant),
+}
+
+impl Tries {
+    fn end(self) -> Instant {
+        match self {
+            Tries::Each(d) => Instant::now() + d,
+            Tries::Until(t) => t,
+        }
+    }
+}
+
+/// Something to run.
+pub struct Call {
+    pub number: String,
+    /// When the number was made, by [`steady`].
+    pub made: i64,
+    /// All other fields, but for `start_within`.
+    pub what: Value,
+    /// It has to have started by then.
+    pub start_by: Instant,
+    pub tries: Tries,
+    /// It waits for hours, and ends when nobody listens.
+    pub waits: bool,
+    /// How to look whether it was done.
+    pub look: String,
+}
+
+/// Why there is no answer.
+enum Broke {
+    /// Nothing of it has reached the app.
+    NotSent(Error),
+    /// Perhaps it has.
+    Cut,
+    Misfit,
+}
+
+#[derive(Deserialize)]
+struct Refusal {
+    code: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    state: String,
+    exit: Option<i32>,
+    #[serde(default)]
+    stdout: u64,
+    #[serde(default)]
+    stderr: u64,
+    #[serde(default)]
+    too_large: bool,
+    #[serde(default)]
+    gone: bool,
+    text: Option<String>,
+}
+
+/// Milliseconds that go on while the Mac sleeps. An age that is too small would turn "nobody knows" into "it never ran".
+pub fn steady() -> i64 {
+    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut t) };
+    t.tv_sec * 1000 + t.tv_nsec / 1_000_000
+}
+
+pub fn new_number() -> String {
+    let mut b = [0u8; 16];
+    unsafe { libc::arc4random_buf(b.as_mut_ptr().cast(), b.len()) };
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn is_number(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[derive(Clone)]
+pub struct Far {
+    pub home: PathBuf,
+    /// What the Mac with the records is called.
+    pub there: String,
+}
+
+impl Far {
+    pub fn new(home: &Path, there: &str) -> Far {
+        Far {
+            home: home.into(),
+            there: there.into(),
+        }
+    }
+
+    pub fn call(&self, c: &Call) -> End {
+        // The app may just be starting again.
+        let mut until = Instant::now() + patience(10);
+        if let Tries::Until(t) = c.tries {
+            until = until.min(t);
+        }
+        loop {
+            let left = c.start_by.saturating_duration_since(Instant::now());
+            let mut call = c.what.clone();
+            call["number"] = json!(c.number);
+            // It counts from when the line arrives there. Rounded down, or it could start after the agent has given up.
+            call["start_within"] = json!(left.as_secs());
+            match self.exchange("call", call, None) {
+                Ok(end) => return self.first(c, end),
+                Err(Broke::NotSent(e)) => {
+                    // A sandbox does not change its mind.
+                    if e.kind() == ErrorKind::PermissionDenied || Instant::now() >= until {
+                        return End::Said(self.no_app(&e));
+                    }
+                }
+                Err(Broke::Misfit) => return End::Said(misfit()),
+                Err(Broke::Cut) => return self.what_became(c),
+            }
+            std::thread::sleep(AGAIN);
+        }
+    }
+
+    /// What the answer to the call itself says.
+    fn first(&self, c: &Call, (line, files): (Value, Files)) -> End {
+        if let Some(r) = refusal(&line) {
+            return End::Said(refused(r));
+        }
+        match self.answer(&line, files, c) {
+            Some(end) => end,
+            // Cut off, or not understood.
+            None => self.what_became(c),
+        }
+    }
+
+    /// Asks for the number until there is an answer.
+    fn what_became(&self, c: &Call) -> End {
+        let mut until = c.tries.end();
+        loop {
+            let start = Instant::now();
+            // Rounded up.
+            let age = (steady() - c.made) / 1000 + 1;
+            let ask = json!({ "number": c.number, "age": age, "wait": true });
+            match self.exchange("ask", ask, None) {
+                Ok((line, files)) => match refusal(&line) {
+                    Some(r) if r.code == "unavailable" => {}
+                    Some(r) if r.code == "not_approved" && c.waits => return End::Said(refused(r)),
+                    // This says nothing about the call.
+                    Some(r) => {
+                        let why = r.text.trim_end_matches("Nothing was done.").trim_end();
+                        return End::Said(self.nobody_knows(c, why));
+                    }
+                    None => {
+                        if let Some(end) = self.answer(&line, files, c) {
+                            return end;
+                        }
+                    }
+                },
+                Err(Broke::Misfit) => {
+                    let why = "Millryte on this Mac was updated meanwhile.";
+                    return End::Said(self.nobody_knows(c, why));
+                }
+                Err(Broke::NotSent(_) | Broke::Cut) => {}
+            }
+            // It waited there for the end, and then the connection broke once more.
+            if start.elapsed() >= HELD {
+                until = c.tries.end();
+            }
+            if Instant::now() >= until {
+                let there = &self.there;
+                return End::Said(if c.waits {
+                    let why = format!("{there} could not be reached for two minutes. Start this again when it is back.");
+                    said(super::TRY_AGAIN, why)
+                } else {
+                    let why = format!("The link to {there} broke.");
+                    self.nobody_knows(c, &why)
+                });
+            }
+            std::thread::sleep(AGAIN);
+        }
+    }
+
+    fn nobody_knows(&self, c: &Call, why: &str) -> Said {
+        let text = format!(
+            "{why} The call may have been done. {} When the link is back, `millryte call {}` says what became of it.",
+            c.look, c.number
+        );
+        said(UNKNOWN, text)
+    }
+
+    /// `None` if it is not whole, or makes no sense.
+    fn answer(&self, line: &Value, mut files: Files, c: &Call) -> Option<End> {
+        let a: Answer = serde_json::from_value(line["answer"].clone()).ok()?;
+        let there = &self.there;
+        let text = a.text.unwrap_or_default();
+        let say = |code, text: String| Some(End::Said(said(code, text)));
+        match a.state.as_str() {
+            "ended" => {
+                let exit = a.exit?;
+                let large = u128::from(a.stdout) + u128::from(a.stderr);
+                if a.too_large || large > BYTES.into() {
+                    return say(RAN_BUT, format!("This ran on {there} and ended with {exit}, but its output is too large to send: {large} bytes. Do not run it again for that."));
+                }
+                if a.gone {
+                    return say(RAN_BUT, format!("This ran on {there} and ended with {exit}, but its output is not kept there any more."));
+                }
+                let mut piece = |size: u64| {
+                    let mut all = vec![];
+                    files.by_ref().take(size).read_to_end(&mut all).ok()?;
+                    (all.len() as u64 == size).then_some(all)
+                };
+                let (out, err) = (piece(a.stdout)?, piece(a.stderr)?);
+                Some(End::Ran { exit, out, err })
+            }
+            "never" => say(super::TRY_AGAIN, format!("The link to {there} broke before the call arrived. Nothing was done. You can run it again.")),
+            "stopped" => say(super::TRY_AGAIN, text),
+            "running" => say(UNKNOWN, format!("This is still running on {there}. Ask again later.")),
+            "too_old" => say(UNKNOWN, format!("{there} does not know this call any more. Nobody can say whether it was done.")),
+            // Also a word that only a newer Millryte knows.
+            _ => say(UNKNOWN, format!("{there} cannot tell how this ended. It may have been done. {}", c.look)),
+        }
+    }
+
+    /// For `millryte call`: what is known of it now.
+    pub fn look_up(&self, number: &str) -> End {
+        let nothing = Call {
+            number: number.into(),
+            made: 0,
+            what: Value::Null,
+            start_by: Instant::now(),
+            tries: Tries::Until(Instant::now()),
+            waits: false,
+            look: "Look before you repeat it.".into(),
+        };
+        let until = Instant::now() + patience(10);
+        loop {
+            let ask = json!({ "number": number, "age": null, "wait": false });
+            let end = match self.exchange("ask", ask, Some(patience(60))) {
+                Ok((line, files)) => match refusal(&line) {
+                    Some(r) => return End::Said(refused(r)),
+                    None => self.answer(&line, files, &nothing),
+                },
+                Err(Broke::Misfit) => return End::Said(misfit()),
+                Err(Broke::NotSent(e)) if e.kind() == ErrorKind::PermissionDenied => {
+                    return End::Said(self.no_app(&e))
+                }
+                Err(_) => None,
+            };
+            if let Some(end) = end {
+                return end;
+            }
+            if Instant::now() >= until {
+                let why = format!("{} did not answer. Try again.", self.there);
+                return End::Said(said(super::NO_APP, why));
+            }
+            std::thread::sleep(AGAIN);
+        }
+    }
+
+    /// The agent was given the whole answer. If this does not arrive, it gets the same messages once more.
+    pub fn got(&self, number: &str) {
+        let limit = Some(Duration::from_secs(5));
+        let _ = self.exchange("got", json!({ "number": number }), limit);
+    }
+
+    /// Nobody waits for this call any more.
+    pub fn stop(&self, number: &str, made: i64) {
+        let age = (steady() - made) / 1000 + 1;
+        let stop = json!({ "number": number, "age": age });
+        let _ = self.exchange("stop", stop, Some(Duration::from_secs(5)));
+    }
+
+    /// The fixed lists of the Mac with the records, and what its tools offer to agents.
+    pub fn list(&self, until: Instant) -> Result<Value, Said> {
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let e = match self.exchange("list", json!({}), Some(left.max(AGAIN))) {
+                Ok((mut line, _)) => match refusal(&line) {
+                    Some(r) => return Err(refused(r)),
+                    None => return Ok(line["list"].take()),
+                },
+                Err(Broke::Misfit) => return Err(misfit()),
+                Err(Broke::NotSent(e)) if e.kind() == ErrorKind::PermissionDenied => {
+                    return Err(self.no_app(&e))
+                }
+                Err(Broke::NotSent(e)) => Some(e),
+                Err(Broke::Cut) => None,
+            };
+            if Instant::now() >= until {
+                return Err(match e {
+                    Some(e) => self.no_app(&e),
+                    None => {
+                        let why = format!("{} did not answer. Nothing was done.", self.there);
+                        said(super::NO_APP, why)
+                    }
+                });
+            }
+            std::thread::sleep(AGAIN);
+        }
+    }
+
+    fn no_app(&self, e: &Error) -> Said {
+        let there = &self.there;
+        let text = if e.kind() == ErrorKind::PermissionDenied {
+            format!("The records are on {there}, and this program may not talk to Millryte on this Mac: {e}. Nothing was done.")
+        } else {
+            format!("The records are on {there}, and Millryte does not run on this Mac, which has to pass this on. Nothing was done. Open Millryte.")
+        };
+        said(super::NO_APP, text)
+    }
+
+    /// One exchange, on a connection of its own. `limit` is for the answer: some commands wait for hours, and a connection that breaks
+    /// says so.
+    fn exchange(
+        &self,
+        kind: &str,
+        with: Value,
+        limit: Option<Duration>,
+    ) -> Result<(Value, Files), Broke> {
+        let not_sent = Broke::NotSent;
+        let c = UnixStream::connect(self.home.join("calls.sock")).map_err(not_sent)?;
+        // An app that hangs is as good as none.
+        c.set_read_timeout(Some(patience(10))).map_err(not_sent)?;
+        c.set_write_timeout(Some(patience(10))).map_err(not_sent)?;
+        let hello = Hello {
+            speaks: SPEAKS,
+            millryte: env!("CARGO_PKG_VERSION").into(),
+            tools: Default::default(),
+            host: None,
+        };
+        let mut from = BufReader::new(Socket(c));
+        let to = |from: &mut Files, line: Value| {
+            let line = format!("{line}\n");
+            from.get_mut().write_all(line.as_bytes())
+        };
+        to(&mut from, json!({ "hello": hello })).map_err(not_sent)?;
+        let mut theirs = line(&mut from, HELLO as u64).map_err(not_sent)?;
+        let theirs: Option<Hello> = serde_json::from_value(theirs["hello"].take()).ok();
+        let theirs = theirs.ok_or(Broke::Misfit)?;
+        if !matches!(fits(SPEAKS, theirs.speaks), Fit::Fits(_)) {
+            return Err(Broke::Misfit);
+        }
+        // The app passes on whole lines only, and the last byte of this one is its end.
+        let sent = to(&mut from, json!({ kind: with }));
+        let c = &from.get_ref().0;
+        let _ = c.shutdown(Shutdown::Write);
+        let _ = c.set_read_timeout(limit);
+        // Also after an error: the app can have refused it before it was all there.
+        match (line(&mut from, BYTES), sent) {
+            (Ok(line), _) => Ok((line, from)),
+            (Err(_), Err(e)) => Err(not_sent(e)),
+            (Err(_), Ok(())) => Err(Broke::Cut),
+        }
+    }
+}
+
+/// A whole one. Half a line can look like an answer.
+fn line(from: &mut Files, most: u64) -> Result<Value, Error> {
+    let mut line = vec![];
+    loop {
+        let left = most.saturating_sub(line.len() as u64);
+        match from.by_ref().take(left).read_until(b'\n', &mut line) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+            Ok(_) => break,
+        }
+    }
+    if !line.ends_with(b"\n") {
+        return Err(ErrorKind::UnexpectedEof.into());
+    }
+    serde_json::from_slice(&line).map_err(Into::into)
+}
+
+fn refusal(line: &Value) -> Option<Refusal> {
+    serde_json::from_value(line.get("refused")?.clone()).ok()
+}
+
+/// The table in "The answer" of part 1.
+fn refused(r: Refusal) -> Said {
+    let code = match r.code.as_str() {
+        "updating" | "moving" => super::TRY_AGAIN,
+        "file" | "too_large" | "unknown_kind" | "malformed" => super::WRONG_USE,
+        "unavailable" => super::NO_APP,
+        "versions" => DOES_NOT_FIT,
+        _ => NOT_ALLOWED,
+    };
+    Said {
+        code,
+        text: r.text,
+        refused: Some(r.code),
+    }
+}
+
+/// Two programs of this Mac: this one was started before an update, or after it.
+fn misfit() -> Said {
+    let text = "This program and the Millryte that runs are from versions that do not fit together. Nothing was done. Open a new session. If it happens again, open Millryte once more.";
+    said(DOES_NOT_FIT, text)
+}
+
+/// Nobody knows whose records would be opened.
+pub fn no_role(text: String) -> Said {
+    said(DOES_NOT_FIT, text)
+}
+
+/// What cannot be run from here, by the list of the other Mac.
+pub fn not_listed(text: String) -> Said {
+    said(NOT_ALLOWED, text)
+}
+
+/// Words that nobody can read.
+pub fn wrong_words(text: String) -> Said {
+    said(super::WRONG_USE, text)
+}
+
+/// It ran, and what it said cannot be given on.
+pub fn not_given(text: String) -> Said {
+    said(RAN_BUT, text)
+}

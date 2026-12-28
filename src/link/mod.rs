@@ -26,6 +26,7 @@ pub mod keep;
 pub mod net;
 mod number;
 mod records;
+pub mod speaks;
 pub mod wire;
 pub mod words;
 
