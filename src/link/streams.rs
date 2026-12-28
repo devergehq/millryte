@@ -17,11 +17,11 @@ use std::sync::{mpsc, Arc, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 
-/// That one Mac can have open at once.
-pub(super) const STREAMS: u32 = 256;
-/// Streams that are answered at the same time, of one Mac and of all. `STREAMS` does not hold that: a stream that the other end has given
-/// up makes room for the next one, also on a new connection, and its call still runs here.
+/// Streams of one Mac at once, and of all together. A call takes its place until it has ended, also if nobody waits for it any more, and a
+/// new connection does not begin at zero. So it is more than one Mac may have running: `stop` needs room, too, and after a break each call
+/// can be there twice.
 pub(super) const OF_ONE: usize = 512;
 pub(super) const SERVED: usize = 1536;
 /// For one read or write, until somebody says otherwise.
@@ -299,7 +299,18 @@ impl Inner {
     }
 
     /// Nothing may be started any more for another Mac. Says whether anybody was told so, who has to hear it if this Mac does not join.
-    pub(super) fn before_joining(&self) -> Result<bool, String> {
+    pub(super) async fn before_joining(self: &Arc<Self>) -> Result<bool, String> {
+        let (tx, done) = oneshot::channel();
+        let i = self.clone();
+        let asks = move || {
+            let _ = tx.send(i.ask_before_joining());
+        };
+        let none = |e: std::io::Error| format!("Millryte has no thread for it: {e}");
+        thread::Builder::new().spawn(asks).map_err(none)?;
+        done.await.map_err(|e| e.to_string())?
+    }
+
+    fn ask_before_joining(&self) -> Result<bool, String> {
         let has = self.answers.lock().unwrap();
         let role = self.roles.load(SeqCst);
         match (&*has, &self.with.calls) {
@@ -331,12 +342,14 @@ pub(super) fn take(i: &Arc<Inner>, mac: &str, conn: &Connection) {
         let Some(i) = link.upgrade() else { return };
         let answers = i.answers();
         let n = i.connections.fetch_add(1, SeqCst);
-        let served = i.served.clone();
+        let (served, roles) = (i.served.clone(), i.roles.clone());
+        let role = roles.load(SeqCst);
         drop(i);
         let answers = answers.inspect(|a| a.connected(n));
         while let Some(Ok(both)) = wait(None, c.accept_bi()) {
             // Those that came before the end are still given out after it, also for a Mac that was removed.
-            if c.close_reason().is_some() {
+            // And whoever answers them was made for the role that this Mac had.
+            if c.close_reason().is_some() || roles.load(SeqCst) != role {
                 break;
             }
             let stream = Quic::new(both);
@@ -356,6 +369,7 @@ pub(super) fn take(i: &Arc<Inner>, mac: &str, conn: &Connection) {
                 }
             }
         }
+        c.close(wire::code(why::DONE), b"");
         if let Ok(a) = answers {
             a.broke(n);
         }

@@ -536,7 +536,7 @@ async fn hello(i: &Inner, conn: &Connection) -> Result<Fit, Cut> {
     let fit = wire::fits(i.speaks(), h.speaks);
     if matches!(fit, Fit::Fits(_)) && i.with.calls.is_some() {
         // Before the answer, or the first call of the other Mac could come too early for it.
-        conn.set_max_concurrent_bi_streams(streams::STREAMS.into());
+        conn.set_max_concurrent_bi_streams((streams::OF_ONE as u32).into());
     }
     wire::send(&mut to, &Line::Hello(i.hello(find::my_host()))).await?;
     let _ = to.finish();

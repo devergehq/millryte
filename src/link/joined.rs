@@ -297,11 +297,7 @@ async fn with(
         more: serde_json::Map::new(),
     };
     // Before the lock and before anything is written: it can take a while.
-    let ready = {
-        let i = i.clone();
-        tokio::task::spawn_blocking(move || i.before_joining()).await
-    };
-    let told = match ready.unwrap_or_else(|e| Err(e.to_string())) {
+    let told = match i.before_joining().await {
         Ok(told) => told,
         Err(why) => {
             conn.close(goodbye(&i.lock(), &records.id), b"");

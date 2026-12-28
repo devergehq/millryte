@@ -498,7 +498,7 @@ struct Inner {
     /// The app is ending.
     ended: AtomicBool,
     /// Goes up when the role changes.
-    roles: AtomicU64,
+    roles: Arc<AtomicU64>,
     /// With the number from `roles` that it is for.
     answers: Mutex<Option<(u64, Arc<dyn Answers>)>>,
     news: Mutex<Option<mpsc::Sender<News>>>,
@@ -579,7 +579,7 @@ impl Link {
             running: AtomicUsize::new(0),
             woke: Notify::new(),
             ended: AtomicBool::new(false),
-            roles: AtomicU64::new(0),
+            roles: Arc::default(),
             answers: Mutex::new(None),
             news: Mutex::new(None),
             connections: AtomicU64::new(1),

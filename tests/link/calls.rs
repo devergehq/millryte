@@ -207,7 +207,9 @@ fn an_answer_that_was_not_finished_never_looks_whole() {
     assert_eq!(desk.count("wrote WouldBlock"), 1);
     assert!(std::io::copy(&mut s, &mut std::io::sink()).is_err());
     // The same the other way: what the joined Mac gives up is not a whole question.
-    drop(opens(&mac, "listen\n"));
+    let gives_up = opens(&mac, "listen\n");
+    desk.until("serve 1 listen");
+    drop(gives_up);
     desk.until("listened true");
 }
 
@@ -320,16 +322,18 @@ fn a_call_that_cannot_be_sent_says_at_once_why() {
             Ok(s) => all.push(s),
             Err(r) => break r,
         }
-        assert!(all.len() <= 256, "without end");
+        assert!(all.len() <= 512, "without end");
     };
-    assert_eq!((r.code, all.len()), (Code::Unavailable, 256), "{}", r.text);
+    assert_eq!(r.code, Code::Unavailable);
+    // The other Mac says that there is room again only once there is some more of it.
+    assert!(all.len() >= 400, "only {}", all.len());
     assert!(r.text.starts_with("Too many calls"), "{}", r.text);
     drop(all);
     becomes("no room again", || mac.link.handle().open().is_ok());
     // Away.
     hub.link.shut_down();
     mac.state(LinkState::CannotReach);
-    says(&mac, Code::Unavailable, "Cannot reach localhost");
+    says(&mac, Code::Unavailable, "Cannot reach Studio");
     // From another time.
     let speaks = hub.dir.path().join("test-speaks");
     std::fs::write(&speaks, r#"{"link":3,"oldest":2}"#).unwrap();
@@ -487,27 +491,22 @@ fn a_mac_with_records_joins_only_when_nothing_runs_on_them_any_more() {
     becomes("the old one is used", || desk.count("answers") == 2);
 }
 
-/// A stream that is given up makes room for the next one, and what it asked for still runs. That must not go on without end, and a new
-/// connection does not begin at zero.
+/// What a stream has asked for runs on when that is given up, and a new connection does not begin at zero.
 #[test]
 fn one_mac_cannot_take_all_places_also_with_a_new_connection() {
     let (hub, desk, mut mac) = pair();
     let other = Mac::new("Tower");
     other.joins(&hub);
-    let holds = |mac: &Mac, to: usize| {
-        while desk.holding() < to {
-            let more = (to - desk.holding()).min(100);
-            let now = desk.holding() + more;
-            let all: Vec<_> = (0..more).map(|_| opens(mac, "hold\n")).collect();
-            becomes("they do not run", || desk.holding() == now);
-            drop(all);
-            becomes("no room", || mac.link.handle().open().is_ok());
-        }
+    let holds = |mac: &Mac, more: usize| {
+        let has = desk.holding();
+        let all: Vec<_> = (0..more).map(|_| opens(mac, "hold\n")).collect();
+        becomes("they do not run", || desk.holding() == has + more);
+        drop(all);
     };
     holds(&mac, 300);
     mac.restart();
     mac.state(LinkState::Connected);
-    holds(&mac, 512);
+    holds(&mac, 212);
     let said = asks(&mac, "hold\n").unwrap();
     assert!(
         said.contains("unavailable") && said.contains("Try again later"),
