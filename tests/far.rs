@@ -777,6 +777,20 @@ fn another_mac_in_the_moment_of_a_question_is_not_taken_for_the_answer() {
         .is(75, &["before the call arrived. Nothing was done."]);
 }
 
+/// Or with another folder as HOME, also while the call runs on the other Mac.
+#[test]
+fn without_an_app_a_question_about_a_call_does_not_hear_that_nothing_was_done() {
+    let t = Two::alone();
+    std::fs::remove_file(t.at(".millryte/app")).unwrap();
+    let number = "0".repeat(32);
+    let look = said(t.command("millryte", &["call", &number]).spawn().unwrap());
+    look.is(69, &["has not been opened yet", "Open Millryte once."]);
+    assert!(!look.err.contains("Nothing was done"), "{look:?}");
+    // A command was not sent, and may say so.
+    t.say(":")
+        .is(69, &["Nothing was done. Open Millryte once."]);
+}
+
 /// An app that is older than this program sends everything to whichever Mac is joined, and does not say so.
 #[test]
 fn an_older_app_is_sent_nothing() {
