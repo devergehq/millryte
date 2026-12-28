@@ -13,6 +13,8 @@
 mod asks;
 #[path = "launcher/far.rs"]
 mod far;
+#[path = "launcher/files.rs"]
+mod files;
 #[path = "launcher/joined.rs"]
 mod joined;
 #[allow(dead_code)]

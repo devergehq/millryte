@@ -101,7 +101,7 @@ fn one(c: UnixStream, hello: &Hello, road: &dyn Road) -> Option<()> {
     // and its answer can still be read.
     let mut takes = far.write_all(&first).is_ok();
     if takes {
-        let more = pass(&mut from.take(BYTES + 1), |b| {
+        let more = pass(&mut from.by_ref().take(BYTES + 1), |b| {
             far.write_all(b).inspect_err(|_| takes = false)
         });
         if takes && !more.is_ok_and(|n| n <= BYTES) {
@@ -137,6 +137,10 @@ fn one(c: UnixStream, hello: &Hello, road: &dyn Road) -> Option<()> {
         done.store(there && !is_gone(&c, 0), SeqCst);
         // This wakes the thread above, too. Not `Both`, which macOS refuses once the program has closed its direction.
         let _ = c.shutdown(Shutdown::Write);
+        if !takes {
+            // It was refused while the program still sends its files. Closed with something unread, it could lose the answer.
+            let _ = pass(&mut from.by_ref().take(BYTES), |_| Ok(()));
+        }
     });
     Some(())
 }

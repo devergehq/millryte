@@ -3,7 +3,9 @@
 //! The link calls [`Records::serve`] on a thread of its own for each stream, with the key that the connection has proved.
 
 use super::calls::{steady, Became, No, Output};
-use super::check::{self, is_number, not_approved, Approved, Check, Code, Line, Refused, LINE};
+use super::check::{
+    self, is_number, not_approved, Approved, Check, Code, Incoming, Line, Refused, LINE,
+};
 use super::link::{Answers, Stream};
 use super::list::Lists;
 use super::run::Runner;
@@ -37,6 +39,9 @@ pub struct Records<A> {
     /// Bytes that calls take, by their Mac.
     held: Mutex<BTreeMap<String, usize>>,
 }
+
+/// A stream, with what was read from it and not looked at yet: files come right behind the line. What is written goes to the stream itself.
+pub(super) type Reader = BufReader<Box<dyn Stream>>;
 
 /// So much of what one Mac may have here at once: places for a long line, or bytes. Given back when it is dropped, at the end of the call.
 struct Share<'a> {
@@ -164,46 +169,31 @@ impl<A: Approved + Sync> Records<A> {
     }
 
     /// Answers one stream of this connection, of which nothing was read yet. **A call runs to its end whatever becomes of the stream.**
-    pub fn serve(&self, mac: &str, connection: u64, mut stream: Box<dyn Stream>) {
+    pub fn serve(&self, mac: &str, connection: u64, stream: Box<dyn Stream>) {
         let came = steady();
         let mut line = vec![];
-        let mut from = BufReader::new(&mut stream);
-        let mut read = from
-            .by_ref()
-            .take(SHORT as u64)
-            .read_until(b'\n', &mut line);
-        let long = line.len() == SHORT && !line.ends_with(b"\n");
+        let mut stream: Reader = BufReader::new(stream);
+        let mut some = |most: usize| {
+            let mut some = stream.by_ref().take(most as u64);
+            some.read_until(b'\n', &mut line)?;
+            Ok::<_, std::io::Error>(line.len() == SHORT && !line.ends_with(b"\n"))
+        };
+        let Ok(long) = some(SHORT) else { return };
         let place = if long {
             Share::of(&self.large, mac, 1, LARGE)
         } else {
             None
         };
-        if place.is_some() {
-            // One more than it may be, to see that it is longer.
-            let most = (LINE + 2 - SHORT) as u64;
-            read = from.take(most).read_until(b'\n', &mut line);
-        }
-        if read.is_err() || line.is_empty() {
+        // One more than it may be, to see that it is longer.
+        if place.is_some() && some(LINE + 2 - SHORT).is_err() || line.is_empty() {
             return;
         }
         let whole = line.pop_if(|b| *b == b'\n').is_some();
-        let mut send = |(line, rest): Answer| {
-            let mut write = || {
-                stream.write_all(format!("{line}\n").as_bytes())?;
-                if let Some((number, sizes)) = &rest {
-                    self.pass_on(mac, number, *sizes, &mut stream)?;
-                }
-                stream.finish()
-            };
-            // The other Mac asks again by the number.
-            let _ = write();
-        };
+        let refused = |r: Refused| (json!({ "refused": r }), None);
         if long && place.is_none() {
             let why = "Too many long calls of this Mac are there at the moment. Try again later";
-            return send((
-                json!({ "refused": Refused::new(Code::Unavailable, why) }),
-                None,
-            ));
+            let no = refused(Refused::new(Code::Unavailable, why));
+            return self.send(mac, &mut stream, no);
         }
         if !whole && line.len() <= LINE {
             // Cut off on its way. Nobody reads an answer.
@@ -212,19 +202,28 @@ impl<A: Approved + Sync> Records<A> {
         if !self.runner.gives_answers() {
             // Also over a connection from before. What is left in the store is on its way out.
             let why = "That Mac does not keep the records any more";
-            return send((
-                json!({ "refused": Refused::new(Code::NotApproved, why) }),
-                None,
-            ));
+            let no = refused(Refused::new(Code::NotApproved, why));
+            return self.send(mac, &mut stream, no);
         }
         // Only its kind is looked at here. The check reads a call itself.
-        match check::kind(&line) {
-            Some(kind) if kind != "call" => {
-                let said = self.other(mac, &kind, line, connection);
-                send(said.unwrap_or_else(|r| (json!({ "refused": r }), None)));
+        let said = match check::kind(&line) {
+            Some(kind) if kind != "call" => self.other(mac, &kind, line, connection),
+            _ => return self.call(mac, line, (came, connection), &mut stream),
+        };
+        self.send(mac, &mut stream, said.unwrap_or_else(refused));
+    }
+
+    /// The other Mac asks again by the number if this does not arrive.
+    fn send(&self, mac: &str, stream: &mut Reader, (line, rest): Answer) {
+        let to = stream.get_mut();
+        let mut write = || {
+            to.write_all(format!("{line}\n").as_bytes())?;
+            if let Some((number, sizes)) = &rest {
+                self.pass_on(mac, number, *sizes, to)?;
             }
-            _ => self.call(mac, line, (came, connection), send),
-        }
+            to.finish()
+        };
+        let _ = write();
     }
 
     /// Piece by piece from the store, so that many who ask for one large answer and read it slowly take little room here. An error if it is
@@ -254,6 +253,12 @@ impl<A: Approved + Sync> Records<A> {
     /// With `confirm` if the other Mac is to say that this one has arrived, however small it is. It always does so for some: part 8.
     fn answer(&self, mac: &str, number: &str, became: Became) -> Answer {
         let (mut line, rest) = answer(number, became);
+        if rest.is_some() {
+            // Paths in it are of this Mac. The joined one puts its own in their place.
+            let folder = self.runner.calls.folder(mac, number).ok().flatten();
+            let at = folder.map(|name| self.runner.folders.path(&name));
+            line["answer"]["folder"] = json!(at);
+        }
         // If the store cannot say, one exchange too many does no harm.
         if rest.is_some() && self.runner.calls.half_full(mac).unwrap_or(true) {
             line["answer"]["confirm"] = json!(true);
@@ -265,45 +270,45 @@ impl<A: Approved + Sync> Records<A> {
         self.listeners.lock().unwrap()
     }
 
-    fn call(
-        &self,
-        mac: &str,
-        line: Vec<u8>,
-        (came, connection): (i64, u64),
-        mut send: impl FnMut(Answer),
-    ) {
+    fn call(&self, mac: &str, line: Vec<u8>, (came, connection): (i64, u64), stream: &mut Reader) {
         let refused = |r: Refused| (json!({ "refused": r }), None);
         // The check looks again, and as one step with noting the call. A Mac that is not approved hears nothing else.
         if self.macs.while_approved(mac, |_| ()).is_none() {
-            return send(refused(not_approved()));
+            return self.send(mac, stream, refused(not_approved()));
         }
         // Before anything is made of it. Without a weight it goes no further.
         let takes = match check::weight(&line) {
             Ok(takes) => takes,
-            Err(r) => return send(refused(r)),
+            Err(r) => return self.send(mac, stream, refused(r)),
         };
         if takes > READ {
             let why = "The call has too many small parts, and is too large with them";
-            return send(refused(Refused::new(Code::TooLarge, why)));
+            return self.send(mac, stream, refused(Refused::new(Code::TooLarge, why)));
         }
         let Some(_held) = Share::of(&self.held, mac, takes, HELD) else {
             let why =
                 "The calls of this Mac that run there are too large together. Try again later";
-            return send(refused(Refused::new(Code::Unavailable, why)));
+            return self.send(mac, stream, refused(Refused::new(Code::Unavailable, why)));
         };
         let check = Check {
             lists: Lists::built_in(),
             me: &self.me,
             macs: &self.macs,
         };
-        let call = check.call(mac, &line, |a| self.runner.note(a));
+        let bring = |all: &Incoming| {
+            let until = came + all.start_within as i64 * 1000;
+            self.runner.folders.bring(mac, all, stream, until)
+        };
+        let call = check.call(mac, &line, bring, |a| self.runner.note(a));
         // It can run for hours.
         drop(line);
         let call = match call {
             Ok(call) => call,
-            Err(No::Refused(r)) => return send(refused(r)),
+            Err(No::Refused(r)) => return self.send(mac, stream, refused(r)),
             // As if it had asked.
-            Err(No::Known(number, became)) => return send(self.answer(mac, &number, became)),
+            Err(No::Known(number, became)) => {
+                return self.send(mac, stream, self.answer(mac, &number, became))
+            }
         };
         let key = (mac.to_string(), call.number().to_string());
         self.listeners().runs(&key, connection);
@@ -313,7 +318,7 @@ impl<A: Approved + Sync> Records<A> {
                 self.runner.give_up(&call);
                 self.listeners().calls.remove(&key);
                 let why = "Millryte has no thread for this call there";
-                return send(refused(Refused::new(Code::Unavailable, why)));
+                return self.send(mac, stream, refused(Refused::new(Code::Unavailable, why)));
             };
             // An agent tool has answered before its server has ended.
             let calls = &self.runner.calls;
@@ -321,10 +326,10 @@ impl<A: Approved + Sync> Records<A> {
             self.listeners().calls.remove(&key);
             if became == Became::Never {
                 if let Ok(Err(r)) = runs.join() {
-                    return send(refused(r));
+                    return self.send(mac, stream, refused(r));
                 }
             }
-            send(self.answer(mac, call.number(), became));
+            self.send(mac, stream, self.answer(mac, call.number(), became));
         });
     }
 
@@ -636,9 +641,16 @@ pub(super) mod tests {
     #[test]
     fn a_call_is_answered_with_what_it_said_and_only_once_run() {
         let p = Place::new();
-        let want = json!({ "answer": { "number": number_of(1), "state": "ended", "exit": 3, "stdout": 4, "stderr": 2,
+        let mut want = json!({ "answer": { "number": number_of(1), "state": "ended", "exit": 3, "stdout": 4, "stderr": 2,
             "files": [] } });
         let call = say(1, "echo out; echo e >&2; exit 3");
+        let folder = p.ask(call.clone()).0["answer"]["folder"].take();
+        let calls = p.dir.path().join("home/calls").canonicalize().unwrap();
+        assert!(folder
+            .as_str()
+            .unwrap()
+            .starts_with(calls.to_str().unwrap()));
+        want["answer"]["folder"] = folder;
         assert_eq!(p.ask(call.clone()), (want.clone(), "out\ne\n".into()));
         // The same call again, and the question for it.
         assert_eq!(p.ask(call), (want.clone(), "out\ne\n".into()));
@@ -907,10 +919,11 @@ pub(super) mod tests {
                 .set_read_timeout(Some(Duration::from_millis(200)))
                 .unwrap();
             assert!(Socket(&waits).read(&mut [0; 1]).is_err(), "it still waits");
-            p.records.broke(new);
+            // Before the break: macOS refuses it for a socket whose other side has said everything and is gone.
             waits
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
+            p.records.broke(new);
             let mut said = String::new();
             Socket(&waits).read_to_string(&mut said).unwrap();
             assert!(said.contains("running"), "{said}");

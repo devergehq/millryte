@@ -5,6 +5,7 @@
 
 use super::calls::{steady, Calls, No, PIECE};
 use super::check::{Allowed, Code, Refused, What};
+use super::folder::Folders;
 use super::left::{self, Process};
 use super::list::Lists;
 use super::reply::{Reader, Reply};
@@ -14,6 +15,7 @@ use crate::update::lock::{self, Lock};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{BufRead, BufReader, PipeReader, Read, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
@@ -53,6 +55,8 @@ pub struct Runner {
     pub home: PathBuf,
     pub tools: BTreeMap<String, Tool>,
     pub calls: Arc<Calls>,
+    /// Every call has one.
+    pub folders: Folders,
     now: Mutex<Now>,
     /// What each tool offers to agents, and after how many swaps it said so.
     offers: Mutex<BTreeMap<String, (u64, Value)>>,
@@ -106,7 +110,8 @@ impl Runner {
     pub fn new(home: PathBuf, tools: BTreeMap<String, Tool>, calls: Arc<Calls>) -> Runner {
         room_for_files();
         let left = end_what_is_left(&tools, &calls);
-        Runner {
+        let r = Runner {
+            folders: Folders::new(&home),
             home,
             tools,
             calls,
@@ -118,7 +123,19 @@ impl Runner {
             waiting: WAITING,
             others: OTHERS,
             agent_waits: AGENT_WAITS,
-        }
+        };
+        r.tidy();
+        r
+    }
+
+    /// Deletes the folders that an app before this one has left. One whose tool still runs stays until that has ended, so this is to be
+    /// called again and again. If nobody knows which those are, all stay.
+    pub fn tidy(&self) {
+        let Ok(left) = self.calls.folders_left() else {
+            return;
+        };
+        let run = left.into_iter().filter(|(tool, _)| tool.runs());
+        self.folders.tidy(&run.map(|(_, folder)| folder).collect());
     }
 
     fn now(&self) -> MutexGuard<'_, Now> {
@@ -264,7 +281,15 @@ impl Runner {
         if let Some(call) = call {
             extra.insert("MILLRYTE_CALLER".into(), call.caller().into());
         }
-        crate::env::for_tool(std::env::vars_os(), &path, &extra)
+        let mut all = crate::env::for_tool(std::env::vars_os(), &path, &extra);
+        if let Some(call) = call {
+            // It works in a folder that has nothing of the user's. By this one it finds its store, and `gh` and `git` their settings and
+            // sign-ins. launchd does not promise it.
+            all.retain(|(k, _)| k != "HOME" && k != "PWD");
+            all.push(("HOME".into(), crate::env::home().into()));
+            all.push(("PWD".into(), call.folder().into()));
+        }
+        all
     }
 
     /// Notes a tool that was started paused, and lets it begin. So there is none that began and is not known: one that an app leaves
@@ -353,16 +378,19 @@ impl Runner {
         let out = Output::read(out, says(0)).map_err(cannot)?;
         let err = Output::read(err, says(1)).map_err(cannot)?;
         let args: Vec<&str> = words.iter().map(String::as_str).collect();
+        let input = call.stdin().map(File::open).transpose().map_err(cannot)?;
+        let mut fds = vec![
+            (to_out.as_fd(), 1),
+            (to_err.as_fd(), 2),
+            (lock.as_fd(), LOCK),
+        ];
+        fds.extend(input.as_ref().map(|f| (f.as_fd(), 0)));
         let pid = spawn::start_paused(&Program {
             path: &tool.program,
             args: &args,
             env,
-            dir: Some(&crate::env::home()),
-            fds: &[
-                (to_out.as_fd(), 1),
-                (to_err.as_fd(), 2),
-                (lock.as_fd(), LOCK),
-            ],
+            dir: Some(call.folder()),
+            fds: &fds,
         })
         .map_err(cannot)?;
         // The tool alone has them now.
@@ -395,7 +423,8 @@ impl Runner {
         (lock, until): (Lock, i64),
     ) -> Result<(), Refused> {
         let says = Says::of(&self.calls, key, 0);
-        let server = Server::start(tool, env, lock, spawn::start_paused, says)
+        let dir = call.folder();
+        let server = Server::start(tool, (env, dir), lock, spawn::start_paused, says)
             .map_err(|e| cannot_start(call, e))?;
         self.begin(call, key, server.pid)?;
         let result = if server.hello(|| steady() < until).is_some() {
@@ -444,7 +473,9 @@ impl Runner {
                 return None;
             };
             let env = self.env(tool, None, swaps);
-            let server = Server::start(tool, &env, lock, spawn::start, Says::here()).ok()?;
+            let home = crate::env::home();
+            let server =
+                Server::start(tool, (&env, &home), lock, spawn::start, Says::here()).ok()?;
             let until = Instant::now() + AGENT_WAITS;
             let go_on = || Instant::now() < until;
             let result = |line: Line| -> Option<Value> {
@@ -720,7 +751,7 @@ struct Server {
 impl Server {
     fn start(
         tool: &Tool,
-        env: &[(OsString, OsString)],
+        (env, dir): (&[(OsString, OsString)], &Path),
         lock: Lock,
         how: fn(&Program) -> std::io::Result<i32>,
         says: Says,
@@ -737,7 +768,7 @@ impl Server {
             path: &tool.program,
             args: &["mcp"],
             env,
-            dir: Some(&crate::env::home()),
+            dir: Some(dir),
             fds: &[
                 (input.as_fd(), 0),
                 (output.as_fd(), 1),
@@ -1036,7 +1067,11 @@ pub(super) mod tests {
             macs: &All,
         };
         let line = json!({ "call": call }).to_string();
-        check.call(mac, line.as_bytes(), |a| r.note(a))
+        let bring = |all: &_| {
+            r.folders
+                .bring(mac, all, &mut std::io::empty(), steady() + 20_000)
+        };
+        check.call(mac, line.as_bytes(), bring, |a| r.note(a))
     }
 
     fn app(dir: &Path, what: &str) -> std::process::Child {
@@ -1174,7 +1209,16 @@ pub(super) mod tests {
         p.r.run(&next, steady()).unwrap();
         assert_eq!(p.out(4), "the oven is on\n");
         assert_eq!(p.read("message"), "a later one\n");
+        drop(next);
+        // The folder of the one that still runs is not deleted under it.
+        let folders = || std::fs::read_dir(p.r.home.join("calls")).unwrap().count();
+        p.r.tidy();
+        assert_eq!(folders(), 1);
         p.write("go", "");
+        p.until(|_| {
+            p.r.tidy();
+            folders() == 0
+        });
         p.until(|p| p.read("wrote") == "x\n");
         assert_eq!(p.became(2), Became::Unknown);
     }
@@ -1203,6 +1247,35 @@ pub(super) mod tests {
             let began = !q.read("began").is_empty();
             assert_eq!(began, what == "noted");
         }
+    }
+
+    /// Its store is named by a variable, and `gh` and `git` look for their settings in the home folder.
+    #[test]
+    fn a_tool_works_in_the_folder_of_its_call_and_knows_the_home_of_the_user() {
+        let p = Place::new();
+        // The stand-in goes to $PLACE, as it always has.
+        let a = p.say(
+            1,
+            r#"cd "$OLDPWD"; pwd -P; echo "$HOME"; echo "$PLACE"; ls -A; echo x > left"#,
+        );
+        let at = a.folder().to_owned();
+        assert_eq!(std::fs::read_dir(&at).unwrap().count(), 0);
+        p.r.run(&a, steady()).unwrap();
+        let home = crate::env::home();
+        let want = [&at, &home, p.dir.path()].map(|p| p.to_str().unwrap().to_string());
+        assert_eq!(p.out(1).lines().collect::<Vec<_>>(), want);
+        assert!(at.join("left").exists());
+        drop(a);
+        assert!(!at.exists());
+
+        p.write(
+            "call",
+            r#"echo '{"jsonrpc":"2.0","id":"'"$(printf %032x 2)"'","result":"'"$OLDPWD $HOME"'"}'"#,
+        );
+        let a = p.tool(2);
+        p.r.run(&a, steady()).unwrap();
+        let want = format!("{} {}", a.folder().display(), home.display());
+        assert!(p.out(2).contains(&want), "{}", p.out(2));
     }
 
     /// The next app ends only what is paused and was started for a call.

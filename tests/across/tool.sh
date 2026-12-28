@@ -4,6 +4,11 @@
 [ "$1" = serve ] && exec "$SERVES" "$@"
 # For an agent it plays the Floor of tests/far.rs.
 [ "$1" = mcp ] && exec /bin/bash "$PLAYS" "$@"
+# As Review Desk it says which files came with the call.
+if [ "$1" = evidence ]; then
+  echo x >> "$PLACE/starts"
+  exec /usr/bin/shasum -a 256 "$PWD"/*/*
+fi
 cd "$PLACE" || exit 9
 echo x >> starts
 echo "$MILLRYTE_CALLER" > caller

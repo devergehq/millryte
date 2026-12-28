@@ -14,6 +14,10 @@ pub enum Words {
 pub struct Sent {
     pub command: String,
     pub args: Vec<Value>,
+    /// Those that name a file or a folder, by their place in `args`. There they are still texts.
+    pub marked: Vec<(usize, Takes)>,
+    /// Folders to send files from that were not named: the name of the argument, and which files.
+    pub left_out: Vec<(String, String)>,
     /// It is one of those that wait for hours.
     pub waits: bool,
     /// It changes nothing.
@@ -98,6 +102,7 @@ pub fn apart(lists: &Lists, tool: &str, args: &[String]) -> Result<Words, Not> {
     for _ in args[..from].iter().filter(|a| *a == "--json") {
         sent.push(json!(["--json"]));
     }
+    let mut marked = vec![];
     let mut rest = args[from..].iter();
     let mut waits = false;
     while let Some(a) = rest.next() {
@@ -133,11 +138,20 @@ pub fn apart(lists: &Lists, tool: &str, args: &[String]) -> Result<Words, Not> {
                 .filter(|v| !v.starts_with('-') || *v == "-")
                 .ok_or_else(|| Not::Wrong(format!("{name} of {what} needs a value")))?,
         };
-        // A file is one, too, until files can be sent (DEV-1996). The other Mac says that they cannot.
+        if *takes != Takes::Text {
+            marked.push((sent.len(), takes.clone()));
+        }
         sent.push(json!([name, value]));
     }
+    let named = |name: &String| sent.iter().any(|a| a[0] == **name);
+    let left_out = c.options.iter().filter_map(|(name, takes)| match takes {
+        Takes::Folder(which) if !named(name) => Some((name.clone(), which.clone())),
+        _ => None,
+    });
     Ok(Words::There(Sent {
         command: c.words.clone(),
+        left_out: left_out.collect(),
+        marked,
         args: sent,
         waits,
         only_reads: c.how == How::Read,
