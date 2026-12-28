@@ -1192,6 +1192,35 @@ mod tests {
     }
 
     #[test]
+    fn a_call_that_was_given_up_and_cannot_be_written_down_is_unknown() {
+        let p = Place::new();
+        let c = p.open();
+        p.pass(MINUTE);
+        let a = send(&c, LAPTOP, 1, "a").unwrap();
+        c.lock().db.execute_batch("PRAGMA query_only = ON").unwrap();
+        c.given_up(&a);
+        assert_eq!(ask(&c, 1, 0), Became::Unknown);
+        c.lock()
+            .db
+            .execute_batch("PRAGMA query_only = OFF")
+            .unwrap();
+        c.tick().unwrap();
+        assert_eq!(ask(&c, 1, 0), Became::Unknown);
+    }
+
+    #[test]
+    fn more_than_an_answer_may_have_goes_while_the_command_runs() {
+        let p = Place::new();
+        let c = p.open();
+        let a = runs(&c, LAPTOP, 1, ANSWER / PAGE, "Kuchen");
+        assert_eq!(pieces(&c), ANSWER / PAGE);
+        says(&c, &a, ANSWER / PAGE, "Kuchen");
+        assert_eq!(pieces(&c), 0);
+        c.ended(&a, 0, (ANSWER + PAGE, 0), [b"", b""]);
+        assert_eq!(output(&c, LAPTOP, 1), Output::TooLarge);
+    }
+
+    #[test]
     fn a_number_that_is_known_never_runs_again() {
         let p = Place::new();
         let c = p.open();
