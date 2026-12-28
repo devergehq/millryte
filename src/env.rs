@@ -92,6 +92,37 @@ fn ask(shell: &Path, limit: Duration) -> Option<String> {
     path.contains(':').then(|| path.to_owned())
 }
 
+/// These variables as the user's own programs have them. The app has them itself if a terminal started it, and otherwise the login shell
+/// is asked, which can take 10 seconds. One that is empty or not set is left out. `None`: the shell does not say.
+pub fn of_user(names: &[&str]) -> Option<BTreeMap<String, OsString>> {
+    let mine = std::env::var("PATH").unwrap_or_default();
+    let mut all = if is_short(&mine, &stock()) {
+        ask_for(&shell(), names, Duration::from_secs(10))?
+    } else {
+        BTreeMap::new()
+    };
+    let own = |n: &&str| Some((n.to_string(), std::env::var_os(n)?));
+    all.extend(names.iter().filter_map(own));
+    all.retain(|_, v| !v.is_empty());
+    Some(all)
+}
+
+fn ask_for(shell: &Path, names: &[&str], limit: Duration) -> Option<BTreeMap<String, OsString>> {
+    // A mark between them that no path has. They are on the last line, as in `ask`.
+    let all: Vec<_> = names.iter().map(|n| format!("\"${n}\"")).collect();
+    let command = format!(
+        "command printf '\\n'; command printf '%s\\037' {}",
+        all.join(" ")
+    );
+    let out = crate::spawn::output(shell, &["-ilc", &command], limit)?;
+    let values: Vec<_> = out.lines().last()?.split('\u{1f}').collect();
+    // Each value has a mark after it.
+    (values.len() == names.len() + 1).then(|| {
+        let each = names.iter().zip(values);
+        each.map(|(n, v)| (n.to_string(), v.into())).collect()
+    })
+}
+
 type Then = Box<dyn FnOnce(String) + Send>;
 
 /// What is known of the user's `PATH`, and who waits for it.
@@ -208,6 +239,17 @@ mod tests {
             ask(&s, Duration::from_secs(30)).as_deref(),
             Some("/mine/bin:/bin")
         );
+    }
+
+    #[test]
+    fn the_shell_says_which_variables_it_sets() {
+        let d = tempfile::tempdir().unwrap();
+        let s = fake_shell(d.path(), "printf 'Welcome!'\nA_DB='/a b/x.db'\neval \"$2\"");
+        let got = ask_for(&s, &["A_DB", "NOT_SET_DB"], Duration::from_secs(30)).unwrap();
+        assert_eq!(got["A_DB"], "/a b/x.db");
+        assert_eq!(got["NOT_SET_DB"], "");
+        let s = fake_shell(d.path(), "echo no");
+        assert_eq!(ask_for(&s, &["A_DB"], Duration::from_secs(30)), None);
     }
 
     #[test]

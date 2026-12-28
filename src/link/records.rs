@@ -413,6 +413,13 @@ impl Inner {
         saved.map_err(|_| why::NOT_SAVED)
     }
 
+    /// Whether the entry of this Mac is from this question, and not from a later one.
+    fn is_by(&self, id: &str, ticket: u64) -> bool {
+        let s = self.lock();
+        let last = s.approved_by.iter().rev().find(|(_, mac)| mac == id);
+        last.is_some_and(|(t, _)| *t == ticket)
+    }
+
     fn drop_question(self: &Arc<Self>, ticket: u64) {
         let mut s = self.lock();
         let s = &mut *s;
@@ -509,10 +516,11 @@ async fn asked(i: &Arc<Inner>, conn: &Connection) -> Result<(), u32> {
     if wire::send(&mut to, &Line::Approved).await.is_ok() {
         let _ = to.finish();
     }
-    // The other end closes it, once it has saved that.
-    let _ = timeout(line, conn.closed()).await;
-    if left(conn) {
-        // Its user gave up in the last moment.
+    // The other end closes it, once it has saved that. Its tools stop first, and it counts its records.
+    let _ = timeout(i.with.pace.waits, conn.closed()).await;
+    // **Only this word takes it off the list again.** After any other end it can have joined, and would then be locked out.
+    if left(conn) && i.is_by(&id, ticket) {
+        // Its user gave up in the last moment, or its records could not be set aside.
         Link(i.clone()).remove(&id);
     }
     Ok(())

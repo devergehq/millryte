@@ -37,6 +37,8 @@ pub mod words;
 use crate::across::link::{Answers, Calls};
 use crate::across::wired::Wired;
 use crate::config::Config;
+use crate::old_records::Old;
+use crate::own::{self, Own};
 use crate::role;
 use crate::supervisor::Supervisor;
 use crate::update::healthy::Time;
@@ -69,6 +71,11 @@ pub struct Pace {
     pub people: Duration,
     /// How long the other end may take for a line.
     pub line: Duration,
+    /// How long a Mac that joins may take from its approval until `mac.json` is written: calls end, the tools stop, and its own records
+    /// are counted. After that it does not join.
+    pub aside: Duration,
+    /// How long the other one waits to hear what came of it. Longer than `aside`, for what is on its way.
+    pub waits: Duration,
     /// How long macOS may take to find a name on the network.
     pub look: Duration,
     /// How long a Mac that joins tries again and again. While macOS asks the user about the local network, it can say nothing at all, or
@@ -88,6 +95,8 @@ impl Default for Pace {
             window: s(600),
             people: s(300),
             line: s(10),
+            aside: s(100),
+            waits: s(120),
             look: s(5),
             look_on: s(120),
             silence: s(15),
@@ -98,8 +107,8 @@ impl Default for Pace {
 }
 
 impl Pace {
-    /// How long a Mac that joins may take to get ready, after the other one has approved it. That one waits a whole `line` to hear that
-    /// nothing came of it, and what is left is for saving and for saying so. Calls that still run get five seconds of it.
+    /// How long the calls of other Macs on this one may take to end, before this one joins. Those that still run get five seconds of it. It
+    /// counts as part of `aside`.
     fn ready(&self) -> Duration {
         self.line * 7 / 10
     }
@@ -132,6 +141,8 @@ pub struct With {
     /// Holds everything still that uses the tools' data, runs this, and lets all go on: see `role::change`. An error says why it was not
     /// run. **It can take most of a minute, so never with the lock of the link held.**
     pub still: Still,
+    /// This Mac's own records, which are set aside while it has joined another one. Without it there are none.
+    pub own: Option<Box<dyn Own>>,
 }
 
 pub type Still = Box<dyn Fn(&mut (dyn FnMut() + Send)) -> Result<(), String> + Send + Sync>;
@@ -159,6 +170,12 @@ pub struct LinkStatus {
     /// Another program has the port, so nobody can connect although `listens` says so.
     #[serde(default)]
     pub port_taken: bool,
+    /// This Mac's own records, while it has joined another one.
+    #[serde(default)]
+    pub old: Option<Old>,
+    /// It is putting them back, and has not left yet.
+    #[serde(default)]
+    pub leaving: bool,
 }
 
 /// What came of a click that answers a question.
@@ -179,8 +196,10 @@ impl LinkStatus {
             .joined
             .as_ref()
             .is_some_and(|j| j.state.needs_attention());
+        let waits = self.old.as_ref().is_some_and(Old::is_unfinished);
         self.wrong.is_some()
             || asks
+            || waits
             || stuck
             || self.asking.iter().any(|a| !a.waits_for_other && !a.adding)
     }
@@ -245,6 +264,8 @@ pub enum Joining {
     },
     /// Does the other Mac show this number?
     Compare { name: String, number: String },
+    /// Approved. The tools stop, and this Mac's own records are counted and set aside.
+    SettingAside { name: String, number: String },
     /// Yes. Now the user has to approve it there.
     Waiting { name: String, number: String },
     /// It did not come to anything.
@@ -273,6 +294,8 @@ pub enum NotJoined {
     Wrong,
     /// It could not be saved, here or there.
     NotSaved(String),
+    /// This Mac's own records could not be set aside, and why.
+    OwnRecords(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -377,6 +400,9 @@ struct State {
     joined_by: Option<String>,
     /// Which Mac this one was joined to when the app began to end. The mode does not say it any more, and `mac.json` still does.
     was_joined: Option<String>,
+    /// This Mac's own records, while it has joined another one.
+    old: Option<Old>,
+    leaving: bool,
 }
 
 impl State {
@@ -485,6 +511,10 @@ impl State {
                 .collect();
             now_is.joined = s.joined();
         }
+        if s.is_joined() {
+            now_is.old = s.old.clone();
+            now_is.leaving = s.leaving;
+        }
         let quiet = LinkStatus::default();
         // Once joined by somebody, and by nobody any more: that is normal again.
         (now_is != quiet).then_some(now_is)
@@ -562,6 +592,8 @@ struct Inner {
     ended: AtomicBool,
     /// Held by `shut_down`, so that a second one waits for the first.
     shutting: Mutex<()>,
+    /// Somebody is trying again to set this Mac's own records aside.
+    repairing: AtomicBool,
     /// Goes up when the role changes.
     roles: Arc<AtomicU64>,
     /// With the number from `roles` that it is for.
@@ -589,6 +621,7 @@ impl Link {
     pub(crate) fn of(config: &Config, tools: &Arc<Supervisor>) -> Link {
         let port = std::env::var("MILLRYTE_LINK_PORT").ok();
         let port = port.and_then(|p| p.parse().ok()).unwrap_or(PORT + 1);
+        let own = Box::new(own::Records::of(config, tools));
         let tools = Arc::downgrade(tools);
         let (all, home) = (tools.clone(), config.home.clone());
         Link::start(With {
@@ -608,6 +641,7 @@ impl Link {
                 all.filter_map(|t| Some((t.name, t.version?))).collect()
             }),
             calls: Some(Box::new(Wired::of(config))),
+            own: Some(own),
         })
     }
 
@@ -647,6 +681,8 @@ impl Link {
                 approved_by: vec![],
                 joined_by: None,
                 was_joined: None,
+                old: None,
+                leaving: false,
             }),
             before: Mutex::new(None),
             noting: RwLock::new(()),
@@ -656,6 +692,7 @@ impl Link {
             quits: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             shutting: Mutex::default(),
+            repairing: AtomicBool::new(false),
             roles: Arc::default(),
             answers: Mutex::new(None),
             news: Mutex::new(None),
@@ -666,9 +703,14 @@ impl Link {
         {
             let mut s = link.0.lock();
             link.0.called(&mut s);
+            // Nobody can join yet, so nothing is being prepared.
+            if let Some(own) = &link.0.with.own {
+                own.tidy();
+            }
             link.0.settle(&mut s);
             if s.is_joined() {
                 link.0.news(News::Role);
+                link.0.repair(&mut s);
             } else if s.book().is_some_and(|b| !b.macs.is_empty()) {
                 link.0.news(News::Wanted);
             }
@@ -810,12 +852,19 @@ impl Inner {
     }
 
     /// **The only place where this Mac's role changes**: it has joined another one, or uses its own records again. On the disk first, and
-    /// nothing has changed if that fails. DEV-1994 puts around this what the tools need: they are stopped, and the update waits.
+    /// nothing has changed if that fails. **Only while all is held still** (`own`): the tools are stopped, and the update waits.
     fn take_role(self: &Arc<Self>, s: &mut State, b: Book, key: Key) -> std::io::Result<()> {
         if self.quits.load(SeqCst) {
             return Err(std::io::Error::other("Millryte is ending"));
         }
-        self.on_disk(s, || keep::save(&self.with.home, &b))?;
+        // An error can come after the file has changed, and then the next start would do what nobody was told. What is there counts.
+        self.on_disk(s, || {
+            let saved = keep::save(&self.with.home, &b);
+            saved.or_else(|e| match keep::is_saved(&self.with.home, &b) {
+                true => Ok(()),
+                false => Err(e),
+            })
+        })?;
         // Joined to the same Mac again: it has just approved this one, so nobody leaves.
         let same = |r: &keep::Records| b.records.as_ref().is_some_and(|n| n.id == r.id);
         let stays = s.book().and_then(|b| b.records.as_ref()).is_some_and(same);
@@ -826,7 +875,9 @@ impl Inner {
         };
         s.mode = Mode::Known(Box::new(b), key);
         s.joined_by = match s.joining.take() {
-            Some(Joining::Waiting { number, .. }) => Some(number),
+            Some(Joining::Waiting { number, .. } | Joining::SettingAside { number, .. }) => {
+                Some(number)
+            }
             _ => None,
         };
         s.same = None;
@@ -841,6 +892,68 @@ impl Inner {
         self.roles.fetch_add(1, SeqCst);
         self.news(News::Role);
         Ok(())
+    }
+
+    /// This Mac has joined another one, and its own records may not all be set aside: the app was killed, or a program has a store open. It
+    /// goes on until they are. Everything else works meanwhile, and nothing is ended for it.
+    fn repair(self: &Arc<Self>, s: &mut State) {
+        let Some((old, done)) = self.with.own.as_ref().and_then(|o| o.now()) else {
+            return;
+        };
+        // What the last try has said is newer than what the disk can say.
+        s.old.get_or_insert(old);
+        if done || self.repairing.swap(true, SeqCst) {
+            return;
+        }
+        let i = self.clone();
+        std::thread::spawn(move || {
+            while !i.set_aside_again() {
+                let until = std::time::Instant::now() + own::AGAIN;
+                while std::time::Instant::now() < until && !i.quits.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        });
+    }
+
+    /// One try. True if there is no more to do.
+    fn set_aside_again(self: &Arc<Self>) -> bool {
+        let (Some(own), false) = (&self.with.own, self.quits.load(SeqCst)) else {
+            return true;
+        };
+        let wanted = || self.lock().is_joined();
+        // From before folders were set aside: it has none yet.
+        let mut name = |archive: &str| {
+            let mut s = self.lock();
+            s.is_joined() && s.keep(self, |b| b.set_archive(archive)).is_ok()
+        };
+        let tried = own.set_aside(std::time::Instant::now() + own::TRY, &wanted, &mut name);
+        let mut s = self.lock();
+        if !s.is_joined() {
+            // The user has left the other Mac meanwhile, or the app ends.
+            self.repairing.store(false, SeqCst);
+            return true;
+        }
+        let waits = match tried {
+            Ok(Some(mut old)) => {
+                // Asked again: the user can have tried to leave since, and that can have stopped halfway.
+                let waits = old.waits.is_some() || own.now().is_some_and(|(_, done)| !done);
+                if waits {
+                    old.not_left = s.old.take().and_then(|o| o.not_left);
+                }
+                s.old = Some(old);
+                waits
+            }
+            Ok(None) => true,
+            Err(why) => {
+                s.old.get_or_insert_default().waits = Some(why);
+                true
+            }
+        };
+        if !waits {
+            self.repairing.store(false, SeqCst);
+        }
+        !waits
     }
 
     /// The name in `mac.json` stands on what this Mac's agents write, so it follows the one in System Settings.
@@ -1017,6 +1130,7 @@ mod tests {
     fn nothing_but_take_role_changes_the_role() {
         let dir = tempfile::tempdir().unwrap();
         let link = Link::start(With {
+            own: None,
             home: dir.path().into(),
             real: false,
             port: 0,
@@ -1046,6 +1160,7 @@ mod tests {
         let port = free.local_addr().unwrap().port();
         drop(free);
         let link = Link::start(With {
+            own: None,
             home: dir.path().into(),
             real: false,
             port,
@@ -1118,6 +1233,7 @@ mod tests {
         for has_key in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let link = Link::start(With {
+                own: None,
                 home: dir.path().into(),
                 real: false,
                 port: 0,
@@ -1155,6 +1271,7 @@ mod tests {
     fn what_is_on_the_disk_counts_and_not_the_error() {
         let dir = tempfile::tempdir().unwrap();
         let link = Link::start(With {
+            own: None,
             home: dir.path().into(),
             real: false,
             port: 0,
@@ -1189,6 +1306,7 @@ mod tests {
     fn an_older_list_on_the_disk_lets_nobody_in_again() {
         let dir = tempfile::tempdir().unwrap();
         let link = Link::start(With {
+            own: None,
             home: dir.path().into(),
             real: false,
             port: 0,
@@ -1237,6 +1355,7 @@ mod tests {
         let name = Arc::new(Mutex::new("Old"));
         let its = name.clone();
         let link = Link::start(With {
+            own: None,
             home: dir.path().into(),
             real: false,
             port: 0,
@@ -1264,6 +1383,7 @@ mod tests {
     fn only_a_mac_that_knows_its_list_says_not_approved() {
         let dir = tempfile::tempdir().unwrap();
         let link = Link::start(With {
+            own: None,
             home: dir.path().into(),
             real: false,
             port: 0,
@@ -1306,6 +1426,7 @@ mod tests {
     fn a_mac_on_its_own_is_not_even_asked_for_its_name() {
         let dir = tempfile::tempdir().unwrap();
         let link = Link::start(With {
+            own: None,
             home: dir.path().into(),
             real: true,
             port: 0,

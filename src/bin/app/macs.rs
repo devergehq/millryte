@@ -85,7 +85,10 @@ pub fn to_approve(name: &str, number: &str, same_name: bool) -> Question {
 pub fn to_compare(name: &str, number: &str) -> Question {
     question(
         format!("Does {name} show {number}?"),
-        "Go on only if you see the same number on that Mac. If it is another number, somebody may be in between.",
+        &format!(
+            "Go on only if you see the same number on that Mac. If it is another number, somebody may be in between.\n\nThis Mac then uses \
+             the records on {name}. Its own are set aside, unchanged, and come back when it leaves. The tools stop for that."
+        ),
         "Same Number",
     )
 }
@@ -119,7 +122,9 @@ fn joining(j: &Joining) -> Entry {
         Joining::Looking {
             so_far: Some(why), ..
         } if about_network(why) => (Mark::Busy, vec![allow(), stop()]),
-        Joining::Looking { .. } | Joining::Waiting { .. } => (Mark::Busy, vec![stop()]),
+        Joining::Looking { .. } | Joining::Waiting { .. } | Joining::SettingAside { .. } => {
+            (Mark::Busy, vec![stop()])
+        }
         Joining::Compare { name, number } => {
             let q = to_compare(name, number);
             let can = vec![
@@ -160,16 +165,22 @@ fn joining(j: &Joining) -> Entry {
     }
 }
 
-/// `busy`: this Mac is on its way to join one.
-fn joined(j: &Joined, busy: bool) -> Entry {
+fn joined(j: &Joined, l: &LinkStatus) -> Entry {
+    if l.leaving {
+        return under(words::leaving(j), Mark::Busy, vec![]);
+    }
+    // On its way to join one again.
+    let busy = l.joining.is_some();
     let (label, below) = words::joined(j);
     let mark = match j.state {
+        _ if waits(l) => Mark::Bad,
         LinkState::Connected => Mark::Good,
         LinkState::Connecting => Mark::Busy,
         LinkState::CannotReach => Mark::Off,
         _ => Mark::Bad,
     };
     let mut can = rows(&below);
+    can.extend(l.old.iter().flat_map(words::old).flat_map(|t| rows(&t)));
     if !can.is_empty() {
         can.push(line());
     }
@@ -188,9 +199,18 @@ fn joined(j: &Joined, busy: bool) -> Entry {
     });
     let q = question(
         format!("Leave {}?", j.name),
-        "This Mac is on its own again. Nothing is deleted on either Mac. To join again, the number has to be compared anew.",
+        "This Mac uses its own records again, as they were when it joined. The tools stop for a moment. Nothing is deleted on either Mac. \
+         To join again, the number has to be compared anew.",
         "Leave",
     );
+    let folder = l.old.as_ref().map(|o| o.folder.clone());
+    if let Some(folder) = folder.filter(|f| !f.as_os_str().is_empty()) {
+        let show = Action::Show(vec![folder]);
+        can.push(entry(
+            "Show This Mac's Own Records in the Finder",
+            Some(show),
+        ));
+    }
     can.push(click(&format!("Leave {}…", j.name), Click::Leave(q)));
     under((label, String::new()), mark, can)
 }
@@ -211,16 +231,24 @@ fn approved(m: &Approved, all: &[Approved]) -> Entry {
     under((name, words::approved(m)), mark, vec![remove])
 }
 
-fn quiet(j: &Joined) -> bool {
-    matches!(j.state, LinkState::Connected | LinkState::Connecting)
+/// This Mac's own records are not all set aside.
+fn waits(l: &LinkStatus) -> bool {
+    l.old.as_ref().is_some_and(|o| o.is_unfinished())
+}
+
+/// Joined, and nothing for the user to see at once.
+fn calm(l: &LinkStatus) -> Option<&Joined> {
+    let quiet = |j: &&Joined| matches!(j.state, LinkState::Connected | LinkState::Connecting);
+    let j = l.joined.as_ref().filter(quiet)?;
+    (!waits(l) && !l.leaving).then_some(j)
 }
 
 /// What the user has to see at once, for the menu itself.
 pub fn first(l: &LinkStatus) -> Vec<Entry> {
     let mut all: Vec<Entry> = l.asking.iter().map(asking).collect();
     all.extend(l.joining.as_ref().map(joining));
-    if let Some(j) = l.joined.as_ref().filter(|j| !quiet(j)) {
-        all.push(joined(j, l.joining.is_some()));
+    if let (Some(j), None) = (&l.joined, calm(l)) {
+        all.push(joined(j, l));
     }
     all
 }
@@ -238,8 +266,8 @@ pub fn entries(l: Option<&LinkStatus>) -> Option<Entry> {
         all.push(line());
     }
     // One that needs the user stands in the menu itself: see `first`.
-    let calm = l.joined.as_ref().filter(|j| quiet(j));
-    all.extend(calm.map(|j| joined(j, l.joining.is_some())));
+    let calm = calm(l);
+    all.extend(calm.map(|j| joined(j, l)));
     if !l.macs.is_empty() {
         all.extend(l.macs.iter().map(|m| approved(m, &l.macs)));
         all.push(line());
@@ -261,9 +289,9 @@ pub fn entries(l: Option<&LinkStatus>) -> Option<Entry> {
     if let Some(t) = words::listens(l) {
         all.extend([line(), entry(t, None)]);
     }
-    let below = match (&l.wrong, &l.joined, l.macs.len()) {
+    let below = match (&l.wrong, calm, l.macs.len()) {
         (Some(_), ..) => "Something needs your attention".into(),
-        (_, Some(j), _) if quiet(j) => words::joined(j).0,
+        (_, Some(j), _) => words::joined(j).0,
         _ if l.listens && l.macs.is_empty() => "Listening for another Mac".into(),
         _ if l.listens => {
             let on = l.macs.iter().filter(|m| m.connected).count();
@@ -284,6 +312,7 @@ pub fn entries(l: Option<&LinkStatus>) -> Option<Entry> {
 #[cfg(test)]
 pub fn examples() -> Vec<(&'static str, Option<LinkStatus>)> {
     use millryte::link::{NotJoined, Update};
+    use millryte::old_records::Old;
     let s = LinkStatus::default;
     let joined = |state| {
         Some(LinkStatus {
@@ -294,6 +323,16 @@ pub fn examples() -> Vec<(&'static str, Option<LinkStatus>)> {
             }),
             ..s()
         })
+    };
+    let with_old = |change: fn(&mut Old)| {
+        let mut l = joined(LinkState::Connected);
+        let mut old = Old {
+            folder: "/m/old-records/20261228-101500".into(),
+            ..Old::default()
+        };
+        change(&mut old);
+        l.as_mut().unwrap().old = Some(old);
+        l
     };
     let joining = |j| {
         Some(LinkStatus {
@@ -413,6 +452,41 @@ pub fn examples() -> Vec<(&'static str, Option<LinkStatus>)> {
             }),
         ),
         (
+            "setting-aside",
+            joining(Joining::SettingAside {
+                name: name(),
+                number: number(),
+            }),
+        ),
+        (
+            "own-records-wait",
+            with_old(|o| o.waits = Some("floor (pid 812) still has a tool's data open".into())),
+        ),
+        (
+            "not-left",
+            with_old(|o| {
+                o.not_left = Some("/m/Floor could not be put back: Permission denied (os error 13)".into())
+            }),
+        ),
+        (
+            "own-records-changed",
+            with_old(|o| o.differs = vec!["Floor".into(), "Rulebook".into()]),
+        ),
+        (
+            "damaged",
+            joining(Joining::Failed {
+                host: host(),
+                why: NotJoined::OwnRecords(
+                    "The records of Floor could not be counted, because they are damaged: file is not a database".into(),
+                ),
+            }),
+        ),
+        ("leaving", {
+            let mut l = joined(LinkState::Connected);
+            l.as_mut().unwrap().leaving = true;
+            l
+        }),
+        (
             "compare",
             joining(Joining::Compare {
                 name: name(),
@@ -464,8 +538,10 @@ mod tests {
         let mut top = l.map(first).unwrap_or_default();
         top.extend(entries(l));
         let of = all(&top).into_iter().filter_map(|e| e.action.clone());
-        of.map(|a| match a {
-            Action::Macs(c) => c,
+        of.filter_map(|a| match a {
+            Action::Macs(c) => Some(c),
+            // Only looks at a folder.
+            Action::Show(_) => None,
             other => panic!("{other:?}"),
         })
         .collect()
@@ -597,6 +673,29 @@ mod tests {
     }
 
     #[test]
+    fn the_question_before_joining_says_what_becomes_of_the_own_records_and_the_menu_shows_them() {
+        let q = to_compare("Studio", "338 963").text;
+        assert!(q.contains("Its own are set aside, unchanged, and come back when it leaves"));
+        let show = |name: &str| {
+            let l = of(name).unwrap();
+            let mut top = first(&l);
+            top.extend(entries(Some(&l)));
+            let shows = |e: &&&Entry| matches!(&e.action, Some(Action::Show(f)) if f[0].ends_with("20261228-101500"));
+            all(&top).iter().filter(shows).count()
+        };
+        assert_eq!(
+            (show("own-records-wait"), show("own-records-changed")),
+            (1, 1)
+        );
+        assert_eq!(show("joined"), 0, "nothing is known of a folder");
+        // Something waits for the user, and only then.
+        assert!(of("own-records-wait").unwrap().needs_attention());
+        assert!(of("not-left").unwrap().needs_attention());
+        assert!(!of("own-records-changed").unwrap().needs_attention());
+        assert_eq!(clicks(of("leaving").as_ref()), []);
+    }
+
+    #[test]
     fn nothing_is_offered_that_would_do_nothing() {
         let wrong = |change: fn(&mut LinkStatus)| {
             let mut l = of("wrong").unwrap();
@@ -670,6 +769,12 @@ mod tests {
                 "not-allowed" => "Privacy & Security, Local Network",
                 "compare" => "Does Studio show 338 963?",
                 "looking" => "Looking for studio.local",
+                "setting-aside" => "Joining Studio",
+                "own-records-wait" => "floor (pid 812) still has a tool's data open",
+                "not-left" => "Leaving is not finished: /m/Floor could not be put back",
+                "own-records-changed" => "The records of Floor and Rulebook changed",
+                "damaged" => "because they are damaged",
+                "leaving" => "Leaving Studio",
                 "still-looking" | "no-answer-yet" | "not-allowed-yet" => {
                     "Still looking for studio.local"
                 }

@@ -197,7 +197,12 @@ fn healthy(tools: &Supervisor) -> Vec<String> {
         let all = tools.status().tools;
         let runs = |s: State| s == State::Running;
         // These do not come up by themselves any more.
-        let gave_up = |s: State| matches!(s, State::Refused | State::GaveUp | State::Missing);
+        let gave_up = |s: State| {
+            matches!(
+                s,
+                State::Refused | State::GaveUp | State::Missing | State::Elsewhere
+            )
+        };
         let settled = all.iter().all(|t| runs(t.state) || gave_up(t.state));
         if settled || Instant::now() > until {
             break all

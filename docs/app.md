@@ -294,11 +294,14 @@ Its menu has one entry more, "Other Macs", to begin.
   If the other Mac was approved just before a "no", it says that instead, and where to take it off the list.
 
 - **A join that comes to nothing after the approval leaves no entry on the other Mac.** The joining Mac says so when it closes the connection,
-  and the other one waits 10 seconds for that. So the joining Mac gives itself 7 to get ready, for example while calls of other Macs on it
-  still run to their end. After that it does not join, and says why.
-- **One case is left:** saving the new role takes longer than the rest of those 10 seconds and then fails. The other Mac then keeps an entry
-  for a Mac that has not joined. That Mac goes on with its own records and does not connect. The user can remove the entry, or join again:
+  and the other one waits 120 seconds for that. The joining Mac gives itself 100 until its new role is written: 7 of them for calls of other
+  Macs on it to end, and the rest to stop the tools and to count its own records. After that it does not join, and says why.
+- **Only that word removes the entry, and only the one of this approval.** After a lost connection the other Mac cannot know what came of it. A
+  Mac that joined and was taken off the list would be locked out.
+- **So an entry can be left** for a Mac that has not joined: the app was killed between the approval and the new role, or the network was gone
+  when it wanted to say so. That Mac goes on with its own records and does not connect. The user can remove the entry, or join again:
   that works as the first time, with a number and both yeses, and the new entry takes the place of the old one, because the key is the same.
+- **A Mac that others have joined cannot join one itself.** Its records are the ones that they use.
 
 What the menu shows is in `src/bin/app/macs.rs`, and its texts are in `src/link/words.rs`, which `millryte status` uses, too. For pictures of every
 state, without showing anything on the screen:
@@ -340,8 +343,8 @@ open files, is tried again like any start that failed. In normal mode the start 
 and no tool stops. **A list that was copied from another Mac** gets its new id before the first tool starts. If that fails, as on a full
 disk, no tool starts: a row with another Mac's id would keep it for ever.
 
-`take_role` in `src/link/mod.rs` changes the role for joining and for leaving. **It does not use `role::change` yet.** That comes with the next
-part of DEV-1994, and joining must not be released before it.
+`take_role` in `src/link/mod.rs` changes the role for joining and for leaving. It runs inside the same hold (`role::held`), and this Mac's own records
+are moved in it: see "Old records".
 
 **"Removed" comes only from the other Mac's own word**, on a connection where its key was checked, and only a Mac that knows its list says it.
 After quitting, a crash, a lost connection or an unknown reason, the joined Mac stays joined and tries again.
@@ -349,6 +352,45 @@ After quitting, a crash, a lost connection or an unknown reason, the joined Mac 
 **While something is saved, the state of the link stays locked**, so that checking and writing are one step. What the menu shows does not wait
 for that: it is what was so when saving began. A click waits, and so does another Mac that connects at that moment. On a very busy disk
 that can be seconds. A call of another Mac is written down without that lock, so only removing a Mac waits for it.
+
+### Old records
+
+A Mac that joins another one uses the records there. **Its own are set aside, untouched, and come back when it leaves.** No tool runs on it
+meanwhile: the menu says "Uses the records on Studio", and a tool's port answers with 503 and the same in words.
+
+They are in `~/.millryte/old-records/<time>/`, a folder for each tool, with everything that was in it. `about.json` beside them has how many rows
+each table had, and the size and checksum of each store. `mac.json` names the folder.
+
+| Step of joining | If the app is killed here |
+|---|---|
+| All is held still, no program has a store open, and each store is counted. An empty small folder is made for each tool | This Mac has not joined. The next start clears up |
+| **`mac.json` says `joined`, and names the folder** | The next start does the rest |
+| Each tool's folder is exchanged with the small one, in one step of the disk | The next start does the rest |
+| `about.json` says that it is finished | Nothing to do |
+
+Leaving goes the other way round: the folders come back first, and then `mac.json` says `records`. **A stop in between means that this Mac is
+still joined**, so the next start sets aside again what had come back, and the user can leave once more. If leaving stops halfway without a
+stop of the app, the menu says so, and the app sets the rest aside again at once.
+
+- **What stays in the old place can only be read**, and has a note that says where the records are. So a tool that is started by hand makes no
+  new store there.
+- **Before joining, this is refused and named:** a store that is damaged, one that a program has open, one in a place that a variable names
+  (also one that only the login shell sets), and one on another disk.
+- **After joining, nothing is refused.** If a program has a store open at the next start, this Mac stays joined and works. The menu names the
+  program, and the app tries again every 30 seconds. It ends no program.
+- **If a store was changed between counting and moving**, it is kept as it is, and the menu and `about.json` say so.
+- New records in the old place are never moved or deleted. Leaving is refused, and names them.
+- **An update on a joined Mac touches no store** and makes no copy of one. A store that was set aside is brought up to date by its tool, at the
+  first start after leaving.
+- **A tool starts on what `mac.json` says at that moment**, read once for the role and the id. If it cannot be read, no tool starts.
+- **If `mac.json` is lost while this Mac is joined**, the next start takes it for a Mac that never joined one. Then no tool starts whose place
+  still has the small folder, and the menu says where its records are. To use them, for example for the Floor:
+  `chmod u+w <the small folder>`, `rm -r <the small folder>`, and `mv <the records> <the place of the small folder>`.
+  For a tool that had no records, the first two are enough. The Finder may refuse, because the small folder can only be read.
+- `~/.millryte/calls.db` stays where it is. It is about this Mac, not about its records.
+- The folder is deleted when this Mac has left and nothing but the small folders is in it. One with records in it is never deleted.
+
+`src/own.rs` has the order of the steps, and `src/old_records.rs` moves the folders.
 
 ### What is kept
 
