@@ -72,6 +72,13 @@ pub struct Greeting {
     pub millryte: String,
 }
 
+/// `None` if it is no such object.
+pub fn greeting(text: &[u8]) -> Option<Greeting> {
+    let mut from = serde_json::Deserializer::from_slice(text);
+    let greeting = crate::across::check::object(&mut from).ok()?;
+    from.end().ok().map(|()| greeting)
+}
+
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -210,6 +217,22 @@ mod tests {
             panic!()
         };
         assert_eq!(fits(SPEAKS, h.speaks), Fit::Unknown);
+    }
+
+    /// serde alone also takes the values in the order of the fields.
+    #[test]
+    fn a_first_line_is_an_object_with_named_fields() {
+        assert_eq!(greeting(b"{\"millryte\":\"a\"}\n").unwrap().millryte, "a");
+        for text in ["[\"a\"]", "{\"millryte\":\"a\"} x", ""] {
+            assert!(greeting(text.as_bytes()).is_none(), "{text}");
+        }
+        for line in [
+            r#"{"hello":[1,1,"0.18.0",{}]}"#,
+            r#"{"join":[1,1,"0.18.0","Laptop","x"]}"#,
+            r#"{"meet":[1,1,"0.18.0","Tower","x"]}"#,
+        ] {
+            assert!(serde_json::from_str::<Line>(line).is_err(), "{line}");
+        }
     }
 
     #[test]

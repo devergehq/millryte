@@ -224,6 +224,30 @@ fn one_mac_can_only_take_so_much_memory() {
     std::thread::sleep(Duration::from_millis(500));
     let answers = in_use().saturating_sub(before);
 
+    drop(slow);
+
+    // Many commands that have said a lot, and still run.
+    const SPEAK: usize = 40;
+    let _ = std::fs::remove_file(p.dir.path().join("go"));
+    let does = format!("head -c {} /dev/zero; echo x >> spoke; {loops}", 2 * MB);
+    let of = json!({ "kind": "command", "command": "say", "args": [["", does]] });
+    let all: Vec<String> = (30..30 + SPEAK)
+        .map(|n| call(n, of.clone()).to_string())
+        .collect();
+    let mut waits = vec![];
+    let speak = most(|| {
+        waits = all.iter().map(|l| p.says(l)).collect();
+        p.all_run("spoke", &waits);
+    });
+    std::fs::write(p.dir.path().join("go"), "").unwrap();
+    waits
+        .iter()
+        .for_each(|s| assert!(line(s).contains(&(2 * MB).to_string())));
+
+    println!(
+        "The most while {SPEAK} commands say 2 MB each: {} KB",
+        speak / 1024
+    );
     println!("8 calls with 1 MB that nobody knows: {} KB", unknown / 1024);
     println!(
         "8 calls with as many small parts as they may have: {} KB",
@@ -241,4 +265,5 @@ fn one_mac_can_only_take_so_much_memory() {
     assert!(unknown < 2 * MB, "{unknown}");
     assert!(known < 32 * MB, "{known}");
     assert!(answers < 8 * MB, "{answers}");
+    assert!(speak < 16 * MB, "{speak}");
 }

@@ -3,10 +3,11 @@
 //! It takes only an [`Allowed`], which only the check can make, and the tool gets exactly those words. As for the launcher, a tool is
 //! started only with the shared lock and while no update goes on. The tool alone holds the lock from then on.
 
-use super::calls::{steady, Calls, Ended, No};
+use super::calls::{steady, Calls, No, PIECE};
 use super::check::{Allowed, Code, Refused, What};
 use super::left::{self, Process};
 use super::list::Lists;
+use super::reply::{Reader, Reply};
 use crate::spawn::{self, Exit, Program};
 use crate::update::journal::{self, Commands};
 use crate::update::lock::{self, Lock};
@@ -21,8 +22,8 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// The largest answer, both outputs together, part 1.
-const ANSWER: i64 = 64 << 20;
+/// What a server may say to `tools/list`, which is held here as a whole.
+const LIST: usize = 1 << 20;
 /// Until one that was asked to end is killed. It has to be gone within five seconds.
 const TO_END: Duration = Duration::from_secs(3);
 /// For what a program that has ended left in its pipe. One that it left behind can hold the pipe open for good.
@@ -348,8 +349,9 @@ impl Runner {
         let (out, to_out) = std::io::pipe().map_err(cannot)?;
         let (err, to_err) = std::io::pipe().map_err(cannot)?;
         // Before the tool is there: without a thread for them, nothing was done.
-        let out = Output::read(out).map_err(cannot)?;
-        let err = Output::read(err).map_err(cannot)?;
+        let says = |out| Says::of(&self.calls, key, out);
+        let out = Output::read(out, says(0)).map_err(cannot)?;
+        let err = Output::read(err, says(1)).map_err(cannot)?;
         let args: Vec<&str> = words.iter().map(String::as_str).collect();
         let pid = spawn::start_paused(&Program {
             path: &tool.program,
@@ -373,18 +375,12 @@ impl Runner {
         }
         let until = Instant::now() + LAST_WORDS;
         let ((out, a), (err, b)) = (out.all(until), err.all(until));
-        let too_large = a + b > ANSWER;
-        let ended = Ended {
+        let exit = match exit {
+            Exit::Code(c) => c,
             // As a shell says it.
-            exit: match exit {
-                Exit::Code(c) => c,
-                Exit::Signal(s) => 128 + s,
-            },
-            sizes: (a, b),
-            kept: !too_large,
-            too_large,
+            Exit::Signal(s) => 128 + s,
         };
-        self.calls.ended(call, &ended, [&out, &err]);
+        self.calls.ended(call, exit, (a, b), [&out, &err]);
         Ok(())
     }
 
@@ -398,22 +394,18 @@ impl Runner {
         env: &[(OsString, OsString)],
         (lock, until): (Lock, i64),
     ) -> Result<(), Refused> {
-        let server = Server::start(tool, env, lock, spawn::start_paused)
+        let says = Says::of(&self.calls, key, 0);
+        let server = Server::start(tool, env, lock, spawn::start_paused, says)
             .map_err(|e| cannot_start(call, e))?;
         self.begin(call, key, server.pid)?;
         let result = if server.hello(|| steady() < until).is_some() {
             let params = json!({ "name": with.0, "arguments": with.1 });
             // From here on it counts as done.
             match server.ask(call.number(), "tools/call", params, || self.wanted(key)) {
-                Some((size, line)) => {
-                    let ended = Ended {
-                        exit: line.as_ref().is_some_and(|l| has_failed(l)).into(),
-                        sizes: (size, 0),
-                        too_large: line.is_none(),
-                        kept: line.is_some(),
-                    };
-                    let said = line.unwrap_or_default();
-                    self.calls.ended(call, &ended, [&said, &[]]);
+                Some(line) => {
+                    let exit = line.reply.failed().into();
+                    let sizes = (line.size, 0);
+                    self.calls.ended(call, exit, sizes, [&line.last, &[]]);
                 }
                 None => self.calls.lost_sight(call),
             }
@@ -452,11 +444,11 @@ impl Runner {
                 return None;
             };
             let env = self.env(tool, None, swaps);
-            let server = Server::start(tool, &env, lock, spawn::start).ok()?;
+            let server = Server::start(tool, &env, lock, spawn::start, Says::here()).ok()?;
             let until = Instant::now() + AGENT_WAITS;
             let go_on = || Instant::now() < until;
             let result = |line: Line| -> Option<Value> {
-                let mut line: Value = serde_json::from_slice(&line.1?).ok()?;
+                let mut line: Value = serde_json::from_slice(&line.last).ok()?;
                 Some(line["result"].take()).filter(Value::is_object)
             };
             let offer = (|| {
@@ -618,28 +610,84 @@ fn cannot_start(call: &Allowed, e: std::io::Error) -> Refused {
     unavailable(format!("{} cannot be started there: {e}", call.tool()))
 }
 
+/// What one output says, on its way to the store. A piece goes there when it is full, and only the last one is here.
+struct Says {
+    /// `None` for what belongs to no call. Then up to [`LIST`] is here.
+    to: Option<(Arc<Calls>, Key, usize)>,
+    /// Pieces that are full.
+    n: i64,
+    last: Vec<u8>,
+    size: i64,
+}
+
+impl Says {
+    fn here() -> Says {
+        Says {
+            to: None,
+            n: 0,
+            last: vec![],
+            size: 0,
+        }
+    }
+
+    /// `out` as in [`Calls::says`].
+    fn of(calls: &Arc<Calls>, key: &Key, out: usize) -> Says {
+        Says {
+            to: Some((calls.clone(), key.clone(), out)),
+            ..Says::here()
+        }
+    }
+
+    fn take(&mut self, mut some: &[u8]) {
+        self.size += some.len() as i64;
+        let Some((calls, (mac, number), out)) = &self.to else {
+            // More is no list, and is not whole then.
+            let room = LIST - self.last.len();
+            self.last.extend_from_slice(&some[..some.len().min(room)]);
+            return;
+        };
+        while !some.is_empty() {
+            let (now, later) = some.split_at(some.len().min(PIECE - self.last.len()));
+            self.last.extend_from_slice(now);
+            some = later;
+            if self.last.len() == PIECE {
+                calls.says((mac, number), *out, self.n, &self.last);
+                self.n += 1;
+                self.last.clear();
+            }
+        }
+    }
+
+    /// The next line. Of this one nothing stays in the store.
+    fn next(&mut self) {
+        if let Some((calls, (mac, number), _)) = self.to.as_ref().filter(|_| self.n > 0) {
+            calls.unsay((mac, number));
+        }
+        self.last.clear();
+        (self.n, self.size) = (0, 0);
+    }
+}
+
 /// One output of a command, read while it runs: a full pipe would hold it up.
 struct Output {
-    all: Arc<Mutex<(Vec<u8>, i64)>>,
+    /// Taken once the command has ended. Whatever still comes then, from a program that it left behind, is read and dropped.
+    says: Arc<Mutex<Option<Says>>>,
     end: Receiver<()>,
 }
 
 impl Output {
-    fn read(mut from: PipeReader) -> std::io::Result<Output> {
-        let all = Arc::new(Mutex::new((vec![], 0)));
+    fn read(mut from: PipeReader, says: Says) -> std::io::Result<Output> {
+        let says = Arc::new(Mutex::new(Some(says)));
         let (tell, end) = channel();
-        let to = all.clone();
+        let to = says.clone();
         thread(move || {
-            let mut part = vec![0; 1 << 16];
+            let mut part = vec![0; 1 << 14];
             loop {
                 match from.read(&mut part) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let (kept, size) = &mut *to.lock().unwrap();
-                        *size += n as i64;
-                        // Read on, so that the command can end, and keep no more than can be sent.
-                        if *size <= ANSWER {
-                            kept.extend_from_slice(&part[..n]);
+                        if let Some(says) = to.lock().unwrap().as_mut() {
+                            says.take(&part[..n]);
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -648,15 +696,16 @@ impl Output {
             }
             let _ = tell.send(());
         })?;
-        Ok(Output { all, end })
+        Ok(Output { says, end })
     }
 
-    /// What it was, and how long. To be asked once the command has ended.
+    /// What is behind its full pieces, and how long it was in all. To be asked once the command has ended.
     fn all(self, until: Instant) -> (Vec<u8>, i64) {
         let _ = self
             .end
             .recv_timeout(until.saturating_duration_since(Instant::now()));
-        std::mem::take(&mut *self.all.lock().unwrap())
+        let says = self.says.lock().unwrap().take();
+        says.map_or((vec![], 0), |s| (s.last, s.size))
     }
 }
 
@@ -674,6 +723,7 @@ impl Server {
         env: &[(OsString, OsString)],
         lock: Lock,
         how: fn(&Program) -> std::io::Result<i32>,
+        says: Says,
     ) -> std::io::Result<Server> {
         let (input, mut to_it) = std::io::pipe()?;
         let (from, output) = std::io::pipe()?;
@@ -682,7 +732,7 @@ impl Server {
         thread(move || {
             all.iter().all(|l| to_it.write_all(&l).is_ok());
         })?;
-        let from = lines(from)?;
+        let from = lines(from, says)?;
         let pid = how(&Program {
             path: &tool.program,
             args: &["mcp"],
@@ -705,23 +755,17 @@ impl Server {
     fn ask(&self, id: &str, method: &str, params: Value, go_on: impl Fn() -> bool) -> Option<Line> {
         self.say(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
         while go_on() {
-            let (size, line) = match self.from.recv_timeout(Duration::from_millis(50)) {
+            let line = match self.from.recv_timeout(Duration::from_millis(50)) {
                 Ok(line) => line,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return None,
             };
-            // Too large to be read. Nothing else that a server says is that large.
-            let Some(line) = line else {
-                return Some((size, None));
-            };
-            let m: Value = serde_json::from_slice(&line).unwrap_or_default();
-            if m["method"].is_null() {
-                if m["id"] == id {
-                    return Some((size, Some(line)));
-                }
-            } else if !m["id"].is_null() {
+            if line.reply.answers(id) {
+                return Some(line);
+            }
+            if line.reply.asks && !line.reply.id.is_null() {
                 let no = json!({ "code": -32601, "message": "not passed on" });
-                self.say(json!({ "jsonrpc": "2.0", "id": m["id"], "error": no }));
+                self.say(json!({ "jsonrpc": "2.0", "id": line.reply.id, "error": no }));
             }
         }
         None
@@ -737,21 +781,20 @@ impl Server {
     }
 }
 
-/// The tool ran, and says that it did not work.
-fn has_failed(reply: &[u8]) -> bool {
-    let reply: Value = serde_json::from_slice(reply).unwrap_or_default();
-    !reply["error"].is_null() || reply["result"]["isError"] == true
+struct Line {
+    reply: Reply,
+    size: i64,
+    /// What of it is not in the store: see [`Says`].
+    last: Vec<u8>,
 }
 
-/// Its size, and the line itself unless it is too large to be sent.
-type Line = (i64, Option<Vec<u8>>);
-
-/// The lines of a server. Half a line at its end is none.
-fn lines(from: PipeReader) -> std::io::Result<Receiver<Line>> {
+/// The lines of a server. Half a line at its end is none. **The answer to the call is the last one**, and what it said is in the store then.
+/// Of any other line nothing is.
+fn lines(from: PipeReader, mut says: Says) -> std::io::Result<Receiver<Line>> {
     let (send, all) = channel();
     thread(move || {
-        let mut from = BufReader::new(from);
-        let (mut line, mut size) = (vec![], 0);
+        let mut from = BufReader::with_capacity(1 << 14, from);
+        let mut reads = Reader::default();
         loop {
             let part = match from.fill_buf() {
                 Ok([]) => return,
@@ -761,21 +804,30 @@ fn lines(from: PipeReader) -> std::io::Result<Receiver<Line>> {
             };
             let end = part.iter().position(|b| *b == b'\n');
             let part = &part[..end.unwrap_or(part.len())];
-            size += part.len() as i64;
-            if size <= ANSWER {
-                line.extend_from_slice(part);
-            }
+            reads.take(part);
+            says.take(part);
             let read = part.len() + usize::from(end.is_some());
             from.consume(read);
-            if end.is_some() {
-                let whole = std::mem::take(&mut line);
-                if send
-                    .send((size, (size <= ANSWER).then_some(whole)))
-                    .is_err()
-                {
-                    return;
-                }
-                size = 0;
+            if end.is_none() {
+                continue;
+            }
+            let line = Line {
+                reply: std::mem::take(&mut reads).end(),
+                size: says.size,
+                last: std::mem::take(&mut says.last),
+            };
+            let number = says.to.as_ref().map(|(_, (_, number), _)| number);
+            let last = number.is_some_and(|n| line.reply.answers(n));
+            if !last {
+                says.next();
+            }
+            if send.send(line).is_err() {
+                return;
+            }
+            if last {
+                // Read on, so that the server can end.
+                let _ = std::io::copy(&mut from, &mut std::io::sink());
+                return;
             }
         }
     })?;
@@ -784,7 +836,7 @@ fn lines(from: PipeReader) -> std::io::Result<Receiver<Line>> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::calls::Became;
+    use super::super::calls::{Became, Ended, Output as Is};
     use super::super::check::{Approved, Check, Mac};
     use super::super::list::Lists;
     use super::*;
@@ -917,9 +969,8 @@ pub(super) mod tests {
             match self.became(n) {
                 Became::Ended(Ended {
                     exit: 0,
-                    kept: true,
+                    output: Is::Kept,
                     sizes,
-                    ..
                 }) => {
                     let mut all = self.r.calls.said(LAPTOP, &number(n));
                     assert_eq!(all.len() as i64, sizes.0 + sizes.1);
@@ -1428,8 +1479,7 @@ pub(super) mod tests {
         let ended = Ended {
             exit: 7,
             sizes: (4, 4),
-            kept: true,
-            too_large: false,
+            output: Is::Kept,
         };
         assert_eq!(p.became(1), Became::Ended(ended));
         assert_eq!(p.r.calls.said(LAPTOP, &number(1)), b"a\0b\xffwhy\n");
@@ -1693,10 +1743,107 @@ pub(super) mod tests {
         let ended = Ended {
             exit: 0,
             sizes: (40_000_000, 40_000_000),
-            kept: false,
-            too_large: true,
+            output: Is::TooLarge,
         };
         assert_eq!(p.became(1), Became::Ended(ended));
+    }
+
+    #[test]
+    fn a_large_output_arrives_whole_beside_others() {
+        let p = Place::new();
+        let calls: Vec<_> = (1..=4)
+            .map(|n| p.say(n, "seq 1 200000; seq 200000 300000 >&2"))
+            .collect();
+        std::thread::scope(|s| {
+            for c in &calls {
+                s.spawn(|| p.r.run(c, steady()).unwrap());
+            }
+        });
+        let seq =
+            |of: std::ops::RangeInclusive<u32>| of.map(|n| format!("{n}\n")).collect::<String>();
+        let want = seq(1..=200_000) + &seq(200_000..=300_000);
+        for n in 1..=4 {
+            let said = p.r.calls.said(LAPTOP, &number(n));
+            assert!(said == want.as_bytes(), "{n}: {}", said.len());
+        }
+    }
+
+    /// The messages in it are marked as read by then.
+    #[test]
+    fn an_inbox_gets_its_messages_while_another_command_takes_all_the_room() {
+        let p = Place::new();
+        p.r.calls.keep_at_most(4 * PIECE as i64);
+        p.write("inbox", "echo x > waits; until [ -e message ]; do kill -0 $PPID || exit; sleep 0.02; done; cat message");
+        let (waits, large) = (
+            p.inbox(1),
+            p.say(2, "head -c 200000 /dev/zero; echo x > spoke; until [ -e go ]; do kill -0 $PPID || exit; sleep 0.02; done; head -c 200000 /dev/zero; exit 3"),
+        );
+        std::thread::scope(|s| {
+            s.spawn(|| p.r.run(&waits, steady()).unwrap());
+            s.spawn(|| p.r.run(&large, steady()).unwrap());
+            p.until(|p| !p.read("waits").is_empty() && !p.read("spoke").is_empty());
+            p.write("go", "");
+            p.until(|p| p.became(2) != Became::Running);
+            p.write("message", "the oven is on\n");
+        });
+        assert_eq!(p.out(1), "the oven is on\n");
+        let lost = Ended {
+            exit: 3,
+            sizes: (400_000, 0),
+            output: Is::NoRoom,
+        };
+        assert_eq!(p.became(2), Became::Ended(lost));
+        assert_eq!(p.starts(), 2);
+    }
+
+    #[test]
+    fn a_large_answer_of_an_agent_tool_arrives_whole_and_no_other_line_does() {
+        let p = Place::new();
+        // A notice, an answer to something else, and then the one for the call, each of more than a piece. The last line is too late.
+        let long = |begin: &str, of: &str| {
+            format!(
+                "printf '%s' '{begin}'; head -c 200000 /dev/zero | tr '\\0' {of}; echo '\"}}}}'; "
+            )
+        };
+        let call = [
+            long(
+                r#"{"method":"notifications/message","params":{"text":""#,
+                "a",
+            ),
+            long(r#"{"id":"old","result":{"text":""#, "b"),
+            long(
+                &format!(
+                    r#"{{"id":"{}","result":{{"isError":true,"text":""#,
+                    number(1)
+                ),
+                "c",
+            ),
+            long(r#"{"id":"late","result":{"text":""#, "d"),
+        ];
+        p.write("call", &call.concat());
+        p.r.run(&p.tool(1), steady()).unwrap();
+        let said = String::from_utf8(p.r.calls.said(LAPTOP, &number(1))).unwrap();
+        let want = format!(
+            r#"{{"id":"{}","result":{{"isError":true,"text":"{}"}}}}"#,
+            number(1),
+            "c".repeat(200_000)
+        );
+        assert!(said == want, "{} {}", said.len(), want.len());
+        let Became::Ended(e) = p.became(1) else {
+            panic!()
+        };
+        assert_eq!((e.exit, e.output), (1, Is::Kept));
+    }
+
+    #[test]
+    fn a_program_that_is_left_behind_adds_nothing_to_the_answer() {
+        let p = Place::new();
+        let c = p.say(1, "echo a; (while kill -0 $PPID; do [ -e go ] && head -c 100000 /dev/zero && echo x >> later; sleep 0.05; done) 3>&- & exit 0");
+        p.r.run(&c, steady()).unwrap();
+        p.write("go", "");
+        // It is read on, or it would stand still.
+        p.until(|p| p.read("later").lines().count() > 5);
+        assert_eq!(p.out(1), "a\n");
     }
 
     #[test]

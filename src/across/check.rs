@@ -72,6 +72,7 @@ struct Call {
     arguments: Option<Value>,
     stdin: Option<usize>,
     start_within: u64,
+    #[serde(deserialize_with = "object")]
     from: From,
     #[serde(default)]
     files: Vec<IgnoredAny>,
@@ -100,6 +101,23 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Line<T> {
         }
         from.deserialize_map(One(std::marker::PhantomData))
     }
+}
+
+/// Reads it from an object with named fields only. By itself serde takes a list, too, with the values in the order of the fields.
+pub(crate) fn object<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    from: D,
+) -> Result<T, D::Error> {
+    struct Named<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Named<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, all: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(all))
+        }
+    }
+    from.deserialize_map(Named(std::marker::PhantomData))
 }
 
 /// How many bytes something would take as a [`Value`], at least as many as it does. Nothing of it is kept while it is counted.
@@ -223,7 +241,7 @@ struct From {
     project: Option<String>,
     workspace: Option<String>,
     session: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object")]
     agent: Agent,
 }
 

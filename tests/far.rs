@@ -597,6 +597,28 @@ fn plays(t: &Two, mut does: Vec<App>) {
     });
 }
 
+/// The words, and that a reader which does not know the newer one still says something true.
+#[test]
+fn an_answer_without_its_output_says_why() {
+    for (word, wants) in [
+        (
+            "no_room",
+            "but Tower had no room to keep its output: 9 bytes. Do not run it again for that.",
+        ),
+        (
+            "a_word_of_a_newer_one",
+            "but its output is not kept there any more.",
+        ),
+    ] {
+        let t = Two::alone();
+        let line = json!({ "answer": { "state": "ended", "exit": 3, "stdout": 7, "stderr": 2, "files": [],
+            "gone": true, word: true } });
+        plays(&t, vec![App::Says(0, format!("{line}\n"))]);
+        let c = t.command("floor", &["say", ":"]).spawn().unwrap();
+        said(c).is(74, &["This ran on Tower and ended with 3, ", wants]);
+    }
+}
+
 const RUNS: &str = "{\"answer\":{\"state\":\"running\"}}\n";
 const ENDED: &str = "{\"answer\":{\"state\":\"ended\",\"exit\":4,\"stdout\":3,\"stderr\":0}}\nok\n";
 

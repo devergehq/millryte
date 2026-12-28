@@ -127,6 +127,8 @@ struct Answer {
     too_large: bool,
     #[serde(default)]
     gone: bool,
+    #[serde(default)]
+    no_room: bool,
     text: Option<String>,
 }
 
@@ -282,6 +284,9 @@ impl Far {
                 let large = u128::from(a.stdout) + u128::from(a.stderr);
                 if a.too_large || large > BYTES.into() {
                     return say(RAN_BUT, format!("This ran on {there} and ended with {exit}, but its output is too large to send: {large} bytes. Do not run it again for that."));
+                }
+                if a.no_room {
+                    return say(RAN_BUT, format!("This ran on {there} and ended with {exit}, but {there} had no room to keep its output: {large} bytes. Do not run it again for that."));
                 }
                 if a.gone {
                     return say(RAN_BUT, format!("This ran on {there} and ended with {exit}, but its output is not kept there any more."));

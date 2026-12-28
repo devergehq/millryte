@@ -2,7 +2,7 @@
 //!
 //! The link calls [`Records::serve`] on a thread of its own for each stream, with the key that the connection has proved.
 
-use super::calls::{steady, Became, No};
+use super::calls::{steady, Became, No, Output};
 use super::check::{self, is_number, not_approved, Approved, Check, Code, Line, Refused, LINE};
 use super::link::{Answers, Stream};
 use super::list::Lists;
@@ -141,8 +141,8 @@ struct Of {
     number: String,
 }
 
-/// A line, and what follows it: the kept answer to this number, of so many bytes.
-type Answer = (Value, Option<(String, i64)>);
+/// A line, and what follows it: both outputs of the kept answer to this number, of so many bytes.
+type Answer = (Value, Option<(String, (i64, i64))>);
 
 impl<A: Approved + Sync> Records<A> {
     pub fn new(runner: impl Into<Arc<Runner>>, macs: A, me: String) -> Records<A> {
@@ -183,8 +183,8 @@ impl<A: Approved + Sync> Records<A> {
         let mut send = |(line, rest): Answer| {
             let mut write = || {
                 stream.write_all(format!("{line}\n").as_bytes())?;
-                if let Some((number, bytes)) = &rest {
-                    self.pass_on(mac, number, *bytes, &mut stream)?;
+                if let Some((number, sizes)) = &rest {
+                    self.pass_on(mac, number, *sizes, &mut stream)?;
                 }
                 stream.finish()
             };
@@ -226,18 +226,20 @@ impl<A: Approved + Sync> Records<A> {
         &self,
         mac: &str,
         number: &str,
-        mut bytes: i64,
+        sizes: (i64, i64),
         to: &mut impl Write,
     ) -> std::io::Result<()> {
-        let mut n = 0;
-        while bytes > 0 {
-            let piece = self.runner.calls.piece(mac, number, n);
-            let piece = piece.map_err(std::io::Error::other)?;
-            // This Mac can join another one meanwhile.
-            let piece = piece.filter(|_| self.runner.gives_answers());
-            let piece = piece.ok_or(std::io::ErrorKind::NotFound)?;
-            to.write_all(&piece)?;
-            (n, bytes) = (n + 1, bytes - piece.len() as i64);
+        for (out, mut bytes) in [sizes.0, sizes.1].into_iter().enumerate() {
+            let mut n = 0;
+            while bytes > 0 {
+                let piece = self.runner.calls.piece(mac, number, out, n);
+                let piece = piece.map_err(std::io::Error::other)?;
+                // This Mac can join another one meanwhile.
+                let piece = piece.filter(|_| self.runner.gives_answers());
+                let piece = piece.ok_or(std::io::ErrorKind::NotFound)?;
+                to.write_all(&piece)?;
+                (n, bytes) = (n + 1, bytes - piece.len() as i64);
+            }
         }
         Ok(())
     }
@@ -427,8 +429,11 @@ impl<A: Approved + Send + Sync> Answers for Records<A> {
 }
 
 fn read<T: serde::de::DeserializeOwned>(line: &[u8]) -> Result<T, Refused> {
-    serde_json::from_slice::<Line<T>>(line)
-        .map(|Line(_, with)| with)
+    #[derive(Deserialize)]
+    #[serde(bound(deserialize = "T: Deserialize<'de>"))]
+    struct Named<T>(#[serde(deserialize_with = "check::object")] T);
+    serde_json::from_slice::<Line<Named<T>>>(line)
+        .map(|Line(_, Named(with))| with)
         .map_err(|_| Refused::new(Code::Malformed, "The question cannot be read"))
 }
 
@@ -456,11 +461,15 @@ fn answer(number: &str, became: Became) -> Answer {
             line["exit"] = json!(e.exit);
             line["files"] = json!([]);
             (line["stdout"], line["stderr"]) = (json!(e.sizes.0), json!(e.sizes.1));
-            match (e.kept, e.too_large) {
-                (true, _) => rest = Some((number.into(), e.sizes.0 + e.sizes.1)),
-                (_, true) => line["too_large"] = json!(true),
-                // Too old to be kept. The sizes alone would announce bytes that do not come.
-                _ => line["gone"] = json!(true),
+            match e.output {
+                Output::Kept => rest = Some((number.into(), e.sizes)),
+                Output::TooLarge => line["too_large"] = json!(true),
+                // The sizes alone would announce bytes that do not come.
+                Output::Gone => line["gone"] = json!(true),
+                Output::NoRoom => {
+                    // For a reader that does not know the second word, the first is true as well.
+                    (line["gone"], line["no_room"]) = (json!(true), json!(true));
+                }
             }
             "ended"
         }
@@ -666,6 +675,11 @@ pub(super) mod tests {
     #[test]
     fn what_is_not_known_or_not_allowed_is_refused() {
         let p = Place::new();
+        let from = |from: Value| {
+            let mut call = say(1, "echo a");
+            call["call"]["from"] = from;
+            call
+        };
         for (line, code) in [
             (command(1, "serve", json!([])), "not_allowed"),
             (json!({ "page": {} }), "unknown_kind"),
@@ -674,6 +688,15 @@ pub(super) mod tests {
             (json!({ "ask": { "number": "x", "age": 1 } }), "malformed"),
             (json!({ "stop": { "number": 7 } }), "malformed"),
             (json!({ "got": null }), "malformed"),
+            // The values in the order of the fields. Nobody agreed on that.
+            (json!({ "ask": [number_of(1), 1, false] }), "malformed"),
+            (json!({ "stop": [number_of(1), 1, false] }), "malformed"),
+            (json!({ "got": [number_of(1)] }), "malformed"),
+            (from(json!(["bakery", null, "a", {}])), "malformed"),
+            (
+                from(json!({ "session": "a", "agent": ["x", "y"] })),
+                "malformed",
+            ),
             (json!({ "ask": {}, "got": {} }), "malformed"),
             (json!([]), "malformed"),
         ] {
@@ -831,7 +854,9 @@ pub(super) mod tests {
         p.ask(say(1, "echo a"));
         let gives = |bytes| {
             let mut all = vec![];
-            let done = p.records.pass_on(LAPTOP, &number_of(1), bytes, &mut all);
+            let done = p
+                .records
+                .pass_on(LAPTOP, &number_of(1), (bytes, 0), &mut all);
             (done.is_ok(), all)
         };
         assert_eq!(gives(2), (true, b"a\n".to_vec()));
@@ -1039,18 +1064,21 @@ pub(super) mod tests {
 
     #[test]
     fn an_answer_says_what_does_not_follow() {
-        let ended = |too_large| {
-            Became::Ended(super::super::calls::Ended {
-                exit: 0,
-                sizes: (7, 1),
-                kept: false,
-                too_large,
-            })
+        let ended = |output| {
+            let (exit, sizes) = (0, (7, 1));
+            let e = super::super::calls::Ended {
+                exit,
+                sizes,
+                output,
+            };
+            let (line, rest) = answer("1", Became::Ended(e));
+            let has = |name: &str| line["answer"][name] == true;
+            (["too_large", "gone", "no_room"].map(has), rest.is_some())
         };
-        let (line, rest) = answer("1", ended(true));
-        assert_eq!((&line["answer"]["too_large"], rest), (&json!(true), None));
-        let (line, rest) = answer("1", ended(false));
-        assert_eq!((&line["answer"]["gone"], rest), (&json!(true), None));
+        assert_eq!(ended(Output::Kept), ([false, false, false], true));
+        assert_eq!(ended(Output::TooLarge), ([true, false, false], false));
+        assert_eq!(ended(Output::Gone), ([false, true, false], false));
+        assert_eq!(ended(Output::NoRoom), ([false, true, true], false));
         assert_eq!(answer("1", Became::TooOld).0["answer"]["state"], "too_old");
     }
 }

@@ -122,3 +122,79 @@ fn on_a_full_disk_the_app_and_its_tools_go_on() {
     );
     assert_eq!((said.as_str(), ended), ("floor: Running\n", None));
 }
+
+struct All;
+impl millryte::across::check::Approved for All {
+    fn while_approved<T>(
+        &self,
+        _: &str,
+        f: impl FnOnce(&millryte::across::check::Mac) -> T,
+    ) -> Option<T> {
+        let (name, sign_off) = ("Laptop".into(), false);
+        Some(f(&millryte::across::check::Mac { name, sign_off }))
+    }
+}
+
+/// A call of another Mac that says more than the disk can hold has run, and that is what it is answered. So has a small one.
+#[test]
+#[ignore = "attaches a small disk image, which a stopped run would leave behind: cargo test --test full -- --ignored"]
+fn a_command_that_fills_the_disk_is_said_to_have_run() {
+    use millryte::across::{calls::Calls, link::Socket, run::Runner, run::Tool, serve::Records};
+    use std::{io::Read, os::unix::net::UnixStream, sync::Arc};
+    const LAPTOP: &str = "3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a3b6a";
+    const TOWER: &str = "c01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01dc01d";
+    let d = Disk::new();
+    let program = d.dir.path().join("floor");
+    let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/src/across/stand-in.sh");
+    std::os::unix::fs::symlink(tool, &program).unwrap();
+    let place = d.dir.path().to_str().unwrap().to_owned();
+    let env = [("PLACE".into(), place)].into();
+    let tools = [("floor".into(), Tool { program, env })].into();
+    let home = d.at().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let calls = Arc::new(Calls::open(&home).unwrap());
+    let runner = Runner::new(home.clone(), tools, calls.clone());
+    let records = Records::new(runner, All, TOWER.into());
+    records.connected(1);
+    let said = |n: u32, does: &str| {
+        let line = serde_json::json!({ "call": { "number": format!("{n:032x}"), "tool": "floor", "start_within": 41,
+            "from": {}, "kind": "command", "command": "say", "args": [["", does]] } });
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        (&ours).write_all(format!("{line}\n").as_bytes()).unwrap();
+        records.serve(LAPTOP, 1, Box::new(Socket(theirs)));
+        let mut all = vec![];
+        Socket(&ours).read_to_end(&mut all).unwrap();
+        let at = all.iter().position(|b| *b == b'\n').unwrap();
+        let line: serde_json::Value = serde_json::from_slice(&all[..at]).unwrap();
+        (line, all.len() - at - 1)
+    };
+    let (line, more) = said(1, "head -c 20000000 /dev/zero; echo x >> ran; exit 3");
+    let a = &line["answer"];
+    assert_eq!(
+        (&a["state"], &a["exit"]),
+        (&"ended".into(), &3.into()),
+        "{line}"
+    );
+    assert_eq!(
+        (&a["no_room"], &a["stdout"], more),
+        (&true.into(), &20_000_000.into(), 0),
+        "{line}"
+    );
+    // The disk is not left full.
+    let (line, more) = said(2, "head -c 1000000 /dev/zero; echo x >> ran");
+    assert_eq!(
+        (&line["answer"]["exit"], more),
+        (&0.into(), 1_000_000),
+        "{line}"
+    );
+    d.fill();
+    let (line, _) = said(3, "echo hi; echo x >> ran");
+    // Either it could be noted and has run, or it was refused and has not.
+    let refused = !line["refused"].is_null();
+    let ran = std::fs::read_to_string(d.dir.path().join("ran")).unwrap();
+    assert_eq!(ran.lines().count(), if refused { 2 } else { 3 }, "{line}");
+    assert_ne!(line["answer"]["state"], "never", "{line}");
+    std::fs::remove_file(d.at().join("filler")).unwrap();
+    calls.tick().unwrap();
+    assert_eq!(said(4, "echo hi").1, 3);
+}

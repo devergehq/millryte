@@ -2,7 +2,7 @@
 
 use super::keep::{Records, Role};
 use super::net::{closed, last_words, Endpoint, Id, Key, Not};
-use super::wire::{self, code, hex, why, Cut, Greeting, Line, Lines, SHORT};
+use super::wire::{self, code, hex, why, Cut, Line, Lines, SHORT};
 use super::{
     find, keep, number, words, Answered, Inner, Joining, Link, LinkState, Mode, NotJoined, State,
     Update,
@@ -228,8 +228,7 @@ async fn greeting(at: &[SocketAddr], began: Instant) -> Result<(Id, SocketAddr),
         }
         match said {
             Ok(Ok(text)) if !text.is_empty() => {
-                let g: Option<Greeting> = serde_json::from_slice(&text).ok();
-                let id = g.and_then(|g| wire::unhex(&g.millryte));
+                let id = wire::greeting(&text).and_then(|g| wire::unhex(&g.millryte));
                 match id.map(Id::from_bytes) {
                     Some(id) => return Ok((id, *a)),
                     None => why = NotJoined::Wrong,

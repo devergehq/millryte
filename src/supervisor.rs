@@ -511,6 +511,8 @@ mod tests {
             calls: Some(Box::new(Ends(calls_end, Mutex::new(tools_do), says))),
         }));
         s.quit();
-        assert_eq!([said.recv(), said.recv()], [Ok(true), Ok(true)]);
+        // Each says so within this. Without a limit, a call that was never told would hold up all tests.
+        let hears = || said.recv_timeout(LONG * 4);
+        assert_eq!([hears(), hears()], [Ok(true), Ok(true)]);
     }
 }
