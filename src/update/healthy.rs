@@ -106,6 +106,8 @@ pub struct Watch {
     began: Time,
     good: Option<Good>,
     last: Seen,
+    /// The one look after the limit has been given.
+    one_more: bool,
 }
 
 /// Healthy without a break.
@@ -123,6 +125,7 @@ impl Watch {
             began: now,
             good: None,
             last: Seen::Bad("The new version did not start".into()),
+            one_more: false,
         }
     }
 
@@ -156,11 +159,16 @@ impl Watch {
                 self.last = seen;
             }
         }
-        let whole = |g: &Good| g.looks > 1 && to.awake.saturating_sub(g.since) >= self.whole;
-        if self.good.as_ref().is_some_and(whole) {
+        let whole = |g: &&Good| to.awake.saturating_sub(g.since) >= self.whole;
+        let looks = self.good.as_ref().filter(whole).map_or(0, |g| g.looks);
+        if looks > 1 {
             return Verdict::Healthy;
         }
         if to.awake.saturating_sub(self.began.awake) < self.limit {
+            return Verdict::GoOn;
+        }
+        // A single look took so long that there is no time for the second. That is the Mac's fault, so one more decides.
+        if looks == 1 && !std::mem::replace(&mut self.one_more, true) {
             return Verdict::GoOn;
         }
         match &self.last {
@@ -254,6 +262,32 @@ mod tests {
         assert_eq!(w.saw(good(7), t(1), t(40)), Verdict::GoOn);
         assert_eq!(w.saw(with(7, 41), t(41), t(80)), Verdict::GoOn);
         assert_eq!(w.saw(with(7, 41), t(81), t(82)), Verdict::Healthy);
+    }
+
+    #[test]
+    fn a_first_look_longer_than_the_limit_gets_one_more_and_no_third() {
+        let t = |s| Time {
+            awake: Duration::from_secs(s),
+            all: Duration::from_secs(s),
+        };
+        let second = |seen, end| {
+            let mut w = Watch::new(t(0), WHOLE, LIMIT);
+            assert_eq!(w.saw(good(7), t(0), t(130)), Verdict::GoOn);
+            w.saw(seen, t(131), t(end))
+        };
+        assert_eq!(second(good(7), 132), Verdict::Healthy);
+        let why = |why: &str| Verdict::Bad(why.into());
+        assert_eq!(second(bad(), 132), why("Floor does not answer"));
+        // Also when that one takes as long.
+        for end in [132, 300] {
+            let v = second(with(7, 41), end);
+            assert_eq!(v, why("Floor ended and was started again"));
+        }
+        // Healthy only since a short time is too late, as ever.
+        let mut w = Watch::new(t(0), WHOLE, LIMIT);
+        w.saw(bad(), t(0), t(100));
+        let v = w.saw(good(7), t(101), t(121));
+        assert_eq!(v, why("Floor does not answer"));
     }
 
     #[test]
