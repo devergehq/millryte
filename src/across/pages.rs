@@ -543,6 +543,7 @@ mod tests {
             ("HEAD", "304 Not Modified\r\nContent-Length: 5\r\n\r\n", Some(0), None, ""),
             ("GET", "304 Not Modified\r\nETag: \"a\"\r\n\r\n", Some(0), None, ""),
             ("GET", "204 No Content\r\n\r\n", Some(0), None, ""),
+            ("HEAD", "204 No Content\r\nContent-Length: 5\r\n\r\n", Some(0), None, ""),
             ("GET", "200\r\nContent-Length: 0\r\n\r\n", Some(0), None, ""),
         ] {
             let p = Place::showing(says(Box::leak(format!("HTTP/1.1 {says_it}").into_boxed_str())).0);
@@ -678,6 +679,24 @@ mod tests {
         go.send(()).unwrap();
         assert_eq!(lines.next().unwrap().unwrap(), "second");
         assert!(lines.next().is_none());
+    }
+
+    /// Without that a live page would still arrive, but each piece up to a second late.
+    #[test]
+    fn whoever_waits_for_a_piece_is_woken_by_it_and_by_the_end() {
+        // Returns at once if this thread was woken since the last time.
+        let woken = || {
+            let start = Instant::now();
+            thread::park_timeout(LONG);
+            start.elapsed() < LONG / 2
+        };
+        let (say, hear) = says(1);
+        say.send(1).unwrap();
+        assert!(woken(), "by a piece");
+        assert_eq!(hear.try_recv(), Ok(1));
+        drop(say);
+        assert!(woken(), "by the end");
+        assert_eq!(hear.try_recv(), Err(TryRecvError::Disconnected));
     }
 
     #[test]
