@@ -29,6 +29,11 @@ struct Trial {
 
 impl Trial {
     fn new() -> Trial {
+        Trial::with_ports_held().0
+    }
+
+    /// Its ports are in use until the listeners are dropped. So nothing else can have them before that.
+    fn with_ports_held() -> (Trial, Vec<TcpListener>) {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let dir = tempfile::tempdir().unwrap();
         let at = dir.path().canonicalize().unwrap();
@@ -77,7 +82,7 @@ impl Trial {
                 temp.display()
             ),
         );
-        t
+        (t, held)
     }
 
     /// A stand-in for a command of macOS.
@@ -315,12 +320,14 @@ fn what_cannot_be_deleted_is_said_and_the_next_time_ends_it() {
 
 #[test]
 fn a_port_that_is_still_in_use_is_said() {
-    let t = Trial::new();
-    let text = std::fs::read_to_string(t.dir.path().join("end.sh")).unwrap();
-    let ports = text.split("\nPORTS=(").nth(1).unwrap();
-    let first = ports.split(' ').next().unwrap();
-    let _held = TcpListener::bind(format!("127.0.0.1:{first}")).unwrap();
+    let (t, mut held) = Trial::with_ports_held();
+    // One is enough. The others are free again, and if another program takes one of them, it is named as well.
+    held.truncate(1);
     let (well, said) = t.end();
-    let me = format!("LEFT  port in use: {}", std::process::id());
-    assert!(!well && said.contains(&me), "{said}");
+    let me = std::process::id().to_string();
+    let mut who = said
+        .lines()
+        .filter_map(|l| l.strip_prefix("LEFT  port in use: "))
+        .flat_map(str::split_whitespace);
+    assert!(!well && who.any(|pid| pid == me), "{said}");
 }
