@@ -525,6 +525,30 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_that_something_else_fills_meanwhile_ends_the_call() {
+        /// Something else fills the disk while this is read.
+        struct Fills<'a>(&'a Path);
+        impl Read for Fills<'_> {
+            fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+                std::fs::write(self.0, "")?;
+                to.fill(b'x');
+                Ok(to.len())
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let mut f = Folders::new(home.path());
+        f.room = |at, _| match at.with_file_name("full").exists() {
+            false => Ok(()),
+            true => Err(Problem::NoSpace { need: 0, free: 0 }),
+        };
+        let full = f.at.with_file_name("full");
+        let all = files(&[("0/a", 3), ("0/b", 3)]);
+        let no = f.bring("m", &all, &mut Fills(&full), steady() + LONG);
+        assert!(no.unwrap_err().text.contains("too full"));
+        assert_eq!(there(&f), 0);
+    }
+
+    #[test]
     fn the_folders_of_a_mac_are_counted_together() {
         let home = tempfile::tempdir().unwrap();
         let f = Folders::new(home.path());
