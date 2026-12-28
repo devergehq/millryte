@@ -7,8 +7,8 @@
 //! **What the page sends and what it is answered is in memory only**, never in a file, a log or a message. It can hold a sign-in or a
 //! passphrase, and every agent on this Mac could read a file. `calls.db` has the line of the list and the status.
 
-use super::calls::{Became, No};
-use super::check::{Allowed, Approved, Check, Code, Refused, What};
+use super::calls::{steady, Became, No};
+use super::check::{Allowed, Approved, Change, Check, Code, Refused, What};
 use super::list::Lists;
 use super::pages::Page;
 use super::serve::{Reader, Records, Share, HELD};
@@ -16,10 +16,7 @@ use serde_json::json;
 use std::io::{Read, Result as Io, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-/// Until a tool has answered. After that nobody knows, and an update need not wait any longer.
-const ANSWERS: Duration = Duration::from_secs(120);
+use std::time::Instant;
 
 /// What a status says about a change whose answer got lost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,32 +91,26 @@ impl<A: Approved + Sync> Records<A> {
         came: i64,
         stream: &mut Reader,
     ) -> Result<Made, Refused> {
-        let check = Check {
-            lists: Lists::built_in(),
-            me: &self.me,
-            macs: &self.macs,
-        };
+        let check = self.check();
         let change = check.change(mac, &line)?;
-        // Before there is room for the body.
-        let takes = line.len() + change.size();
+        let (weight, number) = (line.len(), change.number().to_string());
         drop(line);
-        let _held = Share::of(&self.held, mac, takes, HELD).ok_or_else(|| {
-            let why =
-                "The calls of this Mac that run there are too large together. Try again later";
-            Refused::new(Code::Unavailable, why)
-        })?;
-        let mut body = vec![0; change.size()];
-        if stream.read_exact(&mut body).is_err() {
-            return Ok(Made::Cut);
+        // **Before anything else can refuse it.** It can have been made, and a refusal says that nothing was done.
+        if let Err(no) = self.runner.calls.known_change(mac, &change) {
+            return known(no);
         }
-        let call = match check.changed(mac, change, body, |a| self.runner.note(a)) {
-            Ok(call) => call,
-            Err(No::Refused(r)) => return Err(r),
-            // As if it had asked.
-            Err(No::Known(number, became)) => return Ok(Made::Known(number, became)),
+        let again = change.clone();
+        let (call, _held) = match self.arrives(mac, change, weight, came, stream) {
+            Ok(Some(it)) => it,
+            Ok(None) => return Ok(Made::Cut),
+            // The same number can have come over another stream meanwhile.
+            Err(No::Refused(r)) if r.code != Code::NotApproved => {
+                let now = self.runner.calls.known_change(mac, &again);
+                return now.map_or_else(known, |()| Err(r));
+            }
+            Err(no) => return known(no),
         };
         step("arrived");
-        let number = call.number().to_string();
         let page = self
             .runner
             .change(&call, came, |begins| self.ask_tool(&call, begins))?;
@@ -129,21 +120,64 @@ impl<A: Approved + Sync> Records<A> {
         })
     }
 
+    fn check(&self) -> Check<'_, A> {
+        Check {
+            lists: Lists::built_in(),
+            me: &self.me,
+            macs: &self.macs,
+        }
+    }
+
+    /// Reads the body and notes the number. `None` if the body was cut off.
+    #[allow(clippy::type_complexity)]
+    fn arrives<'a>(
+        &'a self,
+        mac: &'a str,
+        change: Change,
+        weight: usize,
+        came: i64,
+        stream: &mut Reader,
+    ) -> Result<Option<(Allowed, Share<'a>)>, No> {
+        let refused = |code, why: &str| No::Refused(Refused::new(code, why));
+        let check = self.check();
+        check.may_come(mac, &change)?;
+        // Before there is room for the body.
+        let held = Share::of(&self.held, mac, weight + change.size(), HELD).ok_or_else(|| {
+            let why =
+                "The calls of this Mac that run there are too large together. Try again later";
+            refused(Code::Unavailable, why)
+        })?;
+        let until = came + change.start_within() as i64 * 1000;
+        let in_time = steady() < until;
+        let mut body = vec![0; change.size()];
+        if stream.read_exact(&mut body).is_err() {
+            return Ok(None);
+        }
+        // Otherwise it would be told that an update is the reason.
+        if in_time && steady() >= until {
+            let why = "What this page sends took too long to arrive";
+            return Err(refused(Code::Unavailable, why));
+        }
+        let call = check.changed(mac, change, body, |a| self.runner.note(a))?;
+        Ok(Some((call, held)))
+    }
+
     /// `None` if it may have been done, and nobody knows. What came of it is written down before anybody hears of it.
     fn ask_tool(
         &self,
         call: &Allowed,
         begins: &dyn Fn() -> Result<(), Refused>,
     ) -> Result<Option<Page>, Refused> {
-        let What::Page(asked, body) = call.what() else {
+        let What::Page(asked, body, _) = call.what() else {
             return Err(Refused::new(Code::Malformed, "This is no change on a page"));
         };
         let (tool, at) = self.pages.connect(call.tool())?;
         let head = asked.head(&at.host, call.caller(), Some(body.bytes().len()));
-        begins()?;
+        self.check().still(call, begins)?;
         // From here on it may have been done, whatever goes wrong.
         step("started");
-        match say(tool, asked.method(), head.as_bytes(), body.bytes()) {
+        let until = Instant::now() + self.pages.answers;
+        match say(tool, asked.method(), (head.as_bytes(), body.bytes()), until) {
             Ok(page) => {
                 step("answered");
                 self.runner.calls.answered(call, page.status);
@@ -157,8 +191,20 @@ impl<A: Approved + Sync> Records<A> {
     }
 }
 
-fn say(tool: Arc<TcpStream>, method: &str, head: &[u8], body: &[u8]) -> Io<Page> {
-    let until = Instant::now() + ANSWERS;
+/// As if it had asked.
+fn known(no: No) -> Result<Made, Refused> {
+    match no {
+        No::Refused(r) => Err(r),
+        No::Known(number, became) => Ok(Made::Known(number, became)),
+    }
+}
+
+fn say(
+    tool: Arc<TcpStream>,
+    method: &str,
+    (head, body): (&[u8], &[u8]),
+    until: Instant,
+) -> Io<Page> {
     // A tool can refuse it by its head, and close before it has taken the body. Then this fails, and
     // the answer can be there all the same. If there is none, nobody knows.
     let mut to = &*tool;
@@ -169,7 +215,6 @@ fn say(tool: Arc<TcpStream>, method: &str, head: &[u8], body: &[u8]) -> Io<Page>
 
 #[cfg(test)]
 mod tests {
-    use super::super::calls::steady;
     use super::super::check::Mac;
     use super::super::link::{Socket, Stream};
     use super::super::pages::{At, Site};
@@ -184,6 +229,8 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::sync::mpsc::{channel, Receiver};
+
+    use std::time::Duration;
 
     const LONG: Duration = Duration::from_secs(20);
     const DONE: &str =
@@ -290,6 +337,20 @@ mod tests {
         fn asks(&self, n: u32) -> Value {
             let ask = json!({ "ask": { "number": number_of(n), "age": 1, "wait": true } });
             self.say(&ask, "").0["answer"].clone()
+        }
+
+        fn until_noted(&self, n: u32) {
+            let noted = || {
+                let db = rusqlite::Connection::open(self.dir.path().join("home/calls.db")).unwrap();
+                let one = "SELECT count(*) FROM calls WHERE number = ?1";
+                let get = |r: &rusqlite::Row| r.get::<_, i64>(0);
+                db.query_row(one, [number_of(n)], get).unwrap() == 1
+            };
+            let start = Instant::now();
+            while !noted() {
+                assert!(start.elapsed() < LONG);
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
 
         fn refused(&self, line: &Value, body: &str) -> String {
@@ -603,6 +664,103 @@ mod tests {
         assert!(made.try_recv().is_err());
     }
 
+    /// "Nothing was done" would not be true.
+    #[test]
+    fn a_number_that_is_known_gets_its_answer_before_anything_can_refuse_it() {
+        let (port, made) = answers(DONE);
+        let p = Place::new(port);
+        let confirm = |n| change(n, "drafting-desk", "/api/sessions/a/confirm", "{}");
+        let known =
+            |n| json!({ "answer": { "number": number_of(n), "state": "ended", "status": 200 } });
+        p.records.macs.0.store(true, SeqCst);
+        // Its line is here. Its body comes when it was made over another stream already.
+        let mut late = p.open();
+        writeln!(late, "{}", confirm(1)).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(p.say(&confirm(1), "{}").1, "hello");
+        made.recv_timeout(LONG).unwrap();
+
+        p.records.macs.0.store(false, SeqCst);
+        assert_eq!(p.say(&confirm(1), "{}").0, known(1));
+        late.write_all(b"{}").unwrap();
+        let mut said = String::new();
+        BufReader::new(Socket(late)).read_line(&mut said).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&said).unwrap(), known(1));
+
+        let _all = Share::of(&p.records.held, LAPTOP, HELD, HELD).unwrap();
+        assert_eq!(p.say(&confirm(1), "{}").0, known(1));
+        assert_eq!(p.refused(&close(2), CLOSE), "unavailable");
+        assert!(made.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_right_that_goes_while_a_sign_off_waits_stops_it() {
+        let (port, made) = answers(DONE);
+        let p = Place::new(port);
+        p.records.macs.0.store(true, SeqCst);
+        let lock = Lock::open(&p.records.runner.home).unwrap();
+        let alone = lock.try_alone().unwrap();
+        let waits = p.open();
+        std::thread::scope(|s| {
+            let confirm = change(1, "drafting-desk", "/api/sessions/a/confirm", "{}");
+            let answer = s.spawn(move || answer_on(waits, &confirm, "{}"));
+            p.until_noted(1);
+            p.records.macs.0.store(false, SeqCst);
+            // One that comes now does not even wait.
+            let stands = "{\"stands\":true}";
+            let path = "/api/sessions/a/messages";
+            let mut late = change(2, "drafting-desk", path, stands);
+            late["call"]["start_within"] = json!(0);
+            assert_eq!(p.refused(&late, stands), "sign_off");
+            drop(alone);
+            let said = answer.join().unwrap().0;
+            assert_eq!(said["refused"]["code"], "sign_off", "{said}");
+        });
+        assert_eq!(p.asks(1)["state"], "never");
+        assert!(made.try_recv().is_err(), "the tool has heard something");
+    }
+
+    #[test]
+    fn a_body_that_comes_too_late_is_not_called_an_update() {
+        let (port, made) = answers(DONE);
+        let p = Place::new(port);
+        let mut line = close(1);
+        line["call"]["start_within"] = json!(1);
+        let mut s = p.open();
+        writeln!(s, "{line}").unwrap();
+        std::thread::sleep(Duration::from_millis(1200));
+        s.write_all(CLOSE.as_bytes()).unwrap();
+        let mut said = String::new();
+        BufReader::new(Socket(s)).read_line(&mut said).unwrap();
+        let why = "What this page sends took too long to arrive. Nothing was done.";
+        assert_eq!(
+            serde_json::from_str::<Value>(&said).unwrap(),
+            json!({ "refused": { "code": "unavailable", "text": why } })
+        );
+        assert!(made.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_tool_that_stays_silent_is_not_waited_for_without_end() {
+        let (go, wait) = channel::<()>();
+        let (port, made) = tool(move |_| {
+            let _ = wait.recv_timeout(LONG * 2);
+        });
+        let mut p = Place::new(port);
+        let pages = &mut Arc::get_mut(&mut p.records).unwrap().pages;
+        assert_eq!(pages.answers, Duration::from_secs(120));
+        pages.answers = Duration::from_millis(100);
+        let known = json!({ "answer": { "number": number_of(1), "state": "unknown" } });
+        assert_eq!(p.say(&close(1), CLOSE).0, known);
+        made.recv_timeout(LONG).unwrap();
+        // And an update does not wait for it.
+        let lock = Lock::open(&p.records.runner.home).unwrap();
+        assert!(lock.try_alone().is_ok());
+        assert_eq!(p.say(&close(1), CLOSE).0, known);
+        drop(go);
+        assert!(made.try_recv().is_err());
+    }
+
     #[test]
     fn a_change_waits_for_an_update_and_not_after_a_stop() {
         let (port, made) = answers(DONE);
@@ -616,19 +774,9 @@ mod tests {
         let waits = p.open();
         std::thread::scope(|s| {
             let answer = s.spawn(|| answer_on(waits, &close(2), CLOSE));
-            let start = Instant::now();
             let ask = json!({ "ask": { "number": number_of(2), "age": null } });
             // Asked for too early, its number would be noted, and it would never be made.
-            let noted = || {
-                let db = rusqlite::Connection::open(p.dir.path().join("home/calls.db")).unwrap();
-                let one = "SELECT count(*) FROM calls WHERE number = ?1";
-                let get = |r: &rusqlite::Row| r.get::<_, i64>(0);
-                db.query_row(one, [number_of(2)], get).unwrap() == 1
-            };
-            while !noted() {
-                assert!(start.elapsed() < LONG);
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            p.until_noted(2);
             assert_eq!(p.say(&ask, "").0["answer"]["state"], "running");
             let stop = json!({ "stop": { "number": number_of(2), "age": null } });
             p.say(&stop, "");

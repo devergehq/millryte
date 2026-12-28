@@ -28,6 +28,8 @@ const AHEAD: usize = 16;
 const TAKES: Duration = Duration::from_secs(30);
 /// Between two looks whether the tool has closed a connection. macOS does not always wake one that waits for that.
 const LOOK: Duration = Duration::from_secs(5);
+/// Until a tool has answered a change. After that nobody knows, and an update need not wait any longer.
+const ANSWERS: Duration = Duration::from_secs(120);
 
 /// Where a tool answers.
 pub struct At {
@@ -49,12 +51,24 @@ struct Open {
     all: BTreeMap<(u64, u64), Arc<TcpStream>>,
 }
 
-#[derive(Default)]
 pub(super) struct Pages {
     pub(super) site: Option<Arc<dyn Site>>,
     /// How many each Mac reads now.
     places: Mutex<BTreeMap<String, usize>>,
     open: Mutex<Open>,
+    /// Shorter in tests.
+    pub(super) answers: Duration,
+}
+
+impl Default for Pages {
+    fn default() -> Pages {
+        Pages {
+            site: None,
+            places: Mutex::default(),
+            open: Mutex::default(),
+            answers: ANSWERS,
+        }
+    }
 }
 
 impl Pages {

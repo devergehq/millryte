@@ -6,7 +6,7 @@
 //! **Times are from one clock that goes on while the Mac sleeps**, and that nobody can set. The usual one is asked only once, when the
 //! store is opened. Set back or forward later, it cannot make an old number look like a new one.
 
-use super::check::{Allowed, Code, Refused};
+use super::check::{Allowed, Change, Code, Refused};
 use super::left::Process;
 use super::list::READS;
 use crate::update::store::{room, Problem};
@@ -339,6 +339,19 @@ impl Calls {
         let all = self.lock();
         let known = had(&all.db, (call.mac(), call.number())).map_err(cannot)?;
         Ok(known.map(|known| all.known_call(call, known)))
+    }
+
+    /// The same for a change on a page of which only the line is here. `Ok` if nobody knows its number.
+    pub(super) fn known_change(&self, mac: &str, change: &Change) -> Result<(), No> {
+        let all = self.lock();
+        let key = (mac, change.number());
+        let known = had(&all.db, key).map_err(cannot)?;
+        let in_doubt = all.not_written.contains_key(&(key.0.into(), key.1.into()));
+        if known.is_none() && !in_doubt {
+            return Ok(());
+        }
+        let this = (change.tool().into(), change.name(), None);
+        Err(all.known_as(key, this, known.flatten()))
     }
 
     /// A change on a page is about to be said to its tool, with the update lock held. **After an error not a byte of it may be.** The tool runs
@@ -1050,12 +1063,16 @@ impl Inner {
 
     /// The answer to a call whose number was there before.
     fn known_call(&self, call: &Allowed, known: Option<Known>) -> No {
-        let this = || (call.tool().into(), call.name().into(), call.sum());
-        if known.is_some_and(|known| known != this()) {
+        let this = (call.tool().into(), call.name().into(), call.sum());
+        self.known_as((call.mac(), call.number()), this, known)
+    }
+
+    fn known_as(&self, (mac, number): (&str, &str), this: Known, known: Option<Known>) -> No {
+        if known.is_some_and(|known| known != this) {
             let why = "This number belongs to another call";
             return No::Refused(Refused::new(Code::Malformed, why));
         }
-        No::Known(call.number().into(), self.became(call.mac(), call.number()))
+        No::Known(number.into(), self.became(mac, number))
     }
 
     /// A number that is there. If it cannot be read, nobody knows.

@@ -284,7 +284,8 @@ pub enum What {
         name: String,
         arguments: Value,
     },
-    Page(Asked, Body),
+    /// The last is whether it is a sign-off.
+    Page(Asked, Body, bool),
 }
 
 /// What a page sends along with a change. It can hold a passphrase, so **it is in memory only**, and in no message.
@@ -400,7 +401,7 @@ struct Reads {
 
 /// A change on a page that is on the list. Its body has not come yet, so **nothing may be done with it** but to give it to
 /// [`Check::changed`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Change {
     number: String,
     asked: Asked,
@@ -413,6 +414,19 @@ impl Change {
     /// Of the body, in bytes.
     pub fn size(&self) -> usize {
         self.size
+    }
+    pub fn number(&self) -> &str {
+        &self.number
+    }
+    pub fn tool(&self) -> &'static str {
+        self.listed.tool
+    }
+    /// As [`Allowed::name`].
+    pub fn name(&self) -> String {
+        format!("{} {}", self.listed.method, self.listed.path)
+    }
+    pub fn start_within(&self) -> u64 {
+        self.start_within
     }
 }
 
@@ -547,12 +561,6 @@ impl<A: Approved> Check<'_, A> {
             let why = format!("This change on the page of {tool} cannot be made from another Mac");
             Refused::new(Code::NotAllowed, why)
         })?;
-        // Here only to save the way of the body. The look that counts is the last one.
-        if listed.sign_off {
-            self.macs
-                .while_approved(mac, may_sign_off)
-                .ok_or_else(not_approved)??;
-        }
         let size = call.files.first().map_or(0, |f| f.0.size);
         if size > BODY {
             let why = "What this page sends is too large: at most 4 MB";
@@ -567,7 +575,31 @@ impl<A: Approved> Check<'_, A> {
         })
     }
 
-    /// The same change once its body is here, and the last look. `note` as in [`Check::call`].
+    /// Whether its body is worth the way. The looks that count are the one of [`Check::changed`] and the last one, [`Check::still`].
+    pub fn may_come(&self, mac: &str, change: &Change) -> Result<(), Refused> {
+        if !change.listed.sign_off {
+            return Ok(());
+        }
+        let may = self.macs.while_approved(mac, may_sign_off);
+        may.unwrap_or_else(|| Err(not_approved()))
+    }
+
+    /// One step with the start of a change that was noted: it can have waited for an update, and its Mac or the right can be gone by now.
+    pub fn still<T>(
+        &self,
+        call: &Allowed,
+        starts: impl FnOnce() -> Result<T, Refused>,
+    ) -> Result<T, Refused> {
+        let started = self.macs.while_approved(&call.mac, |approved| {
+            if matches!(call.what, What::Page(_, _, true)) {
+                may_sign_off(approved)?;
+            }
+            starts()
+        });
+        started.unwrap_or_else(|| Err(not_approved()))
+    }
+
+    /// The same change once its body is here, and its number is noted with the look. `note` as in [`Check::call`].
     pub fn changed<No: std::convert::From<Refused>>(
         &self,
         mac: &str,
@@ -575,19 +607,12 @@ impl<A: Approved> Check<'_, A> {
         body: Vec<u8>,
         note: impl FnOnce(&Allowed) -> Result<Vec<String>, No>,
     ) -> Result<Allowed, No> {
-        let Page {
-            tool,
-            method,
-            path,
-            sign_off,
-            unless,
-        } = change.listed;
         if body.len() != change.size {
             return Err(malformed("What this page sends did not arrive whole").into());
         }
-        let decides = match unless {
+        let decides = match &change.listed.unless {
             Some(field) => says(&body, field)?,
-            None => *sign_off,
+            None => change.listed.sign_off,
         };
         let noted = self.macs.while_approved(mac, |approved| {
             // The right can have been taken away while the body was on its way.
@@ -597,10 +622,10 @@ impl<A: Approved> Check<'_, A> {
             let allowed = Allowed {
                 mac: mac.into(),
                 caller: caller(mac, approved, &From::default(), Some(&change.number), &[]),
+                tool: change.tool(),
+                name: change.name(),
                 number: change.number,
-                tool,
-                name: format!("{method} {path}"),
-                what: What::Page(change.asked, Body(body)),
+                what: What::Page(change.asked, Body(body), decides),
                 waits: false,
                 start_within: change.start_within,
                 agent: None,

@@ -262,6 +262,8 @@ It is made once, or not at all, as any call. The tool runs already, so what take
 
 - **What the page sends and what it is answered is in memory only**, never in a file, a log or a message, and neither is a hash of it. It can hold a passphrase, and an agent there could read a file. `calls.db` has the line of the list and the status.
 - So **the answer is given once**. Whoever asks later, or sends the same number again, gets `state` and `status`, without `headers` and `stdout`, and no bytes follow. There is no `exit`.
+- **A number that is known gets its answer before anything else is looked at**, the right to sign off and the room too: it can have been made, and a refusal says that nothing was done.
+- Its body has to arrive within `start_within`, too. Otherwise it is refused as `unavailable`.
 - A `stop` keeps one that has not started from starting. One that its tool has goes to its end.
 - A tool that has not answered after 2 minutes: `unknown`. The same for an answer that [breaks a rule](#what-a-page-request-may-say): the tool can have made the change by then, whatever status it gives.
 
@@ -430,7 +432,7 @@ The joined Mac looks at its own copy of the list first, to save a trip and to gi
 - **Every request has a connection of its own** to the tool, with `Connection: close`. Millryte reads one answer from it and closes it.
 - **A `{…}` in the list stands for exactly one part of the path**, compared before anything is decoded. What stands after `?` is not compared, and is passed on.
 - **`unless:<field>`** makes a change a sign-off if its body has this field with anything but `false`. A body that is not one JSON object, or that has the field twice, is refused: the tool could read it in another way.
-- **A sign-off needs a Mac that may sign off** when its number is noted, after its body has arrived. Otherwise it is refused with `sign_off`, and the tool hears nothing of it.
+- **A sign-off needs a Mac that may sign off** when its number is noted, and again directly before the first byte goes to the tool. That is one step with the look whether the Mac is still approved. Taken away in between, it is refused with `sign_off`, and an `ask` for it says `never`. The tool hears nothing of it.
 - **The headers of an answer are held to the same two rules**, on the Mac with the records and again on the joined one, before the browser gets them. The same ones are thrown away, and an answer that breaks a rule is refused as a whole.
 - A tool is asked only while Millryte itself knows that it runs. At any other time its port could be another program's, and a request can hold a sign-in.
 
