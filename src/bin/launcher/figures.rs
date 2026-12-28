@@ -52,16 +52,15 @@ impl Places {
             return false;
         };
         let above_home = |folder: &Path| home.starts_with(folder);
-        let everything = |folder: &Path| folder.parent().is_none();
         let folder = &self.folder;
         // A session that works in `/` or above the home folder would open all of it.
-        if file.starts_with(folder) && !above_home(folder) && !everything(folder) {
+        if file.starts_with(folder) && !above_home(folder) {
             return true;
         }
         let in_home = file.strip_prefix(home).ok();
         let temporary = self.temporary.iter().any(|t| {
             // A home folder inside a temporary one keeps its own rule.
-            file.starts_with(t) && !everything(t) && !(in_home.is_some() && above_home(t))
+            file.starts_with(t) && t.parent().is_some() && !(in_home.is_some() && above_home(t))
         });
         if temporary {
             return true;

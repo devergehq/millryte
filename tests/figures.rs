@@ -71,10 +71,10 @@ fn a_picture_is_sent_from_the_allowed_places_only() {
             make(&root, this);
         }
         // Not joined as parts, so that `..` stays in it.
-        let path = match case["relative"] == true {
-            true => text("path", ""),
-            false => format!("{}/{}", root.display(), text("path", "")),
-        };
+        let mut path = format!("{}/{}", root.display(), text("path", ""));
+        if case["relative"] == true {
+            path = format!("{}{}", "../".repeat(64), &path[1..]);
+        }
         let got = read_while(&path, &places, |step| {
             let now = match step {
                 Step::Looked => &case["looked"],

@@ -2,7 +2,7 @@
   "about": [
     "Which pictures an agent's session may give to drafting_add. For Millryte, which sends them from a joined Mac, and for Drafting Desk, which reads them on its own Mac.",
     "All paths begin in one empty folder. The home folder is home, the session works in home/work, and tmp is the temporary folder, unless a case says otherwise.",
-    "make: a file, by default a small PNG, or a link to another path in the same folder. path: what the agent names, always as a full path, except with relative.",
+    "make: a file, by default a small PNG, or a link to another path in the same folder. path: what the agent names, always as a full path. With relative it is the same file, named by many ../ and then its full path.",
     "looked and opened: what another program does after the path was found to be allowed, and after the file was opened. Each puts something in the place of what was there.",
     "is: read or refused. gives: the content that has to come out, if the case has more than one file."
   ],
@@ -11,7 +11,7 @@
     { "name": "a picture elsewhere in the home folder", "make": [{ "file": "home/Desktop/a.png" }], "path": "home/Desktop/a.png", "is": "read" },
     { "name": "a picture in the temporary folder", "make": [{ "file": "tmp/x/a.png" }], "path": "tmp/x/a.png", "is": "read" },
     { "name": "a name says nothing about the content", "make": [{ "file": "home/work/a.txt" }], "path": "home/work/a.txt", "is": "read" },
-    { "name": "a path that is not a full one", "make": [{ "file": "home/work/a.png" }], "path": "a.png", "relative": true, "is": "refused" },
+    { "name": "a path that is not a full one", "make": [{ "file": "home/work/a.png" }], "path": "home/work/a.png", "relative": true, "is": "refused" },
     { "name": "no such file", "make": [], "path": "home/work/a.png", "is": "refused" },
     { "name": "a folder", "make": [{ "file": "home/work/d/a.png" }], "path": "home/work/d", "is": "refused" },
     { "name": "a file outside all of them", "make": [{ "file": "other/a.png" }], "path": "other/a.png", "is": "refused" },
@@ -22,6 +22,7 @@
     { "name": "Library", "make": [{ "file": "home/Library/a.png" }], "path": "home/Library/a.png", "is": "refused" },
     { "name": "Library in small letters", "make": [{ "file": "home/Library/a.png" }], "path": "home/library/a.png", "is": "refused" },
     { "name": "Library in large letters", "make": [{ "file": "home/Library/b/a.png" }], "path": "home/LIBRARY/b/a.png", "is": "refused" },
+    { "name": "Library that has large letters on the disk", "make": [{ "file": "home/LIBRARY/a.png" }], "path": "home/LIBRARY/a.png", "is": "refused" },
     { "name": "a folder called Library that is not that one", "make": [{ "file": "home/Desktop/Library/a.png" }], "path": "home/Desktop/Library/a.png", "is": "read" },
 
     { "name": "dots that stay inside", "make": [{ "file": "home/work/a.png" }, { "file": "home/work/d/b.png" }], "path": "home/work/d/../a.png", "is": "read" },
@@ -41,6 +42,7 @@
     { "name": "a session that works above the home folder does not open it", "works_in": "", "make": [{ "file": "home/.keys/a.png" }], "path": "home/.keys/a.png", "is": "refused" },
     { "name": "and nothing beside it", "works_in": "", "make": [{ "file": "other/a.png" }], "path": "other/a.png", "is": "refused" },
     { "name": "a temporary folder above the home folder does not open it", "temporary": "", "make": [{ "file": "home/.keys/a.png" }], "path": "home/.keys/a.png", "is": "refused" },
+    { "name": "a temporary folder that is the whole disk opens nothing", "temporary": "/", "make": [{ "file": "other/a.png" }], "path": "other/a.png", "is": "refused" },
 
     { "name": "a text", "make": [{ "file": "home/work/a.png", "holds": "text" }], "path": "home/work/a.png", "is": "refused" },
     { "name": "a file that is empty", "make": [{ "file": "home/work/a.png", "holds": "nothing" }], "path": "home/work/a.png", "is": "refused" },
