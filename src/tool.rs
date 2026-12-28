@@ -57,6 +57,8 @@ pub struct Shared {
     status: ToolStatus,
     /// When the next try is, while there is one. The countdown is made when somebody looks.
     retry_at: Option<Instant>,
+    /// By which joining the page here is another Mac's: `Away::joining`. `None` while it is this Mac's own.
+    joining: Option<String>,
 }
 
 impl Shared {
@@ -80,6 +82,7 @@ impl Shared {
                 log: log_file(logs, t).display().to_string(),
             },
             retry_at: None,
+            joining: None,
         }
     }
 
@@ -91,8 +94,24 @@ impl Shared {
         s
     }
 
-    pub fn note(&mut self, note: Option<&str>) {
-        self.status.note = note.map(Into::into);
+    /// What a click came to, which began while the page was this joining's, or this Mac's own. **If it is not any more, nothing is noted**,
+    /// and this says false.
+    pub fn note(&mut self, joining: Option<&str>, note: Option<&str>) -> bool {
+        let same = self.joining.as_deref() == joining;
+        if same {
+            self.status.note = note.map(Into::into);
+        }
+        same
+    }
+
+    pub fn joining(&self) -> Option<&str> {
+        self.joining.as_deref()
+    }
+
+    /// The page is another one from now on, so what was noted about the one before is over.
+    fn belongs_to(&mut self, joining: Option<String>) {
+        self.joining = joining;
+        self.status.note = None;
     }
 
     pub fn now(&self) -> ToolStatus {
@@ -555,6 +574,8 @@ impl Machine {
     /// port shows the pages of that Mac.
     fn stays_down(&mut self, to: Option<keep::Away>) -> bool {
         if self.elsewhere != to {
+            let joining = to.as_ref().map(|a| a.joining.clone());
+            self.shared(|s| s.belongs_to(joining));
             self.elsewhere = to;
             self.placeholder = None;
             self.not_running();
@@ -1191,8 +1212,29 @@ mod tests {
         assert!(waits(&own) && waits("new.example.test"));
         assert!(says("old.example.test").starts_with("HTTP/1.1 403 "));
         assert_eq!(name(), (State::Elsewhere, Some("new.example.test".into())));
+        // What a click came to is noted only while the page is still the one of that click.
+        let note = |of: Option<&str>| {
+            let mut s = shared.lock().unwrap();
+            (s.note(of, Some("a note")), s.status.note.clone())
+        };
+        let noted = || shared.lock().unwrap().status.note.clone();
+        let joining = shared.lock().unwrap().joining().map(String::from);
+        assert!(joining.is_some());
+        assert_eq!(note(None), (false, None), "from before it joined");
+        assert_eq!(note(joining.as_deref()), (true, Some("a note".into())));
+        m.launch();
+        assert_eq!(noted().as_deref(), Some("a note"), "the same joining");
+        keep::has_joined(d.path(), "two");
+        m.launch();
+        assert_eq!(noted(), None, "joined again");
+        assert_eq!(note(joining.as_deref()), (false, None));
+        let joining = shared.lock().unwrap().joining().map(String::from);
+        assert!(note(joining.as_deref()).0);
         // It has left. Until the tool runs, its port says what it says on any Mac.
         assert!(!m.stays_down(None));
+        assert_eq!(noted(), None);
+        assert_eq!(note(joining.as_deref()), (false, None));
+        assert!(note(None).0);
         assert!(says(&own).contains("Floor is not running. Start it from the Millryte menu."));
     }
 

@@ -10,6 +10,7 @@ use super::link::Stream;
 use super::list::Lists;
 use super::request::{is_ours, line, read_head, Header};
 use super::serve::{Records, Share};
+use super::sign_in::Secret;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result as Io, Write};
@@ -48,6 +49,11 @@ pub struct At {
 pub trait Site: Send + Sync {
     /// Or why there is none. **Only while the port is really this tool's:** what is sent there can hold a sign-in.
     fn at(&self, tool: &str) -> Result<At, Refused>;
+    /// A new sign-in from this tool, for that Mac. `None`: its page needs none. It waits for the tool, and looks at no right.
+    fn sign_in(&self, _mac: &str, _tool: &str) -> Result<Option<Secret>, Refused> {
+        let why = "There are no sign-ins on that Mac";
+        Err(Refused::new(Code::Unavailable, why))
+    }
 }
 
 /// Connections to tools, by the connection to the other Mac that they are for, and a number of their own.

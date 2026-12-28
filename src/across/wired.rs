@@ -6,6 +6,7 @@ use super::pages::{At, Site};
 use super::pass;
 use super::run::Tool;
 use super::side::{Is, Side};
+use super::sign_in::Secret;
 use crate::config::Config;
 use crate::link::keep::{self, Role};
 use crate::link::Handle;
@@ -35,6 +36,14 @@ impl Site for Pages {
         let t = self.0.upgrade().and_then(|s| s.tool(tool));
         let why = || format!("{tool} is not in Millryte there");
         where_is(&t.ok_or_else(|| Refused::new(Code::Unavailable, why()))?)
+    }
+    fn sign_in(&self, mac: &str, tool: &str) -> Result<Option<Secret>, Refused> {
+        let links = self.0.upgrade().and_then(|s| s.links());
+        let got = links
+            .ok_or("Millryte is still starting")
+            .and_then(|l| l.for_mac(mac, tool));
+        let no = |why| format!("There is no sign-in there: {why}");
+        got.map_err(|why| Refused::new(Code::Unavailable, no(why)))
     }
 }
 

@@ -273,7 +273,7 @@ fn row(t: &ToolStatus) -> Entry {
     // belongs in the log and in `millryte status`.
     let below = match (&t.reason, t.state) {
         (Some(r), State::Refused) => format!("{}: {r}", t.summary),
-        (_, State::Running) => t.note.as_ref().unwrap_or(&t.summary).clone(),
+        (_, State::Running | State::Elsewhere) => t.note.as_ref().unwrap_or(&t.summary).clone(),
         _ => t.summary.clone(),
     };
     // One line, whatever the tool wrote.
@@ -998,6 +998,8 @@ mod tests {
         let mut s = status(State::Running, None);
         s.tools[0].note = Some("Opened without".into());
         assert_eq!(menu(&s)[2].below, "Opened without");
+        s.tools[0].state = State::Elsewhere;
+        assert_eq!(menu(&s)[2].below, "Opened without", "of another Mac");
         s.tools[0].state = State::Stopped;
         assert_eq!(
             menu(&s)[2].below,

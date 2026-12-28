@@ -63,6 +63,9 @@ impl Refused {
     }
 }
 
+/// The longest request for a sign-in.
+const ASKS: usize = 4 << 10;
+
 /// What the user has approved about another Mac.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mac {
@@ -661,6 +664,27 @@ impl<A: Approved> Check<'_, A> {
             asked,
             caller: caller.ok_or_else(not_approved)?,
         })
+    }
+
+    /// A sign-in for a click in the menu of that Mac: the tool, and whether that Mac may sign off now. **Both can be over by the time the
+    /// tool has made one**, so whoever sends it looks again.
+    pub fn sign_in(&self, mac: &str, line: &[u8]) -> Result<(&'static str, bool), Refused> {
+        self.known(mac)?;
+        #[derive(Deserialize)]
+        struct To {
+            tool: String,
+        }
+        #[derive(Deserialize)]
+        struct Named(#[serde(deserialize_with = "object")] To);
+        let unreadable = || malformed("The request for a sign-in cannot be read");
+        if line.len() > ASKS {
+            return Err(unreadable());
+        }
+        let Line(_, Named(to)) =
+            serde_json::from_slice::<Line<Named>>(line).map_err(|_| unreadable())?;
+        let tool = tool_named(&to.tool)?;
+        let may = self.macs.while_approved(mac, |approved| approved.sign_off);
+        Ok((tool, may.ok_or_else(not_approved)?))
     }
 
     /// A change on a page, before its body has come: steps 1 to 4, as far as they do not need that.
