@@ -373,11 +373,13 @@ impl<A: Approved + Sync> Records<A> {
     }
 
     /// **A number that is known gets its own answer, whatever is wrong with this call:** it can have run before, and then nobody may hear that
-    /// nothing was done. Files can take long to arrive, so a Mac that is not approved any more is told apart here once more.
+    /// nothing was done. Files can take long to arrive, so a Mac that is not approved any more hears that, and nothing else.
     pub(super) fn refuse(&self, mac: &str, line: &[u8], stream: &mut Reader, r: Refused) {
-        let approved = self.macs.while_approved(mac, |_| ());
-        let number = approved.and_then(|()| check::number_in(line));
-        let known = number.and_then(|n| Some((self.runner.calls.knows(mac, &n)?, n)));
+        if self.macs.while_approved(mac, |_| ()).is_none() {
+            return self.send(mac, stream, (json!({ "refused": not_approved() }), None));
+        }
+        let known =
+            check::number_in(line).and_then(|n| Some((self.runner.calls.knows(mac, &n)?, n)));
         let said = match known {
             Some((became, number)) => self.answer(mac, &number, became),
             None => (json!({ "refused": r }), None),
@@ -976,7 +978,8 @@ pub(super) mod tests {
         s.shutdown(std::net::Shutdown::Write).unwrap();
         let mut said = String::new();
         BufReader::new(&s).read_line(&mut said).unwrap();
-        assert!(said.starts_with("{\"refused\""), "{said}");
+        let said: Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(said["refused"]["code"], "not_approved", "{said}");
     }
 
     /// Whatever is in the way of its files the second time.
