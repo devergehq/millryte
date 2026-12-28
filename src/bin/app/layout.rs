@@ -292,7 +292,9 @@ fn manage(tools: &[ToolStatus]) -> Vec<Entry> {
         let act = |label, a| entry(label, Some(Action::Tool(a, t.name.clone())));
         all.push(entry(&t.title, None));
         // Always as many rows, or the ones below would move under the pointer while the menu is open.
-        if t.state.is_up() {
+        if t.state == State::Elsewhere {
+            all.extend([entry("Start", None), entry("Restart", None)]);
+        } else if t.state.is_up() {
             all.extend([act("Stop", Act::Stop), act("Restart", Act::Restart)]);
         } else {
             all.extend([act("Start", Act::Start), entry("Restart", None)]);
@@ -1036,6 +1038,23 @@ mod tests {
         assert_eq!(
             labels(State::GaveUp),
             ["Floor", "Start", "Restart", "Show Log", "Restart All Tools"]
+        );
+    }
+
+    #[test]
+    fn a_tool_that_uses_another_mac_can_neither_be_opened_nor_started() {
+        let s = status(State::Elsewhere, None);
+        assert_eq!(
+            (row(&s.tools[0]).action, s.needs_attention()),
+            (None, false)
+        );
+        let acts = manage(&s.tools);
+        assert!(!acts
+            .iter()
+            .any(|e| matches!(e.action, Some(Action::Tool(..)))));
+        assert_eq!(
+            acts.len(),
+            manage(&status(State::Running, None).tools).len()
         );
     }
 
