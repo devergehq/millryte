@@ -47,7 +47,8 @@ for P in $PARTS; do
     F="${T%%:*}"
     PROGRAM="$(sed -n "s|^$F ||p" <<< "$ALL")"
     [[ -n "$PROGRAM" ]] || { echo "There is no tests/$F.rs, which the part $P names."; exit 1; }
-    [[ "$T" != *:* ]] || "$PROGRAM" --list 2>/dev/null | grep -qxF "${T#*:}: test" || { echo "tests/$F.rs has no test ${T#*:}, which the part $P names."; exit 1; }
+    # Not in one pipe: grep stops at the first hit, and the program's broken pipe would then count as "not there".
+    [[ "$T" != *:* ]] || { LIST="$("$PROGRAM" --list 2>/dev/null)" && grep -qxF "${T#*:}: test" <<< "$LIST"; } || { echo "tests/$F.rs has no test ${T#*:}, which the part $P names."; exit 1; }
   done
 done
 
