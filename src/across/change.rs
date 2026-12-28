@@ -489,6 +489,11 @@ mod tests {
             let mut all = vec![];
             files(place.dir.path(), &mut all);
             assert!(all.iter().any(|f| f.ends_with("calls.db")), "{all:?}");
+            // A short passphrase could be guessed from a hash, and a folder is for the files of a command.
+            let db = rusqlite::Connection::open(place.dir.path().join("home/calls.db")).unwrap();
+            let kept = "SELECT count(*), count(sum), count(folder) FROM calls";
+            let get = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
+            assert_eq!(db.query_row(kept, [], get), Ok((1, 0, 0)));
             for f in all {
                 let has = std::fs::read(&f).unwrap();
                 let found = has.windows(11).any(|w| w == b"marked-word");

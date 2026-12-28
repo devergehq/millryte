@@ -106,7 +106,7 @@ fn one(c: UnixStream, hello: &Hello, road: &dyn Road) -> Option<()> {
     // and its answer can still be read.
     let mut takes = far.write_all(&first).is_ok();
     if takes {
-        let more = pass(&mut from.take(BYTES + 1), |b| {
+        let more = pass(&mut from.by_ref().take(BYTES + 1), |b| {
             far.write_all(b).inspect_err(|_| takes = false)
         });
         if takes && !more.is_ok_and(|n| n <= BYTES) {
@@ -142,6 +142,10 @@ fn one(c: UnixStream, hello: &Hello, road: &dyn Road) -> Option<()> {
         done.store(there && !is_gone(&c, 0), SeqCst);
         // This wakes the thread above, too. Not `Both`, which macOS refuses once the program has closed its direction.
         let _ = c.shutdown(Shutdown::Write);
+        if !takes {
+            // It was refused while the program still sends its files. Closed with something unread, it could lose the answer.
+            let _ = pass(&mut from.by_ref().take(BYTES), |_| Ok(()));
+        }
     });
     Some(())
 }
@@ -742,6 +746,30 @@ mod tests {
             );
             assert_eq!(*limits.lock().unwrap(), [limit], "{before}");
         }
+    }
+
+    /// It could take an error while it writes for a break, and not look at the answer.
+    #[test]
+    fn a_program_can_say_everything_although_it_was_refused_already() {
+        let home = tempfile::tempdir().unwrap();
+        let road = Arc::new(Quick("more", Arc::default()));
+        serve(home.path(), Arc::new(hello), road).unwrap();
+        let mut c = UnixStream::connect(home.path().join("calls.sock")).unwrap();
+        c.write_all(
+            format!(
+                "fits\n{}\n",
+                json!({ "call": { "kind": "command", "number": number_of(1) } })
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let piece = [b'a'; 64 * 1024];
+        for n in 0..64 {
+            let said = c.write_all(&piece);
+            assert!(said.is_ok(), "piece {n}: {said:?}");
+        }
+        c.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(rest(c), "ours\nearly\n");
     }
 
     #[test]

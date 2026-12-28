@@ -1,6 +1,9 @@
 //! Takes the words of a command apart by the fixed list, for the Mac with the records: "The call" in part 1 of docs/mac-agreement.md.
 //!
-//! **Nothing is decided here.** That Mac looks at everything again, with its own list. What is wrong here is only said sooner.
+//! **Which command may run is not decided here.** That Mac looks at everything again, with its own list. What is wrong here is only said sooner.
+//!
+//! **Which files leave this Mac is decided here, and by this Mac alone:** the list can be that of the other Mac, and a file is opened only
+//! where the list that this app was built with has the same mark.
 
 use super::list::{Command, How, Lists, Takes, READS};
 use serde_json::{json, Value};
@@ -14,6 +17,10 @@ pub enum Words {
 pub struct Sent {
     pub command: String,
     pub args: Vec<Value>,
+    /// Those that name a file or a folder, by their place in `args`. There they are still texts.
+    pub marked: Vec<(usize, Takes)>,
+    /// Folders to send files from that were not named: the name of the argument, and which files.
+    pub left_out: Vec<(String, String)>,
     /// It is one of those that wait for hours.
     pub waits: bool,
     /// It changes nothing.
@@ -28,6 +35,8 @@ pub enum Not {
     Wrong(String),
     /// It is not on this list. Another list can have it.
     Listed(String),
+    /// The list wants a file that this app would not open.
+    Unknown(String),
 }
 
 /// Before a `--` that ends the options.
@@ -93,11 +102,20 @@ pub fn apart(lists: &Lists, tool: &str, args: &[String]) -> Result<Words, Not> {
         return Ok(Words::Here);
     }
     let what = format!("`{tool} {}`", c.words);
+    let ours = Lists::built_in().command(tool, &c.words);
+    let is_ours = |name: &str, takes: &Takes| {
+        let ours = ours.and_then(|c| c.options.get(name));
+        if ours.is_some_and(|ours| ours.opens_the_same(takes)) {
+            return Ok(());
+        }
+        Err(Not::Unknown(format!("The other Mac wants files for {name} of {what} that this Millryte does not know of. Update Millryte on this Mac")))
+    };
     let mut sent = vec![];
     // Those that stood before or between the words.
     for _ in args[..from].iter().filter(|a| *a == "--json") {
         sent.push(json!(["--json"]));
     }
+    let mut marked = vec![];
     let mut rest = args[from..].iter();
     let mut waits = false;
     while let Some(a) = rest.next() {
@@ -133,11 +151,24 @@ pub fn apart(lists: &Lists, tool: &str, args: &[String]) -> Result<Words, Not> {
                 .filter(|v| !v.starts_with('-') || *v == "-")
                 .ok_or_else(|| Not::Wrong(format!("{name} of {what} needs a value")))?,
         };
-        // A file is one, too, until files can be sent (DEV-1996). The other Mac says that they cannot.
+        if *takes != Takes::Text {
+            is_ours(name, takes)?;
+            marked.push((sent.len(), takes.clone()));
+        }
         sent.push(json!([name, value]));
+    }
+    let named = |name: &String| sent.iter().any(|a| a[0] == **name);
+    let mut left_out = vec![];
+    for (name, takes) in &c.options {
+        if let (Takes::Folder(which), false) = (takes, named(name)) {
+            is_ours(name, takes)?;
+            left_out.push((name.clone(), which.clone()));
+        }
     }
     Ok(Words::There(Sent {
         command: c.words.clone(),
+        left_out,
+        marked,
         args: sent,
         waits,
         only_reads: c.how == How::Read,
