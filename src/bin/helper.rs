@@ -4,10 +4,10 @@
 use millryte::config::Config;
 use millryte::control::{ask, Ask};
 use millryte::health;
-use millryte::status::State as Tool;
+use millryte::status::{State as Tool, Status};
 use millryte::update::begin::HANDED;
 use millryte::update::handover::receive;
-use millryte::update::healthy::{Seen, Time};
+use millryte::update::healthy::{self, Seen, Time};
 use millryte::update::helper::{self, From, Helper, Limits, Plan, Told};
 use millryte::update::jobs::{Found, Jobs, Launchd};
 use millryte::update::journal::{self, Owner, State};
@@ -150,48 +150,85 @@ fn taken(home: &Path) -> From {
 
 /// How the new version is. Asked about once a second.
 fn seen(home: &Path, table: Option<&Config>, plan: &Plan, pid: i32) -> Seen {
-    let status = match ask(home, &Ask::Status) {
-        Ok(s) => s,
-        Err(e) => return Seen::Bad(format!("The new version does not answer: {e}")),
-    };
-    if status.version != plan.new.version {
-        return Seen::Bad(format!("Version {} runs instead", status.version));
-    }
-    let Some(config) = table else {
-        return Seen::Later("The new version's table of tools cannot be read".into());
-    };
-    let journal = match journal::read(home) {
-        Ok(j) => j,
-        Err(e) => return Seen::Later(format!("A file cannot be read: {e}")),
-    };
-    for name in &plan.tools {
-        let shown = status.tools.iter().find(|t| &t.name == name);
-        let tool = config.tools.iter().find(|t| &t.name == name);
-        let (Some(shown), Some(tool)) = (shown, tool) else {
-            return Seen::Bad(format!("The new version has no {name}"));
+    let journal = journal::read(home);
+    let known = || {
+        let Some(config) = table else {
+            let why = "The new version's table of tools cannot be read";
+            return Err(Seen::Later(why.into()));
         };
-        if shown.state == Tool::PortTaken {
-            return Seen::Later(format!("{}: {}", shown.title, shown.summary));
+        match &journal {
+            Ok(j) => Ok((config, j)),
+            Err(e) => Err(Seen::Later(format!("A file cannot be read: {e}"))),
         }
-        if shown.state != Tool::Running {
-            let why = shown.reason.as_ref().map(|r| format!(": {r}"));
-            let why = why.unwrap_or_default();
-            return Seen::Bad(format!("{}: {}{why}", shown.title, shown.summary));
-        }
-        let health = match health::check(tool, Duration::from_secs(5)) {
-            Ok(h) => h,
-            Err(why) => return Seen::Bad(format!("{}: {why}", shown.title)),
+    };
+    let tools = || {
+        let status = match ask(home, &Ask::Status) {
+            Ok(s) => s,
+            Err(e) => return Err(Seen::Bad(format!("The new version does not answer: {e}"))),
         };
-        let change = journal.stores.iter().find(|c| &c.tool == name);
-        let version = health.store.map(|s| s.version);
-        if change.is_some_and(|c| version != Some(c.to)) {
-            return Seen::Bad(format!(
-                "{}: its store has another version than in the trial",
-                shown.title
-            ));
+        if status.version != plan.new.version {
+            return Err(Seen::Bad(format!(
+                "Version {} runs instead",
+                status.version
+            )));
         }
+        known()?;
+        plan.tools.iter().map(|name| runs(&status, name)).collect()
+    };
+    let check = || {
+        let (config, journal) = known()?;
+        for name in &plan.tools {
+            let change = journal.stores.iter().find(|c| &c.tool == name);
+            answers(config, name, change.map(|c| c.to))?;
+        }
+        Ok(())
+    };
+    let seen = healthy::look(pid, tools, check);
+    if matches!(seen, Seen::Good(_)) {
+        slow_look();
     }
-    Seen::Good(pid)
+    seen
+}
+
+/// The title and the process of a tool that runs.
+fn runs(status: &Status, name: &str) -> Result<(String, i32), Seen> {
+    let Some(shown) = status.tools.iter().find(|t| t.name == name) else {
+        return Err(Seen::Bad(format!("The new version has no {name}")));
+    };
+    let why = format!("{}: {}", shown.title, shown.summary);
+    match (shown.state, shown.pid) {
+        (Tool::PortTaken, _) => Err(Seen::Later(why)),
+        (Tool::Running, Some(pid)) => Ok((shown.title.clone(), pid)),
+        (Tool::Running, None) => Err(Seen::Bad(format!("{why}, but its process is not known"))),
+        _ => Err(Seen::Bad(match &shown.reason {
+            Some(reason) => format!("{why}: {reason}"),
+            None => why,
+        })),
+    }
+}
+
+/// Whether a tool is well, with the version of its store that the trial had, if that changes.
+fn answers(config: &Config, name: &str, store: Option<i64>) -> Result<(), Seen> {
+    let Some(tool) = config.tools.iter().find(|t| t.name == name) else {
+        return Err(Seen::Bad(format!("The new version has no {name}")));
+    };
+    let health = health::check(tool, Duration::from_secs(5))
+        .map_err(|why| Seen::Bad(format!("{}: {why}", tool.title)))?;
+    if store.is_some() && health.store.map(|s| s.version) != store {
+        return Err(Seen::Bad(format!(
+            "{}: its store has another version than in the trial",
+            tool.title
+        )));
+    }
+    Ok(())
+}
+
+/// For tests, in debug builds only: a look that found everything well takes so many milliseconds longer, as on a busy Mac.
+fn slow_look() {
+    #[cfg(debug_assertions)]
+    if let Ok(ms) = std::env::var("MILLRYTE_TEST_SLOW_LOOK") {
+        std::thread::sleep(Duration::from_millis(ms.parse().unwrap()));
+    }
 }
 
 /// Looks every two seconds, beside the work, while the helper waits for something.

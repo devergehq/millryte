@@ -1275,6 +1275,94 @@ fn a_long_search_that_is_given_up_ends_and_the_next_join_is_the_only_one() {
     assert_eq!((now.macs.len(), now.asking.len()), (1, 0), "{now:#?}");
 }
 
+/// An attempt that is given up, at whatever moment, says nothing any more: neither while nobody joins nor over the next attempt.
+#[test]
+fn joins_that_are_given_up_again_and_again_leave_nothing_behind() {
+    static NEAR: AtomicBool = AtomicBool::new(false);
+    let pace = Pace {
+        look: Duration::from_millis(5),
+        ..PACE
+    };
+    let (hub, mut mac) = (Mac::new("Studio"), Mac::with("Laptop", pace));
+    mac.link.shut_down();
+    mac.link = start_near(mac.dir.path(), mac.port, "Laptop", pace, |_| {
+        NEAR.load(SeqCst)
+    });
+    let joining = || mac.link.status().and_then(|s| s.joining);
+    // Never the same one twice in a row, so that it shows who has written.
+    let names = [hub.at(), format!("localhost:{}", free())];
+    for round in 0..400 {
+        let name = &names[round % 2];
+        mac.link.join(name).unwrap();
+        // Up to 20 ms, another time in each round.
+        std::thread::sleep(Duration::from_micros(round as u64 * 97 % 20_000));
+        let now = joining();
+        let mine = matches!(&now, Some(Joining::Looking { host, .. }) if host == name);
+        assert!(mine, "round {round}, {name}: {now:?}");
+        mac.link.stop_joining();
+        // After every second one, the next begins at once.
+        for _ in 0..round % 2 * 3 {
+            assert_eq!(joining(), None, "round {round}");
+            std::thread::sleep(Duration::from_micros(500));
+        }
+    }
+    NEAR.store(true, SeqCst);
+    mac.joins(&hub);
+    let now = hub.now();
+    assert_eq!((now.macs.len(), now.asking.len()), (1, 0), "{now:#?}");
+}
+
+/// A port that takes no more connections: the next one gets no answer at all, as when macOS holds it back.
+struct Full {
+    _port: TcpListener,
+    _waiting: Vec<TcpStream>,
+}
+
+impl Full {
+    fn new(port: u16) -> Full {
+        use std::os::fd::AsRawFd;
+        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let listener = TcpListener::bind(at).unwrap();
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+        let mut waiting = vec![];
+        while let Ok(c) = TcpStream::connect_timeout(&at, Duration::from_millis(300)) {
+            waiting.push(c);
+            assert!(waiting.len() < 300, "it is never full");
+        }
+        Full {
+            _port: listener,
+            _waiting: waiting,
+        }
+    }
+}
+
+#[test]
+fn a_connection_that_gets_no_answer_at_first_is_tried_again() {
+    let pace = Pace {
+        look: Duration::from_millis(200),
+        ..PACE
+    };
+    let (hub, mac) = (Mac::new("Studio"), Mac::with("Laptop", pace));
+    let full = Full::new(hub.port);
+    mac.link.join(&hub.at()).unwrap();
+    mac.until("it does not say that nobody answers", |s| {
+        let failed = matches!(s.joining, Some(Joining::Failed { .. }));
+        assert!(!failed, "it gave up: {s:#?}");
+        let so_far = Some(NotJoined::NoAnswer);
+        matches!(&s.joining, Some(Joining::Looking { so_far: s, .. }) if *s == so_far).then_some(())
+    });
+    drop(full);
+    hub.link.let_join();
+    // The same join goes on, without another click.
+    let (asks, number) = (hub.question(), mac.number());
+    assert_eq!(asks.number, number);
+    hub.link.answer(asks.ticket, true);
+    mac.same(true);
+    mac.state(LinkState::Connected);
+    let now = hub.now();
+    assert_eq!((now.macs.len(), now.asking.len()), (1, 0), "{now:#?}");
+}
+
 /// Something that takes the connection and says nothing: the wait for its key ends, too.
 #[test]
 fn a_first_contact_that_is_given_up_ends() {

@@ -348,11 +348,10 @@ mod tests {
     use super::super::run::tests::{in_time, tools_in};
     use super::super::serve::tests::{command, number_of, say, Macs, LAPTOP, TOWER};
     use super::*;
-    use rusqlite::Connection;
+    use rusqlite::{Connection, OpenFlags};
     use serde_json::{json, Value};
-    use std::io::{Read, Write};
+    use std::io::{ErrorKind, Read, Write};
     use std::os::unix::net::UnixStream;
-    use std::path::Path;
     use std::time::Instant;
 
     const LONG: Duration = Duration::from_secs(20);
@@ -387,15 +386,24 @@ mod tests {
             Arc::get_mut(&mut side.0).unwrap().again = Duration::from_millis(50);
             side
         }
-        /// In the store or in a file beside it.
+        /// In the store, or still in a file of it. The files alone do not say that it is gone: when an app before this one closes the store,
+        /// SQLite moves everything from one to the other, and whoever reads them one after the other can miss it in both.
         fn has_answers(&self) -> bool {
-            let has = |p: &Path| {
-                let all = std::fs::read(p).unwrap_or_default();
-                all.windows(6).any(|w| w == b"Kuchen")
+            let has = |f: &str| match std::fs::read(self.home().join(f)) {
+                Ok(all) => all.windows(6).any(|w| w == b"Kuchen"),
+                Err(e) if e.kind() == ErrorKind::NotFound => false,
+                Err(e) => panic!("{f}: {e}"),
             };
-            ["calls.db", "calls.db-wal"]
-                .iter()
-                .any(|f| has(&self.home().join(f)))
+            self.gives_cake() || has("calls.db") || has("calls.db-wal")
+        }
+        /// What SQLite says. It changes nothing.
+        fn gives_cake(&self) -> bool {
+            let db = self.home().join("calls.db");
+            let db = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            db.busy_timeout(LONG).unwrap();
+            let cake =
+                "SELECT EXISTS (SELECT 1 FROM said WHERE instr(bytes, CAST('Kuchen' AS BLOB)))";
+            db.query_row(cake, [], |r| r.get(0)).unwrap()
         }
         fn starts(&self) -> usize {
             let all = std::fs::read_to_string(self.dir.path().join("began"));
