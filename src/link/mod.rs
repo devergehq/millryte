@@ -626,6 +626,8 @@ impl Link {
     /// step whole, because `remove` waits for it before it looks at the list. A Mac that joins another
     /// one drops its whole list, and has `Calls::before_joining` for that. Several `f` can run at once. That a number is noted only once
     /// is not up to this lock but to whoever notes it.
+    ///
+    /// **`f` must not call this again.** It would wait for ever if a `remove` has come in between.
     pub fn while_approved<T>(&self, id: &str, f: impl FnOnce(&keep::Mac) -> T) -> Option<T> {
         let _noting = self.0.noting.read().unwrap();
         let mac = {

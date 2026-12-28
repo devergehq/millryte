@@ -231,6 +231,15 @@ pub(super) enum News {
     Removed(String),
 }
 
+/// Nothing runs any more for another Mac. Without a word that this one has joined, that is taken back.
+pub(super) struct Ready(mpsc::Sender<()>);
+
+impl Ready {
+    pub(super) fn joined(self) {
+        let _ = self.0.send(());
+    }
+}
+
 impl Inner {
     /// Never waits, so it may be said with the lock held. The thread for it begins with the first news.
     pub(super) fn news(self: &Arc<Self>, mut what: News) {
@@ -298,24 +307,43 @@ impl Inner {
         Ok(a)
     }
 
-    /// Nothing may be started any more for another Mac. Says whether anybody was told so, who has to hear it if this Mac does not join.
-    pub(super) async fn before_joining(self: &Arc<Self>) -> Result<bool, String> {
-        let (tx, done) = oneshot::channel();
+    /// Nothing may be started any more for another Mac. `None`: nobody had to be told so.
+    ///
+    /// One thread has the whole step, with `answers` held until the join has come to something or to nothing. If it is nothing, also because
+    /// nobody waits for it any more, that thread takes it back itself. So it is always taken back, and never after the next try has asked.
+    pub(super) async fn before_joining(self: &Arc<Self>) -> Result<Option<Ready>, String> {
+        let (tx, says) = oneshot::channel();
         let i = self.clone();
-        let asks = move || {
-            let _ = tx.send(i.ask_before_joining());
-        };
+        let asks = move || i.ask_before_joining(tx);
         let none = |e: std::io::Error| format!("Millryte has no thread for it: {e}");
         thread::Builder::new().spawn(asks).map_err(none)?;
-        done.await.map_err(|e| e.to_string())?
+        says.await.map_err(|e| e.to_string())?
     }
 
-    fn ask_before_joining(&self) -> Result<bool, String> {
+    fn ask_before_joining(self: &Arc<Self>, says: oneshot::Sender<Result<Option<Ready>, String>>) {
         let has = self.answers.lock().unwrap();
+        // It can have taken a while to get here.
+        if says.is_closed() {
+            return;
+        }
         let role = self.roles.load(SeqCst);
-        match (&*has, &self.with.calls) {
-            (Some((of, _)), Some(calls)) if *of == role => calls.before_joining().map(|()| true),
-            _ => Ok(false),
+        let calls = match (&*has, &self.with.calls) {
+            (Some((of, _)), Some(calls)) if *of == role => calls,
+            _ => {
+                let _ = says.send(Ok(None));
+                return;
+            }
+        };
+        let stays = match calls.before_joining() {
+            Ok(()) => {
+                let (ready, joined) = mpsc::channel();
+                let _ = says.send(Ok(Some(Ready(ready))));
+                joined.recv().is_err()
+            }
+            Err(why) => says.send(Err(why)).is_err(),
+        };
+        if stays && !self.ended.load(SeqCst) {
+            calls.role_changed(&Handle(Arc::downgrade(self)));
         }
     }
 
@@ -426,8 +454,11 @@ mod tests {
             self.hears("answers");
             Ok(Arc::new(Desk(self.0.clone())))
         }
-        fn role_changed(&self, _: &Handle) {}
+        fn role_changed(&self, _: &Handle) {
+            self.hears("role");
+        }
         fn before_joining(&self) -> Result<(), String> {
+            self.hears("before_joining");
             Ok(())
         }
         fn ending(&self) {}
@@ -614,6 +645,38 @@ mod tests {
         c.rt.block_on(c.there.closed());
         assert_eq!(net::closed(&c.there), Some(why::LEFT));
         assert!(!link.handle().joined() && !dir.path().join("mac.json").exists());
+    }
+
+    /// `answers` takes long, and the join is over before anybody could be asked.
+    #[test]
+    fn nobody_is_asked_for_a_join_that_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, notes) = link(dir.path());
+        let slow = || thread::sleep(Duration::from_millis(600));
+        *notes.then.lock().unwrap() = Some(("answers", Box::new(slow)));
+        let i = link.0.clone();
+        let asks = thread::spawn(move || i.answers().is_ok());
+        thread::sleep(Duration::from_millis(200));
+        assert!(wait(Some(Duration::from_millis(100)), link.0.before_joining()).is_none());
+        assert!(asks.join().unwrap());
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(*notes.heard.lock().unwrap(), ["answers"]);
+    }
+
+    /// The first try is given up while it is being asked for, and the user tries again at once.
+    #[test]
+    fn a_late_yes_is_taken_back_before_the_next_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, notes) = link(dir.path());
+        assert!(link.0.answers().is_ok());
+        let slow = || thread::sleep(Duration::from_millis(500));
+        *notes.then.lock().unwrap() = Some(("before_joining", Box::new(slow)));
+        assert!(wait(Some(Duration::from_millis(100)), link.0.before_joining()).is_none());
+        let ready = wait(None, link.0.before_joining()).unwrap();
+        ready.unwrap().expect("nobody was asked").joined();
+        thread::sleep(Duration::from_millis(300));
+        let all = ["answers", "before_joining", "role", "before_joining"];
+        assert_eq!(*notes.heard.lock().unwrap(), all);
     }
 
     #[test]

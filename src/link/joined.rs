@@ -2,7 +2,6 @@
 
 use super::keep::{Records, Role};
 use super::net::{closed, last_words, Endpoint, Id, Key, Not};
-use super::streams::News;
 use super::wire::{self, code, hex, why, Cut, Greeting, Line, Lines, SHORT};
 use super::{
     find, keep, number, words, Answered, Inner, Joining, Link, LinkState, Mode, NotJoined, State,
@@ -300,22 +299,20 @@ async fn with(
     // Before the lock and before anything is written: it can take a while. The other Mac has this one on its list by now and does not wait
     // for ever, so what comes too late counts as a no.
     let by = Instant::now() + i.with.pace.ready();
-    let told = match timeout(i.with.pace.ready(), i.before_joining()).await {
-        Ok(Ok(told)) => told,
+    let ready = match timeout(i.with.pace.ready(), i.before_joining()).await {
+        Ok(Ok(ready)) => ready,
         Ok(Err(why)) => {
             conn.close(goodbye(&i.lock(), &records.id), b"");
             return Err(NotJoined::NotSaved(why));
         }
         Err(_) => {
             conn.close(goodbye(&i.lock(), &records.id), b"");
-            // It may still say yes. This is heard after that.
-            i.news(News::Role);
             return Err(NotJoined::NotSaved(words::NOT_READY.into()));
         }
     };
     let done = joined(i, (no, by), &conn, records, key);
-    if done.is_err() && told {
-        i.news(News::Role);
+    if let (Ok(()), Some(r)) = (&done, ready) {
+        r.joined();
     }
     done
 }
