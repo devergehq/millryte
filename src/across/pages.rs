@@ -418,11 +418,13 @@ mod tests {
         for bad in [
             "",
             "hello",
-            "HTTP/2 200 OK\r\n\r\n",
-            "HTTP/1.1 20 OK\r\n\r\n",
-            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
-            "HTTP/1.1 200 OK\r\nA: b\nC: d\r\n\r\n",
-            "HTTP/1.1 200 OK\r\nA: b\r\n folded\r\n\r\n",
+            // From here to the last two, each says where it ends, so that this is not why it is refused.
+            "HTTP/2 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 20 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 0200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nA: b\nC: d\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nA: b\r\n folded\r\n\r\n",
             "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab",
             "HTTP/1.1 200 OK\r\nContent-Length: +1\r\n\r\na",
             "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
@@ -683,7 +685,7 @@ mod tests {
         assert_eq!(refused(&p, get("GET", "/")), "unavailable");
         assert_eq!(refused(&Place::new(), get("GET", "/")), "unavailable");
 
-        let (floor, asked) = says("HTTP/1.1 200 OK\r\n\r\n");
+        let (floor, asked) = says("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         let p = Place::showing(floor);
         for (line, code) in [
             (get("POST", "/close"), "malformed"),
