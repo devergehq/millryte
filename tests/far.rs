@@ -48,11 +48,13 @@ struct Link {
     opened: AtomicU64,
     /// Of the next answer only so many bytes arrive.
     cut_after: Mutex<Option<usize>>,
+    /// All that was said to the other Mac.
+    said: Arc<Mutex<Vec<u8>>>,
     /// The next stream breaks before anything of it arrives.
     loses_next: AtomicBool,
 }
 
-struct Cut(Socket<UnixStream>, Option<usize>);
+struct Cut(Socket<UnixStream>, Option<usize>, Arc<Mutex<Vec<u8>>>);
 
 impl Read for Cut {
     fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
@@ -61,6 +63,8 @@ impl Read for Cut {
         };
         let most = to.len().min(*left);
         if most == 0 {
+            // Not before there is one. Whoever asks for the number sooner can overtake the call, which then never runs.
+            let _ = self.0.read(&mut [0]);
             return Ok(0);
         }
         let n = self.0.read(&mut to[..most])?;
@@ -71,7 +75,9 @@ impl Read for Cut {
 
 impl Write for Cut {
     fn write(&mut self, all: &[u8]) -> std::io::Result<usize> {
-        self.0.write(all)
+        let n = self.0.write(all)?;
+        self.2.lock().unwrap().extend(&all[..n]);
+        Ok(n)
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
@@ -99,18 +105,28 @@ impl Road for Link {
             std::thread::spawn(move || {
                 let _ = Socket(theirs).read_to_end(&mut vec![]);
             });
-            return Ok(Box::new(Cut(Socket(ours), Some(0))));
+            return Ok(Box::new(Cut(Socket(ours), Some(0), self.said.clone())));
         }
         let copy = theirs.try_clone().unwrap();
         self.streams.lock().unwrap().push(copy);
         let (records, n) = (self.records.clone(), self.connection.load(SeqCst));
         std::thread::spawn(move || records.serve(LAPTOP, n, Box::new(Socket(theirs))));
         let cut = self.cut_after.lock().unwrap().take();
-        Ok(Box::new(Cut(Socket(ours), cut)))
+        Ok(Box::new(Cut(Socket(ours), cut, self.said.clone())))
     }
 }
 
 impl Link {
+    /// The numbers in the lines of this kind.
+    fn numbers(&self, kind: &str) -> Vec<String> {
+        let said = String::from_utf8(self.said.lock().unwrap().clone()).unwrap();
+        let lines = said
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap());
+        let numbers = lines.filter_map(|l| Some(l[kind]["number"].as_str()?.to_string()));
+        numbers.collect()
+    }
+
     fn cut(&self) {
         self.down.store(true, SeqCst);
         self.records.broke(self.connection.load(SeqCst));
@@ -198,6 +214,7 @@ impl Two {
             streams: Mutex::default(),
             opened: 0.into(),
             cut_after: Mutex::default(),
+            said: Arc::default(),
             loses_next: false.into(),
         };
         Two {
@@ -229,6 +246,8 @@ impl Two {
             .env_clear()
             .env("HOME", self.here.path())
             .env("PATH", "/usr/bin:/bin")
+            // For the tool of this Mac, where a test puts the other one's in its place.
+            .env("PLACE", self.there.path())
             .env("LAUNCHER_PATIENCE_MS", PATIENCE.as_millis().to_string())
             .env("CLAUDE_CODE_SESSION_ID", "one")
             .current_dir(self.at("work"))
@@ -551,8 +570,17 @@ fn the_other_mac_hears_that_an_inbox_arrived_and_only_then() {
     let t = Two::new();
     t.writes("inbox", "echo news");
     assert_eq!(t.floor(&["inbox"]).out, "news\n");
-    t.floor(&["inbox"]);
-    assert_eq!(t.caller()["lost"], json!([]));
+    let calls = t.link.numbers("call");
+    assert_eq!((calls.len(), t.link.numbers("got")), (1, calls));
+    // Nobody needs to know that of a command that marks nothing as read, nor if its output went nowhere.
+    t.floor(&["who"]);
+    let mut c = t.command("floor", &["inbox"]);
+    let (reads, writes) = std::io::pipe().unwrap();
+    drop(reads);
+    c.stdout(writes);
+    said(c.spawn().unwrap());
+    assert_eq!(t.link.numbers("call").len(), 3);
+    assert_eq!(t.link.numbers("got").len(), 1);
 }
 
 #[test]
@@ -670,7 +698,7 @@ fn the_list_of_the_other_mac_counts() {
         .unwrap()
         .contains("floor say <BODY>"));
     // That of another Mac is none.
-    let other = json!({ "format": 1, "mac": LAPTOP, "commands": "read floor nothing\n" });
+    let other = json!({ "format": 1, "mac": LAPTOP, "commands": "here floor say <BODY>\n" });
     std::fs::write(&kept, other.to_string()).unwrap();
     let said = t.say("echo ok");
     assert_eq!(said.out, "ok\n", "{said:?}");
@@ -693,7 +721,17 @@ impl Drop for Session {
 
 impl Session {
     fn new(t: &Two, name: &str) -> Session {
+        // The first list takes the other Mac a start of its tool, which can be longer than the ninth of its patience that a session gets
+        // here for its own start. Once it is known there, it is there at once.
+        if !t.link.down.load(SeqCst) {
+            let mut list = t.link.open().unwrap();
+            list.write_all(b"{\"list\":{}}\n").unwrap();
+            list.finish().unwrap();
+            let mut all = String::new();
+            list.read_to_string(&mut all).unwrap();
+        }
         let mut c = t.command(name, &["mcp"]);
+        c.env("LAUNCHER_PATIENCE_MS", "5400");
         let mut process = c
             .stdin(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -784,13 +822,16 @@ fn an_agent_tool_runs_on_the_other_mac() {
         .text(id)
         .starts_with("NO: Millryte has no tool floor_secret"));
 
-    // What it was given arrived, so the next one carries nothing that was lost.
+    // What it was given arrived, and the other Mac hears so.
     let id = s.call("floor_inbox", json!({}));
     assert_eq!(s.text(id), "hi");
-    std::thread::sleep(Duration::from_millis(500));
-    let id = s.call("floor_inbox", json!({}));
-    s.text(id);
-    assert_eq!(t.caller()["lost"], json!([]));
+    let start = Instant::now();
+    while t.link.numbers("got").is_empty() {
+        assert!(start.elapsed() < LONG, "the other Mac did not hear of it");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let calls = t.link.numbers("call");
+    assert_eq!(t.link.numbers("got"), calls[calls.len() - 1..]);
 }
 
 #[test]
@@ -851,6 +892,58 @@ fn an_agent_tool_is_never_run_twice_and_the_agent_hears_what_became_of_it() {
     }
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(t.reads("ran").lines().count(), 2);
+}
+
+/// The messages that it took were not given to anybody, so the next look at the inbox gets them again.
+#[test]
+fn an_agent_that_gives_up_on_a_call_has_not_got_its_answer() {
+    let t = Two::new();
+    t.writes(
+        "call",
+        "touch began; while [ ! -e go ]; do sleep 0.02; done; TEXT=done",
+    );
+    let mut s = Session::new(&t, "floor");
+    s.open();
+    let id = s.call("floor_inbox", json!({}));
+    t.until("began");
+    let opened = t.link.opened.load(SeqCst);
+    s.send(json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id } }));
+    let start = Instant::now();
+    while t.link.opened.load(SeqCst) == opened {
+        assert!(start.elapsed() < LONG, "the other Mac was not told");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    t.writes("go", "");
+    let id = s.call("floor_inbox", json!({}));
+    assert_eq!(s.text(id), "done", "and the first one is not answered");
+    assert_eq!(t.caller()["lost"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn an_agent_on_the_mac_with_the_records_is_served_there_and_named() {
+    let t = Two::alone();
+    let records =
+        json!({ "format": 1, "role": "records", "id": TOWER, "name": "Tower", "macs": [] });
+    std::fs::write(t.at(".millryte/mac.json"), records.to_string()).unwrap();
+    // The tool of this Mac is the same script here, in the same place.
+    let program = t.at("M.app/Contents/Helpers/floor");
+    std::fs::remove_file(&program).unwrap();
+    symlink(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/far/tool.sh"),
+        program,
+    )
+    .unwrap();
+    t.writes("call", "TEXT=hi");
+    let mut s = Session::new(&t, "floor");
+    s.open();
+    let id = s.call("floor_say", json!({ "body": "x" }));
+    assert_eq!(s.text(id), "hi");
+    let c = t.caller();
+    assert_eq!((&c["mac"], &c["here"]), (&json!(TOWER), &json!(true)));
+    assert_eq!(
+        (&c["sign_off"], &c["session"]),
+        (&json!(true), &json!("one"))
+    );
 }
 
 #[test]
