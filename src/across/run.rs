@@ -1751,9 +1751,11 @@ pub(super) mod tests {
     #[test]
     fn a_large_output_arrives_whole_beside_others() {
         let p = Place::new();
-        let calls: Vec<_> = (1..=4)
+        let mut calls: Vec<_> = (1..=4)
             .map(|n| p.say(n, "seq 1 200000; seq 200000 300000 >&2"))
             .collect();
+        // Nearly as much as can be sent.
+        calls.push(p.say(5, "head -c 67000000 /dev/zero | tr '\\0' x; echo end"));
         std::thread::scope(|s| {
             for c in &calls {
                 s.spawn(|| p.r.run(c, steady()).unwrap());
@@ -1766,6 +1768,9 @@ pub(super) mod tests {
             let said = p.r.calls.said(LAPTOP, &number(n));
             assert!(said == want.as_bytes(), "{n}: {}", said.len());
         }
+        let said = p.r.calls.said(LAPTOP, &number(5));
+        let (most, end) = said.split_at(67_000_000);
+        assert!(most.iter().all(|b| *b == b'x') && end == b"end\n");
     }
 
     /// The messages in it are marked as read by then.
