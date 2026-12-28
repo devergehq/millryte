@@ -742,6 +742,17 @@ mod tests {
         assert_eq!(rows(json!([["a", "b"], []])), Ok(()));
         assert!(rows(json!(["a"])).is_err());
         assert!(rows(json!([[["a"]]])).is_err());
+        for good in [
+            ("drafting_read", json!({ "items": ["R1"] })),
+            ("drafting_say", json!({ "touches": ["R1"] })),
+            ("drafting_change", json!({ "changes": [{ "req": ["R1"] }] })),
+            (
+                "drafting_add",
+                json!({ "decisions": [{ "req": ["R1"] }], "points": [{ "req": ["R1"] }], "sheets": [{ "req": ["R1"] }] }),
+            ),
+        ] {
+            assert_eq!(ask(good.0, good.1), Ok(()), "{}", good.0);
+        }
         for l in LISTS {
             let (name, at) = l.split_once(' ').unwrap();
             let listed = &Lists::built_in().agent_tools[name];

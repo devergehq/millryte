@@ -1097,8 +1097,13 @@ mod tests {
         } else {
             json!([])
         };
-        let line = json!({ "call": { "number": number(n), "kind": "command", "tool": tool, "command": words,
-            "args": args, "stdin": null, "start_within": 41, "from": from } });
+        let line = if words.contains('_') {
+            json!({ "call": { "number": number(n), "kind": "tool", "tool": tool, "command": words,
+                "arguments": {}, "start_within": 41, "from": from } })
+        } else {
+            json!({ "call": { "number": number(n), "kind": "command", "tool": tool, "command": words,
+                "args": args, "stdin": null, "start_within": 41, "from": from } })
+        };
         let a = check
             .call(mac, line.to_string().as_bytes(), |a| c.note(a))
             .unwrap();
@@ -1177,6 +1182,31 @@ mod tests {
             );
         }
         assert_eq!(lost_in(&inbox(&c, LAPTOP, 8, "floor", "inbox", me)), [1]);
+    }
+
+    /// The command and the agent tool take from the same inbox.
+    #[test]
+    fn what_a_lost_agent_tool_took_is_asked_for_again() {
+        for (tool, name) in [
+            ("floor", "floor_inbox"),
+            ("drafting-desk", "drafting_inbox"),
+        ] {
+            let p = Place::new();
+            let c = p.open();
+            let me = || json!({ "session": "a" });
+            c.lost_sight(&inbox(&c, LAPTOP, 1, tool, name, me()));
+            c.unwanted(LAPTOP, &number(1)).unwrap();
+            assert_eq!(
+                lost_in(&inbox(&c, LAPTOP, 2, tool, "inbox", me())),
+                [1],
+                "{name}"
+            );
+            assert_eq!(
+                lost_in(&inbox(&c, LAPTOP, 3, tool, name, me())),
+                [1],
+                "{name}"
+            );
+        }
     }
 
     #[test]
