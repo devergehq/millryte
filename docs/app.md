@@ -271,9 +271,9 @@ Its menu has one entry more, "Other Macs", to begin.
 
 ### Joining
 
-1. On the Mac with the records, the user lets another Mac join. On the other, the user enters its name. **If that Mac is not found in
-   5 seconds, this one looks on for 2 minutes**, and the menu says why that can be: the first look makes macOS ask the user about the
-   local network, and until the answer it finds nothing and gives no reason. After a yes, joining goes on by itself.
+1. On the Mac with the records, the user lets another Mac join. On the other, the user enters its name. **If that Mac is not found or
+   does not answer, this one tries again for 2 minutes**, and the menu says why that can be: the first look makes macOS ask the user about
+   the local network. Until the answer, macOS can say nothing, or say no already, and it can hold back the search or the connection. After a yes, joining goes on by itself.
 2. The joining Mac asks for the other's key over TCP, at the same port. This part is not protected. Another key leads to another number, so step 4 finds it.
 3. Both Macs work out six digits from both keys and one random value of each: the numeric comparison of Bluetooth's Secure Simple
    Pairing (Core Specification, Vol 2, Part H, 7.2.1). The joining Mac commits to its value before it sees the other one.

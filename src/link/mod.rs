@@ -71,8 +71,8 @@ pub struct Pace {
     pub line: Duration,
     /// How long macOS may take to find a name on the network.
     pub look: Duration,
-    /// How long a Mac that joins looks again and again. While macOS asks the user about the local network, it finds nothing and does not
-    /// say why.
+    /// How long a Mac that joins tries again and again. While macOS asks the user about the local network, it can say nothing at all, or
+    /// no before the user has answered (Apple's TN3179).
     pub look_on: Duration,
     /// Without a sign of life for so long, the other Mac cannot be reached.
     pub silence: Duration,
@@ -238,9 +238,10 @@ pub enum Joining {
     /// Looking for it, and connecting.
     Looking {
         host: String,
-        /// Not found at the first look. The name may be wrong, or macOS is still asking the user about the local network.
+        /// Why it is still not there after the first try: `Nobody`, `NoAnswer` or `NotAllowed`. macOS may still be asking the user about
+        /// the local network then.
         #[serde(default)]
-        still: bool,
+        so_far: Option<NotJoined>,
     },
     /// Does the other Mac show this number?
     Compare { name: String, number: String },
@@ -255,6 +256,8 @@ pub enum Joining {
 pub enum NotJoined {
     /// No Mac has answered to this name. **It can also be that macOS did not let Millryte look**, and has not said so.
     Nobody,
+    /// The name leads to a Mac, and nothing answers there. **Here, too, it can be macOS.**
+    NoAnswer,
     /// macOS does not let Millryte onto the local network.
     NotAllowed,
     /// The Mac is there, and does not let one join at the moment.

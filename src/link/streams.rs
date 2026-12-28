@@ -680,7 +680,7 @@ mod tests {
         let host = "Studio.local".to_owned();
         link.0.lock().joining = Some(Joining::Looking {
             host: host.clone(),
-            still: false,
+            so_far: None,
         });
         let records = keep::Records {
             id: "aa".into(),

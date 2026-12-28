@@ -103,11 +103,22 @@ fn asking(a: &Asking) -> Entry {
     under(words::asking(a), mark, can)
 }
 
+/// Whether the local network may be the reason, and System Settings has a page for it.
+fn about_network(why: &NotJoined) -> bool {
+    match why {
+        NotJoined::NotAllowed => true,
+        NotJoined::Nobody | NotJoined::NoAnswer => words::network_page(),
+        _ => false,
+    }
+}
+
 fn joining(j: &Joining) -> Entry {
     let stop = || click("Stop Joining", Click::StopJoining);
     let allow = || click("Open System Settings", Click::AllowNetwork);
     let (mark, can) = match j {
-        Joining::Looking { still: true, .. } => (Mark::Busy, vec![allow(), stop()]),
+        Joining::Looking {
+            so_far: Some(why), ..
+        } if about_network(why) => (Mark::Busy, vec![allow(), stop()]),
         Joining::Looking { .. } | Joining::Waiting { .. } => (Mark::Busy, vec![stop()]),
         Joining::Compare { name, number } => {
             let q = to_compare(name, number);
@@ -122,7 +133,7 @@ fn joining(j: &Joining) -> Entry {
                 click("Try Again…", Click::Join(host.clone())),
                 click("Hide This", Click::Seen),
             ];
-            if matches!(why, NotJoined::Nobody | NotJoined::NotAllowed) {
+            if about_network(why) {
                 can.insert(1, allow());
             }
             (Mark::Bad, can)
@@ -131,16 +142,19 @@ fn joining(j: &Joining) -> Entry {
     let (label, below) = words::joining(j);
     match j {
         // The reason can be long, and it is the whole point. So is what to do while it looks on.
-        Joining::Failed { .. } | Joining::Looking { still: true, .. } => {
+        Joining::Failed { .. }
+        | Joining::Looking {
+            so_far: Some(_), ..
+        } => {
             let mut all = rows(&below);
             all.push(line());
             all.extend(can);
             // What to do is needed at once, while macOS asks, and not only when this entry is opened.
             let at_once = match j {
-                Joining::Looking { .. } => below.split_once(". ").map_or("", |(first, _)| first),
+                Joining::Looking { .. } => below.split(". ").next().unwrap_or(""),
                 _ => "",
             };
-            under((label, at_once.into()), mark, all)
+            under((label, at_once.trim_end_matches('.').into()), mark, all)
         }
         _ => under((label, below), mark, can),
     }
@@ -360,14 +374,35 @@ pub fn examples() -> Vec<(&'static str, Option<LinkStatus>)> {
             "looking",
             joining(Joining::Looking {
                 host: host(),
-                still: false,
+                so_far: None,
             }),
         ),
         (
             "still-looking",
             joining(Joining::Looking {
                 host: host(),
-                still: true,
+                so_far: Some(NotJoined::Nobody),
+            }),
+        ),
+        (
+            "no-answer-yet",
+            joining(Joining::Looking {
+                host: host(),
+                so_far: Some(NotJoined::NoAnswer),
+            }),
+        ),
+        (
+            "not-allowed-yet",
+            joining(Joining::Looking {
+                host: host(),
+                so_far: Some(NotJoined::NotAllowed),
+            }),
+        ),
+        (
+            "no-answer",
+            joining(Joining::Failed {
+                host: host(),
+                why: NotJoined::NoAnswer,
             }),
         ),
         (
@@ -524,17 +559,36 @@ mod tests {
         assert_eq!(may("removed"), (false, true, true));
         assert_eq!(may("compare"), (false, false, false));
         assert_eq!(may("not-joined"), (false, true, false));
-        let top = first(&of("still-looking").unwrap());
+        // Seen without opening the entry.
         let asks = "If macOS asks about the local network, allow it";
-        assert_eq!(top[0].below, asks, "seen without opening the entry");
+        let no = "macOS does not let Millryte use the local network";
+        for (name, says) in [
+            ("still-looking", asks),
+            ("no-answer-yet", asks),
+            ("not-allowed-yet", no),
+        ] {
+            assert_eq!(first(&of(name).unwrap())[0].below, says, "{name}");
+        }
         // Wherever the local network may be the reason, the way to that setting is there.
-        for name in ["not-allowed", "still-looking", "nobody"] {
+        for name in [
+            "not-allowed",
+            "still-looking",
+            "no-answer-yet",
+            "not-allowed-yet",
+            "nobody",
+            "no-answer",
+        ] {
             assert!(
                 clicks(of(name).as_ref()).contains(&Click::AllowNetwork),
                 "{name}"
             );
         }
-        for name in ["looking", "still-looking"] {
+        for name in [
+            "looking",
+            "still-looking",
+            "no-answer-yet",
+            "not-allowed-yet",
+        ] {
             assert!(
                 clicks(of(name).as_ref()).contains(&Click::StopJoining),
                 "{name}"
@@ -616,7 +670,10 @@ mod tests {
                 "not-allowed" => "Privacy & Security, Local Network",
                 "compare" => "Does Studio show 338 963?",
                 "looking" => "Looking for studio.local",
-                "still-looking" => "Still looking for studio.local",
+                "still-looking" | "no-answer-yet" | "not-allowed-yet" => {
+                    "Still looking for studio.local"
+                }
+                "no-answer" => "That Mac was found, but did not answer",
                 "nobody" => "macOS may not let Millryte use the local network yet",
                 "another-mac" => "is not Studio",
                 "join-again" => "has to join Studio again",

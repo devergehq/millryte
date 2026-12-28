@@ -1120,7 +1120,14 @@ fn a_long_search_that_is_given_up_ends_and_the_next_join_is_the_only_one() {
     let looks_on = || {
         mac.link.join(&hub.at()).unwrap();
         mac.until("it does not look on", |s| {
-            matches!(s.joining, Some(Joining::Looking { still: true, .. })).then_some(())
+            matches!(
+                s.joining,
+                Some(Joining::Looking {
+                    so_far: Some(_),
+                    ..
+                })
+            )
+            .then_some(())
         });
     };
     looks_on();
@@ -1139,6 +1146,22 @@ fn a_long_search_that_is_given_up_ends_and_the_next_join_is_the_only_one() {
     mac.joins(&hub);
     let now = hub.now();
     assert_eq!((now.macs.len(), now.asking.len()), (1, 0), "{now:#?}");
+}
+
+/// Something that takes the connection and says nothing: the wait for its key ends, too.
+#[test]
+fn a_first_contact_that_is_given_up_ends() {
+    let there = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mac = Mac::new("Laptop");
+    let port = there.local_addr().unwrap().port();
+    mac.link.join(&format!("localhost:{port}")).unwrap();
+    let (mut c, _) = there.accept().unwrap();
+    mac.link.stop_joining();
+    c.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    assert_eq!(c.read(&mut [0]).ok(), Some(0), "it still waits");
+    there.set_nonblocking(true).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(there.accept().is_err(), "it tries again");
 }
 
 /// What a listening Mac lets in, seen from this Mac, which is not near then.

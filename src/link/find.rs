@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotFound {
-    /// Nobody answers to this name.
-    Nobody,
+    /// Nobody answers to this name. With the number that macOS gave as the reason, or 0 when it said nothing.
+    Nobody(i32),
     /// macOS does not let Millryte look at the local network.
     NotAllowed,
 }
@@ -76,6 +76,7 @@ const POLICY_DENIED: i32 = -65570;
 struct Heard {
     at: Vec<Ipv4Addr>,
     denied: bool,
+    error: i32,
     done: bool,
 }
 
@@ -92,6 +93,7 @@ extern "C" fn heard(
     // SAFETY: `look` passes a `Heard` that lives until after the last call of this.
     let h = unsafe { &mut *context.cast::<Heard>() };
     h.denied |= error == POLICY_DENIED;
+    h.error = error;
     if error == 0 && !address.is_null() {
         // SAFETY: with no error, dns_sd gives a whole address of the family that it names.
         unsafe {
@@ -115,7 +117,7 @@ pub fn look(
     near: fn(Ipv4Addr) -> bool,
     over: &AtomicBool,
 ) -> Result<Vec<Ipv4Addr>, NotFound> {
-    let name = CString::new(host).map_err(|_| NotFound::Nobody)?;
+    let name = CString::new(host).map_err(|_| NotFound::Nobody(0))?;
     let mut h = Heard::default();
     let mut sd = std::ptr::null_mut();
     let to = (&raw mut h).cast();
@@ -126,7 +128,7 @@ pub fn look(
         return Err(if begun == POLICY_DENIED {
             NotFound::NotAllowed
         } else {
-            NotFound::Nobody
+            NotFound::Nobody(begun)
         });
     }
     let until = Instant::now() + limit;
@@ -153,7 +155,7 @@ pub fn look(
     h.at.retain(|a| near(*a));
     match (h.denied, h.at.is_empty()) {
         (true, _) => Err(NotFound::NotAllowed),
-        (_, true) => Err(NotFound::Nobody),
+        (_, true) => Err(NotFound::Nobody(h.error)),
         _ => Ok(h.at),
     }
 }
@@ -232,14 +234,14 @@ mod tests {
         let at = look("localhost", Duration::from_secs(10), at_home, &go).unwrap();
         assert_eq!(at, [Ipv4Addr::LOCALHOST]);
         let none = look("localhost", Duration::from_secs(10), |_| false, &go);
-        assert_eq!(none, Err(NotFound::Nobody));
+        assert_eq!(none, Err(NotFound::Nobody(0)));
         let over = look(
             "localhost",
             Duration::from_secs(10),
             at_home,
             &AtomicBool::new(true),
         );
-        assert_eq!(over, Err(NotFound::Nobody), "nobody waits for it");
+        assert_eq!(over, Err(NotFound::Nobody(0)), "nobody waits for it");
         assert!(!my_name().is_empty());
     }
 }
