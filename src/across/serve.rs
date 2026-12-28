@@ -241,9 +241,13 @@ impl<A: Approved + Sync> Records<A> {
         let whole = line.pop_if(|b| *b == b'\n').is_some();
         let refused = |r: Refused| (json!({ "refused": r }), None);
         if long && place.is_none() {
-            let why = "Too many long calls of this Mac are there at the moment. Try again later";
-            let no = refused(Refused::new(Code::Unavailable, why));
-            return self.send(mac, &mut stream, no);
+            // Its number was not read, so nobody knows here if it ran before.
+            let text = "Too many long calls of this Mac are there at the moment, so this one was not taken now. If it was sent before, `millryte call <number>` says what became of it. If not, try again later.";
+            let no = Refused {
+                code: Code::Unavailable,
+                text: text.into(),
+            };
+            return self.send(mac, &mut stream, refused(no));
         }
         if !whole && line.len() <= LINE {
             // Cut off on its way. Nobody reads an answer.
@@ -1016,6 +1020,8 @@ pub(super) mod tests {
     fn only_a_few_long_lines_of_a_mac_are_held_at_once() {
         let p = Place::new();
         let long = |n| say(n, &format!("echo ok # {}", "a".repeat(SHORT * 2)));
+        assert_eq!(p.ask(long(3)).1, "ok\n");
+        p.wait(|| p.records.large.lock().unwrap().get(LAPTOP).is_none());
         let held: Vec<_> = (0..LARGE)
             .map(|_| {
                 let mut s = p.open(LAPTOP);
@@ -1026,8 +1032,14 @@ pub(super) mod tests {
         let taken = || p.records.large.lock().unwrap().get(LAPTOP).copied();
         p.wait(|| taken() == Some(LARGE));
         assert_eq!(p.refused(long(1)), "unavailable");
+        // Also for one that ran before, and so it does not say that nothing was done.
+        let no = p.ask(long(3)).0;
+        let text = no["refused"]["text"].as_str().unwrap();
+        assert!(text.contains("was not taken now"), "{text}");
+        assert!(text.contains("`millryte call <number>`"), "{text}");
+        assert!(!text.contains("Nothing was done"), "{text}");
         assert_eq!(taken(), Some(LARGE), "a refused one takes no place");
-        assert_eq!(p.starts(), 0);
+        assert_eq!(p.starts(), 1);
         assert_eq!(p.ask(say(2, "echo short")).1, "short\n");
         assert_eq!(p.ask_as(DESK, long(1)).1, "ok\n", "each Mac has its own");
         drop(held);

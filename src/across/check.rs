@@ -41,7 +41,7 @@ pub enum Code {
     Versions,
 }
 
-/// Nothing was done, and the text says so.
+/// Nothing was done, and the text says so. Only where the number of a call was not read, it says that this call was not taken now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Refused {
     pub code: Code,

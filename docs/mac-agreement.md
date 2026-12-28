@@ -200,7 +200,7 @@ unchanged:
 | `file`, `too_large`, `unknown_kind`, `malformed` | 64 |
 | `unavailable`: the tool cannot be started there, or the call cannot be noted | 69 |
 
-An unknown `code` is shown with its text and ends with 77. **Refused always means that nothing was done.**
+An unknown `code` is shown with its text and ends with 77. **Refused always means that nothing was done**, with [one exception](#5-call-numbers): the number of the call was not read. That text says so.
 
 ### From the agent to the Millryte on its own Mac
 
@@ -505,7 +505,7 @@ memory, on both Macs, and nothing of it is written to a file, a log or an error 
 
 
 - **A number that is known never runs again.** Whatever arrives under it gets the answer that an `ask` would get. If its arguments have another SHA-256, which only a command and an agent tool have, it is refused as `malformed`, because it is another call.
-- **A number that is known is answered before anything else is refused**, for every kind of call: what is not on the list, too large, without room, or with files that did not arrive. So nobody hears that nothing was done when it was. Only two refusals come first: the Mac is not approved, or the line was not read to its end, because too many long ones of that Mac are there.
+- **A number that is known is answered before anything else is refused**, for every kind of call: what is not on the list, too large, without room, or with files that did not arrive. So nobody hears that nothing was done when it was. Only two refusals come first: the Mac is not approved, or the line was not read to its end. A line that is too long never ran. But one that is refused because too many long ones of that Mac are there can have run before: the text says that this call was not taken now, and that `millryte call <number>` says what became of it.
 - **Results are kept for 24 hours, numbers for 30 days.** An `ask` for an older one is answered `too_old`.
 - **A number that is not known counts as never arrived only if the numbers are whole since it was made.** `calls.db` says from when on it is whole, and the app writes the time into it once a minute while it runs. When the app opens it and
   that time is missing, in the future or more than five minutes ago, it is whole only from now on. That is so for a new one, for one that was put back from a copy, and after a longer pause. An `ask` whose `age` reaches
