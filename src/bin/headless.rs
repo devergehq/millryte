@@ -3,6 +3,9 @@
 //! `--open` clicks each tool once, when it runs, and writes what the app would open to the file, a line each. macOS
 //! gives the sign-in links only to a launchd job that names the service: see tests/links.rs.
 //!
+//! A line in the file `test-link` in the app's folder is a click in the menu about other Macs: `let`, `stop`, `approve <number>`,
+//! `refuse <number>`, `remove <name>`, `join localhost:<port>`, `yes`, `no` or `leave`. `MILLRYTE_LINK_PORT` is the port to listen on.
+//!
 //! For tests, and for trying a tool against the app before there is a release. The table has the form of
 //! resources/millryte.json. Use ports and a `home` of your own. It is not part of the bundle.
 //!
@@ -87,6 +90,14 @@ fn main() {
         }
         std::thread::sleep(Duration::from_millis(200));
     });
+    let (tools, clicked) = (app.tools.clone(), config.home.join("test-link"));
+    std::thread::spawn(move || loop {
+        let clicks = std::fs::read_to_string(&clicked).unwrap_or_default();
+        if std::fs::remove_file(&clicked).is_ok() {
+            clicks.lines().for_each(|c| click_link(&tools, c));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    });
     if let Some(file) = opened {
         click_each(&app.tools, &format!("{}.links", config.identifier), file);
     }
@@ -136,6 +147,44 @@ fn main() {
     }
     loop {
         std::thread::park();
+    }
+}
+
+fn click_link(tools: &Supervisor, click: &str) {
+    let (Some(l), Some(s)) = (tools.link(), tools.link().map(|l| l.status())) else {
+        return millryte::tell!("headless: there is no link");
+    };
+    let s = s.unwrap_or_default();
+    let (what, about) = click.split_once(' ').unwrap_or((click, ""));
+    let ticket = s.asking.iter().find(|a| a.number == about);
+    let done = match (what, ticket) {
+        ("let", _) => {
+            l.let_join();
+            Ok(())
+        }
+        ("stop", _) => {
+            l.stop_letting();
+            Ok(())
+        }
+        ("approve" | "refuse", Some(a)) => {
+            l.answer(a.ticket, what == "approve");
+            Ok(())
+        }
+        ("remove", _) => {
+            let all = s.macs.iter().filter(|m| m.name == about);
+            all.for_each(|m| l.remove(&m.id));
+            Ok(())
+        }
+        ("join", _) => l.join(about),
+        ("yes" | "no", _) => {
+            l.same_number(what == "yes");
+            Ok(())
+        }
+        ("leave", _) => l.leave(),
+        _ => Err("not understood".into()),
+    };
+    if let Err(e) = done {
+        millryte::tell!("headless: {click}: {e}");
     }
 }
 

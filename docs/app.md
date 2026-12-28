@@ -217,6 +217,71 @@ What Claude Code did in headless sessions (2.1.357), which decided the design:
 of a test copy. After a change to a drawing, `scripts/draw-icons.sh` makes the `.icns` files, which are in the repository so
 that a build needs no other tool.
 
+## Other Macs
+
+In `src/link/`. One Mac can hold the records, and others join it. **A Mac that never joins another and lets none in opens nothing on the
+network and writes no file for this**, and `millryte status` says nothing about it. Tests show both. The menu has no entry for it yet.
+
+| What | How |
+|---|---|
+| The link | QUIC with the library `quinn`: encrypted with TLS 1.3, and each end proves its Ed25519 key. There are no certificates. It goes straight from Mac to Mac, and no server outside is asked for anything. IPv4, and it lets in only addresses of the home network. A connection stays with the address that it was made from |
+| The port | 47341, for UDP. A test copy takes another, from `MILLRYTE_LINK_PORT` |
+| When it listens | While the user lets a Mac join, which ends after 10 minutes, and as long as one is approved. At most 64 connections that nobody has approved can be open, and 16 of them from one address |
+| Finding the other Mac | By its name on the network, such as `studio.local`, through macOS, which asks only the home network and no DNS server, and at the address where it was last. **The key decides, not the name**: another Mac with the same name is not connected to |
+| After sleep | It drops the old connection and connects again at once. Otherwise after 1 second, then 2, 4 and so on, up to 30 |
+
+### Joining
+
+1. On the Mac with the records, the user lets another Mac join. On the other, the user enters its name.
+2. The joining Mac asks for the other's key over TCP, at the same port. This part is not protected. Another key leads to another number, so step 4 finds it.
+3. Both Macs work out six digits from both keys and one random value of each: the numeric comparison of Bluetooth's Secure Simple
+   Pairing (Core Specification, Vol 2, Part H, 7.2.1). The joining Mac commits to its value before it sees the other one.
+4. **Both users say yes**: one that the numbers are the same, the other to approve. Only then is the Mac on the list.
+
+- **Somebody in the middle has one guess in a million for each attempt, and there are ten.** An attempt counts before this Mac sends
+  its value. Otherwise somebody could begin again until the number suits, and hang up before anything is on the screen. At the eleventh,
+  the Mac stops letting others join, and says so.
+- What the other Mac calls itself is shown in letters only until it is approved, and the joining Mac shows the name that its user typed.
+- Whoever was refused cannot ask again until the user lets Macs join anew. At most three can ask at once, each with a number of its
+  own, and a click answers the one question that it was made for.
+- One that is called like an approved Mac is pointed out. The names are compared as they look on the screen.
+- **Outside those minutes an unknown key gets nothing**, not even a question on the screen.
+- Nothing but the menu can change any of this. The app's socket and `millryte` only show it.
+
+### Removing
+
+The Mac goes off the list, and its open connection ends, in one step. If the list cannot be written, it is cut off all the same. The app then
+keeps trying to write it, and says that the Mac would be back after a restart until that is done.
+
+The removed Mac hears it, also later when it comes back. **But if it was the only one and away at that moment, it cannot hear it**, because
+nothing listens any more. So "Cannot reach" names both reasons, and the user can join again from there.
+
+### Changing the role
+
+Only `take_role` in `src/link/mod.rs` changes it, for joining and for leaving. **It does not stop the tools yet.** That comes with DEV-1994, and
+joining must not be released before it.
+
+**"Removed" comes only from the other Mac's own word**, on a connection where its key was checked, and only a Mac that knows its list says it.
+After quitting, a crash, a lost connection or an unknown reason, the joined Mac stays joined and tries again.
+
+**While something is saved, the state of the link stays locked**, so that checking and writing are one step. What the menu shows does not wait
+for that: it is what was so when saving began. A click waits, and so does another Mac that connects at that moment. On a very busy disk
+that can be seconds.
+
+### What is kept
+
+Both in `~/.millryte`, for this user only (0600):
+
+| File | What |
+|---|---|
+| `mac.json` | The role of this Mac, its id and name, the approved Macs, or the one it has joined. An id is always 64 lower-case hexadecimal digits. The name follows the one in System Settings, at each start and each time a Mac may join. It is never deleted. One that cannot be read means that nothing listens and nothing connects |
+| `mac.key` | This Mac's key, with the id of its hardware |
+
+If the hardware is another, such as after moving to a new Mac, the key is not used: the new Mac gets its own, and approves nobody. **This is
+against a copy made by accident. It does not stop an attacker** who can read the files of this user: they can change the id as well.
+The key is not in the keychain: a program that can read these files can already change the tools' data and the list itself, so it
+would add little, and macOS asks questions about it when an app is signed in another way.
+
 ## Opening a tool signed in
 
 A click on a running tool asks it for a one-time link, and the app opens that through macOS. `src/links.rs` is the app's half

@@ -1,0 +1,961 @@
+//! The encrypted link between two Macs: joining, approving, removing, and staying connected (DEV-1993).
+//!
+//! One Mac keeps the records, and others join it. The link is QUIC, straight from Mac to Mac, and no server is asked for
+//! anything. What is said over it once it is there is in docs/mac-agreement.md.
+//!
+//! | File | What |
+//! |---|---|
+//! | `keep.rs` | This Mac's key, its mode, and the Macs that are approved |
+//! | `net.rs` | The encrypted connection, and whose key is at the other end |
+//! | `number.rs` | The number on both screens |
+//! | `wire.rs` | The lines that go over it, and the rule for versions |
+//! | `find.rs` | The other Mac by its name, and what macOS allows |
+//! | `records.rs` | The Mac with the records: who gets in |
+//! | `joined.rs` | The Mac that joins, and stays joined |
+//! | `words.rs` | Every text about it |
+//!
+//! **A Mac in normal mode opens nothing.** Without `mac.json` there is not even a thread for it. This Mac listens only while the user
+//! lets another one join, or while at least one is approved (`State::listens`).
+//!
+//! **Only the menu may change anything here**: let a Mac join, approve, remove, join, leave. The `millryte` command and the socket
+//! (src/control.rs) can only read the state, because any program and any agent can use them.
+
+pub mod find;
+mod joined;
+pub mod keep;
+pub mod net;
+mod number;
+mod records;
+pub mod wire;
+pub mod words;
+
+use crate::config::Config;
+use crate::supervisor::Supervisor;
+use crate::update::healthy::Time;
+use keep::{Book, Found, Role};
+use net::{Endpoint, Id, Key, Lets};
+use quinn::Connection;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::time::Duration;
+use tokio::sync::{watch, Notify};
+
+/// Where the Mac with the records listens. Not in the table of tools: a Millryte that updates reads the new one's table, and refuses a
+/// field that it does not know.
+pub const PORT: u16 = 47_341;
+
+/// The waits, in one place, so that a test can shorten them.
+#[derive(Debug, Clone, Copy)]
+pub struct Pace {
+    /// How long another Mac may ask to join after a click.
+    pub window: Duration,
+    /// How long two people have to compare a number.
+    pub people: Duration,
+    /// How long the other end may take for a line.
+    pub line: Duration,
+    /// Without a sign of life for so long, the other Mac cannot be reached.
+    pub silence: Duration,
+    /// Between two tries. It doubles, up to the second one.
+    pub again: Duration,
+    pub again_at_most: Duration,
+}
+
+impl Default for Pace {
+    fn default() -> Pace {
+        let s = Duration::from_secs;
+        Pace {
+            window: s(600),
+            people: s(300),
+            line: s(10),
+            silence: s(15),
+            again: s(1),
+            again_at_most: s(30),
+        }
+    }
+}
+
+/// What a Mac that joins has to send first, for tests that play one.
+pub fn commitment(joining: &Id, records: &Id, value: &[u8; 32]) -> String {
+    wire::hex(&number::commitment(joining, records, value))
+}
+
+/// How often another Mac may get as far as a number in one window. Each time is one guess in a million for somebody in the middle.
+const ATTEMPTS: u32 = 10;
+/// Numbers that can be on the screen at the same time.
+const AT_ONCE: usize = 3;
+
+pub struct With {
+    pub home: PathBuf,
+    /// The user's own app. Another one may also use `localhost` and a port of its own.
+    pub real: bool,
+    pub port: u16,
+    pub pace: Pace,
+    /// Which addresses are in the home network: `find::at_home`, except in a test.
+    pub near: fn(Ipv4Addr) -> bool,
+    /// What this Mac is called. Only asked when another one is to hear it.
+    pub name: Box<dyn Fn() -> String + Send + Sync>,
+    /// The versions of the tools, for the hello.
+    pub tools: Box<dyn Fn() -> BTreeMap<String, String> + Send + Sync>,
+}
+
+/// What the menu and `millryte status` say. `None` in their place: this Mac is in normal mode, and nothing is going on.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LinkStatus {
+    /// Another Mac could connect now.
+    pub listens: bool,
+    /// Minutes in which another Mac can still ask to join, and the name that has to be entered there.
+    pub letting: Option<(u64, String)>,
+    pub asking: Vec<Asking>,
+    pub macs: Vec<Approved>,
+    /// This Mac is on its way to join one.
+    pub joining: Option<Joining>,
+    pub joined: Option<Joined>,
+    /// What does not work, in a sentence.
+    pub wrong: Option<String>,
+}
+
+impl LinkStatus {
+    /// Somebody waits for the user, or something does not work.
+    pub fn needs_attention(&self) -> bool {
+        let asks = matches!(self.joining, Some(Joining::Compare { .. }));
+        let stuck = self
+            .joined
+            .as_ref()
+            .is_some_and(|j| j.state.needs_attention());
+        self.wrong.is_some() || asks || stuck || self.asking.iter().any(|a| !a.waits_for_other)
+    }
+}
+
+/// A Mac that wants to be let in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Asking {
+    /// Says which question a click answers. The next one from the same Mac has another.
+    pub ticket: u64,
+    pub name: String,
+    pub number: String,
+    /// The user here has said yes, and the one at the other Mac has not yet.
+    pub waits_for_other: bool,
+    /// A Mac with this name is approved already. It may be another one.
+    pub same_name: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Approved {
+    pub id: String,
+    pub name: String,
+    pub connected: bool,
+    pub sign_off: bool,
+    /// It connects, and its version does not fit: which Mac to update.
+    pub versions: Option<Update>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Update {
+    This,
+    Other,
+    /// Nobody can tell.
+    Unknown,
+}
+
+impl Update {
+    fn of(f: wire::Fit) -> Option<Update> {
+        match f {
+            wire::Fit::Fits(_) => None,
+            wire::Fit::UpdateThis => Some(Update::This),
+            wire::Fit::UpdateOther => Some(Update::Other),
+            wire::Fit::Unknown => Some(Update::Unknown),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "step")]
+pub enum Joining {
+    /// Looking for it, and connecting.
+    Looking { host: String },
+    /// Does the other Mac show this number?
+    Compare { name: String, number: String },
+    /// Yes. Now the user has to approve it there.
+    Waiting { name: String, number: String },
+    /// It did not come to anything.
+    Failed { host: String, why: NotJoined },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotJoined {
+    /// No Mac answers to this name.
+    Nobody,
+    /// macOS does not let Millryte onto the local network.
+    NotAllowed,
+    /// The Mac is there, and does not let one join at the moment.
+    NotLetting,
+    /// The name leads to this Mac.
+    Itself,
+    Versions(Update),
+    /// The user said no there, or here.
+    Refused,
+    /// The link was cut, or nobody answered in time.
+    Cut,
+    /// The other end did not keep to the agreement. It could be somebody in the middle.
+    Wrong,
+    /// It could not be saved, here or there.
+    NotSaved(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Joined {
+    pub name: String,
+    pub host: String,
+    pub state: LinkState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkState {
+    Connecting,
+    Connected,
+    CannotReach,
+    /// macOS does not let Millryte onto the local network.
+    NotAllowed,
+    /// Another Mac has the name now, or the other one has a new key.
+    AnotherMac,
+    /// It does not let this Mac in any more.
+    Removed,
+    Versions(Update),
+    /// This Mac's key is gone or from another Mac.
+    JoinAgain,
+}
+
+impl LinkState {
+    pub fn needs_attention(self) -> bool {
+        !matches!(self, LinkState::Connecting | LinkState::Connected)
+    }
+}
+
+/// While the user lets another Mac join.
+struct Window {
+    until: Duration,
+    attempts: u32,
+    /// Whom the user has refused. They have to wait for the next time.
+    refused: BTreeSet<String>,
+}
+
+struct Ask {
+    shown: Asking,
+    /// All of it, for the list. Not on the screen before the number was compared.
+    name: String,
+    id: String,
+    until: Duration,
+    /// The user's answer, for the connection that waits for it.
+    answer: watch::Sender<Option<bool>>,
+}
+
+/// An approved Mac that is connected.
+struct Open {
+    conn: Connection,
+    fits: Option<Update>,
+    said_hello: bool,
+}
+
+// There is one of it.
+#[allow(clippy::large_enum_variant)]
+enum Mode {
+    /// Never joined and nobody let in.
+    Normal,
+    Known(Box<Book>, Key),
+    JoinAgain(Box<Book>),
+    /// `mac.json` or the key cannot be read, so nobody knows. Nothing is opened.
+    Broken(String),
+}
+
+struct State {
+    mode: Mode,
+    window: Option<Window>,
+    asking: Vec<Ask>,
+    tickets: u64,
+    /// Goes up each time the user begins or stops letting Macs join.
+    lettings: u64,
+    /// Goes up with each attempt of this Mac to join.
+    joins: u64,
+    open: BTreeMap<String, Open>,
+    joining: Option<Joining>,
+    /// The user's answer about the number, for the task that joins.
+    same: Option<watch::Sender<Option<bool>>>,
+    link: LinkState,
+    /// The connection to the Mac with the records.
+    up: Option<Connection>,
+    /// A Mac was removed, and that is not on the disk yet.
+    unsaved: bool,
+    /// Its socket is open. The greeting waits for that, because it tells another Mac to come now.
+    hears: watch::Sender<bool>,
+    /// Ends what listens, or what keeps this Mac connected.
+    stop_listening: Option<Arc<Notify>>,
+    stop_greeting: Option<Arc<Notify>>,
+    stop_link: Option<Arc<Notify>>,
+    /// What listening came to.
+    port_wrong: Option<String>,
+    /// The last thing that did not work after a click.
+    wrong: Option<String>,
+}
+
+impl State {
+    fn book(&self) -> Option<&Book> {
+        match &self.mode {
+            Mode::Known(b, _) | Mode::JoinAgain(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn role(&self) -> Role {
+        self.book().map_or(Role::Records, |b| b.role)
+    }
+
+    /// The one rule for when this Mac can be reached from the network.
+    fn listens(&self) -> bool {
+        match &self.mode {
+            Mode::Known(b, _) => {
+                b.role == Role::Records
+                    && (self.window.is_some() || !self.asking.is_empty() || !b.macs.is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether that Mac is let in on the link. "Not approved" is only said by a Mac that has its records and knows its list.
+    fn lets(&self, id: &str) -> Lets {
+        match &self.mode {
+            _ if self.approved(id) => Lets::In,
+            Mode::Known(b, _) if b.role == Role::Records => Lets::NotApproved,
+            _ => Lets::NotNow,
+        }
+    }
+
+    fn approved(&self, id: &str) -> bool {
+        matches!(&self.mode, Mode::Known(b, _) if b.role == Role::Records && b.macs.iter().any(|m| m.id == id))
+    }
+
+    fn shown(&self) -> Option<LinkStatus> {
+        let s = self;
+        if matches!(s.mode, Mode::Normal) && s.joining.is_none() && s.wrong.is_none() {
+            return None;
+        }
+        let wrong = match &s.mode {
+            Mode::Broken(why) => Some(words::broken(why)),
+            _ => s.wrong.clone().or(s.port_wrong.clone()),
+        };
+        let mut now_is = LinkStatus {
+            listens: s.listens(),
+            wrong,
+            joining: s.joining.clone(),
+            asking: s.asking.iter().map(|a| a.shown.clone()).collect(),
+            ..LinkStatus::default()
+        };
+        now_is.letting = s.window.as_ref().map(|w| {
+            let left = w.until.saturating_sub(now()).as_secs().div_ceil(60);
+            (left, find::my_host().unwrap_or_default())
+        });
+        if let Some(b) = s.book() {
+            now_is.macs = b
+                .macs
+                .iter()
+                .map(|m| {
+                    let open = s.open.get(&m.id);
+                    Approved {
+                        id: m.id.clone(),
+                        name: m.name.clone(),
+                        connected: open.is_some_and(|o| o.said_hello && o.fits.is_none()),
+                        sign_off: m.sign_off,
+                        versions: open.and_then(|o| o.fits),
+                    }
+                })
+                .collect();
+            now_is.joined = b.records.as_ref().map(|r| Joined {
+                name: r.name.clone(),
+                host: r.host.clone(),
+                state: match s.mode {
+                    Mode::JoinAgain(_) => LinkState::JoinAgain,
+                    _ => s.link,
+                },
+            });
+        }
+        let quiet = LinkStatus::default();
+        // Once joined by somebody, and by nobody any more: that is normal again.
+        (now_is != quiet).then_some(now_is)
+    }
+
+    fn is_free(&self) -> bool {
+        self.role() == Role::Records && !matches!(self.mode, Mode::Broken(_))
+    }
+
+    /// Change what is kept. Nothing has changed if it cannot be saved.
+    fn keep(&mut self, i: &Inner, change: impl FnOnce(&mut Book)) -> std::io::Result<()> {
+        let Mode::Known(b, _) = &self.mode else {
+            return Err(std::io::Error::other("this Mac's settings cannot be used"));
+        };
+        let mut new = b.clone();
+        change(&mut new);
+        if new.role != b.role {
+            return Err(std::io::Error::other("only `take_role` changes the role"));
+        }
+        i.on_disk(self, || keep::save(&i.with.home, &new))?;
+        if let Mode::Known(b, _) = &mut self.mode {
+            *b = new;
+        }
+        Ok(())
+    }
+}
+
+/// What was so when saving began.
+struct Before {
+    shown: Option<LinkStatus>,
+    is_free: bool,
+}
+
+/// For what can take seconds: a busy disk, or the lock of somebody who waits for it. The link has two threads, and what else they do
+/// goes on meanwhile.
+fn aside<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor::MultiThread};
+    match Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
+struct Inner {
+    with: With,
+    state: Mutex<State>,
+    /// Only while something is written to the disk.
+    before: Mutex<Option<Before>>,
+    /// Only once something needs the network.
+    runtime: OnceLock<tokio::runtime::Runtime>,
+    /// Tasks that hold a socket.
+    running: AtomicUsize,
+    /// The Mac has woken up.
+    woke: Notify,
+}
+
+/// The link of this app. The menu holds one.
+#[derive(Clone)]
+pub struct Link(Arc<Inner>);
+
+/// Goes on while the Mac sleeps.
+fn now() -> Duration {
+    Time::now().all
+}
+
+impl Link {
+    /// The link of an app. A test copy has another port, so that it is never taken for the real one.
+    pub(crate) fn of(config: &Config, tools: &Arc<Supervisor>) -> Link {
+        let port = std::env::var("MILLRYTE_LINK_PORT").ok();
+        let port = port.and_then(|p| p.parse().ok()).unwrap_or(PORT + 1);
+        let tools = Arc::downgrade(tools);
+        Link::start(With {
+            home: config.home.clone(),
+            real: config.real,
+            port: if config.real { PORT } else { port },
+            pace: Pace::default(),
+            near: find::at_home,
+            name: Box::new(find::my_name),
+            tools: Box::new(move || {
+                let all = tools.upgrade().map(|t| t.status().tools);
+                let all = all.unwrap_or_default().into_iter();
+                all.filter_map(|t| Some((t.name, t.version?))).collect()
+            }),
+        })
+    }
+
+    /// Reads what is kept, and takes up from there. In normal mode that is nothing at all.
+    pub fn start(with: With) -> Link {
+        let mode = match keep::load(&with.home, &with.name) {
+            Ok(Found::Nothing) => Mode::Normal,
+            Ok(Found::Good(b, k)) => Mode::Known(b, k),
+            Ok(Found::JoinAgain(b)) => Mode::JoinAgain(b),
+            Err(e) => {
+                crate::tell!("millryte: no link to other Macs: {e}");
+                Mode::Broken(e.to_string())
+            }
+        };
+        let link = Link(Arc::new(Inner {
+            with,
+            state: Mutex::new(State {
+                mode,
+                window: None,
+                asking: vec![],
+                tickets: 0,
+                lettings: 0,
+                joins: 0,
+                up: None,
+                unsaved: false,
+                hears: watch::Sender::new(false),
+                stop_greeting: None,
+                open: BTreeMap::new(),
+                joining: None,
+                same: None,
+                link: LinkState::Connecting,
+                stop_listening: None,
+                stop_link: None,
+                port_wrong: None,
+                wrong: None,
+            }),
+            before: Mutex::new(None),
+            runtime: OnceLock::new(),
+            running: AtomicUsize::new(0),
+            woke: Notify::new(),
+        }));
+        {
+            let mut s = link.0.lock();
+            link.0.called(&mut s);
+            link.0.settle(&mut s);
+        }
+        link
+    }
+
+    /// Never waits for the disk: see `Inner::on_disk`.
+    pub fn status(&self) -> Option<LinkStatus> {
+        self.0.look(State::shown, |b| b.shown.clone())
+    }
+
+    /// Whether this Mac may let others in or join one now. The menu offers it only then.
+    pub fn is_free(&self) -> bool {
+        self.0.look(State::is_free, |b| b.is_free)
+    }
+
+    /// Runs `f` only if this Mac is still approved, and as one step with that: it cannot be removed before `f` has ended. `f` gets its
+    /// name and whether it may sign off. For the number of a call, which has to be noted in that step.
+    pub fn while_approved<T>(&self, id: &str, f: impl FnOnce(&keep::Mac) -> T) -> Option<T> {
+        let s = self.0.lock();
+        if !s.approved(id) {
+            return None;
+        }
+        let mac = s.book()?.macs.iter().find(|m| m.id == id)?;
+        Some(f(mac))
+    }
+
+    /// Ends everything that this link has open, and says goodbye. For the end of the app: the others then know at once.
+    pub fn shut_down(&self) {
+        let mut s = self.0.lock();
+        let stops = [
+            s.stop_listening.take(),
+            s.stop_greeting.take(),
+            s.stop_link.take(),
+        ];
+        stops.iter().flatten().for_each(|stop| stop.notify_one());
+        // Nothing starts again.
+        s.mode = Mode::Broken("Millryte is ending".into());
+        drop(s);
+        if let Some(r) = self.0.runtime.get() {
+            let all_gone = async {
+                while self.0.running.load(SeqCst) > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            r.block_on(async { tokio::time::timeout(Duration::from_secs(1), all_gone).await })
+                .ok();
+        }
+    }
+
+    /// As when the Mac has woken up. For tests, which cannot put it to sleep.
+    pub fn woke(&self) {
+        self.0.woke.notify_waiters();
+    }
+
+    /// Put away what did not work, once the user has seen it.
+    pub fn seen(&self) {
+        let mut s = self.0.lock();
+        s.wrong = None;
+        if matches!(s.joining, Some(Joining::Failed { .. })) {
+            s.joining = None;
+        }
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // The last one to hold it can be a task of its own, and a runtime that ends there panics.
+        if let Some(r) = self.runtime.take() {
+            r.shutdown_background();
+        }
+    }
+}
+
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        match self.state.try_lock() {
+            Ok(s) => s,
+            Err(_) => aside(|| self.state.lock().unwrap()),
+        }
+    }
+
+    /// Everything that is written with the lock held goes through here. The lock stays, so that checking and writing are one step, and
+    /// `look` answers meanwhile.
+    fn on_disk<T>(&self, s: &State, write: impl FnOnce() -> T) -> T {
+        *self.before.lock().unwrap() = Some(Before {
+            shown: s.shown(),
+            is_free: s.is_free(),
+        });
+        let done = write();
+        *self.before.lock().unwrap() = None;
+        done
+    }
+
+    /// What is so now, or while something is being saved, what was so when that began. The menu stands still if this waits for the disk.
+    fn look<T>(&self, now: impl Fn(&State) -> T, before: impl Fn(&Before) -> T) -> T {
+        loop {
+            match self.state.try_lock() {
+                Ok(s) => return now(&s),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Poisoned(_)) => return now(&self.lock()),
+            }
+            if let Some(b) = &*self.before.lock().unwrap() {
+                return before(b);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// **The only place where this Mac's role changes**: it has joined another one, or uses its own records again. On the disk first, and
+    /// nothing has changed if that fails. DEV-1994 puts around this what the tools need: they are stopped, and the update waits.
+    fn take_role(self: &Arc<Self>, s: &mut State, b: Book, key: Key) -> std::io::Result<()> {
+        self.on_disk(s, || keep::save(&self.with.home, &b))?;
+        // Joined to the same Mac again: it has just approved this one, so nobody leaves.
+        let same = |r: &keep::Records| b.records.as_ref().is_some_and(|n| n.id == r.id);
+        let stays = s.book().and_then(|b| b.records.as_ref()).is_some_and(same);
+        let why = if stays {
+            wire::why::DONE
+        } else {
+            wire::why::LEFT
+        };
+        s.mode = Mode::Known(Box::new(b), key);
+        s.joining = None;
+        s.same = None;
+        // Said before the task that holds it ends: that one says only that it is done, and the other Mac would keep this one on its list.
+        if let Some(c) = s.up.take() {
+            c.close(wire::code(why), b"");
+        }
+        // What kept it connected to the one before.
+        if let Some(old) = s.stop_link.take() {
+            old.notify_one();
+        }
+        Ok(())
+    }
+
+    /// The name in `mac.json` stands on what this Mac's agents write, so it follows the one in System Settings.
+    fn called(&self, s: &mut State) {
+        // In normal mode macOS is not even asked.
+        if !matches!(s.mode, Mode::Known(..)) {
+            return;
+        }
+        let name = (self.with.name)();
+        if matches!(&s.mode, Mode::Known(b, _) if b.name != name) {
+            if let Err(e) = s.keep(self, |b| b.name = name) {
+                crate::tell!("millryte: this Mac's new name is not saved: {e}");
+            }
+        }
+    }
+
+    /// Makes what runs fit the state. After every change, and with the lock that the change was made under.
+    fn settle(self: &Arc<Self>, s: &mut State) {
+        match (s.listens(), &s.stop_listening) {
+            (true, None) => {
+                let stop = Arc::new(Notify::new());
+                s.stop_listening = Some(stop.clone());
+                self.spawn(records::listen(self.clone(), stop));
+            }
+            (false, Some(stop)) => {
+                stop.notify_one();
+                s.stop_listening = None;
+                s.hears.send_replace(false);
+                s.port_wrong = None;
+            }
+            _ => {}
+        }
+        match (s.window.is_some(), &s.stop_greeting) {
+            (true, None) => {
+                let stop = Arc::new(Notify::new());
+                s.stop_greeting = Some(stop.clone());
+                self.spawn(records::greet(self.clone(), stop));
+            }
+            (false, Some(stop)) => {
+                stop.notify_one();
+                s.stop_greeting = None;
+                // With the other socket open, only this one can have been the reason.
+                if *s.hears.borrow() {
+                    s.port_wrong = None;
+                }
+            }
+            _ => {}
+        }
+        let wants = matches!(&s.mode, Mode::Known(b, _) if b.role == Role::Joined);
+        match (wants, &s.stop_link) {
+            (true, None) => {
+                let stop = Arc::new(Notify::new());
+                s.stop_link = Some(stop.clone());
+                s.link = LinkState::Connecting;
+                self.spawn(joined::stay(self.clone(), stop));
+            }
+            (false, Some(stop)) => {
+                stop.notify_one();
+                s.stop_link = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn spawn(self: &Arc<Self>, f: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut first = false;
+        let r = self.runtime.get_or_init(|| {
+            first = true;
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("link")
+                .enable_all()
+                .build()
+                // As with any thread of the app: without it, macOS starts the app again.
+                .expect("no threads for the link")
+        });
+        if first {
+            r.spawn(each_second(Arc::downgrade(self)));
+        }
+        self.running.fetch_add(1, SeqCst);
+        let i = self.clone();
+        r.spawn(async move {
+            f.await;
+            i.running.fetch_sub(1, SeqCst);
+        });
+    }
+
+    fn hello(&self, host: Option<String>) -> wire::Hello {
+        wire::Hello {
+            speaks: self.speaks(),
+            millryte: crate::version(),
+            tools: (self.with.tools)(),
+            host,
+        }
+    }
+
+    /// In a test, this Mac can be from another time.
+    fn speaks(&self) -> wire::Speaks {
+        #[cfg(debug_assertions)]
+        if !self.with.real {
+            let said = std::fs::read(self.with.home.join("test-speaks")).ok();
+            if let Some(s) = said.and_then(|t| serde_json::from_slice(&t).ok()) {
+                return s;
+            }
+        }
+        wire::SPEAKS
+    }
+
+    /// The one place where a socket for the link is made. With a port it also lets others in: those that are approved, and anybody while
+    /// the user lets a Mac join. Everybody else is refused in the handshake, before anything of theirs is looked at.
+    fn endpoint(self: &Arc<Self>, key: Key, port: Option<u16>) -> Result<Endpoint, String> {
+        let me = Arc::downgrade(self);
+        // The handshake asks this with a lock of its own connection held. Under our lock only connections that are made are touched.
+        let may = move |id: &Id| {
+            let Some(i) = me.upgrade() else {
+                return Lets::NotNow;
+            };
+            let s = i.lock();
+            match s.window {
+                Some(_) => Lets::In,
+                None => s.lets(&wire::hex(id.as_bytes())),
+            }
+        };
+        let lets = port.map(|_| (&[wire::JOIN, wire::LINK][..], Arc::new(may) as Arc<_>));
+        Endpoint::new(key, port.unwrap_or(0), self.with.pace.silence, lets)
+    }
+}
+
+/// Ends what has waited too long, and notices that the Mac was asleep.
+async fn each_second(link: std::sync::Weak<Inner>) {
+    let mut last = Time::now();
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Some(i) = link.upgrade() else { return };
+        let time = Time::now();
+        if time.slept_since(last) {
+            i.woke.notify_waiters();
+        }
+        last = time;
+        let mut s = i.lock();
+        let s = &mut *s;
+        if s.window.as_ref().is_some_and(|w| w.until <= time.all) {
+            s.window = None;
+        }
+        s.asking.retain(|a| a.until > time.all);
+        if s.unsaved && s.keep(&i, |_| {}).is_ok() {
+            s.unsaved = false;
+            s.wrong = None;
+        }
+        i.settle(s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_but_take_role_changes_the_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = Link::start(With {
+            home: dir.path().into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(BTreeMap::new),
+        });
+        let mut s = link.0.lock();
+        let (b, k) = keep::begin(dir.path(), "Mac").unwrap();
+        s.mode = Mode::Known(Box::new(b), k);
+        s.keep(&link.0, |b| b.name = "New".into()).unwrap();
+        assert!(s.keep(&link.0, |b| b.role = Role::Joined).is_err());
+        assert_eq!(s.role(), Role::Records);
+        let kept: Book =
+            serde_json::from_slice(&std::fs::read(keep::file(dir.path())).unwrap()).unwrap();
+        assert_eq!((kept.role, kept.name.as_str()), (Role::Records, "New"));
+    }
+
+    /// Saving can take seconds. `status` and the greeting go on, also with more tasks waiting for the lock than the link has threads.
+    #[test]
+    fn nothing_but_a_change_waits_for_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let link = Link::start(With {
+            home: dir.path().into(),
+            real: false,
+            port,
+            pace: Pace::default(),
+            near: |_| true,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(BTreeMap::new),
+        });
+        link.let_join();
+        let greeting = || {
+            let mut text = String::new();
+            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            std::io::Read::read_to_string(&mut c, &mut text).ok()?;
+            Some(text)
+        };
+        while greeting().is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let was = link.status();
+        let (end, wait) = std::sync::mpsc::channel::<()>();
+        let (begun, begins) = std::sync::mpsc::channel();
+        let saving = link.clone();
+        let saves = std::thread::spawn(move || {
+            let s = saving.0.lock();
+            saving.0.on_disk(&s, || {
+                begun.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(20));
+            });
+        });
+        begins.recv().unwrap();
+        for _ in 0..4 {
+            let i = link.0.clone();
+            link.0.spawn(async move { drop(i.lock()) });
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let t = std::time::Instant::now();
+        assert_eq!(link.status(), was);
+        assert!(link.is_free());
+        assert!(greeting().is_some_and(|g| g.contains("millryte")));
+        assert!(t.elapsed() < Duration::from_secs(5), "it has waited");
+        end.send(()).unwrap();
+        saves.join().unwrap();
+        link.shut_down();
+    }
+
+    #[test]
+    fn a_new_name_is_known_when_the_next_mac_may_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = Arc::new(Mutex::new("Old"));
+        let its = name.clone();
+        let link = Link::start(With {
+            home: dir.path().into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(move || its.lock().unwrap().to_string()),
+            tools: Box::new(BTreeMap::new),
+        });
+        let named = || link.0.lock().book().map(|b| b.name.clone());
+        link.let_join();
+        assert_eq!(named().as_deref(), Some("Old"));
+        link.stop_letting();
+        *name.lock().unwrap() = "New";
+        link.let_join();
+        assert_eq!(named().as_deref(), Some("New"));
+        link.shut_down();
+    }
+
+    /// The other Mac takes "not approved" to mean that it was removed. Nobody says it who does not know the list.
+    #[test]
+    fn only_a_mac_that_knows_its_list_says_not_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = Link::start(With {
+            home: dir.path().into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(BTreeMap::new),
+        });
+        let (mut b, k) = keep::begin(dir.path(), "Mac").unwrap();
+        let id = wire::hex(Key::generate().public().as_bytes());
+        b.macs.push(keep::Mac {
+            id: id.clone(),
+            name: "Laptop".into(),
+            sign_off: false,
+            more: Default::default(),
+        });
+        let lets = |mode: Mode, id: &str| {
+            let mut s = link.0.lock();
+            s.mode = mode;
+            s.lets(id)
+        };
+        let known = || Mode::Known(Box::new(b.clone()), k.clone());
+        assert_eq!(lets(known(), &id), Lets::In);
+        assert_eq!(lets(known(), &"00".repeat(32)), Lets::NotApproved);
+        assert_eq!(lets(Mode::Normal, &id), Lets::NotNow);
+        assert_eq!(lets(Mode::Broken("x".into()), &id), Lets::NotNow);
+        let mut joined = b.clone();
+        joined.role = Role::Joined;
+        let joined = Mode::Known(Box::new(joined), k.clone());
+        assert_eq!(lets(joined, &id), Lets::NotNow);
+        // Quitting.
+        lets(known(), &id);
+        link.shut_down();
+        assert_eq!(link.0.lock().lets(&id), Lets::NotNow);
+    }
+
+    #[test]
+    fn a_mac_on_its_own_is_not_even_asked_for_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = Link::start(With {
+            home: dir.path().into(),
+            real: true,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| panic!("nobody is to hear it")),
+            tools: Box::new(|| panic!("nobody is to hear them")),
+        });
+        assert_eq!(link.status(), None);
+        link.shut_down();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}

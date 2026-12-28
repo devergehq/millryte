@@ -10,6 +10,7 @@ pub mod env;
 pub mod health;
 pub mod hosts;
 pub mod http;
+pub mod link;
 pub mod links;
 pub mod offer;
 pub mod place;

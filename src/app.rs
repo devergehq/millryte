@@ -3,6 +3,7 @@
 use crate::commands;
 use crate::config::{Config, Timing, ToolConfig};
 use crate::control;
+use crate::link::Link;
 use crate::status::{self, Notice, ToolStatus};
 use crate::supervisor::Supervisor;
 use crate::update::again::{Again, Seen, Went, NO_PROCESS};
@@ -99,6 +100,7 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
     match start {
         // The update is over but for its helper, which only has to go away.
         Start::Go => {
+            tools.on_link(Link::of(config, &tools));
             say_the_end(&home, &table, &tools);
             if let Some(w) = watch {
                 std::thread::spawn(move || {
@@ -122,12 +124,14 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
                     w.tidy();
                 });
             }
-            let tools = tools.clone();
+            let (tools, config) = (tools.clone(), config.clone());
             std::thread::spawn(move || {
                 update::verdict(&home, |t| {
                     tools.say(Some(Notice::from_helper(t, |n| tools.title(n))));
                 });
                 tools.accept_changes();
+                // Not before: the version before this one may come back, and nobody else is to see this one until then.
+                tools.on_link(Link::of(&config, &tools));
                 say_the_end(&home, &table, &tools);
             });
         }
