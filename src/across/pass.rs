@@ -501,6 +501,59 @@ mod tests {
         (home, heard)
     }
 
+    /// The other Mac takes a stop and never answers it. Only then the call says more than fits in between.
+    struct Deaf {
+        says: Mutex<std::sync::mpsc::Sender<&'static str>>,
+        stops: Arc<Mutex<Vec<UnixStream>>>,
+    }
+
+    impl Road for Deaf {
+        fn open(&self) -> std::result::Result<Box<dyn Stream>, Refused> {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let (says, stops) = (self.says.lock().unwrap().clone(), self.stops.clone());
+            std::thread::spawn(move || {
+                let mut line = vec![];
+                let _ = BufReader::new(&theirs).read_until(b'\n', &mut line);
+                if line.starts_with(b"{\"stop\"") {
+                    stops.lock().unwrap().push(theirs);
+                    return;
+                }
+                says.send("came").unwrap();
+                let start = Instant::now();
+                while stops.lock().unwrap().is_empty() && start.elapsed() < SAYS {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let limit = Some(Duration::from_secs(5));
+                theirs.set_write_timeout(limit).unwrap();
+                let all = &mut std::io::repeat(b'a').take(8 << 20);
+                let _ = says.send(match std::io::copy(all, &mut &theirs) {
+                    Err(e) if e.kind() == ErrorKind::BrokenPipe => "given back",
+                    _ => "kept",
+                });
+            });
+            Ok(Box::new(Socket(ours)))
+        }
+    }
+
+    #[test]
+    fn a_stream_that_nobody_reads_is_given_back_before_the_stop_has_arrived() {
+        let (says, heard) = std::sync::mpsc::channel();
+        let stops = Arc::new(Mutex::new(vec![]));
+        let home = tempfile::tempdir().unwrap();
+        let road = Deaf {
+            says: Mutex::new(says),
+            stops: stops.clone(),
+        };
+        serve(home.path(), Arc::new(hello), Arc::new(road)).unwrap();
+        let next = || heard.recv_timeout(2 * SAYS).unwrap();
+        let c = send(&home, &format!("fits\n{}\n", say(1, "a")));
+        assert_eq!(next(), "came");
+        drop(c);
+        let became = next();
+        assert_eq!(stops.lock().unwrap().drain(..).count(), 1);
+        assert_eq!(became, "given back");
+    }
+
     /// Only the first time, or the way of the stop would count as well.
     struct Slow(Ear, AtomicBool);
 
