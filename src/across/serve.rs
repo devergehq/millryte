@@ -258,8 +258,11 @@ impl<A: Approved + Sync> Records<A> {
         if self.macs.while_approved(mac, |_| ()).is_none() {
             return send(refused(not_approved()));
         }
-        // Before anything is made of it. One that cannot be read is refused by the check.
-        let takes = check::weight(&line).unwrap_or_default();
+        // Before anything is made of it. Without a weight it goes no further.
+        let takes = match check::weight(&line) {
+            Ok(takes) => takes,
+            Err(r) => return send(refused(r)),
+        };
         if takes > READ {
             let why = "The call has too many small parts, and is too large with them";
             return send(refused(Refused::new(Code::TooLarge, why)));

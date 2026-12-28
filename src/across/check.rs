@@ -184,9 +184,10 @@ impl<'de> Deserialize<'de> for Name {
     }
 }
 
-/// How much a call takes here once it is read. `None` if it cannot be read, and then the check refuses it. It is asked for before that, so
-/// that nothing large is ever made of a small line.
-pub(super) fn weight(line: &[u8]) -> Option<usize> {
+/// How much a call takes here once it is read. **Only one that has a weight may go on to the check**, so that nothing large is ever made of a
+/// small line.
+pub(super) fn weight(line: &[u8]) -> Result<usize, Refused> {
+    fits(line)?;
     #[derive(Deserialize)]
     struct Heavy {
         #[serde(default)]
@@ -194,9 +195,20 @@ pub(super) fn weight(line: &[u8]) -> Option<usize> {
         #[serde(default)]
         arguments: Weight,
     }
-    let Line(_, all) = serde_json::from_slice::<Line<Heavy>>(line).ok()?;
+    let Line(_, all) = serde_json::from_slice::<Line<Heavy>>(line).map_err(unreadable)?;
     // All other fields together are texts, and no longer than the line.
-    Some(line.len() + all.args.0 + all.arguments.0)
+    Ok(line.len() + all.args.0 + all.arguments.0)
+}
+
+fn fits(line: &[u8]) -> Result<(), Refused> {
+    if line.len() > LINE {
+        return Err(Refused::new(Code::TooLarge, "The call is too large"));
+    }
+    Ok(())
+}
+
+fn unreadable(_: serde_json::Error) -> Refused {
+    malformed("The call cannot be read")
 }
 
 /// What kind of line it is. `None` if it cannot be read.
@@ -519,16 +531,13 @@ fn no_files() -> Refused {
 }
 
 fn read(line: &[u8]) -> Result<Call, Refused> {
-    if line.len() > LINE {
-        return Err(Refused::new(Code::TooLarge, "The call is too large"));
-    }
-    let cannot = |_| malformed("The call cannot be read");
-    let Line(kind, _) = serde_json::from_slice::<Line<IgnoredAny>>(line).map_err(cannot)?;
+    fits(line)?;
+    let Line(kind, _) = serde_json::from_slice::<Line<IgnoredAny>>(line).map_err(unreadable)?;
     if kind != "call" {
         let why = "This kind of exchange is not known here";
         return Err(Refused::new(Code::UnknownKind, why));
     }
-    let Line(_, call) = serde_json::from_slice::<Line<Call>>(line).map_err(cannot)?;
+    let Line(_, call) = serde_json::from_slice::<Line<Call>>(line).map_err(unreadable)?;
     if !is_number(&call.number) {
         return Err(malformed("The number of the call cannot be read"));
     }
@@ -684,8 +693,27 @@ mod tests {
         assert!(of(r#"[{"":0}]"#) >= 4 * VALUE + 11 * (24 + VALUE));
         assert!(of(r#"{"a":"b"}"#) > of(r#"{"":0}"#));
         let tool = r#"{"call":{"arguments":[1]}}"#;
-        assert_eq!(weight(tool.as_bytes()), Some(tool.len() + 4 * VALUE));
-        assert_eq!(weight(b"[]"), None);
+        assert_eq!(weight(tool.as_bytes()).unwrap(), tool.len() + 4 * VALUE);
+    }
+
+    #[test]
+    fn only_a_line_that_can_be_read_has_a_weight() {
+        for line in [
+            "[]",
+            r#"{"call":[]}"#,
+            r#"{"call":{"args":[1]}"#,
+            r#"{"call":{"args":[1],"args":[]}}"#,
+            r#"{"call":{"arguments":[1],"arguments":[]}}"#,
+            r#"{"call":{"args":[1]},"call":{}}"#,
+        ] {
+            assert_eq!(
+                weight(line.as_bytes()).unwrap_err().code,
+                Code::Malformed,
+                "{line}"
+            );
+        }
+        let long = " ".repeat(LINE + 1);
+        assert_eq!(weight(long.as_bytes()).unwrap_err().code, Code::TooLarge);
     }
 
     #[track_caller]

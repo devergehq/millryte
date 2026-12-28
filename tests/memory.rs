@@ -7,9 +7,11 @@ use millryte::across::link::Socket;
 use millryte::across::run::{Runner, Tool};
 use millryte::across::serve::Records;
 use serde_json::{json, Value};
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,6 +44,42 @@ fn in_use() -> usize {
     // Of all zones together.
     unsafe { malloc_zone_statistics(std::ptr::null(), &mut s) };
     s.in_use
+}
+
+/// Counts what Rust asks for, to know the most that was there at one time. What is given back at once does not show in `in_use`.
+struct Counts;
+static NOW: AtomicUsize = AtomicUsize::new(0);
+static MOST: AtomicUsize = AtomicUsize::new(0);
+
+fn more(n: usize) {
+    MOST.fetch_max(NOW.fetch_add(n, SeqCst) + n, SeqCst);
+}
+
+unsafe impl GlobalAlloc for Counts {
+    unsafe fn alloc(&self, of: Layout) -> *mut u8 {
+        more(of.size());
+        System.alloc(of)
+    }
+    unsafe fn dealloc(&self, at: *mut u8, of: Layout) {
+        NOW.fetch_sub(of.size(), SeqCst);
+        System.dealloc(at, of)
+    }
+    unsafe fn realloc(&self, at: *mut u8, of: Layout, size: usize) -> *mut u8 {
+        more(size);
+        NOW.fetch_sub(of.size(), SeqCst);
+        System.realloc(at, of, size)
+    }
+}
+
+#[global_allocator]
+static ALL: Counts = Counts;
+
+/// The most that was there at one time while `f` ran, beyond what was there before.
+fn most(f: impl FnOnce()) -> usize {
+    let before = NOW.load(SeqCst);
+    MOST.store(before, SeqCst);
+    f();
+    MOST.load(SeqCst).saturating_sub(before)
 }
 
 struct Place {
@@ -161,6 +199,18 @@ fn one_mac_can_only_take_so_much_memory() {
     waits.iter().for_each(|s| assert!(!line(s).is_empty()));
     drop((waits, all));
 
+    // Whatever is in a line, not much is made of it before it is weighed.
+    let parts = Value::from(small()).to_string();
+    let read = [("args", format!("[{parts}]")), ("arguments", parts)].map(|(of, parts)| {
+        let line = format!(r#"{{"call":{{"number":"1","{of}":{parts},"{of}":[]}}}}"#);
+        assert!(
+            line.len() > MB * 9 / 10 && line.len() < MB,
+            "{}",
+            line.len()
+        );
+        most(|| assert!(self::line(&p.says(&line)).contains("malformed")))
+    });
+
     // Many ask for one large answer, and none reads more of it than its first line.
     const LARGE: usize = 16 * MB;
     let of = json!({ "kind": "command", "command": "say", "args": [["", format!("head -c {LARGE} /dev/zero")]] });
@@ -183,6 +233,11 @@ fn one_mac_can_only_take_so_much_memory() {
         "40 that read an answer of 16 MB slowly: {} KB",
         answers / 1024
     );
+    println!(
+        "The most while a line of 1 MB is read: {} KB",
+        read[0].max(read[1]) / 1024
+    );
+    assert!(read.iter().all(|n| *n < 8 * MB), "{read:?}");
     assert!(unknown < 2 * MB, "{unknown}");
     assert!(known < 32 * MB, "{known}");
     assert!(answers < 8 * MB, "{answers}");

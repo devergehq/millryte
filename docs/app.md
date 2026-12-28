@@ -223,9 +223,13 @@ the link to the app, and notices a command that was replaced. Nothing puts the c
 | The app ends | No new call is taken. What waits is ended, and the others get five seconds. Their answers go out, for a second at most, and only then the connections are closed. The tools stop at the same time |
 
 **What one approved Mac can make this one hold** is limited in `serve.rs`, also for a Mac that keeps to no agreement: 512 streams, each
-with a line of 64 KB, 8 of them with one of 1 MB, 32 MB for calls once they are read, and 64 KB of an answer for each stream. An answer is
-in `calls.db` in pieces of that size and is never read as a whole. `tests/memory.rs` measures it. What the running commands have said so far
-comes on top.
+with a line of 64 KB, 8 of them with one of 1 MB, 32 MB for calls once they are read, and 64 KB of an answer for each stream. A call is
+weighed before anything is made of it, and one that cannot be weighed is refused. An answer is in `calls.db` in pieces of that size and is
+never read as a whole. `tests/memory.rs` measures it.
+
+Two things come on top. The link holds up to 64 MB for each connection that has arrived and that nobody has read yet (`UNREAD_IN_ALL` in
+`src/link/net.rs`), and about 10 MB that is sent and not confirmed yet, which is what `quinn` allows by itself. A Mac has one connection: a
+new one closes the one before. And there is what the running commands have said so far.
 
 ### An agent's connection
 
