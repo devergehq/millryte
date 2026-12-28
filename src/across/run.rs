@@ -901,11 +901,13 @@ pub(super) mod tests {
         (dir, r)
     }
 
-    /// With its Floor as Review Desk, too, which takes files.
+    /// With its Floor as the two desks, too, which take files.
     pub(in crate::across) fn runner_with_a_desk() -> (tempfile::TempDir, Runner) {
         let (dir, mut r) = runner();
-        let desk = tools_in(dir.path()).remove("floor").unwrap();
-        r.tools.insert("review-desk".into(), desk);
+        for name in ["review-desk", "drafting-desk"] {
+            let desk = tools_in(dir.path()).remove("floor").unwrap();
+            r.tools.insert(name.into(), desk);
+        }
         (dir, r)
     }
 

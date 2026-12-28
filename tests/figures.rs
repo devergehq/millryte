@@ -97,6 +97,36 @@ fn a_picture_is_sent_from_the_allowed_places_only() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// With a text for each that says what is wrong.
+#[test]
+fn one_that_is_too_large_and_one_that_is_no_file_say_so_and_nobody_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("large.png"), holds("large png")).unwrap();
+    std::fs::create_dir(root.join("folder.png")).unwrap();
+    let pipe = std::ffi::CString::new(root.join("pipe.png").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let places = Places {
+        folder: root.join("work"),
+        home: Some(root.join("home")),
+        temporary: vec![root.clone()],
+    };
+    for (name, says) in [
+        ("large.png", "is larger than 8 MiB"),
+        ("folder.png", "is not a plain file"),
+        ("pipe.png", "is not a plain file"),
+    ] {
+        let path = root.join(name).to_str().unwrap().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (at, places) = (path.clone(), places.clone());
+        // Whoever opens a pipe the usual way waits for its other end.
+        std::thread::spawn(move || tx.send(figures::read(&at, &places)));
+        let got = rx.recv_timeout(std::time::Duration::from_secs(20));
+        let no = got.expect("it waits").unwrap_err();
+        assert_eq!(no, format!("`{path}` {says}"));
+    }
+}
+
 #[test]
 fn without_a_home_folder_no_picture_is_sent() {
     let dir = tempfile::tempdir().unwrap();

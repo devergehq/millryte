@@ -328,9 +328,10 @@ impl<A: Approved + Sync> Records<A> {
     }
 
     /// **A number that is known gets its own answer, whatever is wrong with this call:** it can have run before, and then nobody may hear that
-    /// nothing was done.
+    /// nothing was done. Files can take long to arrive, so a Mac that is not approved any more is told apart here once more.
     fn refuse(&self, mac: &str, line: &[u8], stream: &mut Reader, r: Refused) {
-        let number = check::number_in(line).filter(|_| r.code != Code::NotApproved);
+        let approved = self.macs.while_approved(mac, |_| ());
+        let number = approved.and_then(|()| check::number_in(line));
         let known = number.and_then(|n| Some((self.runner.calls.knows(mac, &n)?, n)));
         let said = match known {
             Some((became, number)) => self.answer(mac, &number, became),
@@ -830,6 +831,102 @@ pub(super) mod tests {
         assert_eq!(p.starts(), 0);
     }
 
+    /// Its time counts from when its call arrived, also after the pictures are there.
+    #[test]
+    fn a_tool_with_pictures_starts_only_while_the_agent_waits() {
+        let p = Place::with_a_desk();
+        // As while an update goes on.
+        p.write("home/journal.json", "not to be read");
+        let mut s = p.open(LAPTOP);
+        let call = json!({ "call": { "number": number_of(1), "kind": "tool", "tool": "drafting-desk", "command": "drafting_add",
+            "arguments": { "session": "a", "figures": [{ "png": { "file": 0 } }] }, "stdin": null, "start_within": 4,
+            "from": { "session": "a" }, "files": [{ "name": "a.png", "size": 4, "modified": 1 }] } });
+        let start = Instant::now();
+        s.write_all(format!("{call}\n").as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        s.write_all(b"four").unwrap();
+        let mut said = String::new();
+        BufReader::new(&s).read_line(&mut said).unwrap();
+        let said: Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(said["refused"]["code"], "updating", "{said}");
+        let text = said["refused"]["text"].as_str().unwrap();
+        assert!(!text.contains("figure add"), "they were there: {text}");
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(p.starts(), 0);
+    }
+
+    /// Or the answer would have only what was left for the pictures.
+    #[test]
+    fn after_the_pictures_the_link_has_its_usual_time() {
+        struct Limits(&'static [u8], Arc<Mutex<Vec<Duration>>>);
+        impl Read for Limits {
+            fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(to)
+            }
+        }
+        impl Write for Limits {
+            fn write(&mut self, all: &[u8]) -> std::io::Result<usize> {
+                Ok(all.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Stream for Limits {
+            fn finish(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn limit(&mut self, limit: Option<Duration>) -> std::io::Result<()> {
+                self.1.lock().unwrap().push(limit.unwrap());
+                Ok(())
+            }
+        }
+        let limits = Arc::default();
+        let mut from: Reader = BufReader::new(Box::new(Limits(b"four", Arc::clone(&limits))));
+        let mut in_time = InTime {
+            from: &mut from,
+            until: steady() + 2000,
+        };
+        let mut all = [0; 4];
+        in_time.read_exact(&mut all).unwrap();
+        drop(in_time);
+        let limits = limits.lock().unwrap();
+        assert!(limits[0] <= Duration::from_secs(2), "{limits:?}");
+        assert_eq!(limits.last(), Some(&LINK));
+    }
+
+    #[test]
+    fn a_mac_that_is_removed_while_its_files_arrive_hears_nothing_of_earlier_calls() {
+        let p = Place::with_a_desk();
+        let mut call = command(
+            1,
+            "brief put",
+            json!([["--review", "7"], ["--file", { "file": 0 }]]),
+        );
+        call["call"]["tool"] = json!("review-desk");
+        call["call"]["files"] = json!([{ "name": "a.md", "size": 4, "modified": 1 }]);
+        let all = p.raw(LAPTOP, format!("{call}\ntext").as_bytes());
+        assert!(all.starts_with(b"{\"answer\""));
+        let folders = || {
+            std::fs::read_dir(p.dir.path().join("home/calls"))
+                .unwrap()
+                .count()
+        };
+        p.wait(|| folders() == 0);
+        let mut s = p.open(LAPTOP);
+        s.write_all(format!("{call}\nte").as_bytes()).unwrap();
+        p.wait(|| folders() == 1);
+        p.removes_all();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut said = String::new();
+        BufReader::new(&s).read_line(&mut said).unwrap();
+        assert!(said.starts_with("{\"refused\""), "{said}");
+    }
+
     /// Whatever is in the way of its files the second time.
     #[test]
     fn a_call_that_ran_and_comes_again_never_hears_that_nothing_was_done() {
@@ -862,6 +959,8 @@ pub(super) mod tests {
         assert_eq!(p.ask(call.clone()).0["answer"]["state"], "ended");
         call["call"]["kind"] = json!("nothing");
         assert_eq!(p.ask(call).0["answer"]["state"], "ended");
+        // The one before gives its room back only after its answer.
+        p.wait(|| p.records.held.lock().unwrap().get(LAPTOP).is_none());
         let full = Share::of(&p.records.held, LAPTOP, HELD, HELD).unwrap();
         assert_eq!(said(1, "text")["answer"]["state"], "ended");
         assert_eq!(said(3, "text")["refused"]["code"], "unavailable");
