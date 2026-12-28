@@ -5,10 +5,12 @@ use iroh::endpoint::{presets, Connection};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
 use millryte::link::wire::{self, why, Line, Lines};
 use millryte::link::{
-    keep, Asking, Joining, Link, LinkState, LinkStatus, NotJoined, Pace, Update, With,
+    find, keep, words, Asking, Joining, Link, LinkState, LinkStatus, NotJoined, Pace, Update, With,
 };
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+use std::io::Read;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
+use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -21,11 +23,15 @@ const PACE: Pace = Pace {
     again_at_most: Duration::from_millis(400),
 };
 
+/// None twice in this program, and none that macOS gives to a connection by itself (from 49152). Programs that run at once have a
+/// hundred each.
 fn free() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let from = 20000 + (std::process::id() % 270) as u16 * 100;
     loop {
-        let l = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
-        let port = l.local_addr().unwrap().port();
-        if UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok() {
+        let port = from + NEXT.fetch_add(1, Relaxed) % 100;
+        // Also none where a program listens on this one address only: it would get what is meant for the test.
+        if !taken(port) && TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
             return port;
         }
     }
@@ -133,7 +139,7 @@ impl Mac {
     }
 
     fn key(&self) -> SecretKey {
-        match keep::load(self.dir.path()).unwrap() {
+        match keep::load(self.dir.path(), self.name).unwrap() {
             keep::Found::Good(_, k) => k,
             _ => panic!("no key"),
         }
@@ -147,7 +153,12 @@ impl Drop for Mac {
 }
 
 fn start(home: &Path, port: u16, name: &str, pace: Pace) -> Link {
+    start_near(home, port, name, pace, find::at_home)
+}
+
+fn start_near(home: &Path, port: u16, name: &str, pace: Pace, near: fn(Ipv4Addr) -> bool) -> Link {
     Link::start(With {
+        near,
         home: home.into(),
         real: false,
         port,
@@ -300,7 +311,7 @@ fn it_listens_only_while_it_lets_a_mac_join_or_one_is_approved() {
         window: Duration::from_secs(2),
         ..PACE
     };
-    let (hub, mac) = (Mac::with("Studio", quick), Mac::new("Laptop"));
+    let (mut hub, mac) = (Mac::with("Studio", quick), Mac::new("Laptop"));
     hub.link.let_join();
     becomes("does not listen", || taken(hub.port));
     hub.link.stop_letting();
@@ -309,6 +320,9 @@ fn it_listens_only_while_it_lets_a_mac_join_or_one_is_approved() {
     becomes("does not listen", || taken(hub.port));
     becomes("still listens after its time", || !taken(hub.port));
     assert_eq!(hub.link.status(), None);
+    // Now with the usual time: it is the approval that ends the greeting.
+    hub.pace = PACE;
+    hub.restart();
     mac.joins(&hub);
     let id = mac.id();
     std::thread::sleep(Duration::from_secs(3));
@@ -787,6 +801,8 @@ fn a_mac_that_is_a_moment_too_early_still_joins() {
     mac.link.join(&hub.at()).unwrap();
     std::thread::sleep(Duration::from_millis(300));
     hub.link.let_join();
+    let both = || format!("{:#?}\n{:#?}", mac.now(), hub.now());
+    becomes_or("no question", || !hub.now().asking.is_empty(), both);
     assert_eq!(hub.question().number, mac.number());
 }
 
@@ -798,4 +814,162 @@ fn a_name_that_leads_nowhere_and_a_mac_that_lets_nobody_join_are_told_apart() {
     assert!(mac.link.join("example.com").is_err());
     mac.link.seen();
     assert_eq!(mac.link.status(), None);
+}
+
+/// What a listening Mac lets in, seen from this Mac, which is not near then.
+#[test]
+fn only_the_home_network_gets_an_answer() {
+    let mut hub = Mac::new("Studio");
+    hub.link.let_join();
+    let id = greeting(hub.port);
+    hub.link.shut_down();
+    hub.link = start_near(hub.dir.path(), hub.port, "Studio", PACE, |_| false);
+    hub.link.let_join();
+    becomes("does not listen", || {
+        TcpListener::bind((Ipv4Addr::UNSPECIFIED, hub.port)).is_err()
+    });
+    let mut text = String::new();
+    let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, hub.port)).unwrap();
+    let _ = c.read_to_string(&mut text);
+    assert_eq!(text, "", "it gives its key to somebody outside");
+    let s = Stranger::new(SecretKey::generate());
+    let dial = async {
+        let to = EndpointId::from_bytes(&wire::unhex(&id).unwrap()).unwrap();
+        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, hub.port));
+        let to = EndpointAddr::new(to).with_ip_addr(at);
+        tokio::time::timeout(Duration::from_secs(3), s.ep.connect(to, wire::JOIN)).await
+    };
+    assert!(
+        !matches!(s.rt.block_on(dial), Ok(Ok(_))),
+        "it lets somebody outside in"
+    );
+}
+
+#[test]
+fn the_only_mac_that_was_removed_while_away_is_told_what_may_have_happened_and_can_join_again() {
+    let (hub, mut mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    mac.joins(&hub);
+    mac.link.shut_down();
+    hub.link.remove(&mac.id());
+    becomes("still listens", || !taken(hub.port));
+    mac.restart();
+    // Nobody listens there any more, so it cannot know.
+    mac.state(LinkState::CannotReach);
+    let (_, below) = words::joined(&mac.now().joined.unwrap());
+    for says in [
+        "same network",
+        "this Mac was removed there",
+        "join again",
+        "on its own",
+    ] {
+        assert!(below.contains(says), "{below}");
+    }
+    mac.joins(&hub);
+}
+
+#[test]
+fn a_mac_that_was_removed_still_knows_that_after_a_start_without_the_other_one() {
+    let (hub, mut mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    mac.joins(&hub);
+    hub.link.remove(&mac.id());
+    mac.state(LinkState::Removed);
+    hub.link.shut_down();
+    mac.restart();
+    mac.until("not known", |s| {
+        let is = s.joined.as_ref()?.state;
+        assert_ne!(is, LinkState::CannotReach, "it has forgotten that");
+        (is == LinkState::Removed).then_some(())
+    });
+}
+
+#[test]
+fn an_attempt_from_before_the_user_stopped_it_is_no_question_in_the_next_letting() {
+    let hub = Mac::new("Studio");
+    hub.link.let_join();
+    let s = Stranger::new(SecretKey::generate());
+    let (c, mut to) = knocks(&s, &greeting(hub.port), hub.port, "Stranger");
+    // The socket has to stay open for this, so a second letting begins at once.
+    hub.link.let_join();
+    let value = Line::Value(wire::hex(&[7; 32]));
+    s.rt.block_on(wire::send(&mut to, &value)).unwrap();
+    assert_eq!(s.end(&c), why::NOT_JOINING);
+    assert!(hub.now().asking.is_empty());
+}
+
+#[test]
+fn a_name_that_looks_like_an_approved_one_is_pointed_out() {
+    let (hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    mac.joins(&hub);
+    hub.link.let_join();
+    let s = Stranger::new(SecretKey::generate());
+    let (_c, mut to) = knocks(&s, &greeting(hub.port), hub.port, "Laptop.");
+    let value = Line::Value(wire::hex(&[7; 32]));
+    s.rt.block_on(wire::send(&mut to, &value)).unwrap();
+    let q = hub.question();
+    assert_eq!((q.name.as_str(), q.same_name), ("Laptop", true));
+}
+
+#[test]
+fn a_port_that_another_program_has_is_said_also_if_only_the_greeting_needs_it() {
+    let hub = Mac::new("Studio");
+    let other = TcpListener::bind((Ipv4Addr::UNSPECIFIED, hub.port)).unwrap();
+    hub.link.let_join();
+    let wrong = hub.until("not a word", |s| s.wrong.clone());
+    assert_eq!(wrong, words::port_taken(hub.port));
+    drop(other);
+    hub.until("still says so", |s| s.wrong.is_none().then_some(()));
+    greeting(hub.port);
+}
+
+#[test]
+fn removing_a_mac_that_is_on_the_list_twice_removes_it() {
+    let (mut hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    mac.joins(&hub);
+    hub.link.shut_down();
+    let at = keep::file(hub.dir.path());
+    let mut b: keep::Book = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+    b.macs.push(b.macs[0].clone());
+    keep::save(hub.dir.path(), &b).unwrap();
+    hub.restart();
+    hub.until("not back", |s| s.macs[0].connected.then_some(()));
+    hub.link.remove(&mac.id());
+    assert!(hub.now().macs.is_empty());
+    mac.state(LinkState::Removed);
+}
+
+#[test]
+fn the_name_in_the_file_is_the_one_from_now() {
+    let (mut hub, mac) = (Mac::new("Old Studio"), Mac::new("Laptop"));
+    mac.joins(&hub);
+    let named = |m: &Mac| {
+        let b = std::fs::read(keep::file(m.dir.path())).unwrap();
+        serde_json::from_slice::<keep::Book>(&b).unwrap().name
+    };
+    assert_eq!(named(&hub), "Old Studio");
+    hub.name = "Studio";
+    hub.restart();
+    assert_eq!(named(&hub), "Studio");
+    // Copied to another Mac: another hardware id, and a name of its own.
+    hub.link.shut_down();
+    let at = hub.dir.path().join("mac.key");
+    let mut k: serde_json::Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+    k["hardware"] = "another".into();
+    std::fs::write(&at, k.to_string()).unwrap();
+    let before = hub.id();
+    hub.name = "New Studio";
+    hub.restart();
+    assert_ne!(hub.id(), before);
+    assert_eq!(named(&hub), "New Studio");
+}
+
+#[test]
+fn a_mac_that_says_nothing_at_first_is_asked_again() {
+    let (hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    // Takes the connection, and ends it without a word.
+    let busy = TcpListener::bind((Ipv4Addr::UNSPECIFIED, hub.port)).unwrap();
+    mac.link.join(&hub.at()).unwrap();
+    drop(busy.accept().unwrap());
+    drop(busy);
+    hub.link.let_join();
+    assert_eq!(hub.question().number, mac.number());
 }

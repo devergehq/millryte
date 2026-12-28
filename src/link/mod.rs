@@ -96,6 +96,8 @@ pub struct With {
     pub real: bool,
     pub port: u16,
     pub pace: Pace,
+    /// Which addresses are in the home network: `find::at_home`, except in a test.
+    pub near: fn(Ipv4Addr) -> bool,
     /// What this Mac is called. Only asked when another one is to hear it.
     pub name: Box<dyn Fn() -> String + Send + Sync>,
     /// The versions of the tools, for the hello.
@@ -292,6 +294,8 @@ struct State {
     up: Option<Connection>,
     /// A Mac was removed, and that is not on the disk yet.
     unsaved: bool,
+    /// Its socket is open. The greeting waits for that, because it tells another Mac to come now.
+    hears: watch::Sender<bool>,
     /// Ends what listens, or what keeps this Mac connected.
     stop_listening: Option<Arc<Notify>>,
     stop_greeting: Option<Arc<Notify>>,
@@ -340,6 +344,9 @@ impl State {
         };
         let mut new = b.clone();
         change(&mut new);
+        if new.role != b.role {
+            return Err(std::io::Error::other("only `take_role` changes the role"));
+        }
         keep::save(home, &new)?;
         *b = new;
         Ok(())
@@ -377,6 +384,7 @@ impl Link {
             real: config.real,
             port: if config.real { PORT } else { port },
             pace: Pace::default(),
+            near: find::at_home,
             name: Box::new(find::my_name),
             tools: Box::new(move || {
                 let all = tools.upgrade().map(|t| t.status().tools);
@@ -388,7 +396,7 @@ impl Link {
 
     /// Reads what is kept, and takes up from there. In normal mode that is nothing at all.
     pub fn start(with: With) -> Link {
-        let mode = match keep::load(&with.home) {
+        let mode = match keep::load(&with.home, &(with.name)()) {
             Ok(Found::Nothing) => Mode::Normal,
             Ok(Found::Good(b, k)) => Mode::Known(b, k),
             Ok(Found::JoinAgain(b)) => Mode::JoinAgain(b),
@@ -408,6 +416,7 @@ impl Link {
                 joins: 0,
                 up: None,
                 unsaved: false,
+                hears: watch::Sender::new(false),
                 stop_greeting: None,
                 open: BTreeMap::new(),
                 joining: None,
@@ -422,7 +431,11 @@ impl Link {
             running: AtomicUsize::new(0),
             woke: Notify::new(),
         }));
-        link.0.settle(&mut link.0.lock());
+        {
+            let mut s = link.0.lock();
+            link.0.called(&mut s);
+            link.0.settle(&mut s);
+        }
         link
     }
 
@@ -544,6 +557,34 @@ impl Inner {
         self.state.lock().unwrap()
     }
 
+    /// **The only place where this Mac's role changes**: it has joined another one, or uses its own records again. On the disk first, and
+    /// nothing has changed if that fails. DEV-1994 puts around this what the tools need: they are stopped, and the update waits.
+    fn take_role(self: &Arc<Self>, s: &mut State, b: Book, key: SecretKey) -> std::io::Result<()> {
+        keep::save(&self.with.home, &b)?;
+        s.mode = Mode::Known(Box::new(b), key);
+        s.joining = None;
+        s.same = None;
+        // Said before the task that holds it ends: that one says only that it is done, and the other Mac would keep this one on its list.
+        if let Some(c) = s.up.take() {
+            c.close(wire::code(wire::why::LEFT), b"left");
+        }
+        // What kept it connected to the one before.
+        if let Some(old) = s.stop_link.take() {
+            old.notify_one();
+        }
+        Ok(())
+    }
+
+    /// The name in `mac.json` stands on what this Mac's agents write, so it follows the one in System Settings.
+    fn called(&self, s: &mut State) {
+        let name = (self.with.name)();
+        if matches!(&s.mode, Mode::Known(b, _) if b.name != name) {
+            if let Err(e) = s.keep(&self.with.home, |b| b.name = name) {
+                crate::tell!("millryte: this Mac's new name is not saved: {e}");
+            }
+        }
+    }
+
     /// Makes what runs fit the state. After every change, and with the lock that the change was made under.
     fn settle(self: &Arc<Self>, s: &mut State) {
         match (s.listens(), &s.stop_listening) {
@@ -555,6 +596,7 @@ impl Inner {
             (false, Some(stop)) => {
                 stop.notify_one();
                 s.stop_listening = None;
+                s.hears.send_replace(false);
                 s.port_wrong = None;
             }
             _ => {}
@@ -568,6 +610,10 @@ impl Inner {
             (false, Some(stop)) => {
                 stop.notify_one();
                 s.stop_greeting = None;
+                // With the other socket open, only this one can have been the reason.
+                if *s.hears.borrow() {
+                    s.port_wrong = None;
+                }
             }
             _ => {}
         }
@@ -686,5 +732,33 @@ async fn each_second(link: std::sync::Weak<Inner>) {
             s.wrong = None;
         }
         i.settle(s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_but_take_role_changes_the_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = Link::start(With {
+            home: dir.path().into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(BTreeMap::new),
+        });
+        let mut s = link.0.lock();
+        let (b, k) = keep::begin(dir.path(), "Mac").unwrap();
+        s.mode = Mode::Known(Box::new(b), k);
+        s.keep(dir.path(), |b| b.name = "New".into()).unwrap();
+        assert!(s.keep(dir.path(), |b| b.role = Role::Joined).is_err());
+        assert_eq!(s.role(), Role::Records);
+        let kept: Book =
+            serde_json::from_slice(&std::fs::read(keep::file(dir.path())).unwrap()).unwrap();
+        assert_eq!((kept.role, kept.name.as_str()), (Role::Records, "New"));
     }
 }

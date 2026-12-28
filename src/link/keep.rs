@@ -122,6 +122,11 @@ fn safe_folder(home: &Path) -> Result<()> {
     }
 }
 
+/// Nobody else has put it there, and nobody else can read or change it.
+fn only_mine(owner: u32, mode: u32) -> bool {
+    owner == unsafe { libc::geteuid() } && mode & 0o077 == 0
+}
+
 /// Never through a link, and never a file that somebody else can read or has put there. `None` if there is none.
 fn read(at: &Path) -> Result<Option<Vec<u8>>> {
     let open = File::options()
@@ -133,7 +138,7 @@ fn read(at: &Path) -> Result<Option<Vec<u8>>> {
         other => other?,
     };
     let m = f.metadata()?;
-    if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+    if !m.is_file() || !only_mine(m.uid(), m.mode()) {
         return Err(bad("other users can read or change it"));
     }
     let mut all = vec![];
@@ -159,9 +164,18 @@ fn write(at: &Path, text: &[u8]) -> Result<()> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(&new)?;
     f.write_all(text)?;
-    f.sync_all()?;
-    std::fs::rename(&new, at)?;
-    File::open(folder)?.sync_all()
+    let done = || {
+        f.sync_all()?;
+        std::fs::rename(&new, at)?;
+        File::open(folder)?.sync_all()
+    };
+    // Seconds, on a disk that is busy. The link has two threads, and what else they do goes on meanwhile.
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(done)
+        }
+        _ => done(),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -205,7 +219,9 @@ fn book(home: &Path) -> Result<Option<Book>> {
         Role::Records => b.records.is_none(),
     };
     let ids = id(&b.id) && b.macs.iter().all(|m| id(&m.id)) && b.records.iter().all(|r| id(&r.id));
-    if !fits || !ids {
+    // This Mac is never on its own list: whoever comes with its key is no other Mac.
+    let itself = b.macs.iter().any(|m| m.id == b.id);
+    if !fits || !ids || itself {
         return Err(bad("it is not as Millryte writes it"));
     }
     Ok(Some(b))
@@ -220,7 +236,8 @@ fn named(at: PathBuf) -> impl Fn(Error) -> Error {
 }
 
 /// An error means: nobody knows whether this Mac has joined another. Then nothing may be opened, and nothing taken as normal.
-pub fn load(home: &Path) -> Result<Found> {
+/// `name` is what this Mac is called now, for a list that is begun anew.
+pub fn load(home: &Path, name: &str) -> Result<Found> {
     let Some(b) = book(home).map_err(named(file(home)))? else {
         return Ok(Found::Nothing);
     };
@@ -235,7 +252,7 @@ pub fn load(home: &Path) -> Result<Found> {
             crate::tell!("millryte: the list of Macs belongs to another Mac or another key. It is kept as {}", aside.display());
             write(&aside, &serde_json::to_vec_pretty(&b)?)?;
             let k = new_key(home).map_err(named(key_file(home)))?;
-            let mut mine = fresh(&k, &b.name);
+            let mut mine = fresh(&k, name);
             mine.more = b.more;
             save(home, &mine)?;
             Ok(Found::Good(Box::new(mine), k))
@@ -286,7 +303,7 @@ mod tests {
     }
 
     fn good(h: &Path) -> (Book, SecretKey) {
-        match load(h).unwrap() {
+        match load(h, "Now").unwrap() {
             Found::Good(b, k) => (*b, k),
             _ => panic!("not good"),
         }
@@ -327,7 +344,7 @@ mod tests {
     #[test]
     fn both_files_are_for_this_user_only_and_come_back_the_same() {
         let h = home();
-        assert!(matches!(load(h.path()).unwrap(), Found::Nothing));
+        assert!(matches!(load(h.path(), "Now").unwrap(), Found::Nothing));
         let (mut b, k) = begin(h.path(), "This").unwrap();
         assert!(!file(h.path()).exists(), "nothing has come of it yet");
         b.macs.push(mac());
@@ -368,12 +385,14 @@ mod tests {
             text(&half),
         ] {
             write(&file(h.path()), wrong.as_bytes()).unwrap();
-            assert!(load(h.path()).is_err(), "{wrong}");
+            assert!(load(h.path(), "Now").is_err(), "{wrong}");
         }
         write(&file(h.path()), normal.as_bytes()).unwrap();
         good(h.path());
         write(&key_file(h.path()), b"{\"key\":\"secret").unwrap();
-        let Err(e) = load(h.path()) else { panic!() };
+        let Err(e) = load(h.path(), "Now") else {
+            panic!()
+        };
         assert_eq!(e.to_string(), "mac.key: it is damaged");
     }
 
@@ -385,12 +404,12 @@ mod tests {
         let open = |p: &Path, m| std::fs::set_permissions(p, PermissionsExt::from_mode(m)).unwrap();
         for at in [file(h.path()), key_file(h.path())] {
             open(&at, 0o644);
-            assert!(load(h.path()).is_err());
+            assert!(load(h.path(), "Now").is_err());
             open(&at, 0o600);
             let real = h.path().join("elsewhere");
             std::fs::rename(&at, &real).unwrap();
             symlink(&real, &at).unwrap();
-            assert!(load(h.path()).is_err(), "through a link");
+            assert!(load(h.path(), "Now").is_err(), "through a link");
             std::fs::rename(&real, &at).unwrap();
         }
         good(h.path());
@@ -422,6 +441,7 @@ mod tests {
         assert_ne!(new.to_bytes(), k.to_bytes());
         assert_eq!((now.role, now.macs.len()), (Role::Records, 0));
         assert_eq!(now.id, hex(new.public().as_bytes()));
+        assert_eq!(now.name, "Now", "two Macs with one name");
         assert!(h.path().join("mac.json.from-another-mac").exists());
         assert_eq!(good(h.path()).0, now, "and it stays so");
 
@@ -431,8 +451,44 @@ mod tests {
         save(h.path(), &joined(&b)).unwrap();
         good(h.path());
         from_another_mac(h.path());
-        assert!(matches!(load(h.path()).unwrap(), Found::JoinAgain(b) if b.role == Role::Joined));
+        assert!(
+            matches!(load(h.path(), "Now").unwrap(), Found::JoinAgain(b) if b.role == Role::Joined)
+        );
         std::fs::remove_file(key_file(h.path())).unwrap();
-        assert!(matches!(load(h.path()).unwrap(), Found::JoinAgain(_)));
+        assert!(matches!(
+            load(h.path(), "Now").unwrap(),
+            Found::JoinAgain(_)
+        ));
+    }
+
+    #[test]
+    fn a_file_of_somebody_else_does_not_count() {
+        let me = unsafe { libc::geteuid() };
+        assert!(only_mine(me, 0o100600));
+        assert!(!only_mine(me + 1, 0o100600));
+        for mode in [0o100640, 0o100604, 0o100620, 0o100601] {
+            assert!(!only_mine(me, mode), "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn a_mac_on_its_own_list_is_refused_and_every_id_is_64_small_digits() {
+        let h = home();
+        let (mut b, _) = begin(h.path(), "Mac").unwrap();
+        b.macs = vec![mac()];
+        save(h.path(), &b).unwrap();
+        assert!(load(h.path(), "Mac").is_ok());
+        let text: Value = serde_json::from_slice(&std::fs::read(file(h.path())).unwrap()).unwrap();
+        for id in [&text["id"], &text["macs"][0]["id"]] {
+            let id = id.as_str().unwrap();
+            assert_eq!(id.len(), 64);
+            assert!(id.bytes().all(|b| b"0123456789abcdef".contains(&b)), "{id}");
+        }
+        let good = b.macs[0].id.clone();
+        for wrong in [b.id.clone(), good.to_uppercase(), good[1..].into()] {
+            b.macs[0].id = wrong;
+            save(h.path(), &b).unwrap();
+            assert!(load(h.path(), "Mac").is_err());
+        }
     }
 }

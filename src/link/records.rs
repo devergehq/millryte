@@ -5,16 +5,50 @@ use super::wire::{self, code, hex, why, Cut, Fit, Greeting, Line, Lines, SHORT};
 use super::{find, keep, now, number, words, Ask, Asking, Inner, Link, Mode, Open, Update, Window};
 use super::{ATTEMPTS, AT_ONCE};
 use iroh::endpoint::{Connection, ConnectionError, Incoming, IncomingAddr};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{watch, Notify, Semaphore};
+use tokio::sync::{watch, Notify};
 use tokio::time::{sleep, timeout};
 
 /// Connections that nobody has approved yet, at the same time.
 const STRANGERS: usize = 64;
+/// And of them from one address, so that one device cannot take the places of all others.
+const FROM_ONE: usize = 16;
+
+/// Who has a place of those.
+#[derive(Default)]
+struct Places(Mutex<BTreeMap<Ipv4Addr, usize>>);
+
+/// Given back when it is dropped.
+struct Place(Arc<Places>, Ipv4Addr);
+
+impl Places {
+    fn place(self: &Arc<Self>, from: Ipv4Addr) -> Option<Place> {
+        let mut all = self.0.lock().unwrap();
+        if all.values().sum::<usize>() >= STRANGERS
+            || all.get(&from).is_some_and(|n| *n >= FROM_ONE)
+        {
+            return None;
+        }
+        *all.entry(from).or_default() += 1;
+        Some(Place(self.clone(), from))
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut all = self.0 .0.lock().unwrap();
+        if let Some(n) = all.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                all.remove(&self.1);
+            }
+        }
+    }
+}
 
 impl Link {
     /// The user lets another Mac join, for some minutes.
@@ -26,6 +60,7 @@ impl Link {
             return;
         }
         s.wrong = None;
+        i.called(s);
         if matches!(s.mode, Mode::Normal) {
             match keep::begin(&i.with.home, &(i.with.name)()) {
                 Ok((b, k)) => s.mode = Mode::Known(Box::new(b), k),
@@ -83,10 +118,11 @@ impl Link {
         let Mode::Known(b, _) = &mut s.mode else {
             return;
         };
-        let Some(n) = b.macs.iter().position(|m| m.id == id) else {
+        let Some(gone) = b.macs.iter().find(|m| m.id == id).cloned() else {
             return;
         };
-        let gone = b.macs.remove(n);
+        // Every entry of it, should the file have it twice.
+        b.macs.retain(|m| m.id != id);
         if let Some(o) = s.open.remove(id) {
             o.conn.close(code(why::REMOVED), b"removed");
         }
@@ -126,8 +162,18 @@ pub(super) async fn listen(i: Arc<Inner>, stop: Arc<Notify>) {
             () = sleep(wait) => {}
         }
     };
-    i.lock().port_wrong = None;
-    let strangers = Arc::new(Semaphore::new(STRANGERS));
+    {
+        let mut s = i.lock();
+        s.port_wrong = None;
+        // Not for one that was told to stop meanwhile.
+        if s.stop_listening
+            .as_ref()
+            .is_some_and(|now| Arc::ptr_eq(now, &stop))
+        {
+            s.hears.send_replace(true);
+        }
+    }
+    let strangers = Arc::new(Places::default());
     loop {
         tokio::select! {
             () = stop.notified() => break,
@@ -141,20 +187,22 @@ pub(super) async fn listen(i: Arc<Inner>, stop: Arc<Notify>) {
     ep.close().await;
 }
 
-fn take(i: &Arc<Inner>, strangers: &Arc<Semaphore>, c: Incoming) {
-    let home =
-        matches!(c.remote_addr(), IncomingAddr::Ip(SocketAddr::V4(a)) if find::at_home(*a.ip()));
-    let Ok(place) = strangers.clone().try_acquire_owned() else {
-        return c.refuse();
+fn take(i: &Arc<Inner>, strangers: &Arc<Places>, c: Incoming) {
+    let from = match c.remote_addr() {
+        IncomingAddr::Ip(SocketAddr::V4(a)) if (i.with.near)(*a.ip()) => Some(*a.ip()),
+        _ => None,
     };
-    if !home {
+    let Some(from) = from else {
         return c.ignore();
-    }
-    // With many of them, each has to show first that it is where it says. A made-up address cannot take a place then.
-    if strangers.available_permits() < STRANGERS / 2 && !c.remote_addr_validated() {
+    };
+    // Each has to show first that it is where it says. A made-up address takes no place, and none of somebody else's.
+    if !c.remote_addr_validated() {
         let _ = c.retry();
         return;
     }
+    let Some(place) = strangers.place(from) else {
+        return c.refuse();
+    };
     let i = i.clone();
     tokio::spawn(async move {
         let Ok(c) = c.accept() else { return };
@@ -180,16 +228,30 @@ pub(super) async fn greet(i: Arc<Inner>, stop: Arc<Notify>) {
         _ => return,
     };
     let text = serde_json::to_string(&Greeting { millryte: id }).unwrap_or_default() + "\n";
+    let mut hears = i.lock().hears.subscribe();
     let greeting = async {
+        let _ = hears.wait_for(|h| *h).await;
+        let mut tries = 0;
         let l = loop {
             match tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, i.with.port)).await {
                 Ok(l) => break l,
-                Err(_) => sleep(Duration::from_millis(500)).await,
+                Err(e) => {
+                    tries += 1;
+                    if tries == 4 {
+                        crate::tell!(
+                            "millryte: no greeting for other Macs, port {}: {e}",
+                            i.with.port
+                        );
+                        i.lock().port_wrong = Some(words::port_taken(i.with.port));
+                    }
+                    sleep(Duration::from_millis(500)).await;
+                }
             }
         };
+        i.lock().port_wrong = None;
         loop {
             match l.accept().await {
-                Ok((mut c, SocketAddr::V4(a))) if find::at_home(*a.ip()) => {
+                Ok((mut c, SocketAddr::V4(a))) if (i.with.near)(*a.ip()) => {
                     // One after the other. It fits into the buffer of the socket, so nobody can make this wait.
                     let _ = timeout(Duration::from_secs(1), c.write_all(text.as_bytes())).await;
                 }
@@ -243,7 +305,12 @@ impl Inner {
         s.tickets += 1;
         let ticket = s.tickets;
         let macs = s.book().map_or(&[][..], |b| &b.macs);
-        let same_name = macs.iter().any(|m| m.name == name && m.id != id);
+        let same_name = {
+            // As they look on the screen.
+            let shown = wire::letters(name);
+            macs.iter()
+                .any(|m| wire::letters(&m.name) == shown && m.id != id)
+        };
         let (answer, rx) = watch::channel(None);
         s.asking.push(Ask {
             name: name.into(),
@@ -306,6 +373,10 @@ async fn asked(i: &Arc<Inner>, conn: &Connection) -> Result<(), u32> {
         Mode::Known(_, k) => (k.public(), conn.remote_id()),
         _ => return Err(why::NOT_JOINING),
     };
+    if mine == theirs {
+        // It has a copy of this Mac's key, so it is no other Mac. iroh does not even dial its own key, so no test gets here.
+        return Err(why::NOT_JOINING);
+    }
     let id = hex(theirs.as_bytes());
     let late = |_| why::WRONG;
     let (mut to, from) = timeout(line, conn.accept_bi())
@@ -397,7 +468,7 @@ async fn gone(a: &watch::Receiver<Option<bool>>) {
 }
 
 /// A Mac that says it is approved.
-async fn link(i: &Arc<Inner>, conn: Connection, stranger: tokio::sync::OwnedSemaphorePermit) {
+async fn link(i: &Arc<Inner>, conn: Connection, stranger: Place) {
     let id = hex(conn.remote_id().as_bytes());
     {
         // Looked up and noted as one step, so a Mac that is removed now is either not let in, or closed by `remove`.
@@ -470,4 +541,27 @@ async fn hello(i: &Inner, conn: &Connection) -> Result<Fit, Cut> {
     wire::send(&mut to, &Line::Hello(i.hello(find::my_host()))).await?;
     let _ = to.finish();
     Ok(wire::fits(i.speaks(), h.speaks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_address_cannot_take_the_places_of_all() {
+        let all = Arc::new(Places::default());
+        let from = |n| Ipv4Addr::new(192, 168, 1, n);
+        let mut has: Vec<_> = (0..FROM_ONE).map(|_| all.place(from(1)).unwrap()).collect();
+        assert!(all.place(from(1)).is_none());
+        has.push(all.place(from(2)).unwrap());
+        // Given back, and free again.
+        drop(has.remove(0));
+        has.push(all.place(from(1)).unwrap());
+        assert!(all.place(from(1)).is_none());
+        let more = (3..100).flat_map(|n| [n; FROM_ONE]);
+        has.extend(more.map_while(|n| all.place(from(n))));
+        assert_eq!(has.len(), STRANGERS);
+        drop(has);
+        assert!(all.0.lock().unwrap().is_empty());
+    }
 }

@@ -32,7 +32,8 @@ pub fn joined(j: &Joined) -> (String, String) {
         LinkState::Connecting => (format!("Connecting to {n}…"), String::new()),
         LinkState::CannotReach => (
             format!("Cannot reach {n}"),
-            "Check that it is on and in the same network. Millryte keeps trying.".into(),
+            // It cannot always tell the two apart: with no other Mac approved, that one does not listen any more.
+            "Check that it is on, runs Millryte and is in the same network. Millryte keeps trying. Or this Mac was removed there: then join again, or use this Mac on its own.".into(),
         ),
         LinkState::NotAllowed => (
             "macOS does not let Millryte use the local network".into(),

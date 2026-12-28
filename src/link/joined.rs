@@ -48,7 +48,8 @@ impl Inner {
             &t.host
         }
         .to_owned();
-        let look = tokio::task::spawn_blocking(move || find::look(&host, FIND));
+        let near = self.with.near;
+        let look = tokio::task::spawn_blocking(move || find::look(&host, FIND, near));
         let at = look.await.unwrap_or(Err(find::NotFound::Nobody))?;
         let to = |a| SocketAddr::V4(SocketAddrV4::new(a, t.port));
         Ok(at.into_iter().map(to).collect())
@@ -73,8 +74,12 @@ impl Link {
         let mut s = i.lock();
         let s = &mut *s;
         let busy = matches!(&s.joining, Some(j) if !matches!(j, Joining::Failed { .. }));
-        // Joined already: only one that is not let in any more may join again.
-        let stuck = matches!(s.link, LinkState::Removed | LinkState::AnotherMac);
+        // Joined already: only one that does not get in any more may join again. One that cannot reach the other Mac may have been
+        // removed there.
+        let stuck = matches!(
+            s.link,
+            LinkState::Removed | LinkState::AnotherMac | LinkState::CannotReach
+        );
         let may = match &s.mode {
             Mode::Normal | Mode::JoinAgain(_) => true,
             Mode::Known(b, _) => {
@@ -141,13 +146,7 @@ impl Link {
         // The same key as before, unless that one is gone.
         let (mut b, k) = keep::begin(&i.with.home, &(i.with.name)()).map_err(|e| e.to_string())?;
         b.more = more;
-        keep::save(&i.with.home, &b).map_err(|e| e.to_string())?;
-        s.mode = Mode::Known(Box::new(b), k);
-        s.joining = None;
-        s.same = None;
-        if let Some(c) = s.up.take() {
-            c.close(code(why::LEFT), b"left");
-        }
+        i.take_role(s, b, k).map_err(|e| e.to_string())?;
         i.settle(s);
         Ok(())
     }
@@ -165,14 +164,16 @@ fn closed(conn: &Connection) -> Option<u32> {
 async fn greeting(at: &[SocketAddr]) -> Result<(EndpointId, SocketAddr), NotJoined> {
     let mut why = NotJoined::Nobody;
     for a in at {
+        let mut there = false;
         let ask = async {
             let mut c = tokio::net::TcpStream::connect(a).await?;
+            there = true;
             let mut text = vec![];
             (&mut c).take(200).read_to_end(&mut text).await?;
             std::io::Result::Ok(text)
         };
         match timeout(Duration::from_secs(3), ask).await {
-            Ok(Ok(text)) => {
+            Ok(Ok(text)) if !text.is_empty() => {
                 let g: Option<Greeting> = serde_json::from_slice(&text).ok();
                 let id = g.and_then(|g| wire::unhex(&g.millryte));
                 match id.and_then(|b| EndpointId::from_bytes(&b).ok()) {
@@ -183,6 +184,8 @@ async fn greeting(at: &[SocketAddr]) -> Result<(EndpointId, SocketAddr), NotJoin
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
                 why = NotJoined::NotLetting;
             }
+            // It is there and says nothing, because it is busy or has just stopped. Worth another try.
+            _ if there => why = NotJoined::NotLetting,
             _ => {}
         }
     }
@@ -204,7 +207,7 @@ async fn join(
     let (id, at) = loop {
         match greeting(&at).await {
             // The other user may have clicked just now, and its port takes a moment.
-            Err(NotJoined::NotLetting) if tries < 6 => tries += 1,
+            Err(NotJoined::NotLetting) if tries < 16 => tries += 1,
             other => break other?,
         }
         sleep(Duration::from_millis(500)).await;
@@ -285,14 +288,8 @@ async fn with(
         b.role = Role::Joined;
         b.macs.clear();
         b.records = Some(records);
-        keep::save(&i.with.home, &b).map_err(|e| NotJoined::NotSaved(e.to_string()))?;
-        s.mode = Mode::Known(Box::new(b), key);
-        s.joining = None;
-        s.same = None;
-        // One that was stuck with the last one ends.
-        if let Some(old) = s.stop_link.take() {
-            old.notify_one();
-        }
+        i.take_role(s, b, key)
+            .map_err(|e| NotJoined::NotSaved(e.to_string()))?;
         i.settle(s);
     }
     conn.close(code(why::DONE), b"");
