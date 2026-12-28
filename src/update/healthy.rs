@@ -1,4 +1,7 @@
 //! Whether the new version works, after the exchange. Only counting: whoever looks passes in what it saw and the time.
+//!
+//! A look sees one moment, and on a busy Mac the next one can come seconds later. A program that crashed and was started again
+//! in between looks well both times. So the same processes must live through all looks.
 
 use std::time::Duration;
 
@@ -43,12 +46,48 @@ impl Time {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Seen {
-    /// The app is the new version, with this process, and every tool is healthy.
-    Good(i32),
+    /// The app is the new version, and every tool is healthy.
+    Good(Running),
     /// The new version does not do what it should.
     Bad(String),
     /// Something else is in the way, such as a taken port.
     Later(String),
+}
+
+/// The processes of a version that is healthy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Running {
+    pub app: i32,
+    pub tools: Tools,
+}
+
+/// The title and the process of each tool that has to be healthy.
+pub type Tools = Vec<(String, i32)>;
+
+/// Why these are not the processes from before, if they are not.
+fn changed(before: &Tools, now: &Tools) -> Option<String> {
+    let other = now.iter().find(|t| !before.contains(t));
+    let title = other.map_or("A tool", |(title, _)| title);
+    (before != now).then(|| format!("{title} ended and was started again"))
+}
+
+/// One look at an app with this process. `tools` gives the processes of the tools if all of them run, and `check` asks each tool
+/// how it is. That can take long, so the processes must be the same after it.
+pub fn look(
+    app: i32,
+    tools: impl Fn() -> Result<Tools, Seen>,
+    check: impl FnOnce() -> Result<(), Seen>,
+) -> Seen {
+    let all = || {
+        let before = tools()?;
+        check()?;
+        let now = tools()?;
+        match changed(&before, &now) {
+            Some(why) => Err(Seen::Bad(why)),
+            None => Ok(Running { app, tools: now }),
+        }
+    };
+    all().map_or_else(|other| other, Seen::Good)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,9 +104,15 @@ pub struct Watch {
     whole: Duration,
     limit: Duration,
     began: Time,
-    /// The process that has been healthy without a break, and since when.
-    good: Option<(i32, Duration)>,
+    good: Option<Good>,
     last: Seen,
+}
+
+/// Healthy without a break.
+struct Good {
+    who: Running,
+    since: Duration,
+    looks: u32,
 }
 
 impl Watch {
@@ -82,16 +127,26 @@ impl Watch {
     }
 
     /// `from` and `to` are when this look began and ended. A run of good looks counts from the beginning of the first to the
-    /// end of the last.
+    /// end of the last. It takes two at least: a single one that takes very long says nothing about the time in between.
     pub fn saw(&mut self, seen: Seen, from: Time, to: Time) -> Verdict {
         match &seen {
-            Seen::Good(pid) => match self.good {
-                Some((p, _)) if p == *pid => {}
+            Seen::Good(who) => match &mut self.good {
+                Some(g) if g.who == *who => g.looks += 1,
                 before => {
-                    if before.is_some() {
-                        self.last = Seen::Bad("The new version ended and was started again".into());
+                    let why = before.as_ref().and_then(|g| {
+                        if g.who.app != who.app {
+                            return Some("The new version ended and was started again".into());
+                        }
+                        changed(&g.who.tools, &who.tools)
+                    });
+                    if let Some(why) = why {
+                        self.last = Seen::Bad(why);
                     }
-                    self.good = Some((*pid, from.awake));
+                    self.good = Some(Good {
+                        who: who.clone(),
+                        since: from.awake,
+                        looks: 1,
+                    });
                 }
             },
             // The Mac slept while somebody was waiting for an answer. That says nothing about the new version.
@@ -101,8 +156,8 @@ impl Watch {
                 self.last = seen;
             }
         }
-        let good_for = |(_, since): (i32, Duration)| to.awake.saturating_sub(since);
-        if self.good.is_some_and(|g| good_for(g) >= self.whole) {
+        let whole = |g: &Good| g.looks > 1 && to.awake.saturating_sub(g.since) >= self.whole;
+        if self.good.as_ref().is_some_and(whole) {
             return Verdict::Healthy;
         }
         if to.awake.saturating_sub(self.began.awake) < self.limit {
@@ -137,31 +192,83 @@ mod tests {
         Seen::Bad("Floor does not answer".into())
     }
 
+    fn tools(floor: i32) -> Tools {
+        vec![("Floor".into(), floor), ("Rulebook".into(), 50)]
+    }
+
+    fn with(app: i32, floor: i32) -> Seen {
+        let tools = tools(floor);
+        Seen::Good(Running { app, tools })
+    }
+
+    fn good(app: i32) -> Seen {
+        with(app, 40)
+    }
+
     #[test]
     fn healthy_is_thirty_seconds_without_a_break_within_two_minutes() {
-        assert_eq!(play(|_| Seen::Good(7)), (31, Verdict::Healthy));
+        assert_eq!(play(|_| good(7)), (31, Verdict::Healthy));
         // A first start of 30 seconds.
-        let slow = |s| if s < 30 { bad() } else { Seen::Good(7) };
+        let slow = |s| if s < 30 { bad() } else { good(7) };
         assert_eq!(play(slow), (60, Verdict::Healthy));
         // One miss, and it begins again.
-        let once = |s| if s == 25 { bad() } else { Seen::Good(7) };
+        let once = |s| if s == 25 { bad() } else { good(7) };
         assert_eq!(play(once), (56, Verdict::Healthy));
         let why = Verdict::Bad("Floor does not answer".into());
         assert_eq!(play(|_| bad()), (120, why.clone()));
         // Too late.
-        let late = |s| if s < 95 { bad() } else { Seen::Good(7) };
+        let late = |s| if s < 95 { bad() } else { good(7) };
         assert_eq!(play(late), (120, why));
     }
 
     #[test]
     fn an_app_that_keeps_crashing_is_never_healthy() {
         // macOS starts it again each time, and each look finds a healthy one.
-        let (at, v) = play(|s| Seen::Good((s / 12) as i32));
+        let (at, v) = play(|s| good((s / 12) as i32));
         assert_eq!(at, 120);
         assert!(matches!(v, Verdict::Bad(why) if why.contains("started again")));
         // Started again once, as after a quit: that is not the new version's fault.
-        let once = |s| Seen::Good(if s < 20 { 1 } else { 2 });
+        let once = |s| good(if s < 20 { 1 } else { 2 });
         assert_eq!(play(once), (50, Verdict::Healthy));
+    }
+
+    #[test]
+    fn a_tool_that_keeps_crashing_is_never_healthy() {
+        // The app starts it again each time, and each look finds a healthy one.
+        let (at, v) = play(|s| with(7, (s / 12) as i32));
+        assert_eq!(at, 120);
+        let why = "Floor ended and was started again";
+        assert_eq!(v, Verdict::Bad(why.into()));
+        // Started again once, as after a click on Restart.
+        let once = |s| with(7, if s < 20 { 1 } else { 2 });
+        assert_eq!(play(once), (50, Verdict::Healthy));
+    }
+
+    #[test]
+    fn one_look_is_not_enough_however_long_it_takes() {
+        let t = |s| Time {
+            awake: Duration::from_secs(s),
+            all: Duration::from_secs(s),
+        };
+        let mut w = Watch::new(t(0), WHOLE, LIMIT);
+        assert_eq!(w.saw(good(7), t(1), t(40)), Verdict::GoOn);
+        assert_eq!(w.saw(with(7, 41), t(41), t(80)), Verdict::GoOn);
+        assert_eq!(w.saw(with(7, 41), t(81), t(82)), Verdict::Healthy);
+    }
+
+    #[test]
+    fn a_tool_that_ends_during_a_look_is_seen() {
+        let run = std::cell::Cell::new(1);
+        let now = || Ok(tools(run.get()));
+        assert_eq!(look(7, now, || Ok(())), with(7, 1));
+        let crash = || {
+            run.set(2);
+            Ok(())
+        };
+        let why = "Floor ended and was started again";
+        assert_eq!(look(7, now, crash), Seen::Bad(why.into()));
+        assert_eq!(look(7, now, || Err(bad())), bad());
+        assert_eq!(look(7, || Err(bad()), || Ok(())), bad());
     }
 
     #[test]
@@ -177,21 +284,18 @@ mod tests {
             all: Duration::from_secs(all),
         };
         let mut w = Watch::new(t(0, 0), WHOLE, LIMIT);
-        assert_eq!(w.saw(Seen::Good(7), t(1, 1), t(1, 1)), Verdict::GoOn);
+        assert_eq!(w.saw(good(7), t(1, 1), t(1, 1)), Verdict::GoOn);
         // The lid is closed during a look, for an hour, and the look fails.
         assert_eq!(w.saw(bad(), t(20, 20), t(21, 3620)), Verdict::GoOn);
-        assert_eq!(
-            w.saw(Seen::Good(7), t(30, 3630), t(30, 3630)),
-            Verdict::GoOn
-        );
-        let end = w.saw(Seen::Good(7), t(31, 3631), t(31, 3631));
+        assert_eq!(w.saw(good(7), t(30, 3630), t(30, 3630)), Verdict::GoOn);
+        let end = w.saw(good(7), t(31, 3631), t(31, 3631));
         assert_eq!(end, Verdict::Healthy, "the sleep is not counted at all");
 
         // The same failure without a sleep breaks it.
         let mut w = Watch::new(t(0, 0), WHOLE, LIMIT);
-        w.saw(Seen::Good(7), t(1, 1), t(1, 1));
+        w.saw(good(7), t(1, 1), t(1, 1));
         w.saw(bad(), t(20, 20), t(21, 21));
-        assert_eq!(w.saw(Seen::Good(7), t(31, 31), t(31, 31)), Verdict::GoOn);
+        assert_eq!(w.saw(good(7), t(31, 31), t(31, 31)), Verdict::GoOn);
     }
 
     #[test]
