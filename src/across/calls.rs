@@ -35,12 +35,13 @@ const NOTED: i64 = 10_000;
 const KEPT: (i64, i64) = (512 << 20, 2 << 30);
 
 /// What marks messages as read, and whether it asks for an inbox: part 8. Commands and agent tools.
-const READS: [(&str, &str, bool); 5] = [
+const READS: [(&str, &str, bool); 6] = [
     ("floor", "inbox", true),
     ("floor", "read", false),
     ("floor", "floor_inbox", true),
     ("floor", "floor_read", false),
     ("drafting-desk", "inbox", true),
+    ("drafting-desk", "drafting_inbox", true),
 ];
 
 /// The app writes down once a minute that it runs. After a longer pause nobody knows what is missing.
