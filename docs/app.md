@@ -225,12 +225,12 @@ the link to the app, and notices a command that was replaced. Nothing puts the c
 
 **What one approved Mac can make this one hold** is limited in `serve.rs`, also for a Mac that keeps to no agreement: 512 streams, each
 with a line of 64 KB, 8 of them with one of 1 MB, 32 MB for calls once they are read, and 64 KB of an answer for each stream. A call is
-weighed before anything is made of it, and one that cannot be weighed is refused. An answer is in `calls.db` in pieces of that size and is
-never read as a whole. `tests/memory.rs` measures it.
+weighed before anything is made of it, and one that cannot be weighed is refused. An answer is in `calls.db` in pieces of that size, from the
+moment it is said, and is never here as a whole: of each output of a command that runs only the last piece is. `tests/memory.rs` measures it.
 
-Two things come on top. The link holds up to 64 MB for each connection that has arrived and that nobody has read yet (`UNREAD_IN_ALL` in
+This comes on top. The link holds up to 64 MB for each connection that has arrived and that nobody has read yet (`UNREAD_IN_ALL` in
 `src/link/net.rs`), and about 10 MB that is sent and not confirmed yet, which is what `quinn` allows by itself. A Mac has one connection: a
-new one closes the one before. And there is what the running commands have said so far.
+new one closes the one before.
 
 ### An agent's connection
 

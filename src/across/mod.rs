@@ -12,6 +12,7 @@
 //! | `pass.rs` | On a joined Mac, passes on what its agents say at `calls.sock`, part 1 |
 //! | `side.rs` | What the app holds of it, and what a change of the role does to it |
 //! | `wired.rs` | Puts that and the link together, for the app |
+//! | `reply.rs` | What a line of a tool's MCP server is, read while it comes in |
 //! | `run.rs` | Starts the tool for a call that has passed the check, and ends it, parts 5 and 8 |
 //!
 //! The app starts it with its link, and on a Mac without `mac.json` nothing of it runs.
@@ -23,6 +24,7 @@ pub mod left;
 pub mod link;
 pub mod list;
 pub mod pass;
+mod reply;
 pub mod run;
 pub mod serve;
 pub mod side;
