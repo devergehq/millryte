@@ -17,6 +17,7 @@ ID=test.millryte.trial1
 NAME=millryte-trial
 PORTS=(28411 28412 28413 28414)
 LINK=47342 # What a test copy takes when nothing is set.
+PATIENCE=20 # Seconds for one answer of macOS or of the app.
 TOOLS=(drafting-desk review-desk floor rulebook)
 TITLES=("Drafting Desk" "Review Desk" "Floor" "Rulebook")
 REAL=au.com.deverge.millryte
@@ -28,6 +29,16 @@ fail() { echo "trial: $*" >&2; exit 1; }
 BAD=0
 that() { local what="$1"; shift; if "$@"; then echo "ok    $what"; else echo "FAIL  $what"; BAD=1; fi; }
 gone() { if [[ -z "$2" ]]; then echo "ok    no $1 is left"; else echo "LEFT  $1: $2"; BAD=1; fi; }
+# Ends a command that takes longer, and gives 124 then.
+within() { # <seconds> <command...>
+  local until=$((SECONDS + $1)) pid; shift
+  "$@" & pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if ((SECONDS >= until)); then kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; return 124; fi
+    sleep 0.1
+  done
+  wait "$pid" 2>/dev/null
+}
 
 table() {
   local i
@@ -107,64 +118,132 @@ JOB="gui/$(id -u)/$ID"
 # Only a folder that this script made: one and not a link to one, this user's, and with this trial's mark in it.
 is_ours() { [[ -n "$HOME" && -d "$DIR" && ! -L "$DIR" && -O "$DIR" && "$(cat "$DIR/trial" 2>/dev/null)" == "$ID" ]]; }
 
-# By the program's whole path, as macOS gives it, and not by its name or by words in its command line. For the app that macOS has started
-# `ps` gives no folder, so there its file is asked for.
-mine() {
-  local at; at="$(cd "$DIR" 2>/dev/null && pwd -P)" || return 0
-  ps -U "$(id -u)" -xo pid=,comm= | while read -r pid comm; do
-    case "$comm" in
-      "$DIR"/*|"$at"/*) echo "$pid" ;;
-      /*) ;;
-      *Millryte|Contents/*) [[ "$(lsof -w -a -p "$pid" -d txt -Fn 2>/dev/null)" != *"n$at/Millryte.app/Contents/MacOS/Millryte"* ]] || echo "$pid" ;;
-    esac
-  done
+# Each of these three looks once and puts what it finds into FOUND. **Whoever could not look does not say that nothing is there**: then the
+# script ends, before anything more is stopped or deleted. So call them as they are, and not in `$(...)`.
+FOUND=""
+could_not() { # <command> <code> <what it said>
+  local how="it failed with $2"; [[ "$2" != 124 ]] || how="it gave no answer in $PATIENCE seconds"
+  fail "\`$1\` could not say what is still there ($how${3:+: $3}). Nothing more was stopped or deleted. Log in on this Mac as usual, and run this again in Terminal. If it says the same again, restart the Mac and run it once more"
 }
-job() { launchctl print "$JOB" 2>/dev/null | head -1; }
+
+look_job() {
+  local said code
+  said="$(within $PATIENCE launchctl print "$JOB" 2>&1)"; code=$?
+  FOUND=""
+  if [[ $code == 0 ]]; then FOUND="$JOB"
+  elif [[ $code != 113 || "$said" != *"Could not find service"* ]]; then could_not launchctl $code "${said//$'\n'/ }"; fi
+}
+
+# `lsof` ends with 1 also when there is nothing to list. So each question asks for this script as well, and that has to be in the answer.
+ask_lsof() { # <the line that has to be there> <arguments...>
+  local must="$1" code; shift
+  FOUND="$(within $PATIENCE lsof -w "$@" 2>/dev/null)"; code=$?
+  [[ $'\n'"$FOUND"$'\n' == *$'\n'"$must"$'\n'* ]] || could_not lsof $code ""
+}
+
+# The trial's programs: by the whole path of the file, and not by a name or by words in the command line. `ps` gives no folder for the app
+# that macOS has started, and for such ones `lsof` is asked which file they run.
+look_mine() {
+  local at all code pid state comm me="" ask=$$ found="" line
+  at="$(cd "$DIR" && pwd -P)" || fail "$DIR cannot be opened"
+  all="$(within $PATIENCE ps -ww -U "$(id -u)" -xo pid=,state=,comm=)"; code=$?
+  while read -r pid state comm; do
+    [[ "$pid" != $$ ]] || me=1
+    # It has ended, and has no file any more.
+    [[ -n "$pid" && "$state" != Z* && "${state#?}" != *E* ]] || continue
+    case "$comm" in
+      "$DIR"/*|"$at"/*) found="$found $pid" ;;
+      /*) ;;
+      *) ask="$ask,$pid" ;;
+    esac
+  done <<< "$all"
+  [[ $code == 0 && -n "$me" ]] || could_not ps $code ""
+  ask_lsof "p$$" -a -p "$ask" -d txt -Fpn
+  pid=""
+  while read -r line; do
+    case "$line" in
+      p*) pid="${line#p}" ;;
+      # The first one is the program, and the others are what it has loaded.
+      n*) case "$line" in "n$DIR"/*|"n$at"/*) [[ -z "$pid" ]] || found="$found $pid" ;; esac; pid="" ;;
+    esac
+  done <<< "$FOUND"
+  FOUND="${found# }"
+}
+
 # UDP as well: the link.
-listening() {
-  local p; for p in "${PORTS[@]}"; do lsof -nP -iTCP:"$p" -sTCP:LISTEN -t 2>/dev/null; done
-  lsof -nP -iTCP:$LINK -sTCP:LISTEN -t 2>/dev/null; lsof -nP -iUDP:$LINK -t 2>/dev/null
+look_ports() {
+  local all; all="$(IFS=,; echo "${PORTS[*]},$LINK")"
+  ask_lsof $$ -nP -t -p $$ -iTCP:"$all" -sTCP:LISTEN; all="$FOUND"
+  ask_lsof $$ -nP -t -p $$ -iUDP:"$LINK"
+  FOUND="$(printf '%s\n' "$all" "$FOUND" | sort -u | grep -vx $$ | xargs)"
 }
 soon() { local until=$((SECONDS + $1)); shift; while ! "$@"; do ((SECONDS < until)) || return 1; sleep 0.2; done; }
-none() { [[ -z "$(mine)" ]]; }
-no_job() { [[ -z "$(job)" ]]; }
+none() { look_mine; [[ -z "$FOUND" ]]; }
+no_job() { look_job; [[ -z "$FOUND" ]]; }
 
 facts() {
+  local said code
   echo "      macOS $(sw_vers -productVersion), $(uname -m)"
-  if launchctl print "gui/$(id -u)/$REAL" 2>/dev/null | grep "state = running" > /dev/null; then
-    echo "      the installed Millryte runs"
-  else
-    echo "      the installed Millryte does not run"
-  fi
+  said="$(within $PATIENCE launchctl print "gui/$(id -u)/$REAL" 2>&1)"; code=$?
+  if [[ $code == 0 && "$said" == *"state = running"* ]]; then echo "      the installed Millryte runs"
+  elif [[ $code == 0 || $code == 113 ]]; then echo "      the installed Millryte does not run"
+  else echo "      launchctl could not say whether the installed Millryte runs"; fi
 }
 
-runs() { "$APP/Contents/Helpers/millryte" status 2>/dev/null | grep "TEST COPY" > /dev/null; }
+runs() { [[ "$(within 10 "$APP/Contents/Helpers/millryte" status 2>/dev/null)" == *"TEST COPY"* ]]; }
 show() {
   is_ours || fail "$DIR is not there, or not this trial's"
   facts; whole "$DIR"
-  if no_job; then that "nobody uses its ports" test -z "$(listening)"; fi
+  if no_job; then look_ports; that "nobody uses its ports" test -z "$FOUND"; fi
   [[ $BAD == 0 ]] || fail "not started"
-  "$APP/Contents/MacOS/Millryte" || fail "macOS did not start it"
+  within 60 "$APP/Contents/MacOS/Millryte" || fail "macOS did not start it. Run \`end\` before you try again"
   that "it runs, and says that it is a test copy" soon 25 runs
   exit $BAD
 }
 
+# What macOS keeps for an app, by its identifier.
+traces() {
+  local d f
+  for d in "$HOME"/Library/{LaunchAgents,Preferences,Caches,HTTPStorages,WebKit,Containers,"Saved Application State","Application Support"} \
+    "$CACHES" "$TEMP"; do
+    [[ -d "$d" ]] || continue
+    ls "$d" > /dev/null 2>&1 || { echo "$d cannot be read"; continue; }
+    for f in "$d/$ID"*; do [[ ! -e "$f" && ! -L "$f" ]] || echo "$f"; done
+  done
+}
+
 end() {
-  local pid
+  local pid code
   is_ours || fail "$DIR is not there, or not this trial's, so nothing was touched"
+  CACHES="$(getconf DARWIN_USER_CACHE_DIR)" && TEMP="$(getconf DARWIN_USER_TEMP_DIR)" && [[ "$CACHES" == /*/ && "$TEMP" == /*/ ]] \
+    || fail "macOS does not say where its temporary files are, so nothing was touched"
+  # Before anything is touched: can all of it be seen?
+  look_job; look_mine; look_ports
   # Each step on its own, because the trial can have stopped anywhere.
-  if [[ -x "$APP/Contents/MacOS/Millryte" ]]; then "$APP/Contents/MacOS/Millryte" --unregister; fi
-  soon 20 no_job || launchctl bootout "$JOB" 2>/dev/null
-  soon 5 none || for pid in $(mine); do kill "$pid" 2>/dev/null; done
-  soon 10 none || for pid in $(mine); do kill -9 "$pid" 2>/dev/null; done
-  if ! soon 5 none; then fail "these still run, so the folder stays: $(mine | xargs)"; fi
-  "$LSREGISTER" -u "$APP" 2>/dev/null
-  rm -rf -- "${HOME:?}/${NAME:?}"
-  gone job "$(job)"
+  if [[ -x "$APP/Contents/MacOS/Millryte" ]]; then
+    within $PATIENCE "$APP/Contents/MacOS/Millryte" --unregister; code=$?
+    if [[ $code == 124 ]]; then echo "      the app gave no answer in $PATIENCE seconds, so its login item is removed without it"
+    elif [[ $code != 0 ]]; then echo "      the app could not remove its login item, so that is done without it"; fi
+    [[ $code != 0 ]] || soon 20 no_job
+  fi
+  if ! no_job; then
+    within $PATIENCE launchctl bootout "$JOB" 2>/dev/null
+    soon 10 no_job || fail "macOS still has its login item ($JOB), so the folder stays. Run this again"
+  fi
+  soon 5 none || for pid in $FOUND; do kill "$pid" 2>/dev/null; done
+  soon 10 none || for pid in $FOUND; do kill -9 "$pid" 2>/dev/null; done
+  soon 5 none || fail "these still run, so the folder stays: $FOUND"
+  within $PATIENCE "$LSREGISTER" -u "$APP" > /dev/null 2>&1
+  # The mark and this script go last. If anything cannot be deleted, `end` can then be run again.
+  if find "${HOME:?}/${NAME:?}" -mindepth 1 -maxdepth 1 ! -name trial ! -name trial.sh -exec rm -rf -- {} + \
+    && [[ -z "$(ls -A "$DIR" | grep -vx -e trial -e trial.sh)" ]]; then rm -rf -- "${HOME:?}/${NAME:?}"; fi
+  rm -rf -- "${CACHES:?}${ID:?}" "${TEMP:?}${ID:?}.not-started"
+  look_job; gone job "$FOUND"
   gone "folder" "$(ls -d "$DIR" 2>/dev/null)"
-  gone "port in use" "$(listening | sort -u | xargs)"
-  gone "file in the Library" "$(ls -d "$HOME"/Library/{LaunchAgents,Preferences,Caches,HTTPStorages,WebKit,Containers,"Saved Application State","Application Support"}/"$ID"* 2>/dev/null)"
+  look_ports; gone "port in use" "$FOUND"
+  gone "file of it in the Library or among the temporary files" "$(traces)"
   facts
+  [[ $BAD == 0 ]] || echo "Not everything is gone. Run this again, or say what is LEFT."
   exit $BAD
 }
 
