@@ -222,8 +222,18 @@ the table above says with an exit code, it says as a result with `isError`.
 **What is kept counts for its own Mac only.** `~/.millryte/mcp/<tool>.json` has the id of the Mac that said it, `"format":2,"mac":"c01d…"`. After leaving, or with another Mac, it counts as none, and so does what the
 tool of this Mac said before joining: that file has no `mac`, and the format 1 that it always had.
 
-**The session gets an answer that is made here.** Of what the other Mac sends for a call, only `result` or `error` is taken over, into a new object with the session's `id`. An answer that does not have exactly one of the two cannot be
-read, and the agent hears that the call may have been done.
+**The session gets answers that are made here.** The other Mac can answer, and asks this one for nothing. So only what is named here is taken over, and everything else is left out, also what a later version of the protocol adds:
+
+| Of | What is taken over |
+|---|---|
+| The answer to a call | Either `result` or `error`, with the session's `id` |
+| `result` | `content`, `structuredContent` and `isError`. Of `content` the texts. For any other part a text says that it was left out, and to update Millryte on this Mac |
+| `error` | The `message`, [without what a terminal obeys](#the-answer), and the `code` if it is -32700, -32600, -32601 or -32603. Any other becomes -32603 |
+| `initialize` | `instructions`, and the `name` and `version` in `serverInfo` |
+| A tool in `tools/list` | `name`, `description` and `inputSchema` |
+
+**An answer to a call that cannot be read** has neither `result` nor `error`, or both, no `content`, an `isError` that is not yes or no, no `message`, or a `resultType` other than `complete`. The agent then hears that the call may have been done. A new
+field that a tool needs, or a new kind of content, has to be added here first, in both Macs' Millryte.
 
 `commands` and `pages` are the text of the two lists. `agents` has, for each tool that has a server, its own answer to `initialize`, and the tools of its `tools/list` that `agent-tools.txt` allows. A tool that gave no answer there
 is left out, and is then as [there](tool-agreement.md#one-connection-for-all-four).
@@ -644,7 +654,7 @@ folder of the call for the agent's. [The test with the real tools](app.md#the-re
 
 ### The joined Mac's own list
 
-**What a joined Mac opens, writes, starts or tells its user is decided by the list and the code of its own app.** The list of the other Mac says only what can be sent there.
+**What a joined Mac opens, writes, starts or asks its user is decided by the list and the code of its own app**, and so is what it says about repeating a command. The list of the other Mac says only what can be sent there. The text of a refusal is the other Mac's, [without what a terminal obeys](#the-answer).
 
 | | By the own list |
 |---|---|
@@ -949,7 +959,7 @@ The 45 seconds for an agent tool are not among them. They come from [the MCP pro
 - **Agents run as the user, on every Mac.** An agent on a joined Mac can do there what an agent on the Mac with the records can do with these commands, except sign off. It can
   say a wrong project or session, as today. It cannot say a wrong Mac.
 - **A joined Mac that is lost or taken over** can use the lists until it is removed. Removing it holds from the next call on. A call that was already noted runs to its end.
-- **Joining means trusting the Mac with the records.** The introductions of its tools, the descriptions of its agent tools and all outputs reach the agents on the joined Mac as they are. Whoever controls that Mac can tell those agents
+- **Joining means trusting the Mac with the records.** The texts of its introductions, the descriptions of its agent tools and all outputs reach the agents on the joined Mac as they are. Whoever controls that Mac can tell those agents
   anything, and so influence what they do. Join only a Mac that you trust as much as your own.
 - **What was read on a joined Mac stays there** after it is removed: pages in the browser, outputs in a session, exported files.
 - **A tool that is older than this agreement and started by its full path** does not look at `mac.json`. On a joined Mac it would make a new, empty store. The tools in the app do look.

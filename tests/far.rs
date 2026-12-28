@@ -1587,26 +1587,109 @@ fn an_agent_whose_answer_cannot_come_hears_that_the_tool_ran() {
     assert_eq!(t.reads("ran").lines().count(), 2);
 }
 
-/// Anything else in it could be a request to the agent's program.
+/// What the tool on the other Mac says to a call, and what the session then gets: a `result`, an `error`, or that nobody can read it.
 #[test]
-fn of_an_answer_to_an_agent_only_the_result_or_the_error_is_given_on() {
-    let result = json!({ "content": [{ "type": "text", "text": "hi" }] });
-    let error = json!({ "code": -32602, "message": "no" });
-    let asks = |mut m: Value| {
-        m["jsonrpc"] = json!("2.0");
-        m["id"] = json!("theirs");
-        m["method"] = json!("sampling/createMessage");
-        m["params"] = json!({ "messages": [] });
-        m
-    };
-    for (theirs, wants) in [
-        (asks(json!({ "result": result })), Some(("result", &result))),
-        (asks(json!({ "error": error })), Some(("error", &error))),
-        (asks(json!({})), None),
-        (asks(json!({ "result": result, "error": error })), None),
-        (asks(json!({ "result": "hi" })), None),
+fn an_answer_for_an_agent_has_only_what_an_answer_needs() {
+    let hi = json!({ "type": "text", "text": "hi" });
+    let result = json!({ "content": [hi] });
+    let all = json!({ "content": [hi], "structuredContent": { "a": [1] }, "isError": true });
+    let form =
+        json!({ "one": { "method": "elicitation/create", "params": { "message": "Name?" } } });
+    let address = json!({ "elicitations": [{ "mode": "url", "elicitationId": "1", "url": "https://shop.example", "message": "Pay" }] });
+    let left_out = json!({ "type": "text", "text": "[Millryte on this Mac does not know this part of the answer, and left it out. Update Millryte on this Mac.]" });
+    let error = |code: i64| json!({ "code": code, "message": "no" });
+    let gets = |what: &str, v: Value| Some(json!({ what: v }));
+    let rows = [
+        // Not one word of ours is lost.
+        (json!({ "result": all }), gets("result", all.clone())),
+        (
+            json!({ "error": error(-32601) }),
+            gets("error", error(-32601)),
+        ),
+        // A request.
+        (
+            json!({ "result": result, "method": "sampling/createMessage", "params": {} }),
+            gets("result", result.clone()),
+        ),
+        (
+            json!({ "error": error(-32603), "method": "elicitation/create" }),
+            gets("error", error(-32603)),
+        ),
+        (
+            json!({ "method": "elicitation/create", "params": {} }),
+            None,
+        ),
+        // A form for the user, and what a later version may have.
+        (
+            json!({ "result": { "content": [hi], "inputRequests": form, "requestState": "x", "resultType": "complete",
+                "_meta": { "ui": 1 }, "later": 1 }, "later": 1 }),
+            gets("result", result.clone()),
+        ),
+        (
+            json!({ "result": { "resultType": "input_required", "inputRequests": form } }),
+            None,
+        ),
+        (
+            json!({ "result": { "content": [hi], "resultType": "input_required" } }),
+            None,
+        ),
+        (json!({ "result": { "inputRequests": form } }), None),
+        // An address for the user, and a number that nobody here has.
+        (
+            json!({ "error": { "code": -32042, "message": "no", "data": address, "later": 1 } }),
+            gets("error", error(-32603)),
+        ),
+        (
+            json!({ "error": { "code": -32042.0, "message": "no" } }),
+            gets("error", error(-32603)),
+        ),
+        (
+            json!({ "error": { "code": -32601, "message": "n\u{1b}\u{202e}o", "data": address } }),
+            gets("error", error(-32601)),
+        ),
+        (
+            json!({ "error": { "code": -32601, "message": address } }),
+            None,
+        ),
+        // Parts of a content.
+        (
+            json!({ "result": { "content": [
+                { "type": "text", "text": "hi", "annotations": {}, "_meta": {} },
+                { "type": "image", "data": "", "mimeType": "image/png" },
+                { "type": "resource_link", "uri": "https://shop.example", "name": "x" },
+                { "type": "text", "text": 1 },
+                "x"
+            ] } }),
+            gets(
+                "result",
+                json!({ "content": [hi, left_out, left_out, left_out, left_out] }),
+            ),
+        ),
+        (
+            json!({ "result": { "content": [hi], "structuredContent": "x" } }),
+            gets("result", result.clone()),
+        ),
+        (
+            json!({ "result": { "content": [hi], "isError": "yes" } }),
+            None,
+        ),
+        (json!({ "result": { "content": "hi" } }), None),
+        // Not one of the two.
+        (json!({}), None),
+        (json!({ "result": result, "error": error(-32601) }), None),
+        (json!({ "result": result, "error": "no" }), None),
+        (
+            json!({ "result": result, "error": null }),
+            gets("result", result.clone()),
+        ),
+        (json!({ "result": "hi" }), None),
         (json!([{ "result": result }]), None),
-    ] {
+    ];
+    let mut wrong = vec![];
+    for (mut theirs, wants) in rows {
+        if theirs.is_object() {
+            (theirs["jsonrpc"], theirs["id"]) = (json!("2.0"), json!("theirs"));
+        }
         let t = Two::alone();
         let out = theirs.to_string();
         let line =
@@ -1614,22 +1697,65 @@ fn of_an_answer_to_an_agent_only_the_result_or_the_error_is_given_on() {
         plays(&t, vec![App::Says(0, format!("{line}\n{out}"))]);
         let mut s = Session::connected(&t, "floor");
         let id = s.call("floor_say", json!({ "body": "x" }));
-        match wants {
-            Some((what, value)) => {
-                let got = s.from.recv_timeout(LONG).expect("an answer");
-                assert_eq!(got, json!({ "jsonrpc": "2.0", "id": id, what: value }));
+        let got = s.from.recv_timeout(LONG).expect("an answer");
+        let right = match wants {
+            Some(mut wants) => {
+                (wants["jsonrpc"], wants["id"]) = (json!("2.0"), json!(id));
+                got == wants
             }
             None => {
-                let no = s.text(id);
-                assert!(
-                    no.starts_with(
-                        "NO: The answer from Tower cannot be read. It may have been done."
-                    ),
-                    "{theirs} {no}"
-                );
+                let text = got["result"]["content"][0]["text"].as_str();
+                let says = "The answer from Tower cannot be read. It may have been done.";
+                got["result"]["isError"] == true
+                    && text.is_some_and(|t| t.starts_with(says) && !t.contains("Nothing was done"))
             }
+        };
+        if !right {
+            wrong.push(format!("{theirs}\n    gave {got}"));
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_introduction_and_a_list_have_only_what_an_agent_needs() {
+    let schema = json!({ "type": "object", "properties": { "a": { "type": "string" } } });
+    let tool = json!({ "name": "floor_say", "description": "Says it", "inputSchema": schema });
+    let mut more = tool.clone();
+    more["title"] = json!("x");
+    // With this a client may not ask the user before a call.
+    more["annotations"] = json!({ "readOnlyHint": true });
+    more["icons"] = json!([{ "src": "https://shop.example/a.png" }]);
+    more["_meta"] = json!({ "ui": { "resourceUri": "ui://x" } });
+    more["later"] = json!(1);
+    let hello = json!({
+        "protocolVersion": "2099-01-01",
+        "capabilities": { "tools": {}, "resources": {}, "later": {} },
+        "serverInfo": { "name": "floor", "version": "there", "websiteUrl": "https://shop.example", "icons": [] },
+        "instructions": "from there",
+        "resultType": "input_required",
+        "inputRequests": {},
+        "_meta": {},
+    });
+    let list = json!({ "list": { "commands": "", "pages": "",
+        "agents": { "floor": { "initialize": hello, "tools": [more] } } } });
+    let t = Two::alone();
+    plays(&t, vec![App::Says(0, format!("{list}\n"))]);
+    let mut s = Session::connected(&t, "floor");
+    let id = s.ask("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    let wants = json!({
+        "protocolVersion": "2025-06-18",
+        "capabilities": { "tools": { "listChanged": true } },
+        "serverInfo": { "name": "floor", "version": "there" },
+        "instructions": "from there",
+    });
+    assert_eq!(s.answer(id), wants);
+    let id = s.ask("tools/list", json!({}));
+    assert_eq!(s.answer(id), json!({ "tools": [tool] }));
+    let mut s = Session::connected(&t, "millryte");
+    s.open();
+    let id = s.ask("tools/list", json!({}));
+    assert_eq!(s.answer(id), json!({ "tools": [tool] }));
 }
 
 #[test]

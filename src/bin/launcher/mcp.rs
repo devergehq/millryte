@@ -23,6 +23,7 @@ use super::journal::{self, Commands};
 use super::list::READS;
 use super::lock::{self, Lock};
 use super::mac::{self, Mac, Role};
+use super::theirs;
 use super::{
     app, cannot_be_started, lock_cannot_be_opened, never_opened, patience, waited, CALLER, OURS,
 };
@@ -359,18 +360,6 @@ fn tell_all(r: &Request, parts: &BTreeMap<&'static str, Value>) {
         json!({ "tools": tools })
     };
     tell(json!({ "jsonrpc": "2.0", "id": r.id, "result": result }));
-}
-
-/// The answer of a server on another Mac, for the session. **Only its result or its error is taken over**: with a `method` in it, it would be
-/// a request to the agent's program. `None` if it has not exactly one of them.
-fn anew(id: &Value, mut theirs: Value) -> Option<Value> {
-    let mut take = |what| Some(theirs.get_mut(what)?.take()).filter(Value::is_object);
-    let (what, value) = match (take("result"), take("error")) {
-        (Some(result), None) => ("result", result),
-        (None, Some(error)) => ("error", error),
-        _ => return None,
-    };
-    Some(json!({ "jsonrpc": "2.0", "id": id, what: value }))
 }
 
 /// Of the file with what a tool said. One from another Mac has a number of its own, because a version from before the link would take it for
@@ -729,16 +718,16 @@ impl Mcp {
         if r.opens() {
             let list = far.list(r.until()).map_err(|s| No::Because(s.text))?;
             let mine = &list["agents"][self.name];
-            let mut hello = mine["initialize"].clone();
-            if !hello.is_object() {
+            let said = theirs::hello(&mine["initialize"]).zip(theirs::tools(&mine["tools"]));
+            let Some((mut hello, tools)) = said else {
                 let why = format!("{} on {} gave no list", self.title(), mac.name);
                 return Err(No::Because(why));
-            }
+            };
             let result = if r.method == "initialize" {
                 hello["protocolVersion"] = asked["params"]["protocolVersion"].clone();
                 hello.clone()
             } else {
-                json!({ "tools": mine["tools"] })
+                tools
             };
             let line = json!({ "jsonrpc": "2.0", "id": r.id, "result": result });
             return Ok(Answer {
@@ -828,8 +817,8 @@ impl Mcp {
             End::Said(s) => return Err(No::Because(s.text)),
         };
         // A whole answer of the server there, with the number of the call in place of the session's id.
-        let theirs = serde_json::from_slice(&out).ok();
-        match theirs.and_then(|a| anew(&r.id, a)) {
+        let said = serde_json::from_slice(&out).ok();
+        match said.and_then(|a| theirs::answer(&r.id, &a)) {
             Some(line) => Ok(Answer {
                 line: line.to_string().into(),
                 hello: None,

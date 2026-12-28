@@ -503,7 +503,7 @@ fn refusal(line: &Value) -> Option<Refusal> {
 }
 
 /// What the other Mac wrote for a person, on one line and without anything that a terminal obeys. The outputs of a tool are not touched.
-fn shown(text: &str) -> String {
+pub fn shown(text: &str) -> String {
     let one_line = text
         .chars()
         .map(|c| if c.is_whitespace() { ' ' } else { c });
