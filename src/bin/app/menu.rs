@@ -712,6 +712,7 @@ mod tests {
             near: |_| false,
             name: Box::new(|| "Mac".into()),
             tools: Box::new(Default::default),
+            calls: None,
             still: Box::new(|write| {
                 write();
                 Ok(())

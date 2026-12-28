@@ -245,6 +245,12 @@ pub enum Not {
     Nobody,
 }
 
+/// How much of one stream may wait here unread. More makes a large output faster on a slow network, because so much is under way at once.
+pub const UNREAD: u32 = 512 << 10;
+/// And of all streams of a connection. `quinn` sets no end for that, and hundreds of streams could take hundreds of megabytes. It is as much
+/// as 128 streams that nobody reads on, so a few of them hold up no other.
+pub const UNREAD_IN_ALL: u32 = 64 << 20;
+
 /// A socket for the link. IPv4 only.
 pub struct Endpoint {
     ep: quinn::Endpoint,
@@ -266,6 +272,8 @@ impl Endpoint {
         quic.max_concurrent_uni_streams(0u32.into())
             // One for the hello. A call raises it once the hello has fitted.
             .max_concurrent_bidi_streams(1u32.into())
+            .stream_receive_window(UNREAD.into())
+            .receive_window(UNREAD_IN_ALL.into())
             .datagram_receive_buffer_size(None)
             // Before it is measured. The usual third of a second is for the whole world, and a closed socket keeps its port for ten of them.
             .initial_rtt(Duration::from_millis(50))

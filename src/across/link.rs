@@ -5,8 +5,10 @@
 
 use super::check::Refused;
 pub use super::socket::Socket;
+use crate::link::Handle;
 use std::io::{Read, Result, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// One exchange. Each side writes, says that it has finished, and reads until the other has.
@@ -35,6 +37,25 @@ pub trait Answers: Send + Sync {
     fn broke(&self, connection: u64);
     /// This Mac is not approved any more.
     fn removed(&self, mac: &str);
+}
+
+/// What the link tells whoever sends calls and answers them. **None of it is called with a lock of the link held or on one of its threads,
+/// and none on a Mac that never joined another one or let one in.** Each can wait, but nothing else is said meanwhile.
+pub trait Calls: Send + Sync {
+    /// Whoever answers calls here. Asked for at the start if a Mac is approved, otherwise when the first one connects, and again after
+    /// `role_changed`. After an error every call is refused with this text, and the next connection asks again.
+    fn answers(&self, link: &Handle) -> std::result::Result<Arc<dyn Answers>, String>;
+    /// Look again at `link.joined()`. At the start of a joined Mac, after it has joined or left, and when `before_joining` came to nothing
+    /// although it had said yes, or had said nothing in time.
+    fn role_changed(&self, link: &Handle);
+    /// This Mac is about to join another one, and after that nothing may run on its own records. With an error it does not join, and the
+    /// user sees the text. **Whoever gives the error goes on answering calls by itself:** no `role_changed` follows. Only for one that has
+    /// given `answers`. The other Mac waits for this one, so it has seven seconds. After them this Mac does not join, whatever is said then,
+    /// and `role_changed` follows once this has returned.
+    fn before_joining(&self) -> std::result::Result<(), String>;
+    /// The app ends. No new stream is served any more, and the connections are gone or about to be. It waits for this, for six seconds at most. `answers` is not asked for any more, but
+    /// can still run.
+    fn ending(&self);
 }
 
 impl Stream for Socket<UnixStream> {

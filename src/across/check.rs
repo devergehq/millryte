@@ -57,7 +57,7 @@ pub struct Mac {
 
 /// The approved Macs. The link has them.
 pub trait Approved {
-    /// Runs `f` only if this Mac is approved, and as one step with that: it cannot be removed before `f` has ended.
+    /// Runs `f` only if this Mac is approved, and as one step with that: it cannot be removed before `f` has ended. `f` must not call this.
     fn while_approved<T>(&self, id: &str, f: impl FnOnce(&Mac) -> T) -> Option<T>;
 }
 

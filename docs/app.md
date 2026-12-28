@@ -271,6 +271,13 @@ Its menu has one entry more, "Other Macs", to begin.
   change each second, so a click there could be meant for another Mac. If the request is over by the time of the answer, the window says so.
   If the other Mac was approved just before a "no", it says that instead, and where to take it off the list.
 
+- **A join that comes to nothing after the approval leaves no entry on the other Mac.** The joining Mac says so when it closes the connection,
+  and the other one waits 10 seconds for that. So the joining Mac gives itself 7 to get ready, for example while calls of other Macs on it
+  still run to their end. After that it does not join, and says why.
+- **One case is left:** saving the new role takes longer than the rest of those 10 seconds and then fails. The other Mac then keeps an entry
+  for a Mac that has not joined. That Mac goes on with its own records and does not connect. The user can remove the entry, or join again:
+  that works as the first time, with a number and both yeses, and the new entry takes the place of the old one, because the key is the same.
+
 What the menu shows is in `src/bin/app/macs.rs`, and its texts are in `src/link/words.rs`, which `millryte status` uses, too. For pictures of every
 state, without showing anything on the screen:
 
@@ -319,7 +326,7 @@ After quitting, a crash, a lost connection or an unknown reason, the joined Mac 
 
 **While something is saved, the state of the link stays locked**, so that checking and writing are one step. What the menu shows does not wait
 for that: it is what was so when saving began. A click waits, and so does another Mac that connects at that moment. On a very busy disk
-that can be seconds.
+that can be seconds. A call of another Mac is written down without that lock, so only removing a Mac waits for it.
 
 ### What is kept
 

@@ -8,10 +8,12 @@
 //! | `keep.rs` | This Mac's key, its mode, and the Macs that are approved |
 //! | `net.rs` | The encrypted connection, and whose key is at the other end |
 //! | `number.rs` | The number on both screens |
+//! | `places.rs` | How many at once, and how many of them from one |
 //! | `wire.rs` | The lines that go over it, and the rule for versions |
 //! | `find.rs` | The other Mac by its name, and what macOS allows |
 //! | `records.rs` | The Mac with the records: who gets in |
 //! | `joined.rs` | The Mac that joins, and stays joined |
+//! | `streams.rs` | Calls: a stream for each, on both Macs |
 //! | `words.rs` | Every text about it |
 //!
 //! **A Mac in normal mode opens nothing.** Without `mac.json` there is not even a thread for it. This Mac listens only while the user
@@ -25,11 +27,14 @@ mod joined;
 pub mod keep;
 pub mod net;
 mod number;
+mod places;
 mod records;
 pub mod speaks;
+mod streams;
 pub mod wire;
 pub mod words;
 
+use crate::across::link::{Answers, Calls};
 use crate::config::Config;
 use crate::role;
 use crate::supervisor::Supervisor;
@@ -37,14 +42,17 @@ use crate::update::healthy::Time;
 use crate::update::Patience;
 use keep::{Book, Found, Role};
 use net::{Endpoint, Id, Key, Lets};
+use places::Places;
 use quinn::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 use std::time::Duration;
+pub use streams::Handle;
+use streams::{News, Way};
 use tokio::sync::{watch, Notify};
 
 /// Where the Mac with the records listens. Not in the table of tools: a Millryte that updates reads the new one's table, and refuses a
@@ -81,6 +89,14 @@ impl Default for Pace {
     }
 }
 
+impl Pace {
+    /// How long a Mac that joins may take to get ready, after the other one has approved it. That one waits a whole `line` to hear that
+    /// nothing came of it, and what is left is for saving and for saying so. Calls that still run get five seconds of it.
+    fn ready(&self) -> Duration {
+        self.line * 7 / 10
+    }
+}
+
 /// What a Mac that joins has to send first, for tests that play one.
 pub fn commitment(joining: &Id, records: &Id, value: &[u8; 32]) -> String {
     wire::hex(&number::commitment(joining, records, value))
@@ -103,6 +119,8 @@ pub struct With {
     pub name: Box<dyn Fn() -> String + Send + Sync>,
     /// The versions of the tools, for the hello.
     pub tools: Box<dyn Fn() -> BTreeMap<String, String> + Send + Sync>,
+    /// Who sends calls and answers them. Without it, no call is taken.
+    pub calls: Option<Box<dyn Calls>>,
     /// Holds everything still that uses the tools' data, runs this, and lets all go on: see `role::change`. An error says why it was not
     /// run. **It can take most of a minute, so never with the lock of the link held.**
     pub still: Still,
@@ -353,19 +371,36 @@ impl State {
         }
     }
 
-    /// The id of the Mac that this one is joined to, unless it was removed there.
+    /// The id of the Mac that this one is joined to, unless it was removed there. In `JoinAgain` it is joined to nobody: the other Mac knows
+    /// it by a key that is gone.
     fn joined_to(&self) -> Option<&str> {
         match &self.mode {
             Mode::Broken(_) => self.was_joined.as_deref(),
-            _ => {
-                let to = self.book()?.records.as_ref()?;
+            Mode::Known(b, _) => {
+                let to = b.records.as_ref()?;
                 (!to.removed).then_some(to.id.as_str())
             }
+            Mode::Normal | Mode::JoinAgain(_) => None,
         }
     }
 
     fn role(&self) -> Role {
         self.book().map_or(Role::Records, |b| b.role)
+    }
+
+    fn is_joined(&self) -> bool {
+        self.book().is_some_and(|b| b.role == Role::Joined)
+    }
+
+    fn joined(&self) -> Option<Joined> {
+        self.book()?.records.as_ref().map(|r| Joined {
+            name: r.name.clone(),
+            host: r.host.clone(),
+            state: match self.mode {
+                Mode::JoinAgain(_) => LinkState::JoinAgain,
+                _ => self.link,
+            },
+        })
     }
 
     /// The one rule for when this Mac can be reached from the network.
@@ -432,14 +467,7 @@ impl State {
                     }
                 })
                 .collect();
-            now_is.joined = b.records.as_ref().map(|r| Joined {
-                name: r.name.clone(),
-                host: r.host.clone(),
-                state: match s.mode {
-                    Mode::JoinAgain(_) => LinkState::JoinAgain,
-                    _ => s.link,
-                },
-            });
+            now_is.joined = s.joined();
         }
         let quiet = LinkStatus::default();
         // Once joined by somebody, and by nobody any more: that is normal again.
@@ -483,6 +511,7 @@ impl State {
 struct Before {
     shown: Option<LinkStatus>,
     is_free: bool,
+    road: Way,
 }
 
 /// For what can take seconds: a busy disk, or the lock of somebody who waits for it. The link has two threads, and what else they do
@@ -502,12 +531,25 @@ struct Inner {
     state: Mutex<State>,
     /// Only while something is written to the disk.
     before: Mutex<Option<Before>>,
+    /// Held for reading while a call is noted, and for writing by whoever takes a Mac off the list. Always taken before `state`.
+    noting: RwLock<()>,
     /// Only once something needs the network.
     runtime: OnceLock<tokio::runtime::Runtime>,
     /// Tasks that hold a socket.
     running: AtomicUsize,
     /// The Mac has woken up.
     woke: Notify,
+    /// The app is ending.
+    ended: AtomicBool,
+    /// Goes up when the role changes.
+    roles: Arc<AtomicU64>,
+    /// With the number from `roles` that it is for.
+    answers: Mutex<Option<(u64, Arc<dyn Answers>)>>,
+    news: Mutex<Option<mpsc::Sender<News>>>,
+    /// The number of the next connection that brings calls. None is used again.
+    connections: AtomicU64,
+    /// Streams that are being answered.
+    served: Arc<Places<String>>,
 }
 
 /// The link of this app. The menu holds one.
@@ -542,6 +584,7 @@ impl Link {
                 let all = all.unwrap_or_default().into_iter();
                 all.filter_map(|t| Some((t.name, t.version?))).collect()
             }),
+            calls: None,
         })
     }
 
@@ -583,14 +626,26 @@ impl Link {
                 was_joined: None,
             }),
             before: Mutex::new(None),
+            noting: RwLock::new(()),
             runtime: OnceLock::new(),
             running: AtomicUsize::new(0),
             woke: Notify::new(),
+            ended: AtomicBool::new(false),
+            roles: Arc::default(),
+            answers: Mutex::new(None),
+            news: Mutex::new(None),
+            connections: AtomicU64::new(1),
+            served: Places::new(streams::SERVED, streams::OF_ONE),
         }));
         {
             let mut s = link.0.lock();
             link.0.called(&mut s);
             link.0.settle(&mut s);
+            if s.is_joined() {
+                link.0.news(News::Role);
+            } else if s.book().is_some_and(|b| !b.macs.is_empty()) {
+                link.0.news(News::Wanted);
+            }
         }
         link
     }
@@ -607,18 +662,30 @@ impl Link {
 
     /// Runs `f` only if this Mac is still approved, and as one step with that: it cannot be removed before `f` has ended. `f` gets its
     /// name and whether it may sign off. For the number of a call, which has to be noted in that step.
+    ///
+    /// `f` can wait for the disk, so the link's lock is not held meanwhile: the menu and the other Macs go on. `noting` alone keeps the
+    /// step whole, because `remove` waits for it before it looks at the list. A Mac that joins another
+    /// one drops its whole list, and has `Calls::before_joining` for that. Several `f` can run at once. That a number is noted only once
+    /// is not up to this lock but to whoever notes it.
+    ///
+    /// **`f` must not call this again.** It would wait for ever if a `remove` has come in between.
     pub fn while_approved<T>(&self, id: &str, f: impl FnOnce(&keep::Mac) -> T) -> Option<T> {
-        let s = self.0.lock();
-        if !s.approved(id) {
-            return None;
-        }
-        let mac = s.book()?.macs.iter().find(|m| m.id == id)?;
-        Some(f(mac))
+        let _noting = self.0.noting.read().unwrap();
+        let mac = {
+            let s = self.0.lock();
+            if !s.approved(id) {
+                return None;
+            }
+            s.book()?.macs.iter().find(|m| m.id == id)?.clone()
+        };
+        Some(f(&mac))
     }
 
     /// Ends everything that this link has open, and says goodbye. For the end of the app: the others then know at once.
     pub fn shut_down(&self) {
         let mut s = self.0.lock();
+        let first = !self.0.ended.swap(true, SeqCst);
+        let had_others = !matches!(s.mode, Mode::Normal);
         let stops = [
             s.stop_listening.take(),
             s.stop_greeting.take(),
@@ -642,6 +709,9 @@ impl Link {
             };
             r.block_on(async { tokio::time::timeout(Duration::from_secs(1), all_gone).await })
                 .ok();
+        }
+        if first && had_others {
+            self.0.end_calls();
         }
     }
 
@@ -683,6 +753,7 @@ impl Inner {
         *self.before.lock().unwrap() = Some(Before {
             shown: s.shown(),
             is_free: s.is_free(),
+            road: s.way(),
         });
         let done = write();
         *self.before.lock().unwrap() = None;
@@ -730,6 +801,8 @@ impl Inner {
         if let Some(old) = s.stop_link.take() {
             old.notify_one();
         }
+        self.roles.fetch_add(1, SeqCst);
+        self.news(News::Role);
         Ok(())
     }
 
@@ -914,6 +987,7 @@ mod tests {
             near: |_| false,
             name: Box::new(|| "Mac".into()),
             tools: Box::new(BTreeMap::new),
+            calls: None,
             still: at_once(),
         });
         let mut s = link.0.lock();
@@ -942,6 +1016,7 @@ mod tests {
             near: |_| true,
             name: Box::new(|| "Mac".into()),
             tools: Box::new(BTreeMap::new),
+            calls: None,
             still: at_once(),
         });
         link.let_join();
@@ -1000,6 +1075,44 @@ mod tests {
         });
     }
 
+    /// Also while the app ends, when the mode does not say it any more.
+    #[test]
+    fn a_mac_without_its_key_is_joined_to_nobody() {
+        for has_key in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let link = Link::start(With {
+                home: dir.path().into(),
+                real: false,
+                port: 0,
+                pace: Pace::default(),
+                near: |_| false,
+                name: Box::new(|| "Mac".into()),
+                tools: Box::new(BTreeMap::new),
+                calls: None,
+                still: at_once(),
+            });
+            let (mut b, k) = keep::begin(dir.path(), "Mac").unwrap();
+            let id = wire::hex(Key::generate().public().as_bytes());
+            b.role = Role::Joined;
+            b.records = Some(keep::Records {
+                id: id.clone(),
+                name: "Studio".into(),
+                host: "localhost".into(),
+                last: None,
+                removed: false,
+                more: Default::default(),
+            });
+            link.0.lock().mode = match has_key {
+                true => Mode::Known(Box::new(b), k),
+                false => Mode::JoinAgain(Box::new(b)),
+            };
+            let to = has_key.then_some(id);
+            assert_eq!(link.0.lock().joined_to(), to.as_deref());
+            link.shut_down();
+            assert_eq!(link.0.lock().joined_to(), to.as_deref());
+        }
+    }
+
     /// The list can have changed although writing it ended with an error. Taken for a no, that Mac would be let in at the next start.
     #[test]
     fn what_is_on_the_disk_counts_and_not_the_error() {
@@ -1012,6 +1125,7 @@ mod tests {
             near: |_| false,
             name: Box::new(|| "Mac".into()),
             tools: Box::new(BTreeMap::new),
+            calls: None,
             still: at_once(),
         });
         let (b, k) = keep::begin(dir.path(), "Mac").unwrap();
@@ -1045,6 +1159,7 @@ mod tests {
             near: |_| false,
             name: Box::new(|| "Mac".into()),
             tools: Box::new(BTreeMap::new),
+            calls: None,
             still: at_once(),
         });
         let mac = |sign_off| keep::Mac {
@@ -1092,6 +1207,7 @@ mod tests {
             near: |_| false,
             name: Box::new(move || its.lock().unwrap().to_string()),
             tools: Box::new(BTreeMap::new),
+            calls: None,
             still: at_once(),
         });
         let named = || link.0.lock().book().map(|b| b.name.clone());
@@ -1118,6 +1234,7 @@ mod tests {
             near: |_| false,
             name: Box::new(|| "Mac".into()),
             tools: Box::new(BTreeMap::new),
+            calls: None,
             still: at_once(),
         });
         let (mut b, k) = keep::begin(dir.path(), "Mac").unwrap();
@@ -1159,6 +1276,7 @@ mod tests {
             near: |_| false,
             name: Box::new(|| panic!("nobody is to hear it")),
             tools: Box::new(|| panic!("nobody is to hear them")),
+            calls: None,
             still: Box::new(|_| panic!("no tool is stopped for it")),
         });
         assert_eq!(link.status(), None);
