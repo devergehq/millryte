@@ -11,7 +11,7 @@ use crate::status::{State, ToolStatus};
 use crate::supervisor::Supervisor;
 use crate::xpc::*;
 use block2::RcBlock;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::ptr::null_mut;
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
@@ -174,6 +174,8 @@ struct Inside {
     tools: Arc<Supervisor>,
     tickets: Mutex<Tickets>,
     far: Mutex<Far>,
+    /// The clicks that wait for another Mac now: the tool, and the joining.
+    asks: Mutex<HashSet<(String, String)>>,
     open: Opener,
 }
 
@@ -216,6 +218,7 @@ impl Links {
             tools,
             tickets: Mutex::default(),
             far: Mutex::default(),
+            asks: Mutex::default(),
             open,
         }));
         links.0.tools.links_are(Known(Arc::downgrade(&links.0)));
@@ -308,20 +311,18 @@ impl Links {
     /// A click for the page of the Mac that this one has joined.
     fn far(&self, tool: &str, joining: &str) {
         let tools = &self.0.tools;
+        // A second click joins the first, and one page opens for both. Two questions could arrive there in the other order, and the wrong one
+        // would be ended.
+        let click = (tool.to_string(), joining.to_string());
+        if !self.0.asks.lock().unwrap().insert(click.clone()) {
+            return;
+        }
+        // One from before this Mac has joined opens nothing any more.
+        self.0.tickets.lock().unwrap().0.remove(tool);
         let start = now();
         let left = || PATIENCE.saturating_sub(now().saturating_sub(start));
-        let got = match new_ticket() {
-            Ok(mine) => {
-                // It never leaves this Mac. A newer click takes its place, and then this one opens nothing.
-                self.0.tickets.lock().unwrap().give(tool, &mine, start);
-                let got = tools.far_sign_in(tool, joining, left);
-                if !self.0.tickets.lock().unwrap().give_up(tool, &mine) {
-                    return;
-                }
-                got
-            }
-            Err(_) => Err(No::Why("no ticket could be made")),
-        };
+        let got = tools.far_sign_in(tool, joining, left);
+        self.0.asks.lock().unwrap().remove(&click);
         let Some(page) = tools.tool(tool).map(|t| t.page()) else {
             return;
         };

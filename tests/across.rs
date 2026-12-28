@@ -1247,7 +1247,7 @@ fn a_click_on_a_joined_mac_opens_the_page_signed_in_and_nothing_is_written_down(
     assert_eq!(mac.note(), Value::Null);
     assert_eq!(hub.opened(Some(Duration::ZERO)), [""; 0]);
 
-    // Two quick clicks open one page, the one of the second. One on the other Mac at the same time has its own.
+    // Two quick clicks are one question and open one page. One on the other Mac at the same time has its own.
     hub.links("late=1500");
     mac.click("open floor\nopen floor");
     hub.click("open floor");
@@ -1274,9 +1274,8 @@ fn a_click_on_a_joined_mac_opens_the_page_signed_in_and_nothing_is_written_down(
     let between = between(&mac);
     let no = hears(&mac, &between, &json!({ "sign_in": { "tool": "floor" } }));
     assert_eq!(no["refused"]["code"], "not_allowed", "{no}");
-    // One click of its own and one or two of the other: the older can be over before the tool is asked.
-    let asked = hub.asked();
-    assert!(asked == 3 || asked == 4, "{asked}");
+    // Once for each page.
+    assert_eq!(hub.asked(), 3);
 
     // The app breaks with one in its hands, and says so in its log.
     hub.links("");
@@ -1288,7 +1287,7 @@ fn a_click_on_a_joined_mac_opens_the_page_signed_in_and_nothing_is_written_down(
         assert!(Instant::now() < end, "it goes on");
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(hub.asked(), asked + 1);
+    assert_eq!(hub.asked(), 4);
     let log = std::fs::read_to_string(mac.at("app.log")).unwrap();
     assert!(log.contains("told to panic"), "{log}");
     assert_eq!(mac.files_with(&words), Vec::<PathBuf>::new());
