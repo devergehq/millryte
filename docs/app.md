@@ -129,7 +129,8 @@ one, and loses the helper for good at each one, while an agent writes.
 - In a trial, a new program gets two minutes for its first answer. macOS checks it at its first start, which has taken
   tens of seconds.
 - Before anything is copied, and again before anything is held, the disk must have room for twice the copies and 100 MB.
-- The copies and the backups can be read by the user only. The last five backups are kept, in `~/.millryte/backups`.
+- The copies and the backups can be read by the user only. The last five backups are kept, in `~/.millryte/backups`. One from leaving
+  another Mac also stays until each tool in it has run: see "Old records".
 - A trial's tools are not among the app's tools, so the menu and `millryte status` cannot show one. If what such a tool says
   holds an address, it is left out.
 - A wrong answer counts once it has lasted 10 seconds. A tool may answer before its store is open.
@@ -372,6 +373,21 @@ Leaving goes the other way round: the folders come back first, and then `mac.jso
 still joined**, so the next start sets aside again what had come back, and the user can leave once more. If leaving stops halfway without a
 stop of the app, the menu says so, and the app sets the rest aside again at once.
 
+**If Millryte has changed since the records were set aside, it backs them up before the first folder comes back**, because each tool may
+bring its store up to date at its next start. `about.json` says which version set them aside. If it does not say, they are backed up, too.
+
+- The backup is `~/.millryte/backups/<time>-before-leaving-<name of the folder>`, with a file for each tool that has a store. It is made from
+  clones, so the records stay as they are, byte for byte.
+- **Without a backup, this Mac does not leave.** Nothing has been moved then, and the text says why and what to do: make room on the disk, or
+  replace the folder of a tool whose store is damaged. The whole folder, because a `-wal` file that stays beside another store spoils it.
+- Leaving again, after a stop or an error, replaces the backup of the same folder.
+- `<tool>.not-started` beside a copy means that the tool has not run with these records yet. It goes when the tool is healthy for the first
+  time, but not while a new version is being checked, which can still be taken back. Until then the backup is not deleted, and if the tool does not start, the menu and `millryte status` say where it is.
+
+To put a backup back, choose Stop in the menu if the tool still runs, and then:
+`rm -f <the store>-wal <the store>-shm <the store>-journal`, `cp <the backup> <the store>`. Do this only once a version of Millryte is
+installed that can bring the store up to date, or the tool fails in the same way. Then start the tool from the menu.
+
 - **What stays in the old place can only be read**, and has a note that says where the records are. So a tool that is started by hand makes no
   new store there.
 - **Before joining, this is refused and named:** a store that is damaged, one that a program has open, one in a place that a variable names
@@ -381,7 +397,7 @@ stop of the app, the menu says so, and the app sets the rest aside again at once
 - **If a store was changed between counting and moving**, it is kept as it is, and the menu and `about.json` say so.
 - New records in the old place are never moved or deleted. Leaving is refused, and names them.
 - **An update on a joined Mac touches no store** and makes no copy of one. A store that was set aside is brought up to date by its tool, at the
-  first start after leaving.
+  first start after leaving, and is backed up before that.
 - **A tool starts on what `mac.json` says at that moment**, read once for the role and the id. If it cannot be read, no tool starts.
 - **If `mac.json` is lost while this Mac is joined**, the next start takes it for a Mac that never joined one. Then no tool starts whose place
   still has the small folder, and the menu says where its records are. To use them, for example for the Floor:

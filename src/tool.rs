@@ -177,6 +177,8 @@ struct Machine {
     answer_due: bool,
     /// Counts processes, so that news of an earlier one is not taken for news of this one.
     run: u64,
+    /// The last of them that was healthy with a version that stays.
+    well: u64,
     /// Why no tool may start now, if so.
     held: Option<&'static str>,
     /// The custom host name for the next start.
@@ -284,6 +286,7 @@ impl Machine {
             asking: Arc::default(),
             answer_due: false,
             run: 0,
+            well: 0,
             held: None,
             hostname,
             still: None,
@@ -707,6 +710,7 @@ impl Machine {
                     // 64: it does not know this app. 78: it refuses its store. Trying again changes neither.
                     Exit::Code(64 | 78) => {
                         let why = said.unwrap_or_else(|| format!("{exit}, and it did not say why"));
+                        let why = self.or_the_backup(why);
                         self.set(State::Refused, "Would not start", Some(why));
                     }
                     _ => self.crashed(match said {
@@ -717,6 +721,19 @@ impl Machine {
             }
         }
         false
+    }
+
+    /// Its first start after this Mac has left another one can be the one that brings its store up to date.
+    fn or_the_backup(&self, why: String) -> String {
+        match update::store::before_leaving(&self.r.home, &self.r.tool.name) {
+            None => why,
+            Some(at) => format!(
+                "{}. When this Mac left the other one, Millryte made a backup of these records: {}. How to put it back is in Millryte's \
+                 guide, docs/app.md",
+                why.trim_end_matches('.'),
+                at.display()
+            ),
+        }
     }
 
     fn crashed(&mut self, why: String) {
@@ -734,6 +751,7 @@ impl Machine {
         if n >= t.failures {
             self.phase = Phase::Down;
             let what = format!("Stopped trying after {n} crashes");
+            let why = self.or_the_backup(why);
             return self.set(State::GaveUp, &what, Some(why));
         }
         let at = now + t.restart_after * (1 << (n - 1));
@@ -751,6 +769,11 @@ impl Machine {
         match h {
             Ok(h) => {
                 child.misses = 0;
+                // Not while a new version is being checked: it can be taken back, and then the tool fails as before.
+                if self.r.changes && self.well != self.run {
+                    self.well = self.run;
+                    update::store::has_started(&self.r.home, &self.r.tool.name);
+                }
                 self.shared(|s| {
                     s.status.version = Some(h.version);
                     s.status.stand_in = h.stand_in;
