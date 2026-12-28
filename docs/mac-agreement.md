@@ -180,7 +180,7 @@ command that ran, with 75 and 78 as in the other agreement:
 | 78 | The versions don't fit, or `mac.json` cannot be read | No |
 
 A refusal has its reason as a word for programs and as a text for people. The text names Macs by name, and the joined Mac prints it
-unchanged:
+on one line and without the characters that [a name may not have](#the-names-in-from), because a terminal obeys some of them. The outputs of a tool stay as they are:
 
 ```json
 {"refused":{"code":"not_allowed","text":"`floor serve` cannot be run from another Mac. Nothing was done."}}
@@ -218,6 +218,12 @@ the table above says with an exit code, it says as a result with `isError`.
 ```json
 {"list":{"commands":"read  floor search <TEXT>\n","pages":"free      floor POST /use\n","agents":{"floor":{"initialize":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"floor","version":"0.8.0"},"instructions":"…"},"tools":[{"name":"floor_search","description":"…","inputSchema":{"type":"object"}}]}}}}
 ```
+
+**What is kept counts for its own Mac only.** `~/.millryte/mcp/<tool>.json` has the id of the Mac that said it, `"format":2,"mac":"c01d…"`. After leaving, or with another Mac, it counts as none, and so does what the
+tool of this Mac said before joining: that file has no `mac`, and the format 1 that it always had.
+
+**The session gets an answer that is made here.** Of what the other Mac sends for a call, only `result` or `error` is taken over, into a new object with the session's `id`. An answer that does not have exactly one of the two cannot be
+read, and the agent hears that the call may have been done.
 
 `commands` and `pages` are the text of the two lists. `agents` has, for each tool that has a server, its own answer to `initialize`, and the tools of its `tools/list` that `agent-tools.txt` allows. A tool that gave no answer there
 is left out, and is then as [there](tool-agreement.md#one-connection-for-all-four).
@@ -455,7 +461,7 @@ Both sides work this out by themselves, with the same function, and there is no 
 |---|---|
 | A field in a line | Ignores it. A field that must not be ignored needs a new `link` |
 | A kind of exchange, or a word for a refusal or a state | Answers `unknown_kind`, or treats the word as the text beside it says. An unknown `state` is `unknown` |
-| A command, argument or agent tool, on the Mac with the records | It works at once, because the joined Mac reads the words by the list that it was sent |
+| A command, argument or agent tool, on the Mac with the records | It works at once, because the joined Mac reads the words by the list that it was sent. For [what happens on the joined Mac itself](#the-joined-macs-own-list), its own list counts |
 | A command or argument, only on the joined Mac | Refused as not allowed. If the joined Mac's own list has it, the text says to update the Mac with the records |
 | The rows in a store | Nothing. Only the Mac with the records opens them |
 
@@ -635,6 +641,18 @@ field that it does not know, and could then not install the update.
 
 **No Millryte is given out with a tool that has lines in the first or third list and does not follow [part 2](#2-who-made-it).** An older one would take the
 folder of the call for the agent's. [The test with the real tools](app.md#the-real-tools-in-an-update), before each release, checks it: each of them must refuse a `MILLRYTE_CALLER` that cannot be read.
+
+### The joined Mac's own list
+
+**What a joined Mac opens, writes, starts or tells its user is decided by the list and the code of its own app.** The list of the other Mac says only what can be sent there.
+
+| | By the own list |
+|---|---|
+| The tool on this Mac is started | Only if the own list says so: a command with `here`, help, or a command without its second word. If only the other list says it, the command is sent or refused, as the own list has it |
+| `read`, for the text after a call whose end is not known | Counts if both lists read the words to the same command and arguments. Otherwise the text says to look before repeating it |
+| `waits:` | The same. Otherwise the command is one that does not wait: the text after a break says that it may have been done |
+
+So a command or an argument that only the other Mac knows works, and gets the careful texts until this Mac is updated.
 
 ### Commands
 
@@ -931,6 +949,8 @@ The 45 seconds for an agent tool are not among them. They come from [the MCP pro
 - **Agents run as the user, on every Mac.** An agent on a joined Mac can do there what an agent on the Mac with the records can do with these commands, except sign off. It can
   say a wrong project or session, as today. It cannot say a wrong Mac.
 - **A joined Mac that is lost or taken over** can use the lists until it is removed. Removing it holds from the next call on. A call that was already noted runs to its end.
+- **Joining means trusting the Mac with the records.** The introductions of its tools, the descriptions of its agent tools and all outputs reach the agents on the joined Mac as they are. Whoever controls that Mac can tell those agents
+  anything, and so influence what they do. Join only a Mac that you trust as much as your own.
 - **What was read on a joined Mac stays there** after it is removed: pages in the browser, outputs in a session, exported files.
 - **A tool that is older than this agreement and started by its full path** does not look at `mac.json`. On a joined Mac it would make a new, empty store. The tools in the app do look.
 - **A call whose end is not known** has to be looked up by the agent. Only a tool could undo it.

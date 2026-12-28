@@ -1,15 +1,22 @@
 //! Takes the words of a command apart by the fixed list, for the Mac with the records: "The call" in part 1 of docs/mac-agreement.md.
 //!
-//! **Nothing is decided here.** That Mac looks at everything again, with its own list. What is wrong here is only said sooner.
+//! **What may run there is not decided here.** That Mac looks at everything again, with its own list. What is wrong here is only said sooner.
+//! What is started on this Mac, and what its user hears about repeating a command, is decided here, by this app's own list: [`by_both`].
 
 use super::list::{Command, How, Lists, Takes, READS};
 use serde_json::{json, Value};
 
 pub enum Words {
     /// For the tool on this Mac: help, or a command that opens no store.
-    Here,
+    Here {
+        /// The list says so of this command.
+        marked: bool,
+    },
     There(Sent),
 }
+
+/// The tool here says what there is.
+const HELP: Words = Words::Here { marked: false };
 
 pub struct Sent {
     pub command: String,
@@ -35,9 +42,32 @@ pub fn has(args: &[String], option: &str) -> bool {
     args.iter().take_while(|a| *a != "--").any(|a| a == option)
 }
 
+/// By the list of the other Mac, which can know more commands than this app, and by the own one.
+///
+/// **The other list only says what can be sent.** Nothing is started here unless the own one says so, too. A command that the own list
+/// does not read in the same way counts as one that changes something and does not wait.
+pub fn by_both(theirs: &Lists, tool: &str, args: &[String]) -> Result<Words, Not> {
+    let own = apart(Lists::built_in(), tool, args);
+    if matches!(own, Ok(Words::Here { marked: true })) {
+        return own;
+    }
+    let sent = match apart(theirs, tool, args)? {
+        Words::Here { .. } => return own,
+        Words::There(sent) => sent,
+    };
+    Ok(Words::There(match own {
+        Ok(Words::There(own)) if (&own.command, &own.args) == (&sent.command, &sent.args) => own,
+        _ => Sent {
+            waits: false,
+            only_reads: false,
+            ..sent
+        },
+    }))
+}
+
 pub fn apart(lists: &Lists, tool: &str, args: &[String]) -> Result<Words, Not> {
     if ["--help", "-h", "-V"].iter().any(|o| has(args, o)) {
-        return Ok(Words::Here);
+        return Ok(HELP);
     }
     // The longest one counts: `topic` and not `topics`, and `evidence put` with whatever follows.
     let mut words = String::new();
@@ -49,7 +79,7 @@ pub fn apart(lists: &Lists, tool: &str, args: &[String]) -> Result<Words, Not> {
             continue;
         }
         if words.is_empty() && a == "help" {
-            return Ok(Words::Here);
+            return Ok(HELP);
         }
         let more = if words.is_empty() {
             a.clone()
@@ -76,7 +106,7 @@ pub fn apart(lists: &Lists, tool: &str, args: &[String]) -> Result<Words, Not> {
         // Nothing, or a command without its second word. The tool here says what there is.
         let asks_version = words.is_empty() && has(args, "--version");
         if goes_on || asks_version {
-            return Ok(Words::Here);
+            return Ok(HELP);
         }
         let words = args.iter().filter(|a| *a != "--json");
         let words: Vec<_> = words.take_while(|a| !a.starts_with('-')).take(2).collect();
@@ -87,10 +117,10 @@ pub fn apart(lists: &Lists, tool: &str, args: &[String]) -> Result<Words, Not> {
         )));
     };
     if c.how == How::Here {
-        return Ok(Words::Here);
+        return Ok(Words::Here { marked: true });
     }
     if has(args, "--version") && !c.options.contains_key("--version") {
-        return Ok(Words::Here);
+        return Ok(HELP);
     }
     let what = format!("`{tool} {}`", c.words);
     let mut sent = vec![];

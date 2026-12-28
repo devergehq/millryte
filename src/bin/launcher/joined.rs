@@ -4,7 +4,7 @@ use super::far::{self, Call, End, Far, Said, Tries};
 use super::list::Lists;
 use super::mac::{self, Mac};
 use super::mcp::write_whole;
-use super::words::{self, apart, Not, Sent, Words};
+use super::words::{self, apart, by_both, Not, Sent, Words};
 use super::{become_it, patience, wait, Lock, CALLER, OURS, WRONG_USE};
 use serde_json::{json, Value};
 use std::io::{ErrorKind, Write};
@@ -28,8 +28,8 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
         // What this app was built with is nearly always the same, and the other Mac looks at everything itself.
         let theirs = text.as_deref().and_then(|t| Lists::read(t, "").ok());
         let lists = theirs.as_ref().unwrap_or_else(|| Lists::built_in());
-        let (said, unread) = match apart(lists, name, &args) {
-            Ok(Words::Here) => {
+        let (said, unread) = match by_both(lists, name, &args) {
+            Ok(Words::Here { .. }) => {
                 let held = held.take().unwrap_or_else(|| {
                     let (lock, swaps, _) = wait(name, home, None);
                     (lock, swaps)
