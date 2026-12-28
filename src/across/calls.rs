@@ -1213,7 +1213,6 @@ mod tests {
         );
     }
 
-    /// Eight connections bring the same call at the same moment, and eight others ask for it.
     #[test]
     fn a_tool_that_may_still_run_is_known_for_longer_than_its_number() {
         let p = Place::new();
@@ -1275,6 +1274,7 @@ mod tests {
         assert_eq!(kept(&c, LAPTOP, [1, 2, 3, 4]), [false, false, false, true]);
     }
 
+    /// Eight connections bring the same call at the same moment, and eight others ask for it.
     #[test]
     fn the_same_call_from_many_sides_is_run_once() {
         let _in_time = crate::across::run::tests::in_time();
