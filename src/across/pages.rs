@@ -543,7 +543,8 @@ mod tests {
         assert!(start.elapsed() < LONG / 2);
         // One that still comes over it is let go of at once.
         let (said, _) = p.ask(get("GET", "/"));
-        assert_eq!(said["refused"]["code"], "unavailable");
+        let why = "The connection broke. Nothing was done.";
+        assert_eq!(said["refused"]["text"], why);
     }
 
     #[test]
@@ -561,7 +562,13 @@ mod tests {
                 s
             })
             .collect();
-        let (said, _) = p.ask(get("GET", "/"));
+        let mut one_more = p.open(LAPTOP);
+        one_more.set_read_timeout(Some(LONG / 4)).unwrap();
+        writeln!(one_more, "{}", get("GET", "/")).unwrap();
+        let mut said = String::new();
+        let read = BufReader::new(one_more).read_line(&mut said);
+        read.expect("it is refused at once");
+        let said: Value = serde_json::from_str(&said).unwrap();
         let why = "This Mac reads too many pages there at once. Nothing was done.";
         assert_eq!(said["refused"]["text"], why);
         assert_eq!(p.ask(super::super::serve::tests::say(1, "echo a")).1, "a\n");
