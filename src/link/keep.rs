@@ -14,9 +14,11 @@
 //! a new Mac, the copy has to know that it is not the old one.
 
 use super::net::Key;
+use super::speaks::Between;
 use super::wire::{hex, unhex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -84,6 +86,28 @@ impl Book {
         self.more.get(ARCHIVE)?.as_str()
     }
 
+    fn away(&self) -> Option<Away> {
+        if self.role != Role::Joined {
+            return None;
+        }
+        // Joined is joined, also if the file does not say to whom.
+        let r = self.records.as_ref();
+        let [id, to] = r.map(|r| [&*r.id, &*r.name]).unwrap_or_default();
+        // Each joining makes a folder of its own.
+        let archive = self.archive();
+        let one = format!("{id}/{}", archive.unwrap_or_default());
+        let joining = hex(&Sha256::digest(one));
+        Some(Away {
+            to: to.into(),
+            between: Between {
+                this: self.id.clone(),
+                records: id.into(),
+            },
+            joining: joining[..16].into(),
+            archive: archive.map(Into::into),
+        })
+    }
+
     pub(super) fn set_archive(&mut self, name: &str) {
         self.more.insert(ARCHIVE.into(), name.into());
     }
@@ -97,6 +121,11 @@ impl Book {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Away {
     pub to: String,
+    /// Nothing for the other Mac may go to any other.
+    pub between: Between,
+    /// The same for as long as this joining lasts, and another one with another Mac, or after leaving and joining again. The cookies of the
+    /// other Mac are named by it in the browser, so it gives away nothing about either.
+    pub joining: String,
     /// `None`: nobody has set them aside yet.
     pub archive: Option<String>,
 }
@@ -104,10 +133,12 @@ pub struct Away {
 /// What the file says at this moment. `None`: this Mac uses its own records.
 pub fn away(home: &Path) -> Result<Option<Away>> {
     let b = book(home).map_err(named(file(home)))?;
-    Ok(b.filter(|b| b.role == Role::Joined).map(|b| Away {
-        archive: b.archive().map(Into::into),
-        to: b.records.map(|r| r.name).unwrap_or_default(),
-    }))
+    Ok(b.and_then(|b| b.away()))
+}
+
+/// Whether this Mac is joined at this moment, and still by the same `Away::joining`. A file that cannot be read is no yes.
+pub fn still(home: &Path, joining: &str) -> bool {
+    matches!(away(home), Ok(Some(a)) if a.joining == joining)
 }
 
 /// What a start finds.
@@ -206,6 +237,15 @@ fn write(at: &Path, text: &[u8]) -> Result<()> {
         File::open(folder)?.sync_all()
     };
     super::aside(done)
+}
+
+/// What a Mac has in its folder that has joined "Tower". `archive`: the folder with its own records.
+#[cfg(test)]
+pub(crate) fn has_joined(home: &Path, archive: &str) {
+    let id = |c: &str| c.repeat(64);
+    let b = serde_json::json!({ "format": FORMAT, "role": "joined", "id": id("a"), "name": "Laptop", ARCHIVE: archive,
+        "records": { "id": id("b"), "name": "Tower", "host": "tower.example" } });
+    write(&file(home), b.to_string().as_bytes()).unwrap();
 }
 
 #[derive(Serialize, Deserialize)]
@@ -312,8 +352,7 @@ pub fn load(home: &Path, name: &dyn Fn() -> String) -> Result<Found> {
 pub struct ThisMac {
     pub id: String,
     pub name: String,
-    /// The name of the Mac that it has joined.
-    pub joined: Option<String>,
+    pub joined: Option<Away>,
 }
 
 /// This Mac as `mac.json` has it now. For the start line of a tool, which is made anew each time (A8 of the
@@ -334,9 +373,8 @@ pub fn this_mac(home: &Path) -> Result<Option<ThisMac>> {
         };
         return Err(named(file(home))(bad(why)));
     }
-    let to = || b.records.map(|r| r.name).unwrap_or_default();
     Ok(Some(ThisMac {
-        joined: (b.role == Role::Joined).then(to),
+        joined: b.away(),
         id: b.id,
         name: b.name,
     }))
@@ -432,6 +470,34 @@ mod tests {
             }),
             ..b.clone()
         }
+    }
+
+    #[test]
+    fn each_joining_has_a_mark_of_its_own_that_names_nobody() {
+        let h = home();
+        let mark = |archive: &str| {
+            has_joined(h.path(), archive);
+            let a = away(h.path()).unwrap().unwrap();
+            assert_eq!((&*a.to, a.archive.as_deref()), ("Tower", Some(archive)));
+            let b = book(h.path()).unwrap().unwrap();
+            let ids = (b.id, b.records.unwrap().id);
+            assert_eq!((a.between.this, a.between.records), ids);
+            a.joining
+        };
+        let one = mark("20260101-000000");
+        assert_eq!(one, mark("20260101-000000"));
+        assert_ne!(
+            one,
+            mark("20260101-000001"),
+            "joined again, to the same Mac"
+        );
+        assert!(one.len() == 16 && unhex(&one.repeat(4)).is_some(), "{one}");
+        assert!(!still(h.path(), &one), "joined, and by another joining");
+        assert!(still(h.path(), &mark("20260101-000000")));
+        std::fs::write(file(h.path()), "{").unwrap();
+        assert!(!still(h.path(), &one), "it cannot be read");
+        std::fs::remove_file(file(h.path())).unwrap();
+        assert!(!still(h.path(), &one), "not joined");
     }
 
     fn from_another_mac(h: &Path) {
@@ -601,7 +667,8 @@ mod tests {
         let (b, _) = begin(h.path(), "Old").unwrap();
         save(h.path(), &joined(&b)).unwrap();
         let to = joined(&b).records.unwrap().name;
-        assert_eq!(this_mac(h.path()).unwrap().unwrap().joined, Some(to));
+        let away = this_mac(h.path()).unwrap().unwrap().joined;
+        assert_eq!(away.unwrap().to, to);
         write(&key_file(h.path()), b"{").unwrap();
         assert_eq!(wrong(h.path()), "mac.key: it is damaged");
         std::fs::remove_file(key_file(h.path())).unwrap();

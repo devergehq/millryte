@@ -762,6 +762,21 @@ fn after_another_mac_was_joined_it_says_that_nothing_was_done_only_if_nothing_ha
     }
 }
 
+/// It is joined between the look at `mac.json` and the question. Neither of these did anything there.
+#[test]
+fn another_mac_in_the_moment_of_a_question_is_not_taken_for_the_answer() {
+    let t = Two::alone();
+    plays(&t, vec![App::Says(0, OTHER_MAC.into())]);
+    let mut c = t.command("millryte", &["call", &"0".repeat(32)]);
+    c.env("LAUNCHER_PATIENCE_MS", "1000");
+    let look = said(c.spawn().unwrap());
+    look.is(69, &["Tower did not answer. Try again."]);
+    assert!(!look.err.contains("Nothing was done"), "{look:?}");
+    // What the commands there are. Without that list no command is sent.
+    t.floor(&["shout", "x"])
+        .is(75, &["before the call arrived. Nothing was done."]);
+}
+
 /// An app that is older than this program sends everything to whichever Mac is joined, and does not say so.
 #[test]
 fn an_older_app_is_sent_nothing() {

@@ -21,6 +21,7 @@ const AGAIN: Duration = Duration::from_secs(1);
 pub struct Wired {
     home: PathBuf,
     side: Side,
+    tools: Weak<Supervisor>,
     /// This Mac's agents are answered at `calls.sock`. That stays once it has begun: after this Mac has left the other one, no launcher
     /// asks there, and whoever does hears that it has not joined one.
     passes: Arc<Mutex<bool>>,
@@ -76,6 +77,7 @@ impl Wired {
                 role,
                 Some(Arc::new(Pages(Arc::downgrade(tools)))),
             ),
+            tools: Arc::downgrade(tools),
             passes: Arc::default(),
         }
     }
@@ -112,6 +114,9 @@ impl Calls for Wired {
         Ok(self.side.answers(link.clone())?)
     }
     fn role_changed(&self, link: &Handle) {
+        if let Some(t) = self.tools.upgrade() {
+            t.role_changed();
+        }
         // Agents wait for this, and removing the answers can take a while.
         if link.joined() {
             self.pass_on(link);

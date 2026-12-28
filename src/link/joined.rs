@@ -494,7 +494,7 @@ pub(super) fn joined(
         done.insert(r).is_ok()
     };
     let held = match &i.with.own {
-        // One that is joined already has set them aside before.
+        // One that is joined already has set them aside before. Its tools are down, and hear of the new Mac from `Calls::role_changed`.
         Some(own) if first => own.set_aside(by, &|| true, &mut |name| write(Some(name))),
         _ => {
             write(None);

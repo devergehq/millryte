@@ -59,6 +59,14 @@ pub fn hidden(c: char) -> bool {
             | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
 }
 
+/// What the other Mac wrote for a person, on one line and without anything that a terminal obeys. The outputs of a tool are not touched.
+pub fn shown(text: &str) -> String {
+    let one_line = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c });
+    one_line.filter(|c| !hidden(*c)).collect()
+}
+
 /// Part 3 of docs/mac-agreement.md. The names of an agent are shown in terminals and on pages, and Allele's session is found by how its id
 /// begins. So each has to look like one. What is wrong with this one, without the name itself: that could do in a terminal what it is
 /// refused for.

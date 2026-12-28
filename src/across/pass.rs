@@ -324,7 +324,7 @@ fn until_gone(c: &UnixStream) {
 }
 
 /// Until the other Mac has heard it. If it cannot be reached for so long, it has ended the command by itself.
-fn tell(road: &dyn Road, number: &str, age: impl Fn() -> Option<u64>) {
+pub(super) fn tell(road: &dyn Road, number: &str, age: impl Fn() -> Option<u64>) {
     let once = || -> Result<bool> {
         let Ok(mut far) = road.open() else {
             return Ok(false);

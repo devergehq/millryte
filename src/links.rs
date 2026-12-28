@@ -5,6 +5,7 @@
 //!
 //! A link signs whoever opens it in. It goes to `Opener` and nowhere else: not to a log, a status or an error.
 
+use crate::status::{State, ToolStatus};
 use crate::supervisor::Supervisor;
 use crate::xpc::*;
 use block2::RcBlock;
@@ -29,7 +30,7 @@ fn now() -> Duration {
     Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
 
-fn new_ticket() -> std::io::Result<String> {
+pub(crate) fn new_ticket() -> std::io::Result<String> {
     let mut b = [0u8; 16];
     if unsafe { libc::getentropy(b.as_mut_ptr().cast(), b.len()) } != 0 {
         return Err(std::io::Error::last_os_error());
@@ -121,6 +122,11 @@ impl Links {
         let Some(now_at) = page() else {
             return;
         };
+        // No tool runs here that could send a link.
+        let there = |t: ToolStatus| t.state == State::Elsewhere;
+        if self.0.tools.tool(tool).is_some_and(there) {
+            return (self.0.open)(&now_at);
+        }
         let ticket = match new_ticket() {
             Ok(t) => t,
             Err(e) => {
@@ -290,6 +296,38 @@ mod tests {
         links.arrived("floor", "a", &link);
         assert_eq!(opened.try_recv().unwrap(), link);
         assert_eq!(note(), None);
+        tools.quit();
+    }
+
+    #[test]
+    fn on_a_joined_mac_a_click_opens_the_page_at_once_and_nothing_is_noted() {
+        let d = tempfile::tempdir().unwrap();
+        crate::link::keep::has_joined(d.path(), "one");
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let table = serde_json::json!({ "identifier": "test", "home": d.path(), "tools": [
+            { "name": "floor", "title": "Floor", "port": port, "program": "no-such-tool" }] });
+        let file = d.path().join("table.json");
+        std::fs::write(&file, table.to_string()).unwrap();
+        let config = crate::config::Config::load(&file).unwrap();
+        let tools = Arc::new(Supervisor::start(&config, Default::default()).unwrap());
+        let end = std::time::Instant::now() + 20 * S;
+        while tools.tool("floor").unwrap().state != State::Elsewhere {
+            assert!(std::time::Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (tx, opened) = std::sync::mpsc::channel();
+        let links = Links(Arc::new(Inside {
+            tools: tools.clone(),
+            tickets: Mutex::default(),
+            open: Box::new(move |a| tx.send(a.to_string()).unwrap()),
+        }));
+        links.order("floor");
+        let own = format!("http://floor.localhost:{port}");
+        assert_eq!(opened.try_iter().collect::<Vec<_>>(), [own]);
+        assert_eq!(tools.tool("floor").unwrap().note, None);
         tools.quit();
     }
 

@@ -7,7 +7,8 @@
 //! **All of it goes to the Mac that the call was for**, and to no other that this one has joined meanwhile. The app looks at that when it
 //! passes something on.
 
-use super::asks::{hidden, LINE};
+pub use super::asks::shown;
+use super::asks::LINE;
 use super::mac::Other;
 use super::patience;
 use super::socket::Socket;
@@ -643,14 +644,6 @@ fn refusal(line: &Value) -> Option<Refusal> {
     let r: Refusal = object(line, "refused")?;
     let text = shown(&r.text);
     Some(Refusal { text, ..r })
-}
-
-/// What the other Mac wrote for a person, on one line and without anything that a terminal obeys. The outputs of a tool are not touched.
-pub fn shown(text: &str) -> String {
-    let one_line = text
-        .chars()
-        .map(|c| if c.is_whitespace() { ' ' } else { c });
-    one_line.filter(|c| !hidden(*c)).collect()
 }
 
 /// The table in "The answer" of part 1.
