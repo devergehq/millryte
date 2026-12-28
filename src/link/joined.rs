@@ -174,9 +174,6 @@ impl Link {
         if s.role() != Role::Joined {
             return Ok(());
         }
-        if i.quits.load(SeqCst) {
-            return Err("Millryte is ending".into());
-        }
         let more = s.book().map(|b| b.more.clone()).unwrap_or_default();
         // The same key as before, unless that one is gone.
         let begun = i.on_disk(s, || keep::begin(&i.with.home, &(i.with.name)()));

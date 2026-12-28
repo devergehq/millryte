@@ -473,6 +473,41 @@ fn an_answer_that_ends_with_the_app_still_arrives_whole() {
     assert_eq!(reads.join().unwrap().unwrap(), 4 << 20);
 }
 
+/// On the way it is lost once, and only somebody who is still there can send it again.
+#[test]
+fn an_answer_that_is_lost_while_the_app_ends_is_sent_again() {
+    let (hub, desk, mut mac) = pair();
+    let way = between(hub.port);
+    // From now on by way of that.
+    mac.link.shut_down();
+    let file = keep::file(mac.dir.path());
+    let book = std::fs::read_to_string(&file).unwrap();
+    let new = book.replace(&hub.at(), &format!("localhost:{}", way.port));
+    assert_ne!(new, book);
+    std::fs::write(&file, new).unwrap();
+    mac.restart();
+    mac.state(LinkState::Connected);
+    let mut waits = opens(&mac, "hold\n");
+    becomes("not served", || desk.holding() == 1);
+    assert!(way.back[0].load(SeqCst) > 0, "it goes another way");
+    let (ends, lost) = (desk.clone(), way.drop_answers.clone());
+    *desk.0.at_the_end.lock().unwrap() = Some(Box::new(move || {
+        lost.store(true, SeqCst);
+        ends.go_on();
+        let lost = lost.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            lost.store(false, SeqCst);
+        });
+    }));
+    let reads = std::thread::spawn(move || {
+        let mut all = String::new();
+        waits.read_to_string(&mut all).map(|_| all)
+    });
+    hub.link.shut_down();
+    assert_eq!(reads.join().unwrap().unwrap(), "held\n");
+}
+
 /// The calls get their time, and meanwhile nobody can open again what was closed for them.
 #[test]
 fn while_the_app_ends_calls_are_answered_and_nothing_else_begins() {
