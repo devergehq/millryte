@@ -381,10 +381,10 @@ impl Runner {
                 Exit::Signal(s) => 128 + s,
             },
             sizes: (a, b),
-            said: (!too_large).then_some((out, err)),
+            kept: !too_large,
             too_large,
         };
-        self.calls.ended(call, &ended);
+        self.calls.ended(call, &ended, [&out, &err]);
         Ok(())
     }
 
@@ -410,9 +410,10 @@ impl Runner {
                         exit: line.as_ref().is_some_and(|l| has_failed(l)).into(),
                         sizes: (size, 0),
                         too_large: line.is_none(),
-                        said: line.map(|l| (l, vec![])),
+                        kept: line.is_some(),
                     };
-                    self.calls.ended(call, &ended);
+                    let said = line.unwrap_or_default();
+                    self.calls.ended(call, &ended, [&said, &[]]);
                 }
                 None => self.calls.lost_sight(call),
             }
@@ -916,9 +917,15 @@ pub(super) mod tests {
             match self.became(n) {
                 Became::Ended(Ended {
                     exit: 0,
-                    said: Some((out, _)),
+                    kept: true,
+                    sizes,
                     ..
-                }) => String::from_utf8(out).unwrap(),
+                }) => {
+                    let mut all = self.r.calls.said(LAPTOP, &number(n));
+                    assert_eq!(all.len() as i64, sizes.0 + sizes.1);
+                    all.truncate(sizes.0 as usize);
+                    String::from_utf8(all).unwrap()
+                }
                 other => panic!("{other:?}"),
             }
         }
@@ -1421,10 +1428,11 @@ pub(super) mod tests {
         let ended = Ended {
             exit: 7,
             sizes: (4, 4),
-            said: Some((b"a\0b\xff".to_vec(), b"why\n".to_vec())),
+            kept: true,
             too_large: false,
         };
         assert_eq!(p.became(1), Became::Ended(ended));
+        assert_eq!(p.r.calls.said(LAPTOP, &number(1)), b"a\0b\xffwhy\n");
         p.r.run(&p.say(2, "kill -9 $$"), steady()).unwrap();
         assert!(matches!(p.became(2), Became::Ended(e) if e.exit == 137));
         assert_eq!(p.starts(), 2);
@@ -1685,7 +1693,7 @@ pub(super) mod tests {
         let ended = Ended {
             exit: 0,
             sizes: (40_000_000, 40_000_000),
-            said: None,
+            kept: false,
             too_large: true,
         };
         assert_eq!(p.became(1), Became::Ended(ended));

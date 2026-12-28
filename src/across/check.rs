@@ -6,7 +6,8 @@
 use super::asks::wrong_with;
 pub use super::asks::LINE;
 use super::list::{How, Lists, Takes, Unlisted};
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
 /// The longest that a call may wait for its start. An agent has given up by then.
@@ -73,7 +74,135 @@ struct Call {
     start_within: u64,
     from: From,
     #[serde(default)]
-    files: Vec<Value>,
+    files: Vec<IgnoredAny>,
+}
+
+/// A line: an object with one field, its kind, and what that has. **What a type does not name is passed over and never kept.** Read into
+/// values, a line can take a hundred times its own size.
+pub(super) struct Line<T>(pub String, pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Line<T> {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct One<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for One<T> {
+            type Value = Line<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object with one field")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut all: M) -> Result<Line<T>, M::Error> {
+                let one = all.next_entry()?;
+                let (kind, with) = one.ok_or_else(|| M::Error::custom("nothing in it"))?;
+                match all.next_key::<IgnoredAny>()? {
+                    None => Ok(Line(kind, with)),
+                    Some(_) => Err(M::Error::custom("more than one field")),
+                }
+            }
+        }
+        from.deserialize_map(One(std::marker::PhantomData))
+    }
+}
+
+/// How many bytes something would take as a [`Value`], at least as many as it does. Nothing of it is kept while it is counted.
+#[derive(Default)]
+struct Weight(usize);
+
+/// Of one value, where it stands. What it has besides is counted on top.
+const VALUE: usize = 32;
+
+impl<'de> Deserialize<'de> for Weight {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Weight, D::Error> {
+        struct Scale;
+        impl<'de> Visitor<'de> for Scale {
+            type Value = Weight;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("anything")
+            }
+            fn visit_unit<E>(self) -> Result<Weight, E> {
+                Ok(Weight(0))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Weight, E> {
+                Ok(Weight(0))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Weight, E> {
+                Ok(Weight(0))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Weight, E> {
+                Ok(Weight(0))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Weight, E> {
+                Ok(Weight(0))
+            }
+            fn visit_str<E>(self, s: &str) -> Result<Weight, E> {
+                Ok(Weight(text(s)))
+            }
+            fn visit_seq<S: SeqAccess<'de>>(self, mut all: S) -> Result<Weight, S::Error> {
+                let (mut n, mut sum) = (0, 0);
+                while let Some(Weight(one)) = all.next_element()? {
+                    (n, sum) = (n + 1, sum + one);
+                }
+                // A list that grows takes twice as much each time, and four places at first.
+                Ok(Weight(sum + if n == 0 { 0 } else { VALUE * 2 * n.max(2) }))
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut all: M) -> Result<Weight, M::Error> {
+                let (mut n, mut sum) = (0, 0);
+                while let Some((Name(name), Weight(one))) = all.next_entry()? {
+                    (n, sum) = (n + 1, sum + name + one);
+                }
+                // In parts with room for eleven names, which can be less than half full, and what holds those together.
+                Ok(Weight(sum + if n == 0 { 0 } else { 768 * (n / 5 + 1) }))
+            }
+        }
+        from.deserialize_any(Scale)
+    }
+}
+
+/// The room for a text.
+fn text(s: &str) -> usize {
+    if s.is_empty() {
+        0
+    } else {
+        s.len().next_multiple_of(16)
+    }
+}
+
+/// The name of a field, as the room that it takes.
+struct Name(usize);
+
+impl<'de> Deserialize<'de> for Name {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Name, D::Error> {
+        struct Reads;
+        impl Visitor<'_> for Reads {
+            type Value = Name;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a name")
+            }
+            fn visit_str<E>(self, s: &str) -> Result<Name, E> {
+                Ok(Name(text(s)))
+            }
+        }
+        from.deserialize_str(Reads)
+    }
+}
+
+/// How much a call takes here once it is read. `None` if it cannot be read, and then the check refuses it. It is asked for before that, so
+/// that nothing large is ever made of a small line.
+pub(super) fn weight(line: &[u8]) -> Option<usize> {
+    #[derive(Deserialize)]
+    struct Heavy {
+        #[serde(default)]
+        args: Weight,
+        #[serde(default)]
+        arguments: Weight,
+    }
+    let Line(_, all) = serde_json::from_slice::<Line<Heavy>>(line).ok()?;
+    // All other fields together are texts, and no longer than the line.
+    Some(line.len() + all.args.0 + all.arguments.0)
+}
+
+/// What kind of line it is. `None` if it cannot be read.
+pub(super) fn kind(line: &[u8]) -> Option<String> {
+    let line = serde_json::from_slice::<Line<IgnoredAny>>(line).ok()?;
+    Some(line.0)
 }
 
 /// What the other Mac says about its agent. A claim. If it names a Mac, that is not even read.
@@ -149,10 +278,12 @@ impl Allowed {
     pub fn sum(&self) -> String {
         // As JSON, or two calls with their words divided in another way would be the same.
         let all = match &self.what {
-            What::Command(words) => json!([self.tool, "command", words]),
-            What::AgentTool { name, arguments } => json!([self.tool, "tool", name, arguments]),
+            What::Command(words) => serde_json::to_string(&(self.tool, "command", words)),
+            What::AgentTool { name, arguments } => {
+                serde_json::to_string(&(self.tool, "tool", name, arguments))
+            }
         };
-        let all = all.to_string();
+        let all = all.expect("it is only texts and values");
         crate::update::release::sha256_of(all.as_bytes()).expect("it is in memory")
     }
     /// For `MILLRYTE_CALLER`, part 2.
@@ -236,12 +367,12 @@ impl<A: Approved> Check<'_, A> {
             .ok_or_else(not_approved)?;
 
         // 2. It can be read, and all of it is on the list.
-        let call = read(line)?;
+        let mut call = read(line)?;
         let tool = super::list::tool_named(&call.tool)
             .ok_or_else(|| Refused::new(Code::NotAllowed, "There is no such tool"))?;
         let (what, waits) = match call.kind.as_str() {
             "command" => self.command(tool, &call)?,
-            "tool" => (self.agent_tool(tool, &call)?, false),
+            "tool" => (self.agent_tool(tool, &mut call)?, false),
             // 3. Which of them need a Mac that may sign off is checked here, too: DEV-1998.
             "page" => {
                 let why = "Pages cannot be changed from another Mac yet";
@@ -339,11 +470,11 @@ impl<A: Approved> Check<'_, A> {
         Ok((What::Command(all), waits))
     }
 
-    fn agent_tool(&self, tool: &'static str, call: &Call) -> Result<What, Refused> {
+    fn agent_tool(&self, tool: &'static str, call: &mut Call) -> Result<What, Refused> {
         let (Some(name), None) = (&call.command, &call.args) else {
             return Err(malformed("The call is not one of an agent tool"));
         };
-        let arguments = call.arguments.clone().unwrap_or_else(|| json!({}));
+        let arguments = call.arguments.take().unwrap_or_else(|| json!({}));
         if !arguments.is_object() {
             return Err(malformed("The arguments are not an object"));
         }
@@ -392,16 +523,12 @@ fn read(line: &[u8]) -> Result<Call, Refused> {
         return Err(Refused::new(Code::TooLarge, "The call is too large"));
     }
     let cannot = |_| malformed("The call cannot be read");
-    let mut line: Value = serde_json::from_slice(line).map_err(cannot)?;
-    // The kind is the only field at the top.
-    let call = match line.as_object_mut() {
-        Some(top) if top.len() == 1 => top.remove("call"),
-        _ => return Err(malformed("The call cannot be read")),
-    };
-    let call = call.ok_or_else(|| {
-        Refused::new(Code::UnknownKind, "This kind of exchange is not known here")
-    })?;
-    let call: Call = serde_json::from_value(call).map_err(cannot)?;
+    let Line(kind, _) = serde_json::from_slice::<Line<IgnoredAny>>(line).map_err(cannot)?;
+    if kind != "call" {
+        let why = "This kind of exchange is not known here";
+        return Err(Refused::new(Code::UnknownKind, why));
+    }
+    let Line(_, call) = serde_json::from_slice::<Line<Call>>(line).map_err(cannot)?;
     if !is_number(&call.number) {
         return Err(malformed("The number of the call cannot be read"));
     }
@@ -540,6 +667,25 @@ mod tests {
             What::Command(words) => words,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_line_weighs_at_least_what_its_parts_take() {
+        let of = |args: &str| {
+            let line = format!(r#"{{"call":{{"args":{args},"more":[{{"":0}},{{"":0}}]}}}}"#);
+            weight(line.as_bytes()).unwrap() - line.len()
+        };
+        assert_eq!(of("[]"), 0);
+        assert_eq!(of("null"), 0);
+        assert_eq!(of(r#""abc""#), 16);
+        // A list of one has room for four.
+        assert_eq!(of("[1]"), 4 * VALUE);
+        assert_eq!(of("[1,2.5,null,true,-1]"), 10 * VALUE);
+        assert!(of(r#"[{"":0}]"#) >= 4 * VALUE + 11 * (24 + VALUE));
+        assert!(of(r#"{"a":"b"}"#) > of(r#"{"":0}"#));
+        let tool = r#"{"call":{"arguments":[1]}}"#;
+        assert_eq!(weight(tool.as_bytes()), Some(tool.len() + 4 * VALUE));
+        assert_eq!(weight(b"[]"), None);
     }
 
     #[track_caller]

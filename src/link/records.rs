@@ -6,12 +6,13 @@ use super::places::{Place, Places};
 use super::wire::{self, code, hex, why, Cut, Fit, Greeting, Line, Lines, SHORT};
 use super::{
     aside, find, keep, net, now, number, streams, words, Answered, Ask, Asking, Inner, Link, Mode,
-    Open, Update, Window,
+    Open, State, Update, Window,
 };
 use super::{ATTEMPTS, AT_ONCE};
 use quinn::{Connection, Incoming};
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -26,13 +27,22 @@ const FROM_ONE: usize = 16;
 /// How often it tries to listen before that counts as a problem. Together less than the other Mac waits for an answer.
 const QUICK: u32 = 20;
 
+impl State {
+    /// No more of it, and whoever is asking goes away.
+    pub(super) fn stop_letting(&mut self) {
+        self.lettings += 1;
+        self.window = None;
+        self.asking.clear();
+    }
+}
+
 impl Link {
     /// The user lets another Mac join, for some minutes.
     pub fn let_join(&self) {
         let i = &self.0;
         let mut s = i.lock();
         let s = &mut *s;
-        if s.role() != Role::Records || s.joining.is_some() {
+        if s.role() != Role::Records || s.joining.is_some() || i.quits.load(SeqCst) {
             return;
         }
         s.put_away();
@@ -55,14 +65,10 @@ impl Link {
         i.settle(s);
     }
 
-    /// No more of it, and whoever is asking goes away.
     pub fn stop_letting(&self) {
         let mut s = self.0.lock();
-        let s = &mut *s;
-        s.lettings += 1;
-        s.window = None;
-        s.asking.clear();
-        self.0.settle(s);
+        s.stop_letting();
+        self.0.settle(&mut s);
     }
 
     /// The user's answer to one question. The ticket is from the question that was on the screen, so a click that comes late answers

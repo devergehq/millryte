@@ -208,7 +208,7 @@ impl Mac {
         let at = self.at(".millryte/calls.db");
         let db = Connection::open_with_flags(at, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         db.busy_timeout(LONG).unwrap();
-        let count = "SELECT count(*), count(out) FROM calls WHERE tool IS NOT NULL";
+        let count = "SELECT count(*), sum(kept) FROM calls WHERE tool IS NOT NULL";
         db.query_row(count, [], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
     }
@@ -387,6 +387,70 @@ fn a_call_survives_the_end_of_the_app_here_and_is_not_run_again_after_the_end_of
     assert_eq!((code, &*out), (Some(76), ""), "{err}");
     assert!(err.contains("may have been done"), "{err}");
     assert_eq!((hub.starts(), mac.starts()), (2, 0));
+}
+
+#[test]
+fn a_call_that_still_runs_when_the_other_app_ends_has_its_answer() {
+    let _budget = Budget::take(8);
+    let (mut hub, mac) = (Mac::new(), Mac::new());
+    mac.joins(&hub);
+    let short = mac
+        .command(&["say", "touch runs; sleep 2; echo done"])
+        .spawn()
+        .unwrap();
+    // It takes longer than anybody waits for it.
+    let long = "touch long; sleep 14";
+    let long = mac.command(&["say", long]).spawn().unwrap();
+    for f in ["runs", "long"] {
+        hub.waits_for("it does not run", || hub.at("place").join(f).exists());
+    }
+    let start = Instant::now();
+    let mut app = hub.app.take().unwrap();
+    unsafe { libc::kill(app.id() as i32, libc::SIGTERM) };
+    app.wait().unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(13),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(said(short), (Some(0), "done\n".into(), String::new()));
+    hub.starts_its_app(None);
+    let (code, _, err) = said(long);
+    assert_eq!(code, Some(76), "{err}");
+}
+
+/// Its command writes into the records of that Mac, so these cannot be given up yet.
+#[test]
+fn a_mac_does_not_join_while_a_command_of_an_app_that_was_killed_still_runs() {
+    let _budget = Budget::take(12);
+    let (hub, guest, mut mac) = (Mac::new(), Mac::new(), Mac::new());
+    guest.joins(&mac);
+    // Not for as long as its app runs, as the others: that one is killed here. It ends by itself after a while.
+    let slow = "touch runs; for i in {1..400}; do [ -e go ] && break; sleep 0.1; done; touch over";
+    let mut c = guest.command(&["say", slow]).spawn().unwrap();
+    mac.waits_for("it does not run", || mac.at("place/runs").exists());
+    mac.kills_its_app();
+    mac.starts_its_app(None);
+    let name = mac.now()["link"]["macs"][0]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    mac.click(&format!("remove {name}"));
+    c.kill().unwrap();
+    c.wait().unwrap();
+    mac.asks_to_join(&hub);
+    let s = mac.until("it is not refused", |s| {
+        s["link"]["joining"]["step"] == "failed"
+    });
+    let go = std::fs::write(mac.at("place/go"), "");
+    let why = s["link"]["joining"].to_string();
+    assert!(why.contains("started again"), "{why}");
+    assert_eq!(mac.role(), "records");
+    go.unwrap();
+    mac.waits_for("it does not end", || mac.at("place/over").exists());
+    std::thread::sleep(Duration::from_millis(500));
+    mac.joins(&hub);
+    assert_eq!(mac.role(), "joined");
 }
 
 /// Killed, and not only told to end. The next start finds a Mac with records and all answers, or a joined one without any.

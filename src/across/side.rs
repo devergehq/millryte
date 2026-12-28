@@ -63,8 +63,12 @@ struct Now {
     closed: Option<(Refused, &'static str)>,
     /// The app ends, and nothing is opened again.
     ending: bool,
+    /// This Mac has joined another one. A runner that is only made after that gives out no answers either.
+    silent: bool,
     /// Something tries to remove the answers already.
     removing: bool,
+    /// They have to be removed since its last try began.
+    wanted: bool,
 }
 
 fn joins() -> (Refused, &'static str) {
@@ -131,14 +135,22 @@ impl Side {
             now.closed = Some(joins());
             now.runner.clone()
         };
-        let Some(runner) = runner else { return Ok(()) };
         let (why, stopped) = joins();
-        if runner.close(why, stopped, TO_END) {
-            step("closed");
-            return Ok(());
+        let over = runner.is_none_or(|r| r.close(why, stopped, TO_END));
+        let ready = if over {
+            self.0.nothing_is_left()
+        } else {
+            Err("A command from another Mac is still running. Try again in a minute".into())
+        };
+        match ready {
+            Ok(()) => step("closed"),
+            // Not on one that has joined a Mac before, and wants to join again.
+            Err(_) => match (self.0.role)() {
+                Ok(Is::Joined) => self.0.shut(),
+                _ => self.0.open(),
+            },
         }
-        self.0.open();
-        Err("A command from another Mac is still running. Try again in a minute".into())
+        ready
     }
 
     /// Look again: the role has changed, or a change was given up, or the app starts on a joined Mac.
@@ -183,11 +195,34 @@ impl Inner {
         let r = Arc::new(Runner::new(self.home.clone(), tools, calls));
         let mut now = self.now();
         now.runner = Some(r.clone());
+        r.give_answers(!now.silent);
         // Said meanwhile. It has no calls yet, so this waits for none.
         if let Some((why, stopped)) = now.closed.clone() {
             r.close(why, stopped, Duration::ZERO);
         }
         Ok(r)
+    }
+
+    /// An app before this one can have been killed, and its commands went on. They would write into the records here after these have
+    /// been given up. Without knowing, this Mac does not join.
+    fn nothing_is_left(&self) -> Result<(), String> {
+        let _one = self.making.lock().unwrap();
+        let runner = self.now().runner.clone();
+        let left = match runner {
+            Some(r) => r.calls.left(),
+            None => match calls::file(&self.home).try_exists() {
+                Ok(true) => Calls::open(&self.home)?.left(),
+                Ok(false) => return Ok(()),
+                Err(e) => return Err(format!("calls.db cannot be read: {e}")),
+            },
+        };
+        let left = left.map_err(|e| format!("calls.db cannot be read: {e}"))?;
+        // Not only by its number, which can be another program's by now.
+        if left.iter().any(|(tool, _)| tool.runs()) {
+            let why = "A command from another Mac is still running, from before Millryte was started again. Try again in a minute";
+            return Err(why.into());
+        }
+        Ok(())
     }
 
     fn open(&self) {
@@ -196,6 +231,7 @@ impl Inner {
             return;
         }
         now.closed = None;
+        now.silent = false;
         if let Some(r) = &now.runner {
             r.give_answers(true);
             r.open();
@@ -205,18 +241,7 @@ impl Inner {
     fn look(self: &Arc<Self>) {
         match (self.role)() {
             Ok(Is::Joined) => {
-                {
-                    let mut now = self.now();
-                    if !now.ending {
-                        now.closed = Some(joins());
-                    }
-                    if let Some(r) = &now.runner {
-                        // First, or one could still be given out while they are being removed.
-                        r.give_answers(false);
-                        let (why, stopped) = joins();
-                        r.close(why, stopped, Duration::ZERO);
-                    }
-                }
+                self.shut();
                 step("written");
                 self.remove_answers();
                 step("removed");
@@ -227,19 +252,39 @@ impl Inner {
         }
     }
 
+    /// No call is run, and no answer given out.
+    fn shut(&self) {
+        let mut now = self.now();
+        now.silent = true;
+        if !now.ending {
+            now.closed = Some(joins());
+        }
+        if let Some(r) = &now.runner {
+            // First, or one could still be given out while they are being removed.
+            r.give_answers(false);
+            let (why, stopped) = joins();
+            r.close(why, stopped, Duration::ZERO);
+        }
+    }
+
     /// Now, and if that does not work, again each minute until it has.
     fn remove_answers(self: &Arc<Self>) {
         let Err(e) = self.try_to_remove() else { return };
         crate::tell!("millryte: answers to other Macs are still in calls.db, trying again: {e}");
-        if std::mem::replace(&mut self.now().removing, true) {
-            return;
+        {
+            let mut now = self.now();
+            now.wanted = true;
+            if std::mem::replace(&mut now.removing, true) {
+                return;
+            }
         }
         let (weak, again) = (Arc::downgrade(self), self.again);
         let tries = move || loop {
             std::thread::sleep(again);
             let Some(s) = weak.upgrade() else { return };
-            if s.try_to_remove().is_ok() {
-                s.now().removing = false;
+            s.now().wanted = false;
+            let done = s.try_to_remove().is_ok();
+            if s.no_more_tries(done) {
                 return;
             }
         };
@@ -247,6 +292,14 @@ impl Inner {
             // The next start tries it again.
             self.now().removing = false;
         }
+    }
+
+    /// Not if this Mac has joined another one again since that try began: whoever saw that has left it to these.
+    fn no_more_tries(&self, done: bool) -> bool {
+        let mut now = self.now();
+        let over = done && !now.wanted;
+        now.removing = !over;
+        over
     }
 
     fn try_to_remove(&self) -> Result<(), String> {
@@ -387,6 +440,8 @@ mod tests {
     fn a_mac_alone_gets_no_file() {
         let mac = Mac::new(Is::Alone);
         let app = mac.app();
+        // Also when it wants to join another one and nothing comes of it.
+        app.before_joining().unwrap();
         app.role_changed();
         assert!(app.answers(macs()).is_err());
         app.ending();
@@ -494,6 +549,100 @@ mod tests {
             assert_eq!(runs.join().unwrap().1, "Kuchen\n");
         });
         app.before_joining().unwrap();
+    }
+
+    /// Dropped, and not killed. Its command goes on as it would then.
+    #[test]
+    fn a_command_of_an_app_before_this_one_keeps_the_role_from_changing() {
+        let mac = Mac::new(records());
+        let old = mac.app().answers(macs()).unwrap();
+        let slow = say(
+            1,
+            "echo x >> began; while [ ! -e go ] && kill -0 $PPID; do sleep 0.02; done",
+        );
+        std::thread::scope(|s| {
+            let runs = s.spawn(|| says(&old, slow));
+            mac.until(|| mac.starts() == 1);
+            // One that nobody has asked for answers, and one that has given some.
+            let (app, other) = (mac.app(), mac.app());
+            let r = other.answers(macs()).unwrap();
+            let said = [app.before_joining(), other.before_joining()];
+            let brot = says(&r, say(2, "echo Brot"));
+            // Before anything can fail here, or this would wait for it without end.
+            std::fs::write(mac.dir.path().join("go"), "").unwrap();
+            for said in said {
+                assert!(said.unwrap_err().contains("started again"));
+            }
+            assert_eq!(brot.1, "Brot\n", "others run again");
+            runs.join().unwrap();
+            mac.until(|| app.before_joining().is_ok() && other.before_joining().is_ok());
+        });
+    }
+
+    #[test]
+    fn a_joined_mac_that_may_not_join_again_still_runs_nothing() {
+        let mac = Mac::new(records());
+        let app = mac.app();
+        let r = app.answers(macs()).unwrap();
+        let slow = say(
+            1,
+            "echo x >> began; while [ ! -e go ] && kill -0 $PPID; do sleep 0.02; done",
+        );
+        let old = mac.app().answers(macs()).unwrap();
+        std::thread::scope(|s| {
+            let runs = s.spawn(|| says(&old, slow));
+            mac.until(|| mac.starts() == 1);
+            mac.becomes(Is::Joined);
+            app.role_changed();
+            let no = app.before_joining();
+            let (said, _) = says(&r, say(2, "echo x >> began"));
+            std::fs::write(mac.dir.path().join("go"), "").unwrap();
+            assert!(no.is_err());
+            assert_eq!(said["refused"]["code"], "not_approved", "{said}");
+            runs.join().unwrap();
+            assert_eq!(mac.starts(), 1);
+        });
+    }
+
+    #[test]
+    fn a_mac_that_cannot_read_what_was_left_does_not_join() {
+        let mac = Mac::new(records());
+        std::fs::write(mac.home().join("calls.db"), "this is no store").unwrap();
+        assert!(mac.app().before_joining().is_err());
+    }
+
+    /// The other Macs were asked for just before this one joined.
+    #[test]
+    fn answers_that_are_only_made_after_the_join_are_not_given_out() {
+        let mac = Mac::new(records());
+        says(&mac.app().answers(macs()).unwrap(), cake());
+        let app = mac.app();
+        mac.becomes(Is::Joined);
+        app.0.shut();
+        mac.becomes(records());
+        let r = app.answers(macs()).unwrap();
+        assert_eq!(says(&r, ask()).0["refused"]["code"], "not_approved");
+        app.role_changed();
+        assert_eq!(says(&r, ask()).1, "Kuchen\n");
+    }
+
+    #[test]
+    fn whoever_joins_during_the_last_try_to_remove_the_answers_gets_another_one() {
+        let mac = Mac::new(records());
+        let app = mac.app();
+        says(&app.answers(macs()).unwrap(), cake());
+        // The last try goes on, for a Mac that keeps the records again.
+        app.0.now().removing = true;
+        let other = Connection::open(mac.home().join("calls.db")).unwrap();
+        other.execute_batch("BEGIN").unwrap();
+        let count = "SELECT count(*) FROM calls";
+        assert_eq!(other.query_row(count, [], |r| r.get(0)), Ok(1));
+        mac.becomes(Is::Joined);
+        app.role_changed();
+        assert!(!app.0.no_more_tries(true), "they are still there");
+        app.0.now().wanted = false;
+        assert!(!app.0.no_more_tries(false));
+        assert!(app.0.no_more_tries(true));
     }
 
     #[test]

@@ -20,6 +20,8 @@ struct Inside {
     no_joining: Mutex<Option<String>>,
     /// Before it says yes to joining.
     before_yes: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// While `ending` goes on.
+    at_the_end: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// Those that said `hold` go on.
     go_on: (Mutex<bool>, Condvar),
     holding: AtomicUsize,
@@ -85,6 +87,9 @@ impl Calls for Desk {
     }
     fn ending(&self) {
         self.hears("ending");
+        if let Some(f) = &*self.0.at_the_end.lock().unwrap() {
+            f();
+        }
     }
 }
 
@@ -136,6 +141,14 @@ impl Answers for Desk {
                 s.limit(None).unwrap();
                 let e = s.read(&mut [0]);
                 self.hears(format!("listened {}", e.is_err()));
+            }
+            // Has its answer only a while after `hold` would have it, and more than is sent at once.
+            "hold long" => {
+                self.0.holding.fetch_add(1, SeqCst);
+                let (go, bell) = &self.0.go_on;
+                drop(bell.wait_while(go.lock().unwrap(), |go| !*go).unwrap());
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = s.write_all(&vec![b'x'; 4 << 20]).and_then(|()| s.finish());
             }
             "hold" => {
                 self.0.holding.fetch_add(1, SeqCst);
@@ -385,7 +398,9 @@ fn a_mac_on_its_own_never_hears_of_calls() {
     let mut mac = Mac::with_desk("Alone", PACE, Some(desk.clone()));
     std::thread::sleep(Duration::from_millis(300));
     mac.restart();
+    let start = Instant::now();
     mac.link.shut_down();
+    assert!(start.elapsed() < Duration::from_millis(900));
     assert_eq!(desk.heard(), Vec::<String>::new());
 }
 
@@ -396,7 +411,8 @@ fn joining_and_leaving_are_said_and_also_what_is_so_at_the_start() {
     let mut mac = Mac::with_desk("Laptop", PACE, Some(desk.clone()));
     mac.joins(&hub);
     desk.until("role joined=true");
-    assert_eq!(desk.heard(), ["role joined=true"]);
+    // It is asked although it has never answered anybody.
+    assert_eq!(desk.heard(), ["before_joining", "role joined=true"]);
     mac.restart();
     becomes("nothing at the start", || {
         desk.count("role joined=true") == 2
@@ -406,6 +422,7 @@ fn joining_and_leaving_are_said_and_also_what_is_so_at_the_start() {
     mac.link.shut_down();
     mac.link.shut_down();
     let all = [
+        "before_joining",
         "role joined=true",
         "ending",
         "role joined=true",
@@ -436,6 +453,87 @@ fn a_mac_with_approved_ones_is_ready_before_they_come_and_asks_again_after_an_er
     mac.restart();
     mac.state(LinkState::Connected);
     assert_eq!(asks(&mac, "name\n").unwrap(), "Laptop\n");
+}
+
+#[test]
+fn an_answer_that_ends_with_the_app_still_arrives_whole() {
+    let (hub, desk, mac) = pair();
+    let mut slow = opens(&mac, "hold long\n");
+    becomes("not served", || desk.holding() == 1);
+    let ends = desk.clone();
+    *desk.0.at_the_end.lock().unwrap() = Some(Box::new(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        ends.go_on();
+    }));
+    let reads = std::thread::spawn(move || {
+        let mut all = vec![];
+        slow.read_to_end(&mut all).map(|_| all.len())
+    });
+    hub.link.shut_down();
+    assert_eq!(reads.join().unwrap().unwrap(), 4 << 20);
+}
+
+/// The calls get their time, and meanwhile nobody can open again what was closed for them.
+#[test]
+fn while_the_app_ends_calls_are_answered_and_nothing_else_begins() {
+    let (hub, desk, mut mac) = pair();
+    let (goes_on, ends) = std::sync::mpsc::channel::<()>();
+    *desk.0.at_the_end.lock().unwrap() = Some(Box::new(move || {
+        let _ = ends.recv_timeout(Duration::from_secs(5));
+    }));
+    let quits = [(); 2].map(|()| {
+        let link = hub.link.clone();
+        std::thread::spawn(move || link.shut_down())
+    });
+    desk.until("ending");
+    assert_eq!(asks(&mac, "name\n").unwrap(), "Laptop\n");
+    hub.link.let_join();
+    assert_eq!(hub.now().letting, None);
+    assert!(hub.link.join("localhost:1").is_err());
+    assert_eq!(refused(&hub).text, "Millryte is ending. Nothing was done.");
+    let asked = desk.count("answers");
+    mac.restart();
+    mac.state(LinkState::Connected);
+    let said = asks(&mac, "name\n").unwrap();
+    assert!(said.contains("Millryte is ending there"), "{said}");
+    assert_eq!(desk.count("answers"), asked);
+    hub.link.remove(&mac.id());
+    assert!(hub.now().macs.is_empty());
+    desk.until("removed");
+    assert!(quits.iter().all(|q| !q.is_finished()));
+    goes_on.send(()).unwrap();
+    quits.map(|q| q.join().unwrap());
+    assert_eq!(desk.count("ending"), 1);
+}
+
+#[test]
+fn a_joined_mac_that_ends_does_not_leave() {
+    let hub = Mac::new("Studio");
+    let desk = Desk::default();
+    let mac = Mac::with_desk("Laptop", PACE, Some(desk.clone()));
+    mac.joins(&hub);
+    let (link, (says, said)) = (mac.link.clone(), std::sync::mpsc::channel());
+    *desk.0.at_the_end.lock().unwrap() = Some(Box::new(move || {
+        says.send(link.leave()).unwrap();
+    }));
+    mac.link.shut_down();
+    assert!(said.recv().unwrap().is_err());
+    assert_eq!(desk.count("role joined=false"), 0);
+}
+
+/// macOS gives the app 15 seconds, and more has to be done in them.
+#[test]
+fn the_end_waits_only_so_long_for_calls() {
+    let (hub, desk, mac) = pair();
+    let _never = opens(&mac, "hold\n");
+    becomes("not served", || desk.holding() == 1);
+    *desk.0.at_the_end.lock().unwrap() =
+        Some(Box::new(|| std::thread::sleep(Duration::from_secs(12))));
+    let start = Instant::now();
+    hub.link.shut_down();
+    let took = start.elapsed();
+    desk.go_on();
+    assert!(took < Duration::from_secs(10), "{took:?}");
 }
 
 /// A Mac that has had others, and joins one itself.

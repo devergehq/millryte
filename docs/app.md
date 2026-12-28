@@ -218,9 +218,14 @@ the link to the app, and notices a command that was replaced. Nothing puts the c
 |---|---|
 | This Mac keeps records, and another one is on its list or connects | It opens `calls.db`, ends what an app before it has left waiting, and answers |
 | This Mac has joined another one | It answers its own agents at `calls.sock`, and passes on what they say |
-| This Mac is about to join another one | No call runs any more. If one goes on after five seconds, it does not join. Nothing is removed |
+| This Mac is about to join another one | No call runs any more, also none that an app before this one had started and that went on when that one was killed. If one goes on after five seconds, it does not join. Nothing is removed |
 | The new role is in `mac.json` | The kept answers are removed, now and at each start, until it has worked. The numbers of the calls stay |
-| The app ends | What waits is ended, and the others get five seconds |
+| The app ends | No new call is taken. What waits is ended, and the others get five seconds. Their answers go out, for a second at most, and only then the connections are closed. The tools stop at the same time |
+
+**What one approved Mac can make this one hold** is limited in `serve.rs`, also for a Mac that keeps to no agreement: 512 streams, each
+with a line of 64 KB, 8 of them with one of 1 MB, 32 MB for calls once they are read, and 64 KB of an answer for each stream. An answer is
+in `calls.db` in pieces of that size and is never read as a whole. `tests/memory.rs` measures it. What the running commands have said so far
+comes on top.
 
 ### An agent's connection
 
