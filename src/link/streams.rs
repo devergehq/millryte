@@ -340,16 +340,19 @@ pub(super) fn take(i: &Arc<Inner>, mac: &str, conn: &Connection) {
     let (link, mac, c) = (Arc::downgrade(i), mac.to_owned(), conn.clone());
     let takes = move || {
         let Some(i) = link.upgrade() else { return };
+        let (served, roles) = (i.served.clone(), i.roles.clone());
+        // Before the answers are asked for. If the role changes in between, this number is the old one and nothing is served. The other way
+        // round, answers for the old role would pass for those of the new one.
+        let role = roles.load(SeqCst);
         let answers = i.answers();
         let n = i.connections.fetch_add(1, SeqCst);
-        let (served, roles) = (i.served.clone(), i.roles.clone());
-        let role = roles.load(SeqCst);
         drop(i);
         let answers = answers.inspect(|a| a.connected(n));
         while let Some(Ok(both)) = wait(None, c.accept_bi()) {
             // Those that came before the end are still given out after it, also for a Mac that was removed.
-            // And whoever answers them was made for the role that this Mac had.
-            if c.close_reason().is_some() || roles.load(SeqCst) != role {
+            // And whoever answers them was made for the role that this Mac had, and does not begin anything once the app ends.
+            let ended = link.upgrade().is_none_or(|i| i.ended.load(SeqCst));
+            if ended || c.close_reason().is_some() || roles.load(SeqCst) != role {
                 break;
             }
             let stream = Quic::new(both);
@@ -386,25 +389,34 @@ pub(super) fn take(i: &Arc<Inner>, mac: &str, conn: &Connection) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::joined::joined;
     use super::super::keep::{self, Role};
     use super::super::net::{Endpoint, Key, Lets};
-    use super::super::{Mode, Pace, With};
+    use super::super::{Joining, Mode, NotJoined, Pace, With};
     use super::*;
     use crate::across::link::Calls;
     use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+    use std::sync::atomic::AtomicBool;
     use std::sync::Mutex;
+
+    type Then = (&'static str, Box<dyn Fn() + Send>);
 
     #[derive(Default)]
     struct Notes {
         heard: Mutex<Vec<&'static str>>,
-        /// The role changes as soon as there is a connection.
-        changes: Mutex<Option<Arc<std::sync::atomic::AtomicU64>>>,
+        /// Happens in the moment when this is heard.
+        then: Mutex<Option<Then>>,
     }
 
     struct Desk(Arc<Notes>);
 
     impl Desk {
         fn hears(&self, what: &'static str) {
+            if let Some((when, then)) = &*self.0.then.lock().unwrap() {
+                if *when == what {
+                    then();
+                }
+            }
             self.0.heard.lock().unwrap().push(what);
         }
     }
@@ -423,9 +435,6 @@ mod tests {
 
     impl Answers for Desk {
         fn connected(&self, _: u64) {
-            if let Some(roles) = &*self.0.changes.lock().unwrap() {
-                roles.fetch_add(1, SeqCst);
-            }
             self.hears("connected");
         }
         fn serve(&self, _: &str, _: u64, _: Box<dyn Stream>) {
@@ -521,19 +530,106 @@ mod tests {
 
     #[test]
     fn nothing_made_for_one_role_answers_in_another() {
+        // It can change at any moment, also while somebody is only being asked for.
+        for when in ["answers", "connected"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (link, notes) = link(dir.path());
+            let (roles, once) = (link.0.roles.clone(), AtomicBool::new(true));
+            let changes = move || {
+                roles.fetch_add(once.swap(false, SeqCst).into(), SeqCst);
+            };
+            *notes.then.lock().unwrap() = Some((when, Box::new(changes)));
+            let c = connected();
+            let (mut to, _from) = c.rt.block_on(c.here.open_bi()).unwrap();
+            c.rt.block_on(to.write_all(b"{}\n")).unwrap();
+            take(&link.0, "laptop", &c.there);
+            assert_eq!(broke(&notes), ["answers", "connected", "broke"], "{when}");
+            assert!(c.there.close_reason().is_some());
+            // Before anybody has heard of the new role.
+            assert!(link.0.answers().is_ok() && link.0.answers().is_ok());
+            let asked = notes.heard.lock().unwrap().clone();
+            assert_eq!(asked.iter().filter(|h| **h == "answers").count(), 2);
+        }
+    }
+
+    /// The other end sends as much as it may, and nobody reads it. Those that are given up make room again.
+    #[test]
+    fn what_nobody_reads_takes_only_so_much_memory() {
+        let c = connected();
+        c.there.set_max_concurrent_bi_streams(512u32.into());
+        c.here.set_send_window(256 << 20);
+        let some = vec![0; 2 << 20];
+        let fills = |streams: usize| {
+            let before = c.there.stats().udp_rx.bytes;
+            let mut all = vec![];
+            for _ in 0..streams {
+                let (mut to, from) = c.rt.block_on(c.here.open_bi()).unwrap();
+                // It waits as soon as no more is taken.
+                let _ = wait(Some(Duration::from_millis(2)), to.write_all(&some));
+                all.push((to, from));
+            }
+            let (mut came, mut last) = (0, 1);
+            while came != last {
+                last = came;
+                thread::sleep(Duration::from_millis(700));
+                came = c.there.stats().udp_rx.bytes - before;
+            }
+            (all, came)
+        };
+        let about = |came: u64, most: u64| assert!(came >= most && came < most * 5 / 4, "{came}");
+        let (few, came) = fills(8);
+        about(came, 8 * u64::from(net::UNREAD));
+        let (many, came) = fills(200);
+        about(came, u64::from(net::UNREAD_IN_ALL - 8 * net::UNREAD));
+        // Whoever serves them gives them up. Those that could not send anything are not there.
+        let mut given_up = 0;
+        while let Some(Ok(both)) = wait(Some(Duration::from_millis(300)), c.there.accept_bi()) {
+            drop(both);
+            given_up += 1;
+        }
+        assert!(given_up >= few.len() && many.len() == 200, "{given_up}");
+        let (_again, came) = fills(8);
+        assert!(came >= 8 * u64::from(net::UNREAD), "no room again: {came}");
+    }
+
+    #[test]
+    fn a_mac_that_comes_too_late_to_saving_does_not_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, _notes) = link(dir.path());
+        let host = "Studio.local".to_owned();
+        link.0.lock().joining = Some(Joining::Looking { host: host.clone() });
+        let records = keep::Records {
+            id: "aa".into(),
+            name: "Studio".into(),
+            host,
+            last: None,
+            removed: false,
+            more: Default::default(),
+        };
+        let c = connected();
+        let by = Instant::now() - Duration::from_millis(1);
+        let done = joined(&link.0, (0, by), &c.here, records, Key::generate());
+        let late = NotJoined::NotSaved(words::NOT_READY.into());
+        assert_eq!(done, Err(late));
+        c.rt.block_on(c.there.closed());
+        assert_eq!(net::closed(&c.there), Some(why::LEFT));
+        assert!(!link.handle().joined() && !dir.path().join("mac.json").exists());
+    }
+
+    #[test]
+    fn nothing_is_served_once_the_app_ends() {
         let dir = tempfile::tempdir().unwrap();
         let (link, notes) = link(dir.path());
-        *notes.changes.lock().unwrap() = Some(link.0.roles.clone());
+        let i = link.0.clone();
+        let ends = move || i.ended.store(true, SeqCst);
+        *notes.then.lock().unwrap() = Some(("connected", Box::new(ends)));
         let c = connected();
         let (mut to, _from) = c.rt.block_on(c.here.open_bi()).unwrap();
         c.rt.block_on(to.write_all(b"{}\n")).unwrap();
         take(&link.0, "laptop", &c.there);
         assert_eq!(broke(&notes), ["answers", "connected", "broke"]);
-        assert!(c.there.close_reason().is_some());
-        // Before anybody has heard of the new role.
-        assert!(link.0.answers().is_ok() && link.0.answers().is_ok());
-        let asked = notes.heard.lock().unwrap().clone();
-        assert_eq!(asked.iter().filter(|h| **h == "answers").count(), 2);
+        // It holds the link, which holds it.
+        *notes.then.lock().unwrap() = None;
     }
 
     /// The link itself notices the end a moment later.

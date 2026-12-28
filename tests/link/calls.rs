@@ -522,3 +522,122 @@ fn one_mac_cannot_take_all_places_also_with_a_new_connection() {
         asks(&mac, "name\n").is_ok_and(|s| s == "Laptop\n")
     });
 }
+
+/// A call is written down while this Mac is approved, and a busy disk can take seconds for that.
+#[test]
+fn the_menu_does_not_stand_still_while_a_call_is_written_down() {
+    let (hub, _desk, mac) = pair();
+    let (link, id) = (hub.link.handle(), mac.id());
+    let (begun, begins) = std::sync::mpsc::channel();
+    let writes = std::thread::spawn(move || {
+        link.while_approved(&id, |_| {
+            begun.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(2));
+        })
+    });
+    begins.recv().unwrap();
+    let t = Instant::now();
+    assert!(hub.now().macs[0].connected && !hub.link.handle().joined());
+    hub.link.is_free();
+    assert!(t.elapsed() < Duration::from_secs(1), "it has waited");
+    assert!(writes.join().unwrap().is_some());
+}
+
+#[test]
+fn a_mac_is_removed_only_after_a_call_that_is_being_written_down() {
+    let (hub, desk, mac) = pair();
+    asks(&mac, "name\n").unwrap();
+    let (link, id) = (hub.link.handle(), mac.id());
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let (begun, begins) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            link.while_approved(&id, |_| {
+                begun.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(1));
+                assert_eq!(desk.count("removed"), 0);
+                done.store(true, SeqCst);
+            })
+        });
+        begins.recv().unwrap();
+        hub.link.remove(&id);
+        assert!(done.load(SeqCst), "it has not waited");
+    });
+    assert!(link.while_approved(&id, |_| ()).is_none());
+    desk.until("removed");
+}
+
+/// The other Mac has approved this one by then, and waits only so long to hear that it has not joined. `then`: what comes of being ready
+/// after that time.
+fn is_ready_too_late(then: Result<(), String>, gives_up: bool) {
+    let quick = Pace {
+        line: Duration::from_secs(2),
+        ..PACE
+    };
+    let desk = Desk::default();
+    let mac = Mac::with_desk("Studio", quick, Some(desk.clone()));
+    let laptop = Mac::new("Laptop");
+    laptop.joins(&mac);
+    asks(&laptop, "name\n").unwrap();
+    mac.link.remove(&laptop.id());
+    desk.until("removed");
+    becomes("still listens", || !mac.now().listens);
+    let other = Mac::with("Tower", quick);
+    *desk.0.no_joining.lock().unwrap() = then.err();
+    let link = mac.link.clone();
+    let takes_long = move || {
+        if gives_up {
+            link.stop_joining();
+        }
+        std::thread::sleep(Duration::from_secs(4));
+    };
+    *desk.0.before_yes.lock().unwrap() = Some(Box::new(takes_long));
+    both_say_yes(&mac, &other);
+    desk.until("before_joining");
+    let t = Instant::now();
+    assert!(!other.now().macs.is_empty(), "nothing to take off its list");
+    becomes("still on the list there", || other.now().macs.is_empty());
+    assert!(t.elapsed() < quick.line, "later than the other one waits");
+    if gives_up {
+        assert_eq!(mac.now().joining, None);
+    } else {
+        assert!(matches!(mac.failed(), NotJoined::NotSaved(_)));
+    }
+    // Whatever it says after that changes nothing, and it hears that this Mac goes on as before.
+    assert_eq!(desk.count("role joined=false"), 0);
+    desk.until("role joined=false");
+    assert!(!mac.link.handle().joined() && other.now().macs.is_empty());
+}
+
+#[test]
+fn a_mac_that_is_ready_too_late_does_not_join() {
+    is_ready_too_late(Ok(()), false);
+}
+
+#[test]
+fn a_mac_that_says_too_late_that_it_cannot_join_is_on_no_list() {
+    is_ready_too_late(Err("A command still runs".into()), false);
+}
+
+#[test]
+fn a_user_who_gives_up_while_it_gets_ready_leaves_no_entry_there() {
+    is_ready_too_late(Ok(()), true);
+}
+
+/// Each takes only so much that nobody reads, and one that is not read on holds up no other.
+#[test]
+fn calls_that_nobody_reads_hold_up_no_other() {
+    let (_hub, desk, mac) = pair();
+    let some = vec![b'x'; 1 << 20];
+    let mut held = vec![];
+    for _ in 0..6 {
+        let mut s = opens(&mac, "hold\n");
+        s.limit(Some(Duration::from_millis(100))).unwrap();
+        let _ = s.write_all(&some);
+        held.push(s);
+    }
+    assert_eq!(asks(&mac, "name\n").unwrap(), "Laptop\n");
+    let big = "0123456789abcdef".repeat(200_000);
+    assert!(asks(&mac, &format!("echo\n{big}")).unwrap() == big);
+    desk.go_on();
+}

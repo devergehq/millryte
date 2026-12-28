@@ -47,7 +47,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 use std::time::Duration;
 pub use streams::Handle;
 use streams::{News, Way};
@@ -84,6 +84,14 @@ impl Default for Pace {
             again: s(1),
             again_at_most: s(30),
         }
+    }
+}
+
+impl Pace {
+    /// How long a Mac that joins may take to get ready, after the other one has approved it. That one waits a whole `line` to hear that
+    /// nothing came of it, and what is left is for saving and for saying so. Calls that still run get five seconds of it.
+    fn ready(&self) -> Duration {
+        self.line * 7 / 10
     }
 }
 
@@ -489,6 +497,8 @@ struct Inner {
     state: Mutex<State>,
     /// Only while something is written to the disk.
     before: Mutex<Option<Before>>,
+    /// Held for reading while a call is noted, and for writing by whoever takes a Mac off the list. Always taken before `state`.
+    noting: RwLock<()>,
     /// Only once something needs the network.
     runtime: OnceLock<tokio::runtime::Runtime>,
     /// Tasks that hold a socket.
@@ -575,6 +585,7 @@ impl Link {
                 joined_by: None,
             }),
             before: Mutex::new(None),
+            noting: RwLock::new(()),
             runtime: OnceLock::new(),
             running: AtomicUsize::new(0),
             woke: Notify::new(),
@@ -610,13 +621,21 @@ impl Link {
 
     /// Runs `f` only if this Mac is still approved, and as one step with that: it cannot be removed before `f` has ended. `f` gets its
     /// name and whether it may sign off. For the number of a call, which has to be noted in that step.
+    ///
+    /// `f` can wait for the disk, so the link's lock is not held meanwhile: the menu and the other Macs go on. `noting` alone keeps the
+    /// step whole, because `remove` waits for it before it looks at the list. A Mac that joins another
+    /// one drops its whole list, and has `Calls::before_joining` for that. Several `f` can run at once. That a number is noted only once
+    /// is not up to this lock but to whoever notes it.
     pub fn while_approved<T>(&self, id: &str, f: impl FnOnce(&keep::Mac) -> T) -> Option<T> {
-        let s = self.0.lock();
-        if !s.approved(id) {
-            return None;
-        }
-        let mac = s.book()?.macs.iter().find(|m| m.id == id)?;
-        Some(f(mac))
+        let _noting = self.0.noting.read().unwrap();
+        let mac = {
+            let s = self.0.lock();
+            if !s.approved(id) {
+                return None;
+            }
+            s.book()?.macs.iter().find(|m| m.id == id)?.clone()
+        };
+        Some(f(&mac))
     }
 
     /// Ends everything that this link has open, and says goodbye. For the end of the app: the others then know at once.

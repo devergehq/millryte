@@ -5,8 +5,8 @@ use super::net::Lets;
 use super::places::{Place, Places};
 use super::wire::{self, code, hex, why, Cut, Fit, Greeting, Line, Lines, SHORT};
 use super::{
-    find, keep, net, now, number, streams, words, Answered, Ask, Asking, Inner, Link, Mode, Open,
-    Update, Window,
+    aside, find, keep, net, now, number, streams, words, Answered, Ask, Asking, Inner, Link, Mode,
+    Open, Update, Window,
 };
 use super::{ATTEMPTS, AT_ONCE};
 use quinn::{Connection, Incoming};
@@ -96,6 +96,8 @@ impl Link {
     /// trying to, and says so.
     pub fn remove(&self, id: &str) {
         let i = &self.0;
+        // A call that is being noted comes before this, and `Answers::removed` finds it there.
+        let _noting = aside(|| i.noting.write().unwrap());
         let mut s = i.lock();
         let s = &mut *s;
         let Mode::Known(b, _) = &mut s.mode else {
