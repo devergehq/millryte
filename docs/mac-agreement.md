@@ -669,7 +669,8 @@ Reading an inbox marks the messages as read, and then the answer can be lost for
    passes it on. The answer is `{"got":true}`. A `got` that cannot be sent is dropped, and those messages come twice.
 2. **A call of the first row is lost** if it is `ended`, `stopped` or `unknown`, has no `got`, and `stop` was sent for it or two minutes have gone by since.
 3. **Only a call that asks for an inbox carries `lost`**: all lost calls of the same agent to the same tool. The same agent is `mac` and `workspace`, or `mac` and `session` outside Allele, by [the one rule](#2-who-made-it). Without either there is no `lost`.
-4. A tool notes the call's number with whatever that call marked as read. When it is asked for an inbox it **first takes back the marks of all calls in `lost`**, also those from another drafting session, and then answers as usual. A number that it does not
+4. A tool notes the call's number with whatever that call marked as read. When it is asked for an inbox it **first takes back the marks of all calls in `lost`**, also those from another drafting session, and then answers as usual.
+   **With `again` it gives out what it has just taken back**, as a plain look does, and not the messages of the look before. A number that it does not
    know, or whose marks it has taken back already, changes nothing.
 5. **A number leaves `lost` only when a call that carried it was itself got and ended with 0**, or after 24 hours. Until then every inbox call carries it. No other call, such as `floor say`, touches it.
 

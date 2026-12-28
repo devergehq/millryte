@@ -61,6 +61,8 @@ pub struct Runner {
     left: Mutex<Option<Vec<Process>>>,
     waiting: (usize, usize),
     others: (usize, usize),
+    /// How long an agent tool goes on for nobody.
+    agent_waits: Duration,
 }
 
 /// Its Mac and its number.
@@ -110,6 +112,7 @@ impl Runner {
             left: Mutex::new(left),
             waiting: WAITING,
             others: OTHERS,
+            agent_waits: AGENT_WAITS,
         }
     }
 
@@ -487,7 +490,7 @@ impl Runner {
     fn wanted(&self, key: &Key) -> bool {
         let now = self.now();
         let since = now.all.get(key).and_then(|r| r.unwanted);
-        since.is_none_or(|s| s.elapsed() < AGENT_WAITS)
+        since.is_none_or(|s| s.elapsed() < self.agent_waits)
     }
 
     /// Nobody waits for this call any more. Whether it is ended: only one of the commands that wait.
@@ -1561,6 +1564,47 @@ pub(super) mod tests {
         let params = json!({ "name": "floor_say", "arguments": { "body": "ein \"Brot\"" } });
         assert_eq!(asked["params"], params);
         assert!(p.read("no").contains("-32601"));
+        p.until(Place::lock_is_free);
+    }
+
+    #[test]
+    fn an_agent_tool_goes_on_for_45_seconds_after_a_stop_and_no_longer() {
+        let mut p = Place::new();
+        assert_eq!(p.r.agent_waits, Duration::from_secs(45));
+        let reply = format!(r#"{{"id":"{}","result":{{}}}}"#, number(1));
+        let wait = "until [ -e answer ]; do kill -0 $PPID || exit; sleep 0.05; done";
+        p.write("call", &format!("{wait}; echo '{reply}'"));
+        let stop = |p: &Place, n| assert!(!p.r.stop(LAPTOP, &number(n), "gone"));
+        let c = p.tool(1);
+        std::thread::scope(|s| {
+            let runs = s.spawn(|| p.r.run(&c, steady()));
+            p.until(|p| !p.read("asked").is_empty());
+            stop(&p, 1);
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!runs.is_finished());
+            p.write("answer", "");
+            runs.join().unwrap().unwrap();
+        });
+        assert_eq!(p.out(1), reply);
+
+        for f in ["answer", "asked"] {
+            std::fs::remove_file(p.dir.path().join(f)).unwrap();
+        }
+        p.r.agent_waits = Duration::from_secs(1);
+        let c = p.tool(2);
+        std::thread::scope(|s| {
+            let runs = s.spawn(|| p.r.run(&c, steady()));
+            p.until(|p| !p.read("asked").is_empty());
+            // It counts from the stop, and not from the start.
+            std::thread::sleep(Duration::from_millis(1500));
+            assert!(!runs.is_finished());
+            let stopped = Instant::now();
+            stop(&p, 2);
+            runs.join().unwrap().unwrap();
+            assert!((p.r.agent_waits..LONG).contains(&stopped.elapsed()));
+        });
+        assert_eq!(p.became(2), Became::Unknown);
+        // An update can go on.
         p.until(Place::lock_is_free);
     }
 

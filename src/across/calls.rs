@@ -161,15 +161,25 @@ impl Calls {
         self.all.lock().unwrap()
     }
 
-    /// Before this Mac gives up the records, with no call running any more. Nobody can ask for an answer then, and nobody would take it out
-    /// after its time. The numbers stay, so that none runs twice if the records come back.
+    /// Only for a Mac with records that joins another one, once no call runs any more. Nobody can ask it for an answer then, and nobody would
+    /// take one out after its time. The numbers stay, so that none runs twice if the records come back.
+    ///
+    /// **Not when the records move to another Mac.** Numbers and answers go along then, and the agents ask for them there.
+    ///
+    /// With `Ok` they are in no file any more. With an error they may still be, so the role must not change. It can be called again.
     pub fn take_out_all_answers(&self) -> rusqlite::Result<()> {
         let all = self.lock();
         all.db.execute(
             "UPDATE calls SET out = NULL, err = NULL WHERE out IS NOT NULL",
             [],
         )?;
-        forget(&all.db)
+        if forget(&all.db)? {
+            return Ok(());
+        }
+        let why =
+            "Another program has calls.db open, so the answers are still in the file beside it";
+        let busy = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY);
+        Err(rusqlite::Error::SqliteFailure(busy, Some(why.into())))
     }
 
     /// Once a minute. Also takes out what is too old.
@@ -337,7 +347,7 @@ impl Calls {
                 of.entry(mac).and_modify(|n| *n -= size);
             }
             t.commit()?;
-            forget(db)
+            forget(db).map(|_| ())
         };
         if let Err(e) = make(&mut all.db) {
             crate::tell!("Old answers of calls cannot be taken out: {e}");
@@ -504,13 +514,16 @@ fn clean(db: &mut Connection, now: i64) -> rusqlite::Result<()> {
         [],
     )?;
     t.commit()?;
-    // Every time: the last app can have been killed just before this, or it did not work then.
-    forget(db)
+    // Every time: the last app can have been killed just before this, or it did not work then. So it does not matter if it does not work now.
+    forget(db).map(|_| ())
 }
 
 /// What was taken out is overwritten in the store, by `secure_delete`. The log beside it still has it, until it is emptied.
-fn forget(db: &Connection) -> rusqlite::Result<()> {
-    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+/// `false` if it was not, because another program reads the store. SQLite does not call that an error.
+fn forget(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok(r.get::<_, i64>(0)? == 0)
+    })
 }
 
 /// The store, and from when on it is whole.
@@ -958,6 +971,26 @@ mod tests {
             );
         }
         assert_eq!(kept(&c, LAPTOP, [1, 2]), [false, false]);
+    }
+
+    #[test]
+    fn answers_that_another_program_keeps_on_the_disk_are_not_called_gone() {
+        let p = Place::new();
+        let c = p.open();
+        let a = send(&c, LAPTOP, 1, "a").unwrap();
+        c.started(&a, &no_tool()).unwrap();
+        c.ended(&a, &end("Kuchen"));
+        let other = Connection::open(p.home.path().join("calls.db")).unwrap();
+        other.execute_batch("BEGIN").unwrap();
+        let count = "SELECT count(*) FROM calls";
+        assert_eq!(other.query_row(count, [], |r| r.get(0)), Ok(1));
+        let e = c.take_out_all_answers().unwrap_err();
+        assert!(e.to_string().contains("Another program"), "{e}");
+        assert!(has(&on_the_disk(&p), b"Kuchen"));
+        // No row changes this time.
+        other.execute_batch("COMMIT").unwrap();
+        c.take_out_all_answers().unwrap();
+        assert!(!has(&on_the_disk(&p), b"Kuchen"));
     }
 
     #[test]
