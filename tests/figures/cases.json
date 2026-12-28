@@ -1,0 +1,57 @@
+{
+  "about": [
+    "Which pictures an agent's session may give to drafting_add. For Millryte, which sends them from a joined Mac, and for Drafting Desk, which reads them on its own Mac.",
+    "All paths begin in one empty folder. The home folder is home, the session works in home/work, and tmp is the temporary folder, unless a case says otherwise.",
+    "make: a file, by default a small PNG, or a link to another path in the same folder. path: what the agent names, always as a full path, except with relative.",
+    "looked and opened: what another program does after the path was found to be allowed, and after the file was opened. Each puts something in the place of what was there.",
+    "is: read or refused. gives: the content that has to come out, if the case has more than one file."
+  ],
+  "cases": [
+    { "name": "a picture in the working folder", "make": [{ "file": "home/work/a.png" }], "path": "home/work/a.png", "is": "read" },
+    { "name": "a picture elsewhere in the home folder", "make": [{ "file": "home/Desktop/a.png" }], "path": "home/Desktop/a.png", "is": "read" },
+    { "name": "a picture in the temporary folder", "make": [{ "file": "tmp/x/a.png" }], "path": "tmp/x/a.png", "is": "read" },
+    { "name": "a name says nothing about the content", "make": [{ "file": "home/work/a.txt" }], "path": "home/work/a.txt", "is": "read" },
+    { "name": "a path that is not a full one", "make": [{ "file": "home/work/a.png" }], "path": "a.png", "relative": true, "is": "refused" },
+    { "name": "no such file", "make": [], "path": "home/work/a.png", "is": "refused" },
+    { "name": "a folder", "make": [{ "file": "home/work/d/a.png" }], "path": "home/work/d", "is": "refused" },
+    { "name": "a file outside all of them", "make": [{ "file": "other/a.png" }], "path": "other/a.png", "is": "refused" },
+
+    { "name": "a hidden folder", "make": [{ "file": "home/.keys/a.png" }], "path": "home/.keys/a.png", "is": "refused" },
+    { "name": "a hidden folder further down", "make": [{ "file": "home/Desktop/.keys/b/a.png" }], "path": "home/Desktop/.keys/b/a.png", "is": "refused" },
+    { "name": "a hidden folder in other letters", "make": [{ "file": "home/.keys/a.png" }], "path": "home/.KEYS/a.png", "is": "refused" },
+    { "name": "Library", "make": [{ "file": "home/Library/a.png" }], "path": "home/Library/a.png", "is": "refused" },
+    { "name": "Library in small letters", "make": [{ "file": "home/Library/a.png" }], "path": "home/library/a.png", "is": "refused" },
+    { "name": "Library in large letters", "make": [{ "file": "home/Library/b/a.png" }], "path": "home/LIBRARY/b/a.png", "is": "refused" },
+    { "name": "a folder called Library that is not that one", "make": [{ "file": "home/Desktop/Library/a.png" }], "path": "home/Desktop/Library/a.png", "is": "read" },
+
+    { "name": "dots that stay inside", "make": [{ "file": "home/work/a.png" }, { "file": "home/work/d/b.png" }], "path": "home/work/d/../a.png", "is": "read" },
+    { "name": "dots that lead to a hidden folder", "make": [{ "file": "home/.keys/a.png" }, { "file": "home/work/b.png" }], "path": "home/work/../.keys/a.png", "is": "refused" },
+    { "name": "dots that lead out", "make": [{ "file": "other/a.png" }, { "file": "home/work/b.png" }], "path": "home/work/../../other/a.png", "is": "refused" },
+
+    { "name": "a link to a picture that may be read", "make": [{ "file": "home/Desktop/a.png" }, { "link": "home/work/l.png", "to": "home/Desktop/a.png" }], "path": "home/work/l.png", "is": "read" },
+    { "name": "a link to a hidden folder's picture", "make": [{ "file": "home/.keys/a.png" }, { "link": "home/work/l.png", "to": "home/.keys/a.png" }], "path": "home/work/l.png", "is": "refused" },
+    { "name": "a folder that is a link to a hidden one", "make": [{ "file": "home/.keys/a.png" }, { "link": "home/work/d", "to": "home/.keys" }], "path": "home/work/d/a.png", "is": "refused" },
+    { "name": "a link to a link that leads out", "make": [{ "file": "other/a.png" }, { "link": "tmp/m.png", "to": "other/a.png" }, { "link": "home/work/l.png", "to": "tmp/m.png" }], "path": "home/work/l.png", "is": "refused" },
+    { "name": "a link to nothing", "make": [{ "link": "home/work/l.png", "to": "home/work/gone.png" }], "path": "home/work/l.png", "is": "refused" },
+    { "name": "a link in the hidden folder to a picture that may be read", "make": [{ "file": "home/Desktop/a.png" }, { "link": "home/.keys/l.png", "to": "home/Desktop/a.png" }], "path": "home/.keys/l.png", "is": "read" },
+
+    { "name": "a session that works in a hidden folder reads its own", "works_in": "home/.allele/s", "make": [{ "file": "home/.allele/s/a.png" }], "path": "home/.allele/s/a.png", "is": "read" },
+    { "name": "and not its neighbour's", "works_in": "home/.allele/s", "make": [{ "file": "home/.allele/s2/a.png" }], "path": "home/.allele/s2/a.png", "is": "refused" },
+    { "name": "a session that works in the home folder does not open what is hidden", "works_in": "home", "make": [{ "file": "home/.keys/a.png" }], "path": "home/.keys/a.png", "is": "refused" },
+    { "name": "a session that works above the home folder does not open it", "works_in": "", "make": [{ "file": "home/.keys/a.png" }], "path": "home/.keys/a.png", "is": "refused" },
+    { "name": "and nothing beside it", "works_in": "", "make": [{ "file": "other/a.png" }], "path": "other/a.png", "is": "refused" },
+    { "name": "a temporary folder above the home folder does not open it", "temporary": "", "make": [{ "file": "home/.keys/a.png" }], "path": "home/.keys/a.png", "is": "refused" },
+
+    { "name": "a text", "make": [{ "file": "home/work/a.png", "holds": "text" }], "path": "home/work/a.png", "is": "refused" },
+    { "name": "a file that is empty", "make": [{ "file": "home/work/a.png", "holds": "nothing" }], "path": "home/work/a.png", "is": "refused" },
+    { "name": "only the first bytes of a PNG, and then a text", "make": [{ "file": "home/work/a.png", "holds": "begins like a png" }], "path": "home/work/a.png", "is": "refused" },
+    { "name": "a PNG with a text behind its end", "make": [{ "file": "home/work/a.png", "holds": "png and text" }], "path": "home/work/a.png", "is": "refused" },
+    { "name": "a PNG over 8 MiB", "make": [{ "file": "home/work/a.png", "holds": "large png" }], "path": "home/work/a.png", "is": "refused" },
+
+    { "name": "the file becomes a link to a hidden one", "make": [{ "file": "home/work/a.png" }, { "file": "home/.keys/k.png", "holds": "other png" }], "path": "home/work/a.png", "looked": { "link": "home/work/a.png", "to": "home/.keys/k.png" }, "is": "refused" },
+    { "name": "its folder becomes a link to a hidden one", "make": [{ "file": "home/work/d/a.png" }, { "file": "home/.keys/a.png", "holds": "other png" }], "path": "home/work/d/a.png", "looked": { "link": "home/work/d", "to": "home/.keys" }, "is": "refused" },
+    { "name": "the file becomes a text", "make": [{ "file": "home/work/a.png" }], "path": "home/work/a.png", "looked": { "file": "home/work/a.png", "holds": "text" }, "is": "refused" },
+    { "name": "another file takes its place after it was opened", "make": [{ "file": "home/work/a.png" }], "path": "home/work/a.png", "opened": { "file": "home/work/a.png", "holds": "text" }, "is": "read", "gives": "png" },
+    { "name": "a link takes its place after it was opened", "make": [{ "file": "home/work/a.png" }, { "file": "home/.keys/k.png", "holds": "other png" }], "path": "home/work/a.png", "opened": { "link": "home/work/a.png", "to": "home/.keys/k.png" }, "is": "read", "gives": "png" }
+  ]
+}
