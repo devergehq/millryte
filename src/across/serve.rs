@@ -45,6 +45,37 @@ pub struct Records<A> {
 /// that stands still:** the link gives up on a read after 30 seconds. It is for a Mac that sends one byte now and then, and holds room here.
 const FILES: Duration = Duration::from_secs(15 * 60);
 
+/// How long one read or write may take on the link.
+const LINK: Duration = Duration::from_secs(30);
+
+/// Reads no longer than until then. The limit of the link starts anew with each read, and an agent would be gone before this Mac says no.
+struct InTime<'a> {
+    from: &'a mut Reader,
+    until: i64,
+}
+
+impl Read for InTime<'_> {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        if self.from.buffer().is_empty() {
+            let left = (self.until - steady()).max(1) as u64;
+            let left = Duration::from_millis(left).min(LINK);
+            let _ = self.from.get_mut().limit(Some(left));
+        }
+        self.from.read(to)
+    }
+}
+
+impl Drop for InTime<'_> {
+    fn drop(&mut self) {
+        let _ = self.from.get_mut().limit(Some(LINK));
+    }
+}
+
+fn too_slow_for_an_agent() -> Refused {
+    let why = "The pictures took too long to arrive, so the tool was not started. In the shell, `drafting-desk figure add --png=<file>` has more time for each";
+    Refused::new(Code::Updating, why)
+}
+
 /// A stream, with what was read from it and not looked at yet: files come right behind the line. What is written goes to the stream itself.
 pub(super) type Reader = BufReader<Box<dyn Stream>>;
 
@@ -304,13 +335,22 @@ impl<A: Approved + Sync> Records<A> {
         // An agent does not wait for its tool so long.
         let ready = Cell::new(came);
         let bring = |all: &Incoming| {
-            let until = if all.for_an_agent {
-                came + all.start_within as i64 * 1000
-            } else {
-                steady() + FILES.as_millis() as i64
-            };
-            let folder = self.runner.folders.bring(mac, all, stream, until)?;
-            if !all.files.is_empty() && !all.for_an_agent {
+            let folders = &self.runner.folders;
+            if all.for_an_agent && !all.files.is_empty() {
+                let until = came + all.start_within as i64 * 1000;
+                let mut from = InTime {
+                    from: stream,
+                    until,
+                };
+                let folder = folders.bring(mac, all, &mut from, until);
+                return folder.map_err(|r| match r.code {
+                    Code::Updating => too_slow_for_an_agent(),
+                    _ => r,
+                });
+            }
+            let until = steady() + FILES.as_millis() as i64;
+            let folder = folders.bring(mac, all, stream, until)?;
+            if !all.files.is_empty() {
                 ready.set(steady());
             }
             Ok(folder)
@@ -709,23 +749,33 @@ pub(super) mod tests {
         assert_eq!(p.starts(), 1);
     }
 
-    /// An agent gives up after the time that its call names, so its tool may not start later than that.
+    /// An agent gives up after the time that its call names, so its tool may not start later than that, and it has to hear so by then.
     #[test]
     fn pictures_that_come_too_slowly_for_an_agent_start_nothing() {
         let p = Place::new();
-        let mut s = p.open(LAPTOP);
-        let call = json!({ "call": { "number": number_of(1), "kind": "tool", "tool": "drafting-desk", "command": "drafting_add",
-            "arguments": { "session": "a", "figures": [{ "png": { "file": 0 } }] }, "stdin": null, "start_within": 1,
-            "from": { "session": "a" }, "files": [{ "name": "a.png", "size": 4, "modified": 1 }] } });
-        s.write_all(format!("{call}\n").as_bytes()).unwrap();
-        for b in b"slow" {
-            std::thread::sleep(Duration::from_millis(500));
-            // It can have been refused already.
-            let _ = s.write_all(&[*b]);
+        // One byte now and then, and one that stands still.
+        for (n, comes) in [(1, &b"slow"[..]), (2, &b"s"[..])] {
+            let mut s = p.open(LAPTOP);
+            let call = json!({ "call": { "number": number_of(n), "kind": "tool", "tool": "drafting-desk", "command": "drafting_add",
+                "arguments": { "session": "a", "figures": [{ "png": { "file": 0 } }] }, "stdin": null, "start_within": 1,
+                "from": { "session": "a" }, "files": [{ "name": "a.png", "size": 4, "modified": 1 }] } });
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let start = std::time::Instant::now();
+            s.write_all(format!("{call}\n").as_bytes()).unwrap();
+            for b in comes {
+                std::thread::sleep(Duration::from_millis(500));
+                // It can have been refused already.
+                let _ = s.write_all(&[*b]);
+            }
+            let mut said = String::new();
+            BufReader::new(&s).read_line(&mut said).unwrap();
+            let said: Value = serde_json::from_str(&said).unwrap();
+            assert_eq!(said["refused"]["code"], "updating", "{said}");
+            let text = said["refused"]["text"].as_str().unwrap();
+            assert!(text.contains("drafting-desk figure add"), "{text}");
+            assert!(text.ends_with("Nothing was done."), "{text}");
+            assert!(start.elapsed() < LINK / 2, "{:?}", start.elapsed());
         }
-        let mut said = String::new();
-        Socket(&s).read_to_string(&mut said).unwrap();
-        assert!(said.contains(r#""code":"updating""#), "{said}");
         assert_eq!(p.starts(), 0);
     }
 

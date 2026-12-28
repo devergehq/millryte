@@ -13,6 +13,7 @@ use millryte::across::run::{Runner, Tool};
 use millryte::across::serve::Records;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -97,6 +98,12 @@ impl Write for Cut {
                     return Err(std::io::ErrorKind::BrokenPipe.into());
                 };
                 while !goes_on.load(SeqCst) {
+                    // As on the link: once the other side has answered, it takes no more.
+                    let (c, mut one) = (self.0 .0.as_raw_fd(), 0u8);
+                    let peek = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+                    if unsafe { libc::recv(c, (&raw mut one).cast(), 1, peek) } >= 0 {
+                        return Err(std::io::ErrorKind::BrokenPipe.into());
+                    }
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 self.3 = None;
@@ -2057,4 +2064,37 @@ fn a_picture_that_may_not_be_read_is_refused_before_anything_leaves_this_mac() {
     }
     assert_eq!(t.link.numbers("call"), Vec::<String>::new());
     assert_eq!(t.folders(), 0);
+}
+
+#[test]
+fn an_agent_on_a_slow_link_hears_what_to_do_and_nothing_half_added_stays() {
+    let t = Two::desks();
+    t.puts("a.png", png(&vec![7; 600_000]));
+    t.writes("call", "TEXT=added");
+    let mut s = Session::new(&t, "drafting-desk");
+    s.open();
+    let picture = t.at("work").canonicalize().unwrap().join("a.png");
+    // With something else that needs no picture. It is one call, so that is not added either.
+    let what = json!({ "session": "a", "notes": [{ "section": "today", "text": "Bread" }], "figures": [{ "png": picture }] });
+    // The link stops in the middle of it, and does not break.
+    *t.link.takes.lock().unwrap() = Some((300_000, Some(Arc::default())));
+    let start = Instant::now();
+    let id = s.call("drafting_add", what.clone());
+    let text = s.text(id);
+    assert!(
+        text.starts_with("NO: The pictures took too long to arrive"),
+        "{text}"
+    );
+    assert!(
+        text.contains("`drafting-desk figure add --png=<file>`"),
+        "{text}"
+    );
+    assert!(text.ends_with("Nothing was done."), "{text}");
+    assert!(start.elapsed() < LONG / 2, "{:?}", start.elapsed());
+    assert!(!t.there.path().join("calls").exists(), "the tool ran");
+    t.no_folder_stays();
+    // The next one is a new call.
+    let id = s.call("drafting_add", what);
+    assert_eq!(s.text(id), "added");
+    assert_eq!(t.reads("calls"), "x\n");
 }
