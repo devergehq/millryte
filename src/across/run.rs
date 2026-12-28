@@ -901,6 +901,14 @@ pub(super) mod tests {
         (dir, r)
     }
 
+    /// With its Floor as Review Desk, too, which takes files.
+    pub(in crate::across) fn runner_with_a_desk() -> (tempfile::TempDir, Runner) {
+        let (dir, mut r) = runner();
+        let desk = tools_in(dir.path()).remove("floor").unwrap();
+        r.tools.insert("review-desk".into(), desk);
+        (dir, r)
+    }
+
     /// As at a start of the app, also for a folder that had one before.
     fn runner_in(dir: &Path) -> Runner {
         let home = dir.join("home");

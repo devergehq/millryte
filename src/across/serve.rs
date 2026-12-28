@@ -11,6 +11,7 @@ use super::list::Lists;
 use super::run::Runner;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::{Arc, Mutex};
@@ -39,6 +40,10 @@ pub struct Records<A> {
     /// Bytes that calls take, by their Mac.
     held: Mutex<BTreeMap<String, usize>>,
 }
+
+/// All files of a command have to be there after so long: a quarter of an hour, in which 64 MB arrive at 0.6 Mbit/s. **It is not what ends one
+/// that stands still:** the link gives up on a read after 30 seconds. It is for a Mac that sends one byte now and then, and holds room here.
+const FILES: Duration = Duration::from_secs(15 * 60);
 
 /// A stream, with what was read from it and not looked at yet: files come right behind the line. What is written goes to the stream itself.
 pub(super) type Reader = BufReader<Box<dyn Stream>>;
@@ -295,9 +300,15 @@ impl<A: Approved + Sync> Records<A> {
             me: &self.me,
             macs: &self.macs,
         };
+        // A command with files has its time to start from when they are there. Whoever started it waits for as long as they need.
+        let ready = Cell::new(came);
         let bring = |all: &Incoming| {
-            let until = came + all.start_within as i64 * 1000;
-            self.runner.folders.bring(mac, all, stream, until)
+            let until = steady() + FILES.as_millis() as i64;
+            let folder = self.runner.folders.bring(mac, all, stream, until)?;
+            if !all.files.is_empty() {
+                ready.set(steady());
+            }
+            Ok(folder)
         };
         let call = check.call(mac, &line, bring, |a| self.runner.note(a));
         // It can run for hours.
@@ -312,8 +323,9 @@ impl<A: Approved + Sync> Records<A> {
         };
         let key = (mac.to_string(), call.number().to_string());
         self.listeners().runs(&key, connection);
+        let ready = ready.get();
         std::thread::scope(|s| {
-            let run = || self.runner.run(&call, came);
+            let run = || self.runner.run(&call, ready);
             let Ok(runs) = std::thread::Builder::new().spawn_scoped(s, run) else {
                 self.runner.give_up(&call);
                 self.listeners().calls.remove(&key);
@@ -504,7 +516,7 @@ fn answer(number: &str, became: Became) -> Answer {
 pub(super) mod tests {
     use super::super::check::Mac;
     use super::super::link::Socket;
-    use super::super::run::tests::{in_time, runner};
+    use super::super::run::tests::{in_time, runner, runner_with_a_desk};
     use super::*;
     use std::os::unix::net::UnixStream;
     use std::time::Instant;
@@ -550,7 +562,14 @@ pub(super) mod tests {
 
     impl Place {
         pub(in crate::across) fn new() -> Place {
-            let (dir, r) = runner();
+            Place::of(runner())
+        }
+
+        fn with_a_desk() -> Place {
+            Place::of(runner_with_a_desk())
+        }
+
+        fn of((dir, r): (tempfile::TempDir, Runner)) -> Place {
             let macs = Macs(Mutex::new(vec![LAPTOP, DESK]));
             Place {
                 dir,
@@ -659,6 +678,30 @@ pub(super) mod tests {
         assert_eq!(p.starts(), 1);
         // It is not another Mac's.
         assert_eq!(p.ask_as(DESK, ask).0["answer"]["state"], "unknown");
+    }
+
+    /// On a slow link they take longer than a command may take to start.
+    #[test]
+    fn files_that_come_slowly_arrive_and_the_command_still_has_its_time() {
+        let p = Place::with_a_desk();
+        let mut s = p.open(LAPTOP);
+        let mut call = command(
+            1,
+            "brief put",
+            json!([["--review", "7"], ["--file", { "file": 0 }]]),
+        );
+        call["call"]["tool"] = json!("review-desk");
+        call["call"]["start_within"] = json!(1);
+        call["call"]["files"] = json!([{ "name": "a.md", "size": 4, "modified": 1 }]);
+        s.write_all(format!("{call}\n").as_bytes()).unwrap();
+        for b in b"slow" {
+            std::thread::sleep(Duration::from_millis(500));
+            s.write_all(&[*b]).unwrap();
+        }
+        let mut said = String::new();
+        Socket(&s).read_to_string(&mut said).unwrap();
+        assert!(said.contains(r#""state":"ended""#), "{said}");
+        assert_eq!(p.starts(), 1);
     }
 
     #[test]

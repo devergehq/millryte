@@ -129,7 +129,7 @@ after one at most 64 MB together. A call that is larger is refused. [An answer t
 | `tool`, `command` | One of the four, and the words of a line of the fixed list |
 | `args` | In the order given. `["--name","value"]`, `["--flag"]`, or `["","value"]` for one without a name |
 | `stdin` | The number of a file in `files` when an argument is `-`, otherwise `null`. Its `name` is `stdin` |
-| `start_within` | How many seconds the call may still wait before its tool starts, counted from when the line arrives: what is left of the 45 for an agent tool, of 60 for a command or a change on a page. After that it is refused with `updating` and never runs. So a call cannot start after the agent has given up on it |
+| `start_within` | How many seconds the call may still wait before its tool starts, counted from when the line arrives, or, for a command with files, from when they are all there: what is left of the 45 for an agent tool, of 60 for a command or a change on a page. After that it is refused with `updating` and never runs. So a call cannot start after the agent has given up on it |
 | `from` | What the agent's folder and environment say. **A claim**, and there is no field for the Mac. [Its names have to look like names](#the-names-in-from) |
 | `files` | What follows the line, in this order: name, size in bytes, and when it was last changed, in Unix seconds |
 
@@ -597,7 +597,9 @@ If the JSON that names them cannot be read, only that file is sent, and the tool
 - **A file named by a command is opened by the command's own process**, with the rights of the agent that started it, also in a sandbox. That process never asks the app or the agent's connection to open one, and the app takes contents only, never a path.
 - **An agent tool may send pictures only** (`figures[].png` of `drafting_add`). The joined Mac reads one only from the folder that the session works in, a temporary folder, or the home folder without `~/Library` and without what lies below a folder whose name begins with a dot. It has to be a PNG
   by its content, of at most 8 MiB. What is behind its end does not matter. The real path counts, after all links. The open file is asked again where it is, and the bytes that were checked are the bytes that are sent. Drafting Desk has the same rule for its own Mac, and both are tested with the same cases. Where they differ, the stricter one is right.
-- **Contents go straight to the disk**: 64 MB for a call, and 512 MB for all calls of one Mac together. A call that finds too little room is refused, and the message says so. At least 100 MB stay free on the disk. At most 1,000 files go with one call. They have to be there within `start_within`, or the call is refused with `updating`.
+- **Contents go straight to the disk**: 64 MB for a call, and 512 MB for all calls of one Mac together. A call that finds too little room is refused, and the message says so. At least 100 MB stay free on the disk. At most 1,000 files go with one call.
+- **The files may take as long as they need, but not stand still.** If nothing arrives for 30 seconds, or they are not all there after 15 minutes, the call is refused with `updating`. So 64 MB arrive over a link of 0.6 Mbit/s, and a Mac that sends one byte now and then does not hold room for ever.
+  For an agent tool they have to be there within its `start_within`, because the agent gives up then.
 - **What an app that was killed left behind** is deleted at the next start and once a minute after it, but for the folder of a tool that still runs. Only folders with such random names in `~/.millryte/calls` are deleted, and never by a path that came from the other Mac.
 - For a command, the Mac with the records writes them into a folder made for this call, with random letters in its name and mode 0700, and puts those paths
   into the tool's words. **A `name` is one or more plain parts with `/` between.** One that is empty, begins with `/`, or has a part
@@ -929,6 +931,7 @@ These numbers are a first choice. Nobody has measured them between two real Macs
 | [Calls at once, and outputs that are kept](#what-is-kept-of-an-output) | 200 and 50 for one Mac, 512 MB. In a week of real use on one Mac, 5,825 calls said 18 MB together, half of them less than 0.7 KB, and the largest 1.6 MB | DEV-2097 |
 | The files of one call, or of one answer | 64 MB together, and 1,000 files | DEV-1996 |
 | The files of all calls of one Mac at once | 512 MB | DEV-1996 |
+| Until files that are on their way are given up | 30 seconds without a byte, 15 minutes for all | DEV-1996 |
 | The answer to a notice, and the first new try | 60 seconds, 5 seconds | DEV-1997 |
 
 The 45 seconds for an agent tool are not among them. They come from [the MCP process](tool-agreement.md#the-mcp-process).

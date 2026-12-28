@@ -484,9 +484,8 @@ impl<A: Approved> Check<'_, A> {
         let (what, waits) = match call.kind.as_str() {
             "command" => self.command(tool, &call, &mut incoming)?,
             "tool" => {
-                // Pictures, for one of them, are still to come: DEV-1996.
                 if !call.files.is_empty() || call.stdin.is_some() {
-                    return Err(no_files());
+                    return Err(no_file_for_a_tool());
                 }
                 (self.agent_tool(tool, &mut call)?, false)
             }
@@ -562,8 +561,10 @@ impl<A: Approved> Check<'_, A> {
                     all.push(format!("{name}=-"));
                 }
                 // As text it would be a path on this Mac, and the tool would open it.
-                (Some(Takes::File { .. } | Takes::Folder(_)), Some(Value::String(_)))
-                | (Some(Takes::Out(_)), Some(_)) => return Err(no_files()),
+                (Some(Takes::File { .. } | Takes::Folder(_)), Some(Value::String(_))) => {
+                    return Err(no_path())
+                }
+                (Some(Takes::Out(_)), Some(_)) => return Err(no_export()),
                 (Some(Takes::File { .. }), Some(v)) => {
                     let file = files.take(index(only(v, "file")?), n)?;
                     incoming.words.push((all.len(), name.len() + 1));
@@ -592,7 +593,7 @@ impl<A: Approved> Check<'_, A> {
                 Takes::File { needed: true, .. } if !given.contains(&name) => {
                     return Err(not_allowed(&format!("run without {name}")))
                 }
-                Takes::Out(_) => return Err(no_files()),
+                Takes::Out(_) => return Err(no_export()),
                 _ => {}
             }
         }
@@ -630,7 +631,7 @@ impl<A: Approved> Check<'_, A> {
                 let why = format!("Millryte has no tool {} for agents", named(name));
                 Err(not_allowed(why))
             }
-            Err(Unlisted::File) => Err(no_files()),
+            Err(Unlisted::File) => Err(no_file_for_a_tool()),
             Err(Unlisted::Argument(a)) => {
                 let a = named(&a);
                 Err(not_allowed(format!(
@@ -715,8 +716,20 @@ fn can_be_a_name(name: &str) -> bool {
     name.split('/').all(plain)
 }
 
-fn no_files() -> Refused {
-    let why = "This names a file or a folder in a way that does not work from another Mac yet";
+/// A path as a text comes from a launcher that cannot send files yet.
+fn no_path() -> Refused {
+    let why = "A path on your Mac means nothing there. Update Millryte on your Mac, and it sends the file itself";
+    Refused::new(Code::File, why)
+}
+
+// Both are still to come: DEV-1996.
+fn no_export() -> Refused {
+    let why = "This writes a folder, and that does not work from another Mac yet. Run it on the Mac with the records";
+    Refused::new(Code::File, why)
+}
+
+fn no_file_for_a_tool() -> Refused {
+    let why = "This agent tool cannot use a file or a folder from another Mac yet. For a picture, run `drafting-desk figure add --png=<file>` in the shell. An export has to be made on the Mac with the records";
     Refused::new(Code::File, why)
 }
 

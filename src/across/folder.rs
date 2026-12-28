@@ -54,9 +54,9 @@ fn full() -> Refused {
     unavailable("The disk there is too full to take files")
 }
 
-/// The time ran out, or the other Mac has ended first.
-fn not_there(until: i64) -> Refused {
-    if steady() >= until {
+/// The time ran out, for all of it or for one read, or the other Mac has ended first.
+fn not_there(until: i64, stood_still: bool) -> Refused {
+    if stood_still || steady() >= until {
         let why = "The files took too long to arrive, so the command was not started";
         return Refused::new(Code::Updating, why);
     }
@@ -105,7 +105,7 @@ impl Folders {
     }
 
     /// A folder for a call, with its files, which are read from the stream. **Room is taken before anything is read**, and after an error
-    /// nothing is left. `until` is when the tool has to have started, by [`steady`].
+    /// nothing is left. `until` is when they have to be there, by [`steady`]. How long one read may take is up to the stream.
     pub fn bring(
         &self,
         mac: &str,
@@ -219,10 +219,12 @@ struct Copies<'a, R> {
 impl<R: Read> Read for Copies<'_, R> {
     fn read(&mut self, some: &mut [u8]) -> std::io::Result<usize> {
         let n = match self.from.read(some) {
-            Err(e) if e.kind() == ErrorKind::Interrupted => return Err(e),
             Ok(n) if steady() < self.until => n,
-            _ => {
-                self.wrong = Some(not_there(self.until));
+            Err(e) if e.kind() == ErrorKind::Interrupted && steady() < self.until => return Err(e),
+            other => {
+                let still =
+                    |e: Error| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
+                self.wrong = Some(not_there(self.until, other.is_err_and(still)));
                 return Err(ErrorKind::Other.into());
             }
         };
@@ -256,7 +258,7 @@ fn write(at: &Path, file: &Sent, from: &mut dyn Read, until: i64) -> Result<Stri
         return Err(why);
     }
     if copies.from.limit() > 0 {
-        return Err(not_there(until));
+        return Err(not_there(until, false));
     }
     // `drafting-desk linear refresh` takes it for the time at which the file was fetched.
     let away = Duration::from_secs(file.modified.unsigned_abs());
@@ -366,6 +368,16 @@ mod tests {
         let late = late.unwrap_err();
         assert_eq!(late.code, Code::Updating);
         assert!(late.text.contains("took too long to arrive"), "{late:?}");
+        // One that stands still.
+        struct Still;
+        impl Read for Still {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(ErrorKind::WouldBlock.into())
+            }
+        }
+        let still = f.bring("m", &files(&[("0/a", 1)]), &mut Still, steady() + LONG);
+        let still = still.unwrap_err();
+        assert_eq!(still, late);
         assert_eq!(there(&f), 0);
         assert!(f.all.lock().unwrap().held.is_empty());
     }
