@@ -10,12 +10,12 @@ use super::{net, words, Before, Inner, Joined, Link, LinkState, State};
 use crate::across::check::{self, Code, Refused};
 use crate::across::link::{Answers, Road, Stream};
 use quinn::{Connection, RecvStream, SendStream};
-use std::future::Future;
-use std::io::{ErrorKind, Read, Write};
+use std::future::{poll_fn, Future};
+use std::io::{Cursor, ErrorKind, Read, Write};
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::sync::{mpsc, Arc, Weak};
-use std::task::{Context, Poll, Wake, Waker};
+use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::task::{ready, Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -73,30 +73,91 @@ fn wait<F: Future>(limit: Option<Duration>, f: F) -> Option<F::Output> {
     }
 }
 
+/// Both ends of a stream. **Each keeps the whole connection, and with it the UDP port, for as long as it is there**, also after the end of
+/// that connection. A call can run for hours after it, so the ends are let go of then, and not when the call ends.
+struct Ends {
+    /// `None` once they were let go of.
+    both: Option<(SendStream, RecvStream)>,
+    /// Ends when the other side stops reading, when all of a finished answer has arrived, or with the connection. `None` after that.
+    stops: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    /// What had arrived when they were let go of and was not read yet, and how it ended.
+    left: Cursor<Vec<u8>>,
+    end: Option<ErrorKind>,
+}
+
+impl Ends {
+    /// Only for a connection that has ended. Nothing more can arrive or be sent then.
+    fn let_go(&mut self) {
+        self.stops = None;
+        let Some((_, mut from)) = self.both.take() else {
+            return;
+        };
+        let mut left = vec![];
+        self.end = loop {
+            let next = pin!(from.read_chunk(usize::MAX, true));
+            match next.poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(Ok(Some(piece))) => left.extend_from_slice(&piece.bytes),
+                Poll::Ready(Ok(None)) => break None,
+                Poll::Ready(Err(e)) => break Some(std::io::Error::from(e).kind()),
+                Poll::Pending => break Some(ErrorKind::NotConnected),
+            }
+        };
+        self.left = Cursor::new(left);
+    }
+
+    fn stopped(&mut self, cx: &mut Context) -> Poll<()> {
+        // One that has ended may not be asked again.
+        if let Some(stops) = &mut self.stops {
+            ready!(stops.as_mut().poll(cx));
+            self.stops = None;
+        }
+        Poll::Ready(())
+    }
+
+    fn read(&mut self, cx: &mut Context, to: &mut [u8]) -> Poll<std::io::Result<usize>> {
+        if let Some((_, from)) = &mut self.both {
+            let n = ready!(pin!(from.read(to)).poll(cx));
+            return Poll::Ready(n.map(|n| n.unwrap_or(0)).map_err(Into::into));
+        }
+        let n = self.left.read(to);
+        Poll::Ready(match (n, self.end) {
+            (Ok(0), Some(e)) if !to.is_empty() => Err(e.into()),
+            (n, _) => n,
+        })
+    }
+
+    fn write(&mut self, cx: &mut Context, all: &[u8]) -> Poll<std::io::Result<usize>> {
+        let Some((to, _)) = &mut self.both else {
+            return Poll::Ready(Err(ErrorKind::NotConnected.into()));
+        };
+        Pin::new(to).poll_write(cx, all).map_err(Into::into)
+    }
+}
+
 /// A stream of the link. **Only what was finished looks finished at the other end**: `quinn` would also finish one that is dropped, and
 /// half an answer would pass for a whole one.
 struct Quic {
-    to: SendStream,
-    from: RecvStream,
+    ends: Arc<Mutex<Ends>>,
     limit: Option<Duration>,
     finished: bool,
     /// A write has failed, so something is missing. No later one may hide that.
     lacks: bool,
-    /// Ends when the other side stops reading, or with the connection.
-    stops: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
-    gone: bool,
 }
 
 impl Quic {
     fn new((to, from): (SendStream, RecvStream)) -> Quic {
+        let stopped = to.stopped();
+        let ends = Ends {
+            both: Some((to, from)),
+            stops: Some(Box::pin(async move { drop(stopped.await) })),
+            left: Cursor::default(),
+            end: None,
+        };
         Quic {
-            to,
-            from,
+            ends: Arc::new(Mutex::new(ends)),
             limit: Some(LIMIT),
             finished: false,
             lacks: false,
-            stops: None,
-            gone: false,
         }
     }
 
@@ -110,10 +171,9 @@ impl Quic {
 impl Read for Quic {
     /// What has arrived comes first, also after the connection has ended. Then an end that nobody has said is an error.
     fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
-        match wait(self.limit, self.from.read(to)) {
-            None => Err(ErrorKind::WouldBlock.into()),
-            Some(n) => Ok(n?.unwrap_or(0)),
-        }
+        // The lock is only held for each look, and not while this waits.
+        let reads = poll_fn(|cx| self.ends.lock().unwrap().read(cx, to));
+        wait(self.limit, reads).unwrap_or(Err(ErrorKind::WouldBlock.into()))
     }
 }
 
@@ -122,10 +182,8 @@ impl Write for Quic {
         if self.lacks {
             return Err(ErrorKind::BrokenPipe.into());
         }
-        let done = match wait(self.limit, self.to.write(all)) {
-            None => Err(ErrorKind::WouldBlock.into()),
-            Some(n) => n.map_err(Into::into),
-        };
+        let writes = poll_fn(|cx| self.ends.lock().unwrap().write(cx, all));
+        let done = wait(self.limit, writes).unwrap_or(Err(ErrorKind::WouldBlock.into()));
         self.lacks = done.is_err();
         done
     }
@@ -140,7 +198,10 @@ impl Stream for Quic {
         if self.lacks {
             return Err(ErrorKind::BrokenPipe.into());
         }
-        self.to.finish()?;
+        match &mut self.ends.lock().unwrap().both {
+            Some((to, _)) => to.finish()?,
+            None => return Err(ErrorKind::NotConnected.into()),
+        }
         self.finished = true;
         Ok(())
     }
@@ -151,25 +212,18 @@ impl Stream for Quic {
     }
 
     fn gone(&mut self) -> bool {
-        let stops = self.stops.get_or_insert_with(|| {
-            let stopped = self.to.stopped();
-            Box::pin(async move { drop(stopped.await) })
-        });
         let wakes = Waker::from(Arc::new(Wakes(thread::current())));
-        // One that has ended may not be asked again.
-        self.gone = self.gone
-            || stops
-                .as_mut()
-                .poll(&mut Context::from_waker(&wakes))
-                .is_ready();
-        self.gone
+        let mut ends = self.ends.lock().unwrap();
+        ends.stopped(&mut Context::from_waker(&wakes)).is_ready()
     }
 }
 
 impl Drop for Quic {
     fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.to.reset(wire::code(why::DONE));
+        // What is left of them says when the answer has arrived.
+        let both = self.ends.lock().unwrap().both.take();
+        if let Some((mut to, _from)) = both.filter(|_| !self.finished) {
+            let _ = to.reset(wire::code(why::DONE));
         }
     }
 }
@@ -444,6 +498,7 @@ pub(super) fn take(i: &Arc<Inner>, mac: &str, conn: &Connection) {
         let n = i.connections.fetch_add(1, SeqCst);
         drop(i);
         let answers = answers.inspect(|a| a.connected(n));
+        let mut open: Vec<Weak<Mutex<Ends>>> = vec![];
         while let Some(Ok(both)) = wait(None, c.accept_bi()) {
             // Those that came before the end are still given out after it, also for a Mac that was removed.
             // And whoever answers them was made for the role that this Mac had, and does not begin anything once the app ends.
@@ -460,12 +515,15 @@ pub(super) fn take(i: &Arc<Inner>, mac: &str, conn: &Connection) {
                 )),
                 (Ok(a), Some(place)) => {
                     let (a, mac) = (a.clone(), mac.clone());
-                    let (sending, arrived) = (Sending::new(&sending), stream.to.stopped());
+                    let (sending, ends) = (Sending::new(&sending), stream.ends.clone());
+                    open.retain(|e| e.strong_count() > 0);
+                    open.push(Arc::downgrade(&ends));
                     // Without a thread it is dropped, and the other Mac hears that.
                     let _ = thread::Builder::new().spawn(move || {
                         let _sending = sending;
                         a.serve(&mac, n, Box::new(stream));
                         drop(place);
+                        let arrived = poll_fn(|cx| ends.lock().unwrap().stopped(cx));
                         let _ = wait(Some(ARRIVES), arrived);
                     });
                 }
@@ -474,6 +532,11 @@ pub(super) fn take(i: &Arc<Inner>, mac: &str, conn: &Connection) {
         // Not a second time: that would take the place of why it has ended, and nobody would hear any more that the other Mac has left.
         if c.close_reason().is_none() {
             c.close(wire::code(why::DONE), b"");
+        }
+        // Before anything that can wait. Their calls run on, and the port may be needed again at once.
+        drop(c);
+        for ends in open.iter().filter_map(Weak::upgrade) {
+            ends.lock().unwrap().let_go();
         }
         if let Ok(a) = answers {
             a.broke(n);
@@ -499,7 +562,6 @@ mod tests {
     use crate::across::link::Calls;
     use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
     use std::sync::atomic::AtomicBool;
-    use std::sync::Mutex;
 
     type Then = (&'static str, Arc<dyn Fn() + Send + Sync>);
 
@@ -556,6 +618,8 @@ mod tests {
         /// On the Mac with the records, and on the joined one.
         there: Connection,
         here: Connection,
+        /// The one of the Mac with the records.
+        port: u16,
         _ends: [Endpoint; 2],
     }
 
@@ -573,13 +637,16 @@ mod tests {
             let b = Endpoint::new(Key::generate(), 0, s, None).unwrap();
             let at = [SocketAddr::from((Ipv4Addr::LOCALHOST, port))];
             let takes = async { a.accept().await.unwrap().accept().unwrap().await };
-            let (there, here) = tokio::join!(takes, b.connect(id, &at, wire::LINK, s));
+            let both = async { tokio::join!(takes, b.connect(id, &at, wire::LINK, s)) };
+            let both = tokio::time::timeout(2 * s, both).await;
+            let (there, here) = both.expect("the two do not connect");
             (there.unwrap(), here.unwrap(), [a, b])
         });
         Both {
             rt,
             there,
             here,
+            port,
             _ends: ends,
         }
     }
@@ -635,6 +702,70 @@ mod tests {
             }
             let served = broke(&notes).contains(&"serve");
             assert_eq!(served, !ended);
+        }
+    }
+
+    /// Whoever leaves can come again at once, also if one of its calls goes on for hours.
+    #[test]
+    fn the_port_is_free_after_the_end_although_a_call_still_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, notes) = link(dir.path());
+        let (ends, runs) = mpsc::channel::<()>();
+        let runs = Mutex::new(runs);
+        let call = move || {
+            let _ = runs.lock().unwrap().recv_timeout(Duration::from_secs(60));
+        };
+        *notes.then.lock().unwrap() = Some(("serve", Arc::new(call)));
+        let c = connected();
+        take(&link.0, "laptop", &c.there);
+        let (mut to, _from) = c.rt.block_on(c.here.open_bi()).unwrap();
+        c.rt.block_on(to.write_all(b"{}\n")).unwrap();
+        let until = |what: &str, f: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !f() {
+                assert!(Instant::now() < end, "{what}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        until("it is not served", &|| link.0.sending.load(SeqCst) == 1);
+        c.here.close(wire::code(why::LEFT), b"");
+        broke(&notes);
+        // Nothing but the call can have the port now.
+        let port = c.port;
+        c.rt.block_on(c._ends[0].close());
+        drop(c);
+        until("the port is still taken", &|| {
+            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
+        });
+        assert_eq!(link.0.sending.load(SeqCst), 1, "the call has ended");
+        drop(ends);
+        until("its place is still taken", &|| {
+            link.0.sending.load(SeqCst) == 0
+        });
+    }
+
+    /// A call that had arrived is run, and one that was cut off never looks whole.
+    #[test]
+    fn what_came_before_the_end_is_read_after_the_stream_was_let_go_of() {
+        for whole in [true, false] {
+            let c = connected();
+            let (mut to, _from) = c.rt.block_on(c.here.open_bi()).unwrap();
+            c.rt.block_on(to.write_all(b"a line\nand more")).unwrap();
+            if whole {
+                to.finish().unwrap();
+            }
+            let mut stream = Quic::new(c.rt.block_on(c.there.accept_bi()).unwrap());
+            let mut first = [0; 7];
+            stream.read_exact(&mut first).unwrap();
+            assert!(!stream.gone());
+            thread::sleep(Duration::from_millis(300));
+            c.there.close(wire::code(why::REMOVED), b"");
+            stream.ends.lock().unwrap().let_go();
+            let mut rest = vec![];
+            assert_eq!(stream.read_to_end(&mut rest).is_ok(), whole);
+            assert_eq!((&first, &*rest), (b"a line\n", &b"and more"[..]));
+            assert!(stream.gone() && stream.gone());
+            assert!(stream.write(b"x").is_err() && stream.finish().is_err());
         }
     }
 
