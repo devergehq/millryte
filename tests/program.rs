@@ -228,6 +228,17 @@ struct World {
     table: String,
     /// Free again after everything above has ended.
     _place: Place,
+    /// A program that has a store open.
+    _open: Option<rusqlite::Connection>,
+}
+
+/// What this Mac is to others.
+#[derive(Clone, Copy, PartialEq)]
+enum Joined {
+    No,
+    Yes,
+    /// Its records are still in their place, because a program has one of them open.
+    NotAside,
 }
 
 impl World {
@@ -239,11 +250,12 @@ impl World {
     /// The new app takes `slow` milliseconds before it does anything. If it does, every wait is as in a release. A look of the
     /// helper that finds everything well takes `look` milliseconds longer.
     fn with(words: &str, kill: &str, slow: u64, look: u64) -> World {
-        World::made(words, kill, slow, look, false)
+        World::made(words, kill, slow, look, Joined::No)
     }
 
-    /// `joined`: this Mac has joined another one, which is not there. Each tool has a folder of its own then.
-    fn made(words: &str, kill: &str, slow: u64, look: u64, joined: bool) -> World {
+    /// `state`: this Mac may have joined another one, which is not there. Each tool has a folder of its own then.
+    fn made(words: &str, kill: &str, slow: u64, look: u64, state: Joined) -> World {
+        let joined = state != Joined::No;
         let dir = tempfile::Builder::new()
             .prefix("m")
             .tempdir_in(budget::short())
@@ -256,6 +268,7 @@ impl World {
             port,
             dir,
             _place: place,
+            _open: None,
         };
         // Nothing in it belongs to one test only: `~` is the folder of the test.
         let table = |words: &str| {
@@ -277,7 +290,13 @@ impl World {
             serde_json::json!({ "identifier": APP, "home": "~/h", "tools": tools }).to_string()
         };
         if joined {
-            w.has_joined();
+            w.has_joined(state == Joined::NotAside);
+        }
+        if state == Joined::NotAside {
+            let c = rusqlite::Connection::open(w.root().join("floor/floor.db")).unwrap();
+            c.query_row("SELECT count(*) FROM notes", [], |_| Ok(()))
+                .unwrap();
+            w._open = Some(c);
         }
         let (old, new) = (table("store=1"), table(words));
         known_bundle(&w.place(), "1.2.0", &old);
@@ -338,8 +357,9 @@ impl World {
         w
     }
 
-    /// As a version before this one could leave it: joined, and its own records still in their place.
-    fn has_joined(&self) {
+    /// As a version before this one could leave it: joined, and its own records still in their place. `named`: as after a kill right after
+    /// joining, `mac.json` names a folder for them. With that, a store that is open is found before anything is held.
+    fn has_joined(&self, named: bool) {
         for tool in ["floor", "rulebook"] {
             let folder = self.root().join(tool);
             std::fs::create_dir(&folder).unwrap();
@@ -360,6 +380,10 @@ impl World {
             }))
             .unwrap(),
         );
+        if named {
+            b.more
+                .insert("old_records".into(), "20261229T101500.000Z".into());
+        }
         keep::save(&home, &b).unwrap();
     }
 
@@ -1031,6 +1055,7 @@ fn real_tools_go_forward_and_back_and_everything_signed_off_stays() {
             port: free(),
             dir,
             _place: Place::take(),
+            _open: None,
         };
         let (user, root) = (w.root().join("user"), w.root());
         std::fs::create_dir_all(&user).unwrap();
@@ -1286,7 +1311,7 @@ fn a_new_app_that_refuses_to_start_is_taken_back() {
 #[test]
 fn an_update_of_a_mac_that_has_joined_leaves_its_own_records_alone() {
     each(PLACES, &[true, false], |&good| {
-        let w = World::made(GOOD, "", 0, 0, true);
+        let w = World::made(GOOD, "", 0, 0, Joined::Yes);
         if !good {
             let app = begin::new_app(&w.home());
             std::fs::write(app.join("Contents/Resources/test-refuses"), "1").unwrap();
@@ -1327,6 +1352,29 @@ fn an_update_of_a_mac_that_has_joined_leaves_its_own_records_alone() {
             std::fs::set_permissions(w.root().join(t), PermissionsExt::from_mode(0o700)).unwrap();
         }
     });
+}
+
+/// DEV-2128. They are about to be set aside, so no copy of them may be tried, held or backed up: a backup would be put back into a place that
+/// is no store's any more.
+#[test]
+fn an_update_of_a_mac_that_has_joined_looks_at_no_store_that_is_not_aside_yet() {
+    let w = World::made(GOOD, "", 0, 0, Joined::NotAside);
+    let files = || {
+        ["floor", "rulebook"]
+            .map(|t| std::fs::read(w.root().join(t).join(format!("{t}.db"))).unwrap())
+    };
+    let before = files();
+    w.go();
+    w.soon("a result", S(60), || w.report().is_some());
+    w.soon("it is over", S(60), || {
+        let j = journal::read(&w.home());
+        j.is_ok_and(|j| j.state == State::None && j.owner == Owner::App)
+            && w.jobs.find(&helper_job(APP)) == Found::Gone
+            && w.all_are(Tool::Elsewhere).as_deref() == Some("1.3.0")
+    });
+    assert_eq!(w.report().unwrap().outcome, Outcome::Worked, "{}", w.log());
+    assert!(files() == before, "a store in the old place has changed");
+    assert!(!w.home().join("backups").exists(), "a backup was made");
 }
 
 /// The table is part of each app: with the new version comes the new one, and with the old version the old one.

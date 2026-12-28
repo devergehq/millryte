@@ -3,7 +3,7 @@
 mod budget;
 
 use budget::Budget;
-use millryte::config::{Config, Timing, ToolConfig};
+use millryte::config::{Config, StorePlace, Timing, ToolConfig};
 use millryte::link::{find, keep};
 use millryte::own::{Own, Records};
 use millryte::role;
@@ -53,21 +53,34 @@ impl World {
     fn new(words: &str) -> World {
         let budget = Budget::take(4);
         let dir = tempfile::tempdir_in(budget::short()).unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        // A folder of its own for each, as with the real tools.
+        let store = |name: &str| dir.path().join(name).join("store.db");
+        for t in TOOLS {
+            std::fs::create_dir(dir.path().join(t)).unwrap();
+        }
         let tool = |name: &str| ToolConfig {
             name: name.into(),
             title: name.into(),
             port: free(),
             program: env!("CARGO_BIN_EXE_stand-in").into(),
             version: None,
-            env: match name {
-                "floor" => BTreeMap::from([("STAND_IN".into(), words.into())]),
-                _ => BTreeMap::new(),
-            },
-            store: None,
+            env: BTreeMap::from([
+                ("STAND_IN_DB".into(), store(name).to_str().unwrap().into()),
+                (
+                    "STAND_IN".into(),
+                    if name == "floor" { words } else { "" }.into(),
+                ),
+            ]),
+            store: Some(StorePlace {
+                variable: "STAND_IN_DB".into(),
+                path: store(name),
+            }),
         };
         let config = Config {
             identifier: "test".into(),
-            home: dir.path().into(),
+            home,
             tools: TOOLS.map(tool).into(),
             real: false,
             helper: env!("CARGO_BIN_EXE_millryte").into(),
@@ -84,7 +97,7 @@ impl World {
     }
 
     fn home(&self) -> &Path {
-        self.dir.path()
+        &self.config.home
     }
 
     fn all_run(&self) {
@@ -130,6 +143,12 @@ impl World {
 impl Drop for World {
     fn drop(&mut self) {
         self.tools.quit();
+        // Or the folder could not be deleted.
+        for t in TOOLS {
+            use std::os::unix::fs::PermissionsExt;
+            let to = std::fs::Permissions::from_mode(0o700);
+            let _ = std::fs::set_permissions(self.dir.path().join(t), to);
+        }
     }
 }
 
@@ -395,5 +414,40 @@ fn a_try_that_nobody_wants_any_more_stops_no_tool() {
     assert_eq!(done, Ok(None));
     assert_eq!(w.pids(), before);
     assert!(!w.home().join("old-records").exists());
+    w.is_clean();
+}
+
+/// DEV-2128. The app would repair it later, too, but until then the menu would call this Mac joined while its records are back.
+#[test]
+fn if_leaving_cannot_be_saved_the_records_are_set_aside_again_at_once() {
+    let w = World::new("");
+    let own = Records::of(&w.config, &w.tools);
+    let (mut b, _) = keep::begin(w.home(), "Laptop").unwrap();
+    b.role = keep::Role::Joined;
+    b.records = Some(
+        serde_json::from_value(serde_json::json!({
+            "id": "ab".repeat(32), "name": "Studio", "host": "localhost", "port": free(),
+        }))
+        .unwrap(),
+    );
+    let mut write = |name: &str| {
+        b.more.insert("old_records".into(), name.into());
+        keep::save(w.home(), &b).is_ok()
+    };
+    let old = own.set_aside(Instant::now() + S(60), &|| true, &mut write);
+    assert_eq!(old.unwrap().unwrap().waits, None);
+    assert!(own.now().unwrap().1, "all are aside");
+    let store = w.dir.path().join("floor/store.db");
+    let mut were_back = false;
+    let mut write = || {
+        were_back = store.exists();
+        false
+    };
+    own.put_back(&mut write).unwrap();
+    assert!(were_back);
+    assert!(own.now().unwrap().1, "some are not aside again");
+    assert!(!store.exists());
+    // The same Millryte has set them aside.
+    assert!(!w.home().join("backups").exists());
     w.is_clean();
 }

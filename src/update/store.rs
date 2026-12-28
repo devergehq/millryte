@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 const KEEP: usize = 5;
 /// A file in a backup's folder.
 const PROTECTED: &str = "protected";
+/// In the name of a backup that was made when this Mac left another one: see `old_records::back_up`.
+const LEAVING: &str = "-before-leaving-";
 /// How long to wait for a program that is writing.
 pub(super) const PATIENCE: Duration = Duration::from_secs(10);
 /// Left free on the disk, whatever is copied.
@@ -201,8 +203,38 @@ fn check(c: &Connection) -> Result<()> {
     Err(Problem::Refused(format!("it is damaged: {says}")))
 }
 
+/// Why there is no backup.
+#[derive(Debug)]
+pub(crate) struct Failed {
+    /// The tool whose store could not be read or copied.
+    pub tool: Option<String>,
+    pub why: Problem,
+}
+
+impl Failed {
+    fn of(tool: &str) -> impl Fn(Problem) -> Failed + '_ {
+        move |why| Failed {
+            tool: Some(tool.into()),
+            why,
+        }
+    }
+}
+
+impl From<Problem> for Failed {
+    fn from(why: Problem) -> Failed {
+        Failed { tool: None, why }
+    }
+}
+
+impl From<std::io::Error> for Failed {
+    fn from(e: std::io::Error) -> Failed {
+        Problem::from(e).into()
+    }
+}
+
 /// Back up these stores, each a tool's name with its path, into a new folder under `~/.millryte/backups`. The folder has
-/// its name only when everything in it is whole and on the disk. The last five are kept, and those that `protect` was called for.
+/// its name only when everything in it is whole and on the disk. The last five are kept, and those that `protect` was called for, and those
+/// that a tool may still need after leaving another Mac.
 ///
 /// `id` is the update's: a backup is found by it, and never by being the newest, because the clock can be set back.
 pub fn back_up(
@@ -211,37 +243,114 @@ pub fn back_up(
     stores: &[(String, PathBuf)],
     quiet: &Quiet,
 ) -> Result<PathBuf> {
+    for (_, store) in stores {
+        quiet.covers(store)?;
+    }
+    let name = format!("{}-{id}", now());
+    make(home, &name, stores, None).map_err(|f| f.why)
+}
+
+/// The backup of a Mac that leaves another one. `copies` are clones of its records that nobody else uses, and `archive` is the name of the
+/// folder that they are from. An earlier one of the same folder goes once this one is whole, so that trying again pushes out no other.
+///
+/// Until a tool has run with these records, a marker beside its copy says that it has not: see `before_leaving`.
+pub(crate) fn back_up_leaving(
+    home: &Path,
+    archive: &str,
+    copies: &[(String, PathBuf)],
+) -> std::result::Result<PathBuf, Failed> {
+    let end = format!("{LEAVING}{archive}");
+    make(home, &format!("{}{end}", now()), copies, Some(&end))
+}
+
+/// `leaving`: how the name of an earlier one ends that this one takes the place of.
+fn make(
+    home: &Path,
+    name: &str,
+    stores: &[(String, PathBuf)],
+    leaving: Option<&str>,
+) -> std::result::Result<PathBuf, Failed> {
     let all = home.join("backups");
     folder(&all)?;
     for unfinished in list(&all, true)? {
         std::fs::remove_dir_all(unfinished)?;
     }
     let mut bytes = 0;
-    for (_, store) in stores {
-        quiet.covers(store)?;
-        recover(store)?;
-        bytes += about(store)?.1;
+    for (tool, store) in stores {
+        let size = recover(store).and_then(|()| about(store));
+        bytes += size.map_err(Failed::of(tool))?.1;
     }
     room(&all, bytes)?;
-    let name = format!("{}-{id}", now());
-    let (part, whole) = (all.join(format!("{name}.part")), all.join(&name));
-    folder(&part)?;
-    for (tool, store) in stores {
-        copy(store, &part.join(format!("{tool}.db")))?;
+    let (part, whole) = (all.join(format!("{name}.part")), all.join(name));
+    let fill = || -> std::result::Result<(), Failed> {
+        folder(&part)?;
+        for (tool, store) in stores {
+            copy(store, &part.join(format!("{tool}.db"))).map_err(Failed::of(tool))?;
+            if leaving.is_some() {
+                File::create(part.join(not_started(tool)))?.sync_all()?;
+            }
+        }
+        File::open(&part)?.sync_all()?;
+        crate::kill_here("backup", "copied", || {});
+        Ok(std::fs::rename(&part, &whole)?)
+    };
+    if let Err(e) = fill() {
+        // The disk may be full because of it.
+        let _ = std::fs::remove_dir_all(&part);
+        return Err(e);
     }
-    File::open(&part)?.sync_all()?;
-    std::fs::rename(&part, &whole)?;
     File::open(&all)?.sync_all()?;
 
     // The one just made is not counted by its name: the clock may have been set back.
     let mut old = list(&all, false)?;
-    old.retain(|p| *p != whole && !p.join(PROTECTED).exists());
+    old.retain(|p| *p != whole);
+    if let Some(end) = leaving {
+        let is_same = |p: &PathBuf| p.to_str().is_some_and(|p| p.ends_with(end));
+        for p in old.extract_if(.., |p| is_same(p)) {
+            std::fs::remove_dir_all(p)?;
+        }
+    }
+    old.retain(|p| !p.join(PROTECTED).exists() && !waits_for_a_tool(p));
     old.sort();
     let spare = (old.len() + 1).saturating_sub(KEEP);
     for p in &old[..spare] {
         std::fs::remove_dir_all(p)?;
     }
     Ok(whole)
+}
+
+const NOT_STARTED: &str = "not-started";
+
+fn not_started(tool: &str) -> String {
+    format!("{tool}.{NOT_STARTED}")
+}
+
+/// The menu may name it, so it is not deleted. One that cannot be read is kept.
+fn waits_for_a_tool(backup: &Path) -> bool {
+    let marks = |e: std::fs::DirEntry| e.path().extension().is_some_and(|x| x == NOT_STARTED);
+    std::fs::read_dir(backup).map_or(true, |mut all| all.any(|e| e.map_or(true, marks)))
+}
+
+/// The backups of this tool's records from when this Mac left another one, if the tool has not run since. The oldest first.
+fn not_run_since(home: &Path, tool: &str) -> Vec<PathBuf> {
+    let mut all = list(&home.join("backups"), false).unwrap_or_default();
+    all.retain(|p| p.to_str().is_some_and(|p| p.contains(LEAVING)));
+    all.retain(|p| p.join(not_started(tool)).exists());
+    all.sort();
+    all
+}
+
+/// For a tool that does not start: what may help is the backup from when this Mac left another one.
+pub fn before_leaving(home: &Path, tool: &str) -> Option<PathBuf> {
+    let last = not_run_since(home, tool).pop()?;
+    Some(last.join(format!("{tool}.db"))).filter(|p| p.exists())
+}
+
+/// The tool runs with its records. Best effort: a marker that stays only makes a later text longer.
+pub(crate) fn has_started(home: &Path, tool: &str) {
+    for b in not_run_since(home, tool) {
+        let _ = std::fs::remove_file(b.join(not_started(tool)));
+    }
 }
 
 /// A version stays that did not pass its check. Nobody knows yet whether its data are good, so the backup from before it is

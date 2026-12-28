@@ -68,6 +68,9 @@ pub struct Kept {
 pub struct About {
     pub format: u32,
     pub made: String,
+    /// The Millryte whose tools used the records last. `None`: nobody knows.
+    #[serde(default)]
+    pub millryte: Option<String>,
     /// All of them are here, and were compared.
     pub finished: bool,
     pub tools: Vec<Kept>,
@@ -242,7 +245,14 @@ fn beside(store: &Path, part: &str) -> PathBuf {
 
 /// Counts, and prepares a folder with a placeholder for each tool. Gives its name, which belongs into `mac.json`. The records are still in
 /// their places. Until `mac.json` names it, the folder is of no use, and `clear_unused` deletes it.
-pub fn prepare(home: &Path, places: &[Place], quiet: &Quiet) -> Result<String> {
+///
+/// `millryte` is the version whose tools used the records last, if that is known.
+pub fn prepare(
+    home: &Path,
+    places: &[Place],
+    millryte: Option<String>,
+    quiet: &Quiet,
+) -> Result<String> {
     check(home, places)?;
     let made = store::now();
     let archive = folder(home, &made)?;
@@ -271,6 +281,7 @@ pub fn prepare(home: &Path, places: &[Place], quiet: &Quiet) -> Result<String> {
         let a = About {
             format: FORMAT,
             made: made.clone(),
+            millryte,
             finished: false,
             tools,
         };
@@ -571,23 +582,99 @@ enum Way {
     Remove,
 }
 
+/// Copies the records before their tools bring them up to date, as before an update that changes a store. Gives the backup's folder.
+/// `None`: this is the Millryte that has set them aside, so its tools change nothing, or there are none.
+///
+/// **Before any folder comes back**, so that a refusal has nothing to undo. The records themselves are not opened, which would change them:
+/// SQLite sees clones. If they cannot come back anyway, that is the error, and nothing is copied.
+pub fn back_up(
+    home: &Path,
+    places: &[Place],
+    archive: &Path,
+    quiet: &Quiet,
+) -> Result<Option<PathBuf>> {
+    let now = crate::version();
+    if about(archive).is_ok_and(|a| a.millryte.as_ref() == Some(&now)) {
+        return Ok(None);
+    }
+    covered(places, archive, quiet)?;
+    let mut from = vec![];
+    for (p, way) in places.iter().zip(ways(places, archive)?) {
+        let store = match way {
+            Way::Exchange => archive.join(&p.tool).join(&p.store),
+            Way::Nothing => p.store(),
+            Way::Remove => continue,
+        };
+        if there(&store).map_err(|e| e.to_string())?.is_some() {
+            from.push((p, store));
+        }
+    }
+    if from.is_empty() {
+        return Ok(None);
+    }
+    let copies = copies(home);
+    let make = || -> std::result::Result<PathBuf, store::Failed> {
+        let mut bytes = 0;
+        for (_, store) in &from {
+            for part in PARTS {
+                bytes += there(&beside(store, part))?.map_or(0, |m| m.len());
+            }
+        }
+        store::room(home, bytes)?;
+        remove(&copies)?;
+        store::folder(&copies)?;
+        let mut clones = vec![];
+        for (p, store) in &from {
+            let to = copies.join(format!("{}.db", p.tool));
+            for part in PARTS {
+                let file = beside(store, part);
+                if there(&file)?.is_some() {
+                    clone(&file, &beside(&to, part))?;
+                }
+            }
+            clones.push((p.tool.clone(), to));
+        }
+        let name = archive.file_name().unwrap_or_default().to_string_lossy();
+        store::back_up_leaving(home, &name, &clones)
+    };
+    let made = make();
+    let _ = remove(&copies);
+    made.map(Some).map_err(|e| {
+        let whose = from.iter().find(|(p, _)| Some(&p.tool) == e.tool.as_ref());
+        not_backed_up(whose.map(|(p, store)| (&*p.title, &**store)), &e.why)
+    })
+}
+
+/// Whatever is wrong, the user must have a way to leave in the end.
+fn not_backed_up(whose: Option<(&str, &Path)>, e: &Problem) -> String {
+    let (why, help) = match (e, whose) {
+        (Problem::Refused(_), Some((title, store))) => (
+            format!(", because the records of {title} are damaged: {e}"),
+            format!(
+                "Put a copy that is whole in the place of {}, such as one from Time Machine. Or move that file to another place, and \
+                 {title} begins with no records. Then leave again",
+                store.display()
+            ),
+        ),
+        (Problem::NoSpace { .. }, _) => (
+            format!(": {e}"),
+            "Make room on the disk, and leave again".into(),
+        ),
+        _ => (format!(": {e}"), "Try again in a minute".into()),
+    };
+    format!(
+        "Millryte has changed since this Mac joined, so this Mac's own records need a backup before the tools use them again. The backup \
+         could not be made{why}. This Mac is still joined, and nothing was changed. {help}"
+    )
+}
+
 /// Puts each folder back into its place. **Before `mac.json` says `records`:** killed in between, this Mac is still joined, and `put_aside`
 /// sets them aside again. After an error, too, that has to be called.
 ///
 /// Every tool is looked at before the first one is moved. New records in an old place are never moved or overwritten.
 pub fn put_back(places: &[Place], archive: &Path, quiet: &Quiet) -> Result<()> {
     covered(places, archive, quiet)?;
-    let a = about(archive);
-    // Without `about.json`, a folder that is missing counts as lost.
-    let had = |p: &Place| match &a {
-        Ok(a) => a.tools.iter().any(|k| k.tool == p.tool && k.had_folder),
-        Err(_) => true,
-    };
-    let ways: Vec<_> = places
-        .iter()
-        .map(|p| way(p, archive, had(p)))
-        .collect::<Result<_>>()?;
-    for (p, way) in places.iter().zip(ways) {
+    for (p, way) in places.iter().zip(ways(places, archive)?) {
         let kept = archive.join(&p.tool);
         let go = || match way {
             Way::Nothing => Ok(()),
@@ -608,6 +695,17 @@ pub fn put_back(places: &[Place], archive: &Path, quiet: &Quiet) -> Result<()> {
         crate::kill_here("records-back", &p.tool, || {});
     }
     Ok(())
+}
+
+/// How each folder comes back, or why one of them cannot.
+fn ways(places: &[Place], archive: &Path) -> Result<Vec<Way>> {
+    let a = about(archive);
+    // Without `about.json`, a folder that is missing counts as lost.
+    let had = |p: &Place| match &a {
+        Ok(a) => a.tools.iter().any(|k| k.tool == p.tool && k.had_folder),
+        Err(_) => true,
+    };
+    places.iter().map(|p| way(p, archive, had(p))).collect()
 }
 
 fn way(p: &Place, archive: &Path, had: bool) -> Result<Way> {
@@ -632,5 +730,22 @@ fn way(p: &Place, archive: &Path, had: bool) -> Result<Way> {
             "{title} has new records in {folder}, and the old ones are in {}. Move the new ones to another place, and leave again",
             kept.display()
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_disk_is_named_with_what_it_needs() {
+        let e = Problem::NoSpace {
+            need: 300_000_000,
+            free: 120_000_000,
+        };
+        let e = not_backed_up(None, &e);
+        let says = "could not be made: the disk needs 300 MB free, and has 120 MB. This Mac is still joined, and nothing was changed. \
+                    Make room on the disk, and leave again";
+        assert!(e.ends_with(says), "{e}");
     }
 }

@@ -540,6 +540,8 @@ fn a_mac_that_joins_runs_no_tool_and_has_its_own_records_again_when_it_leaves() 
             assert_eq!(mac.ids(t), want, "{t}: no start while it was joined");
         }
         assert_eq!(mac.file("mac.json").get("old_records"), None);
+        // No update in between, so nothing is copied.
+        assert!(!mac.dir.path().join("home/backups").exists());
         assert_eq!(mac.file("journal.json")["state"], "none");
     }
 }
@@ -797,4 +799,167 @@ fn without_mac_json_a_tool_says_where_its_records_are() {
     mac.command(&["start", "floor"]);
     mac.all_run();
     assert_eq!(notes(&mac.store("floor"), "floor"), 1);
+}
+
+// ---------------------------------------------------------------- Millryte was updated while this Mac was joined
+
+impl Mac {
+    /// Its own records are aside, and it was another Millryte that did it.
+    fn was_updated(&self) {
+        let at = self.archive().join("about.json");
+        let mut a: Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+        assert_eq!(a["millryte"], millryte::version());
+        a["millryte"] = "0.1.0".into();
+        std::fs::write(&at, a.to_string()).unwrap();
+    }
+
+    fn leaves(&self) {
+        self.click("leave");
+        self.until("still joined", |s| s.get("link").is_none());
+    }
+
+    /// The only one, and whole.
+    fn backup(&self) -> PathBuf {
+        let all = std::fs::read_dir(self.dir.path().join("home/backups")).unwrap();
+        let all: Vec<_> = all.map(|e| e.unwrap().path()).collect();
+        assert_eq!(all.len(), 1, "{all:?}");
+        for t in TOOLS {
+            let at = all[0].join(format!("{t}.db"));
+            assert_eq!((notes(&at, t), version(&at)), (1, 1), "{t}");
+        }
+        all[0].clone()
+    }
+
+    fn has_run_since(&self, backup: &Path) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while TOOLS
+            .iter()
+            .any(|t| backup.join(format!("{t}.not-started")).exists())
+        {
+            assert!(Instant::now() < end, "a tool that runs is marked");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// Of a store that a tool may have open.
+fn version(store: &Path) -> i64 {
+    millryte::update::store::about(store).unwrap().0
+}
+
+#[test]
+fn after_an_update_leaving_backs_the_records_up_before_a_tool_changes_them() {
+    let _budget = Budget::take(9);
+    let (hub, mut mac) = (Mac::new(), Mac::with(&TOOLS, &[]));
+    mac.mark_records(&TOOLS);
+    mac.joins(&hub);
+    mac.are_aside(&TOOLS);
+    mac.ends();
+    mac.was_updated();
+    mac.child = run_with(mac.dir.path(), mac.link, &[("STAND_IN", "store=2")]);
+    mac.state("connected");
+
+    // No backup, no leaving.
+    let backups = mac.dir.path().join("home/backups");
+    std::fs::write(&backups, "in the way").unwrap();
+    mac.click("leave");
+    // The next click is only taken once this one is done.
+    mac.click("stop");
+    assert!(mac.joined_as_file());
+    mac.all_elsewhere();
+    mac.are_aside(&TOOLS);
+    std::fs::remove_file(&backups).unwrap();
+
+    mac.leaves();
+    mac.all_run();
+    mac.are_back(&TOOLS);
+    let backup = mac.backup();
+    for t in TOOLS {
+        assert_eq!(version(&mac.store(t)), 2, "{t} has changed its store");
+    }
+    mac.has_run_since(&backup);
+}
+
+#[test]
+fn a_tool_that_does_not_start_after_leaving_says_where_the_backup_is_until_it_has_run() {
+    let _budget = Budget::take(9);
+    let (hub, mut mac) = (Mac::new(), Mac::with(&TOOLS, &[]));
+    mac.mark_records(&TOOLS);
+    mac.joins(&hub);
+    mac.are_aside(&TOOLS);
+    mac.ends();
+    mac.was_updated();
+    let fails = [("STAND_IN", "exit=78")];
+    let refused = |mac: &Mac| {
+        mac.until("a tool is not refused", |s| {
+            let all = s["tools"].as_array();
+            all.is_some_and(|a| a.iter().all(|t| t["state"] == "refused"))
+        })
+    };
+    mac.child = run_with(mac.dir.path(), mac.link, &fails);
+    mac.state("connected");
+    mac.leaves();
+    let now = refused(&mac);
+    let backup = mac.backup();
+    for (t, of) in TOOLS.iter().zip(now["tools"].as_array().unwrap()) {
+        let why = of["reason"].as_str().unwrap();
+        let at = backup.join(format!("{t}.db")).display().to_string();
+        assert!(
+            why.contains("store is version 10") && why.contains(&at),
+            "{why}"
+        );
+    }
+    let text = mac.command(&["status"]).1;
+    assert!(text.contains(&backup.display().to_string()), "{text}");
+
+    // A later version works. After that, the backup is not what helps.
+    mac.ends();
+    mac.child = run(mac.dir.path(), mac.link);
+    mac.all_run();
+    mac.are_back(&TOOLS);
+    mac.has_run_since(&backup);
+    mac.ends();
+    mac.child = run_with(mac.dir.path(), mac.link, &fails);
+    let now = refused(&mac);
+    let why = now["tools"][0]["reason"].as_str().unwrap();
+    assert!(!why.contains("backup"), "{why}");
+}
+
+#[test]
+fn killed_while_it_backs_up_a_mac_is_joined_and_can_leave_again() {
+    let _budget = Budget::take(9);
+    let hub = Mac::new();
+    for kill in [
+        "backup:copied",
+        "own:backed up",
+        "records-back:floor",
+        "own:back",
+    ] {
+        let marks = tempfile::tempdir().unwrap();
+        let mark = marks.path().join("killed");
+        let env = [
+            ("MILLRYTE_TEST_KILL", kill),
+            ("MILLRYTE_TEST_KILLED", mark.to_str().unwrap()),
+        ];
+        let mut mac = Mac::with(&TOOLS, &env);
+        mac.mark_records(&TOOLS);
+        mac.joins(&hub);
+        mac.are_aside(&TOOLS);
+        mac.was_updated();
+        mac.click_only("leave");
+        mac.was_killed(&mark, kill);
+        assert!(mac.joined_as_file(), "{kill}");
+        mac.child = run(mac.dir.path(), mac.link);
+        mac.state("connected");
+        mac.all_elsewhere();
+        mac.are_aside(&TOOLS);
+        mac.leaves();
+        mac.all_run();
+        mac.are_back(&TOOLS);
+        // The first one, whole or not, is gone.
+        let backup = mac.backup();
+        mac.has_run_since(&backup);
+        assert!(!mac.dir.path().join("home/old-records.counting").exists());
+        hub.until("still on the list", |s| s.get("link").is_none());
+    }
 }

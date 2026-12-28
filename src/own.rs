@@ -36,7 +36,8 @@ pub trait Own: Send + Sync {
     ) -> Result<Option<Old>, String>;
 
     /// Holds all still, puts the records back, and has `write` put the role `records` into `mac.json`. If that is not written, they are set
-    /// aside again. An error means that this Mac is joined as before. If they could not all be set aside again, `now` says so.
+    /// aside again. If Millryte has changed since they were set aside, they are backed up first, and without that this Mac does not leave.
+    /// An error means that this Mac is joined as before. If they could not all be set aside again, `now` says so.
     fn put_back(&self, write: &mut dyn FnMut() -> bool) -> Result<(), String>;
 
     /// What `mac.json` and the disk say now, and whether nothing is left to do. `None`: this Mac uses its own records.
@@ -137,7 +138,10 @@ impl Own for Records {
         }
         let (home, tools) = (&self.config.home, self.tools()?);
         let places = self.places()?;
-        let named = self.away()?.and_then(|a| a.archive);
+        let away = self.away()?;
+        // One that had joined before anything was set aside can have been updated since.
+        let version = away.is_none().then(crate::version);
+        let named = away.and_then(|a| a.archive);
         let named = named.map(|n| old::folder(home, &n)).transpose()?;
         if let Some(archive) = &named {
             // Commands wait during a hold, and this is tried again and again. So nobody waits for a store that is open anyway.
@@ -156,7 +160,7 @@ impl Own for Records {
                 None => {
                     let stores: Vec<_> = places.iter().map(Place::store).collect();
                     let quiet = self.look(lock, &stores, until)?;
-                    let name = old::prepare(home, &places, &quiet)?;
+                    let name = old::prepare(home, &places, version, &quiet)?;
                     let archive = old::folder(home, &name)?;
                     step("prepared");
                     // What was prepared stays until the next start or the next join: nobody knows for certain what the file says.
@@ -179,7 +183,7 @@ impl Own for Records {
         let named = self.away()?.and_then(|a| a.archive);
         let named = named.map(|n| old::folder(home, &n)).transpose()?;
         let step = |s: &str| crate::kill_here("own", s, || {});
-        // There is nothing to count, so this is enough for all of it.
+        // Until all is still and nobody has a store open. A backup after that takes as long as it takes.
         let until = Instant::now() + self.patience.stop + self.patience.hold * 2;
         role::held(home, &tools, &self.patience, until, |lock| {
             let Some(archive) = named else {
@@ -193,6 +197,9 @@ impl Own for Records {
                     crate::tell!("millryte: this Mac's own records are not all set aside: {e}");
                 }
             };
+            if old::back_up(home, &places, &archive, &quiet)?.is_some() {
+                step("backed up");
+            }
             old::put_back(&places, &archive, &quiet).inspect_err(|_| again())?;
             step("back");
             if !write() {
