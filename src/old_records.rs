@@ -615,13 +615,6 @@ pub fn back_up(
     }
     let copies = copies(home);
     let make = || -> std::result::Result<PathBuf, store::Failed> {
-        let mut bytes = 0;
-        for (_, store) in &from {
-            for part in PARTS {
-                bytes += there(&beside(store, part))?.map_or(0, |m| m.len());
-            }
-        }
-        store::room(home, bytes)?;
         remove(&copies)?;
         store::folder(&copies)?;
         let mut clones = vec![];
