@@ -26,6 +26,8 @@ const PACE: Pace = Pace {
     line: Duration::from_secs(5),
     aside: Duration::from_secs(20),
     waits: Duration::from_secs(30),
+    look: Duration::from_secs(5),
+    look_on: Duration::from_secs(20),
     silence: Duration::from_secs(15),
     again: Duration::from_millis(100),
     again_at_most: Duration::from_millis(400),
@@ -1099,6 +1101,70 @@ fn a_name_that_leads_nowhere_and_a_mac_that_lets_nobody_join_are_told_apart() {
     assert!(mac.link.join("example.com").is_err());
     mac.link.seen();
     assert_eq!(mac.link.status(), None);
+}
+
+/// How often this Mac has looked, and whether it finds the other one.
+static LOOKS: AtomicUsize = AtomicUsize::new(0);
+static FOUND: AtomicBool = AtomicBool::new(false);
+
+#[test]
+fn a_long_search_that_is_given_up_ends_and_the_next_join_is_the_only_one() {
+    let pace = Pace {
+        look: Duration::from_millis(100),
+        ..PACE
+    };
+    let (hub, mut mac) = (Mac::new("Studio"), Mac::with("Laptop", pace));
+    mac.link.shut_down();
+    mac.link = start_near(mac.dir.path(), mac.port, "Laptop", pace, |_| {
+        LOOKS.fetch_add(1, SeqCst);
+        FOUND.load(SeqCst)
+    });
+    hub.link.let_join();
+    let looks_on = || {
+        mac.link.join(&hub.at()).unwrap();
+        mac.until("it does not look on", |s| {
+            matches!(
+                s.joining,
+                Some(Joining::Looking {
+                    so_far: Some(_),
+                    ..
+                })
+            )
+            .then_some(())
+        });
+    };
+    looks_on();
+    mac.link.stop_joining();
+    assert_eq!(mac.link.status().and_then(|s| s.joining), None);
+    // One that had begun may still end.
+    std::thread::sleep(Duration::from_millis(300));
+    let looks = LOOKS.load(SeqCst);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(LOOKS.load(SeqCst), looks, "it still looks");
+    assert_eq!(mac.link.status().and_then(|s| s.joining), None);
+    // Given up again, and at once the next one, which finds it.
+    looks_on();
+    mac.link.stop_joining();
+    FOUND.store(true, SeqCst);
+    mac.joins(&hub);
+    let now = hub.now();
+    assert_eq!((now.macs.len(), now.asking.len()), (1, 0), "{now:#?}");
+}
+
+/// Something that takes the connection and says nothing: the wait for its key ends, too.
+#[test]
+fn a_first_contact_that_is_given_up_ends() {
+    let there = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mac = Mac::new("Laptop");
+    let port = there.local_addr().unwrap().port();
+    mac.link.join(&format!("localhost:{port}")).unwrap();
+    let (mut c, _) = there.accept().unwrap();
+    mac.link.stop_joining();
+    c.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    assert_eq!(c.read(&mut [0]).ok(), Some(0), "it still waits");
+    there.set_nonblocking(true).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(there.accept().is_err(), "it tries again");
 }
 
 /// What a listening Mac lets in, seen from this Mac, which is not near then.

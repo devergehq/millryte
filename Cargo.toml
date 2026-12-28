@@ -48,6 +48,8 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 objc2-service-management = { version = "0.3", features = ["SMAppService"] }
 
 [dev-dependencies]
+# A clock that jumps, for waits of minutes.
+tokio = { version = "1", default-features = false, features = ["test-util"] }
 tempfile = "3"
 
 # Both panic when they cannot write, and a panic ends the whole app. Use `tell!` and `answer!` of src/say.rs.

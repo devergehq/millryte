@@ -197,9 +197,50 @@ pub fn asking(a: &Asking) -> (String, String) {
     (label, below)
 }
 
+/// macOS 14 does not ask about the local network, and has no page for it in System Settings. A version that cannot be read is a new one.
+fn has_page(version: &str) -> bool {
+    let first = version.split('.').next().and_then(|v| v.parse().ok());
+    first.is_none_or(|v: u32| v >= 15)
+}
+
+/// Whether this Mac has that page.
+pub fn network_page() -> bool {
+    let mut text = [0u8; 32];
+    let mut size = text.len();
+    // SAFETY: macOS writes at most `size` bytes, and says how many.
+    let bad = unsafe {
+        let to = text.as_mut_ptr().cast();
+        let none = std::ptr::null_mut();
+        libc::sysctlbyname(c"kern.osproductversion".as_ptr(), to, &mut size, none, 0)
+    };
+    let text = std::str::from_utf8(&text[..size.min(32)]).unwrap_or("");
+    has_page(if bad == 0 {
+        text.trim_end_matches('\0')
+    } else {
+        ""
+    })
+}
+
 pub fn joining(j: &Joining) -> (String, String) {
+    joining_with(j, network_page())
+}
+
+fn joining_with(j: &Joining, page: bool) -> (String, String) {
     match j {
-        Joining::Looking { host } => (format!("Looking for {host}…"), String::new()),
+        Joining::Looking { host, so_far: None } => (format!("Looking for {host}…"), String::new()),
+        Joining::Looking {
+            host,
+            so_far: Some(why),
+        } => {
+            let what = match (why, page) {
+                (NotJoined::NotAllowed, _) => "macOS does not let Millryte use the local network. If it asks, allow it. Otherwise turn Millryte on in System Settings, Privacy & Security, Local Network.",
+                (NotJoined::NoAnswer, true) => "If macOS asks about the local network, allow it. That Mac was found, but does not answer yet.",
+                (NotJoined::NoAnswer, false) => "That Mac was found, but does not answer yet.",
+                (_, true) => "If macOS asks about the local network, allow it. Otherwise check the name.",
+                (_, false) => "Check the name, and that both are in the same network.",
+            };
+            (format!("Still looking for {host}…"), what.into())
+        }
         Joining::Compare { name, number } => (
             format!("Does {name} show {number}?"),
             "Choose Same Number only if both are the same.".into(),
@@ -212,16 +253,27 @@ pub fn joining(j: &Joining) -> (String, String) {
             format!("Joining {name}…"),
             "The tools stop, and this Mac's own records are set aside.".into(),
         ),
-        Joining::Failed { host, why } => (format!("Could not join {host}"), not_joined(why, host)),
+        Joining::Failed { host, why } => (
+            format!("Could not join {host}"),
+            not_joined(why, host, page),
+        ),
     }
 }
 
-fn not_joined(why: &NotJoined, host: &str) -> String {
+fn not_joined(why: &NotJoined, host: &str, page: bool) -> String {
+    // Both reasons, because macOS does not always say that it is the one.
+    let or_macos = if page {
+        format!(" Or macOS may not let Millryte use the local network yet. {ALLOW}")
+    } else {
+        String::new()
+    };
     match why {
-        NotJoined::Nobody => {
-            "No Mac answers to this name. Check the name, and that both are in the same network."
-                .into()
-        }
+        NotJoined::Nobody => format!(
+            "No Mac has answered to this name. Check the name, and that both are in the same network.{or_macos}"
+        ),
+        NotJoined::NoAnswer => format!(
+            "That Mac was found, but did not answer. Check that it is awake and in the same network.{or_macos}"
+        ),
         NotJoined::NotAllowed => {
             format!("macOS does not let Millryte use the local network. {ALLOW}")
         }
@@ -253,7 +305,11 @@ pub fn letting(minutes: u64, host: &str) -> (String, String) {
 
 /// For `millryte status`, a line each.
 pub fn lines(l: &LinkStatus) -> Vec<String> {
-    let one = |(a, b): (String, String)| if b.is_empty() { a } else { format!("{a}. {b}") };
+    let one = |(a, b): (String, String)| match a.ends_with('…') {
+        _ if b.is_empty() => a,
+        true => format!("{a} {b}"),
+        false => format!("{a}. {b}"),
+    };
     let mut all: Vec<String> = l.wrong.iter().cloned().collect();
     all.extend(l.joined.as_ref().map(|j| {
         one(match l.leaving {
@@ -276,4 +332,50 @@ pub fn lines(l: &LinkStatus) -> Vec<String> {
     );
     all.extend(listens(l).map(|t| format!("{t}.")));
     all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_14_is_not_sent_to_a_page_that_it_does_not_have() {
+        for (version, is) in [
+            ("14.4", false),
+            ("15.0", true),
+            ("26.6.1", true),
+            ("", true),
+        ] {
+            assert_eq!(has_page(version), is, "{version}");
+        }
+        for why in [NotJoined::Nobody, NotJoined::NoAnswer] {
+            let host = "studio.local".to_owned();
+            let so_far = Some(why.clone());
+            let looking = Joining::Looking {
+                host: host.clone(),
+                so_far,
+            };
+            for j in [looking, Joining::Failed { host, why }] {
+                assert!(joining_with(&j, true).1.contains("macOS"), "{j:?}");
+                let old = joining_with(&j, false).1;
+                assert!(!old.contains("macOS") && !old.contains("Settings"), "{old}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_has_no_full_stop_after_dots() {
+        let l = LinkStatus {
+            joining: Some(Joining::Looking {
+                host: "studio.local".into(),
+                so_far: Some(NotJoined::NotAllowed),
+            }),
+            ..LinkStatus::default()
+        };
+        let line = &lines(&l)[0];
+        assert!(
+            line.starts_with("Still looking for studio.local… macOS does not"),
+            "{line}"
+        );
+    }
 }

@@ -76,6 +76,11 @@ pub struct Pace {
     pub aside: Duration,
     /// How long the other one waits to hear what came of it. Longer than `aside`, for what is on its way.
     pub waits: Duration,
+    /// How long macOS may take to find a name on the network.
+    pub look: Duration,
+    /// How long a Mac that joins tries again and again. While macOS asks the user about the local network, it can say nothing at all, or
+    /// no before the user has answered (Apple's TN3179).
+    pub look_on: Duration,
     /// Without a sign of life for so long, the other Mac cannot be reached.
     pub silence: Duration,
     /// Between two tries. It doubles, up to the second one.
@@ -92,6 +97,8 @@ impl Default for Pace {
             line: s(10),
             aside: s(100),
             waits: s(120),
+            look: s(5),
+            look_on: s(120),
             silence: s(15),
             again: s(1),
             again_at_most: s(30),
@@ -248,7 +255,13 @@ impl Update {
 #[serde(rename_all = "snake_case", tag = "step")]
 pub enum Joining {
     /// Looking for it, and connecting.
-    Looking { host: String },
+    Looking {
+        host: String,
+        /// Why it is still not there after the first try: `Nobody`, `NoAnswer` or `NotAllowed`. macOS may still be asking the user about
+        /// the local network then.
+        #[serde(default)]
+        so_far: Option<NotJoined>,
+    },
     /// Does the other Mac show this number?
     Compare { name: String, number: String },
     /// Approved. The tools stop, and this Mac's own records are counted and set aside.
@@ -262,8 +275,10 @@ pub enum Joining {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotJoined {
-    /// No Mac answers to this name.
+    /// No Mac has answered to this name. **It can also be that macOS did not let Millryte look**, and has not said so.
     Nobody,
+    /// The name leads to a Mac, and nothing answers there. **Here, too, it can be macOS.**
+    NoAnswer,
     /// macOS does not let Millryte onto the local network.
     NotAllowed,
     /// The Mac is there, and does not let one join at the moment.
