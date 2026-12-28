@@ -1,10 +1,11 @@
 //! The Mac with the records: listening, letting a Mac in, and removing it.
 
-use super::keep::{Mac, Role};
+use super::keep::{Found, Mac, Role};
 use super::net::Lets;
 use super::wire::{self, code, hex, why, Cut, Fit, Greeting, Line, Lines, SHORT};
 use super::{
-    find, keep, net, now, number, words, Ask, Asking, Inner, Link, Mode, Open, Update, Window,
+    aside, find, keep, net, now, number, words, Ask, Asking, Inner, Link, Mode, Open, Update,
+    Window,
 };
 use super::{ATTEMPTS, AT_ONCE};
 use quinn::{Connection, Incoming};
@@ -52,6 +53,9 @@ impl Drop for Place {
         }
     }
 }
+
+/// What the first approval may take: see `Patience`. The question does not run out before that.
+const FIRST: Duration = Duration::from_secs(60);
 
 /// How often it tries to listen before that counts as a problem. Together less than the other Mac waits for an answer.
 const QUICK: u32 = 20;
@@ -328,6 +332,7 @@ impl Inner {
                 name: wire::letters(name),
                 number,
                 waits_for_other: false,
+                adding: false,
                 same_name,
             },
             id: id.into(),
@@ -337,8 +342,43 @@ impl Inner {
         Some((ticket, rx))
     }
 
-    /// Both users have said yes.
-    fn approve(self: &Arc<Self>, ticket: u64) -> Result<(), u32> {
+    /// Both users have said yes. The first time, `mac.json` begins to be there with this, and each tool has to start again to learn which
+    /// Mac it is on. So everything is held still for that, and the question stays on the screen meanwhile.
+    fn approve(self: &Arc<Self>, ticket: u64, conn: &Connection) -> Result<(), u32> {
+        let known = || keep::file(&self.with.home).exists();
+        if known() {
+            return self.on_list(ticket);
+        }
+        aside(|| {
+            let _one = self.first.lock().unwrap();
+            if known() {
+                return self.on_list(ticket);
+            }
+            if let Some(a) = self.lock().asked(ticket) {
+                a.until = a.until.max(now() + FIRST);
+                a.shown.waits_for_other = false;
+                a.shown.adding = true;
+            }
+            let mut done = Err(why::REFUSED);
+            let held = (self.with.still)(&mut || {
+                // It can have given up meanwhile.
+                if conn.close_reason().is_none() {
+                    done = self.on_list(ticket);
+                }
+            });
+            if let Err(e) = held {
+                crate::tell!("millryte: the first Mac could not be added: {e}");
+                self.lock().wrong = Some(words::not_begun(&e));
+                done = Err(why::NOT_SAVED);
+            }
+            if done.is_err() {
+                self.drop_question(ticket);
+            }
+            done
+        })
+    }
+
+    pub(super) fn on_list(self: &Arc<Self>, ticket: u64) -> Result<(), u32> {
         let mut s = self.lock();
         let s = &mut *s;
         let n = s.asking.iter().position(|a| a.shown.ticket == ticket);
@@ -350,9 +390,18 @@ impl Inner {
             sign_off: false,
             more: serde_json::Map::new(),
         };
+        let id = mac.id.clone();
         let saved = s.keep(self, |b| {
             b.macs.retain(|m| m.id != mac.id);
             b.macs.push(mac);
+        });
+        // An error can come after the file has changed. Then this Mac would be told no, and be let in at the next start.
+        let saved = saved.or_else(|e| match keep::load(&self.with.home, &self.with.name) {
+            Ok(Found::Good(b, k)) if b.macs.iter().any(|m| m.id == id) => {
+                s.mode = Mode::Known(b, k);
+                Ok(())
+            }
+            _ => Err(e),
         });
         // One click lets one Mac join. Those that are on the screen already stay there.
         s.window = None;
@@ -454,7 +503,7 @@ async fn asked(i: &Arc<Inner>, conn: &Connection) -> Result<(), u32> {
             return Err(n);
         }
     }
-    i.approve(ticket)?;
+    i.approve(ticket, conn)?;
     wire::send(&mut to, &Line::Approved).await.map_err(cut)?;
     let _ = to.finish();
     // The other end closes it, once it has saved that.

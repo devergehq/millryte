@@ -30,8 +30,10 @@ pub mod wire;
 pub mod words;
 
 use crate::config::Config;
+use crate::role;
 use crate::supervisor::Supervisor;
 use crate::update::healthy::Time;
+use crate::update::Patience;
 use keep::{Book, Found, Role};
 use net::{Endpoint, Id, Key, Lets};
 use quinn::Connection;
@@ -100,7 +102,12 @@ pub struct With {
     pub name: Box<dyn Fn() -> String + Send + Sync>,
     /// The versions of the tools, for the hello.
     pub tools: Box<dyn Fn() -> BTreeMap<String, String> + Send + Sync>,
+    /// Holds everything still that uses the tools' data, runs this, and lets all go on: see `role::change`. An error says why it was not
+    /// run. **It can take most of a minute, so never with the lock of the link held.**
+    pub still: Still,
 }
+
+pub type Still = Box<dyn Fn(&mut (dyn FnMut() + Send)) -> Result<(), String> + Send + Sync>;
 
 /// What the menu and `millryte status` say. `None` in their place: this Mac is in normal mode, and nothing is going on.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -126,7 +133,10 @@ impl LinkStatus {
             .joined
             .as_ref()
             .is_some_and(|j| j.state.needs_attention());
-        self.wrong.is_some() || asks || stuck || self.asking.iter().any(|a| !a.waits_for_other)
+        self.wrong.is_some()
+            || asks
+            || stuck
+            || self.asking.iter().any(|a| !a.waits_for_other && !a.adding)
     }
 }
 
@@ -139,6 +149,9 @@ pub struct Asking {
     pub number: String,
     /// The user here has said yes, and the one at the other Mac has not yet.
     pub waits_for_other: bool,
+    /// Both have. The tools stop for a moment, so that they learn which Mac they are on.
+    #[serde(default)]
+    pub adding: bool,
     /// A Mac with this name is approved already. It may be another one.
     pub same_name: bool,
 }
@@ -389,6 +402,10 @@ impl State {
         (now_is != quiet).then_some(now_is)
     }
 
+    fn asked(&mut self, ticket: u64) -> Option<&mut Ask> {
+        self.asking.iter_mut().find(|a| a.shown.ticket == ticket)
+    }
+
     fn is_free(&self) -> bool {
         self.role() == Role::Records && !matches!(self.mode, Mode::Broken(_))
     }
@@ -429,6 +446,8 @@ fn aside<T>(f: impl FnOnce() -> T) -> T {
 
 struct Inner {
     with: With,
+    /// Held while `mac.json` is written for the first time. A second approval then waits, and finds it there.
+    first: Mutex<()>,
     state: Mutex<State>,
     /// Only while something is written to the disk.
     before: Mutex<Option<Before>>,
@@ -455,7 +474,12 @@ impl Link {
         let port = std::env::var("MILLRYTE_LINK_PORT").ok();
         let port = port.and_then(|p| p.parse().ok()).unwrap_or(PORT + 1);
         let tools = Arc::downgrade(tools);
+        let (all, home) = (tools.clone(), config.home.clone());
         Link::start(With {
+            still: Box::new(move |write| {
+                let tools = all.upgrade().ok_or("Millryte is ending")?;
+                role::change(&home, &tools, &Patience::default(), write)
+            }),
             home: config.home.clone(),
             real: config.real,
             port: if config.real { PORT } else { port },
@@ -483,6 +507,7 @@ impl Link {
         };
         let link = Link(Arc::new(Inner {
             with,
+            first: Mutex::new(()),
             state: Mutex::new(State {
                 mode,
                 window: None,
@@ -546,8 +571,10 @@ impl Link {
             s.stop_link.take(),
         ];
         stops.iter().flatten().for_each(|stop| stop.notify_one());
-        // Nothing starts again.
+        // Nothing starts again, and this Mac does not join another one while its tools end.
         s.mode = Mode::Broken("Millryte is ending".into());
+        s.joining = None;
+        s.same = None;
         drop(s);
         if let Some(r) = self.0.runtime.get() {
             let all_gone = async {
@@ -652,6 +679,13 @@ impl Inner {
             return;
         }
         let name = (self.with.name)();
+        if !keep::file(&self.with.home).exists() {
+            // Nobody has joined yet. Written here, the file would be there while the tools run without this Mac's id: see `approve`.
+            if let Mode::Known(b, _) = &mut s.mode {
+                b.name = name;
+            }
+            return;
+        }
         if matches!(&s.mode, Mode::Known(b, _) if b.name != name) {
             if let Err(e) = s.keep(self, |b| b.name = name) {
                 crate::tell!("millryte: this Mac's new name is not saved: {e}");
@@ -800,6 +834,14 @@ async fn each_second(link: std::sync::Weak<Inner>) {
 mod tests {
     use super::*;
 
+    /// There are no tools.
+    fn at_once() -> Still {
+        Box::new(|write| {
+            write();
+            Ok(())
+        })
+    }
+
     #[test]
     fn nothing_but_take_role_changes_the_role() {
         let dir = tempfile::tempdir().unwrap();
@@ -811,6 +853,7 @@ mod tests {
             near: |_| false,
             name: Box::new(|| "Mac".into()),
             tools: Box::new(BTreeMap::new),
+            still: at_once(),
         });
         let mut s = link.0.lock();
         let (b, k) = keep::begin(dir.path(), "Mac").unwrap();
@@ -838,6 +881,7 @@ mod tests {
             near: |_| true,
             name: Box::new(|| "Mac".into()),
             tools: Box::new(BTreeMap::new),
+            still: at_once(),
         });
         link.let_join();
         let greeting = || {
@@ -877,6 +921,57 @@ mod tests {
         link.shut_down();
     }
 
+    fn asks(link: &Link, id: &str) {
+        let (answer, _) = watch::channel(None);
+        link.0.lock().asking.push(Ask {
+            shown: Asking {
+                ticket: 1,
+                name: "Laptop".into(),
+                number: "123 456".into(),
+                waits_for_other: true,
+                adding: false,
+                same_name: false,
+            },
+            name: "Laptop".into(),
+            id: id.into(),
+            until: now() + Duration::from_secs(60),
+            answer,
+        });
+    }
+
+    /// The list can have changed although writing it ended with an error. Taken for a no, that Mac would be let in at the next start.
+    #[test]
+    fn what_is_on_the_disk_counts_and_not_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = Link::start(With {
+            home: dir.path().into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(BTreeMap::new),
+            still: at_once(),
+        });
+        let (b, k) = keep::begin(dir.path(), "Mac").unwrap();
+        link.0.lock().mode = Mode::Known(Box::new(b), k);
+        let id = wire::hex(Key::generate().public().as_bytes());
+        asks(&link, &id);
+        keep::fails::NEXT.set(true);
+        link.0.on_list(1).unwrap();
+        assert!(!keep::fails::NEXT.get(), "nothing failed");
+        assert_eq!(link.0.lock().lets(&id), Lets::In);
+        assert_eq!(link.status().unwrap().wrong, None);
+
+        // Nothing could be written at all.
+        let other = wire::hex(Key::generate().public().as_bytes());
+        asks(&link, &other);
+        std::fs::create_dir(dir.path().join("mac.json.new")).unwrap();
+        assert_eq!(link.0.on_list(1), Err(wire::why::NOT_SAVED));
+        assert_eq!(link.0.lock().lets(&other), Lets::NotApproved);
+        link.shut_down();
+    }
+
     #[test]
     fn a_new_name_is_known_when_the_next_mac_may_join() {
         let dir = tempfile::tempdir().unwrap();
@@ -890,6 +985,7 @@ mod tests {
             near: |_| false,
             name: Box::new(move || its.lock().unwrap().to_string()),
             tools: Box::new(BTreeMap::new),
+            still: at_once(),
         });
         let named = || link.0.lock().book().map(|b| b.name.clone());
         link.let_join();
@@ -898,6 +994,8 @@ mod tests {
         *name.lock().unwrap() = "New";
         link.let_join();
         assert_eq!(named().as_deref(), Some("New"));
+        // Nobody has joined, so the tools have not been told of any Mac.
+        assert!(!keep::file(dir.path()).exists());
         link.shut_down();
     }
 
@@ -913,6 +1011,7 @@ mod tests {
             near: |_| false,
             name: Box::new(|| "Mac".into()),
             tools: Box::new(BTreeMap::new),
+            still: at_once(),
         });
         let (mut b, k) = keep::begin(dir.path(), "Mac").unwrap();
         let id = wire::hex(Key::generate().public().as_bytes());
@@ -953,6 +1052,7 @@ mod tests {
             near: |_| false,
             name: Box::new(|| panic!("nobody is to hear it")),
             tools: Box::new(|| panic!("nobody is to hear them")),
+            still: Box::new(|_| panic!("no tool is stopped for it")),
         });
         assert_eq!(link.status(), None);
         link.shut_down();

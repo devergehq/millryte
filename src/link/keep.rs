@@ -167,6 +167,8 @@ fn write(at: &Path, text: &[u8]) -> Result<()> {
     let done = || {
         f.sync_all()?;
         std::fs::rename(&new, at)?;
+        #[cfg(test)]
+        fails::here()?;
         File::open(folder)?.sync_all()
     };
     super::aside(done)
@@ -259,6 +261,13 @@ pub fn load(home: &Path, name: &dyn Fn() -> String) -> Result<Found> {
     }
 }
 
+/// This Mac as `mac.json` has it now: its id and its name. For the start line of a tool, which is made anew each time (A8 of the
+/// agreement between two Macs). `None` in normal mode.
+pub fn this_mac(home: &Path) -> Result<Option<(String, String)>> {
+    let b = book(home).map_err(named(file(home)))?;
+    Ok(b.map(|b| (b.id, b.name)))
+}
+
 fn fresh(key: &Key, name: &str) -> Book {
     Book {
         format: FORMAT,
@@ -280,6 +289,19 @@ pub fn begin(home: &Path, name: &str) -> Result<(Book, Key)> {
     };
     let b = fresh(&k, name);
     Ok((b, k))
+}
+
+#[cfg(test)]
+pub(super) mod fails {
+    thread_local!(pub static NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+    /// As when the disk fails just after the new file is in its place.
+    pub fn here() -> std::io::Result<()> {
+        match NEXT.take() {
+            true => Err(std::io::ErrorKind::StorageFull.into()),
+            false => Ok(()),
+        }
+    }
 }
 
 pub fn save(home: &Path, b: &Book) -> Result<()> {

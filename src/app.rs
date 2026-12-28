@@ -3,7 +3,7 @@
 use crate::commands;
 use crate::config::{Config, Timing, ToolConfig};
 use crate::control;
-use crate::link::Link;
+use crate::link::{find, keep, Link};
 use crate::status::{self, Notice, ToolStatus};
 use crate::supervisor::Supervisor;
 use crate::update::again::{Again, Seen, Went, NO_PROCESS};
@@ -90,6 +90,11 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
         (Start::Stay(_), Some(why)) => Start::Stay(why),
         (other, _) => other,
     };
+    // Before the first tool. A list from another Mac gets a new id here, and a tool that had the old one would answer nobody. What is
+    // wrong with it is said by the link and by each tool.
+    if !matches!(start, Start::Stay(_)) {
+        let _ = keep::load(&config.home, &find::my_name);
+    }
     let tools = Arc::new(match &start {
         Start::Go => Supervisor::start(config, timing)?,
         Start::Check => Supervisor::checking(config, timing)?,

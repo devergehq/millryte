@@ -1,0 +1,326 @@
+//! Holding everything still while `mac.json` is written, with four tools that run, and what each start line says of this Mac.
+
+mod budget;
+
+use budget::Budget;
+use millryte::config::{Config, Timing, ToolConfig};
+use millryte::link::{find, keep};
+use millryte::role;
+use millryte::status::State;
+use millryte::supervisor::{Act, Supervisor};
+use millryte::update::journal::{self, Commands, Owner, Pen};
+use millryte::update::lock::Lock;
+use millryte::update::Patience;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const S: fn(u64) -> Duration = Duration::from_secs;
+const TOOLS: [&str; 4] = ["drafting-desk", "review-desk", "floor", "rulebook"];
+
+fn free() -> u16 {
+    loop {
+        let a = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = a.local_addr().unwrap().port();
+        if TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+fn soon(what: &str, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + S(45);
+    while !f() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+struct World {
+    // Before the folder, which they write to.
+    tools: Supervisor,
+    dir: tempfile::TempDir,
+    _budget: Budget,
+}
+
+impl World {
+    /// `words` are for the Floor.
+    fn new(words: &str) -> World {
+        let budget = Budget::take(4);
+        let dir = tempfile::tempdir_in(budget::short()).unwrap();
+        let tool = |name: &str| ToolConfig {
+            name: name.into(),
+            title: name.into(),
+            port: free(),
+            program: env!("CARGO_BIN_EXE_stand-in").into(),
+            version: None,
+            env: match name {
+                "floor" => BTreeMap::from([("STAND_IN".into(), words.into())]),
+                _ => BTreeMap::new(),
+            },
+            store: None,
+        };
+        let config = Config {
+            identifier: "test".into(),
+            home: dir.path().into(),
+            tools: TOOLS.map(tool).into(),
+            real: false,
+            helper: env!("CARGO_BIN_EXE_millryte").into(),
+        };
+        let tools = Supervisor::start(&config, Timing::default()).unwrap();
+        let w = World {
+            tools,
+            dir,
+            _budget: budget,
+        };
+        w.all_run();
+        w
+    }
+
+    fn home(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn all_run(&self) {
+        soon("the four tools run", || {
+            let all = self.tools.status().tools;
+            all.iter().all(|t| t.state == State::Running)
+        });
+    }
+
+    fn pids(&self) -> Vec<Option<i32>> {
+        self.tools.status().tools.iter().map(|t| t.pid).collect()
+    }
+
+    /// The `mac` of each start line that a tool was given, the oldest first.
+    fn macs(&self, tool: &str) -> Vec<Value> {
+        let log = self.home().join(format!("logs/{tool}.out.log"));
+        let text = std::fs::read_to_string(log).unwrap();
+        let lines = text.lines().filter_map(|l| serde_json::from_str(l).ok());
+        lines
+            .filter(|l: &Value| l["agreement"] == 1)
+            .map(|l| l.get("mac").cloned().unwrap_or("none".into()))
+            .collect()
+    }
+
+    fn is_clean(&self) {
+        let j = journal::read(self.home()).unwrap();
+        assert_eq!((j.state, j.stores), (journal::State::None, vec![]));
+        assert!(matches!(journal::commands(self.home()), Commands::Run(_)));
+        // A process that starts at the same moment has a copy of the lock for an instant.
+        let mut lock = Some(Lock::open(self.home()).unwrap());
+        soon("the lock is free", || {
+            match lock.take().unwrap().try_alone() {
+                Ok(_) => true,
+                Err(l) => {
+                    lock = Some(l);
+                    false
+                }
+            }
+        });
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        self.tools.quit();
+    }
+}
+
+fn quick() -> Patience {
+    Patience {
+        stop: S(20),
+        hold: S(1),
+        ..Patience::default()
+    }
+}
+
+fn mac(b: &keep::Book) -> Value {
+    serde_json::json!({ "id": b.id, "name": b.name })
+}
+
+#[test]
+fn everything_is_still_while_the_file_is_written_and_each_tool_then_starts_with_it() {
+    let w = World::new("");
+    let home = w.home();
+    let before = w.pids();
+    w.tools.act("rulebook", Act::Stop);
+    let (b, _) = keep::begin(home, "Studio").unwrap();
+    let mut ran = false;
+    role::change(home, &w.tools, &quick(), || {
+        ran = true;
+        for t in w.tools.status().tools {
+            assert_eq!((t.pid, t.state), (None, State::Stopped));
+            if t.name != "rulebook" {
+                assert!(t.summary.contains("link to another Mac"), "{}", t.summary);
+            }
+        }
+        // A click meanwhile starts nothing.
+        w.tools.act("floor", Act::Start);
+        assert_eq!(w.pids(), [None; 4]);
+        assert_eq!(journal::commands(home), Commands::Wait);
+        assert!(!Lock::open(home).unwrap().try_shared());
+        // No update can begin, and no second change.
+        let pen = Pen::take(home, Owner::App).unwrap();
+        assert!(pen.begin("1", "2").is_err());
+        assert!(role::change(home, &w.tools, &quick(), || panic!("two at once")).is_err());
+        assert_eq!(journal::commands(home), Commands::Wait);
+        keep::save(home, &b).unwrap();
+    })
+    .unwrap();
+    assert!(ran);
+    w.is_clean();
+    soon("three run", || {
+        let all = w.tools.status().tools;
+        all.iter().filter(|t| t.state == State::Running).count() == 3
+    });
+    assert_eq!(w.macs("rulebook"), ["none"], "as the user left it");
+    w.tools.act("rulebook", Act::Start);
+    w.all_run();
+    assert!(w.pids().iter().zip(&before).all(|(a, b)| a != b));
+    for t in TOOLS {
+        assert_eq!(w.macs(t), ["none".into(), mac(&b)], "{t}");
+    }
+    // A command that waits for something ends at its next look.
+    assert_eq!(journal::read(home).unwrap().swaps, 1);
+    let pen = Pen::take(home, Owner::App).unwrap();
+    pen.begin("1", "2").unwrap();
+}
+
+#[test]
+fn a_tool_that_does_not_stop_in_time_calls_it_off_and_all_four_run_again() {
+    let w = World::new("stubborn");
+    let before = w.pids();
+    let patience = Patience {
+        stop: Duration::from_millis(500),
+        ..quick()
+    };
+    let e = role::change(w.home(), &w.tools, &patience, || panic!("too early"));
+    assert_eq!(e.unwrap_err(), "a tool could not be stopped");
+    w.is_clean();
+    soon("four new ones run", || {
+        let all = w.tools.status().tools;
+        let up = all.iter().all(|t| t.state == State::Running);
+        up && all.iter().zip(&before).all(|(t, b)| t.pid != *b)
+    });
+    assert!(!keep::file(w.home()).exists());
+    for t in TOOLS {
+        assert_eq!(w.macs(t), ["none", "none"], "{t}");
+    }
+}
+
+#[test]
+fn a_command_that_runs_on_calls_it_off() {
+    let w = World::new("");
+    let command = Lock::open(w.home()).unwrap();
+    assert!(command.try_shared());
+    let e = role::change(w.home(), &w.tools, &quick(), || panic!("too early"));
+    assert_eq!(
+        e.unwrap_err(),
+        "a command was still running after 30 seconds"
+    );
+    drop(command);
+    w.is_clean();
+    w.all_run();
+}
+
+#[test]
+fn during_an_update_no_role_changes_and_no_tool_stops() {
+    let w = World::new("");
+    let before = w.pids();
+    let refused = || {
+        let was = journal::read(w.home()).unwrap();
+        let e = role::change(w.home(), &w.tools, &quick(), || panic!("too early"));
+        assert_eq!(e.unwrap_err(), "an update is not finished yet");
+        assert_eq!(journal::read(w.home()).unwrap(), was, "it stays as it was");
+    };
+    let app = Pen::take(w.home(), Owner::App).unwrap();
+    // Already while the new version is only being tried.
+    app.begin("1", "2").unwrap();
+    refused();
+    app.hold(&[]).unwrap();
+    refused();
+    app.sign_over().unwrap();
+    refused();
+    assert_eq!(w.pids(), before);
+}
+
+/// A8 of the agreement between two Macs.
+#[test]
+fn each_start_line_is_made_from_the_file_as_it_is_then() {
+    let w = World::new("");
+    let (mut b, _) = keep::begin(w.home(), "Studio").unwrap();
+    keep::save(w.home(), &b).unwrap();
+    w.tools.act("floor", Act::Restart);
+    soon("a second start", || w.macs("floor").len() == 2);
+    w.all_run();
+    let first = mac(&b);
+    b.id = "ab".repeat(32);
+    b.name = "Tower".into();
+    keep::save(w.home(), &b).unwrap();
+    w.tools.act("floor", Act::Restart);
+    soon("a third start", || w.macs("floor").len() == 3);
+    w.all_run();
+    assert_eq!(w.macs("floor"), ["none".into(), first, mac(&b)]);
+
+    // Nobody knows which Mac this is, so no tool runs. It is never taken for normal mode.
+    std::fs::write(keep::file(w.home()), "{").unwrap();
+    w.tools.act("floor", Act::Restart);
+    let floor = || w.tools.status().tools[2].clone();
+    soon("it is refused", || floor().state == State::Refused);
+    assert!(floor().reason.unwrap().starts_with("mac.json: "));
+    assert_eq!((floor().pid, w.macs("floor").len()), (None, 3));
+    keep::save(w.home(), &b).unwrap();
+    w.tools.act("floor", Act::Start);
+    w.all_run();
+}
+
+/// The list and the key came from another Mac, as after moving to a new one.
+#[test]
+fn a_copied_list_has_its_new_id_before_any_tool_starts() {
+    let _budget = Budget::take(5);
+    let dir = tempfile::tempdir_in(budget::short()).unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let (old, _) = keep::begin(&home, "Old").unwrap();
+    keep::save(&home, &old).unwrap();
+    let key = home.join("mac.key");
+    let mut k: Value = serde_json::from_slice(&std::fs::read(&key).unwrap()).unwrap();
+    k["hardware"] = "00".repeat(16).into();
+    std::fs::write(&key, k.to_string()).unwrap();
+
+    let tool = |name| serde_json::json!({ "name": name, "title": name, "port": free(), "program": env!("CARGO_BIN_EXE_stand-in") });
+    let table = serde_json::json!({ "identifier": "test", "home": home, "tools": TOOLS.map(tool) });
+    std::fs::write(dir.path().join("table.json"), table.to_string()).unwrap();
+    let mut app = std::process::Command::new(env!("CARGO_BIN_EXE_headless"))
+        .arg(dir.path().join("table.json"))
+        .env("MILLRYTE_LINK_PORT", free().to_string())
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let lines = |t: &str| -> Vec<Value> {
+        let text = std::fs::read_to_string(home.join(format!("logs/{t}.out.log")));
+        let text = text.unwrap_or_default();
+        text.lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    };
+    let end = Instant::now() + S(45);
+    while !TOOLS.iter().all(|t| !lines(t).is_empty()) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Long enough for a second start, if there were one.
+    std::thread::sleep(S(2));
+    unsafe { libc::kill(app.id() as i32, libc::SIGTERM) };
+    app.wait().unwrap();
+    let now = keep::this_mac(&home).unwrap().unwrap();
+    assert_ne!(now.0, old.id);
+    assert_eq!(now.1, find::my_name());
+    for t in TOOLS {
+        let ids: Vec<_> = lines(t).iter().map(|l| l["mac"]["id"].clone()).collect();
+        assert_eq!(ids, [now.0.as_str()], "{t}");
+    }
+}

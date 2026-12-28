@@ -76,6 +76,11 @@ impl Journal {
         }
     }
 
+    /// Everything is held for a change of this Mac's role, and not for an update: those have an id.
+    fn is_role(&self) -> bool {
+        self.state == State::Holding && self.update.is_none()
+    }
+
     fn commands_wait(&self) -> bool {
         match self.state {
             State::None | State::Trying | State::Done => false,
@@ -170,6 +175,10 @@ pub(super) fn end(home: &Path) -> Result<()> {
     }
 }
 
+fn busy(why: &str) -> Error {
+    Error::new(ErrorKind::ResourceBusy, why)
+}
+
 fn new_id() -> String {
     let mut b = [0u8; 8];
     unsafe { libc::arc4random_buf(b.as_mut_ptr().cast(), b.len()) };
@@ -223,23 +232,52 @@ impl Pen {
     }
 
     fn change(&self, f: impl FnOnce(&mut Journal)) -> Result<()> {
+        self.change_if(|j| {
+            f(j);
+            Ok(())
+        })
+    }
+
+    /// Nothing is written if `f` gives an error.
+    fn change_if(&self, f: impl FnOnce(&mut Journal) -> Result<()>) -> Result<()> {
         before_the_end(&self.home, || {
             let mut j = self.read()?;
-            f(&mut j);
+            f(&mut j)?;
             write(&self.home, &j)
         })
     }
 
-    /// The first write of an update. Returns its id.
+    /// The first write of an update. Returns its id. Refused while this Mac's role changes.
     pub fn begin(&self, from: &str, to: &str) -> Result<String> {
         let id = new_id();
-        self.change(|j| {
+        self.change_if(|j| {
+            if j.is_role() {
+                return Err(busy("this Mac is just being set up for other Macs"));
+            }
             j.state = State::Trying;
             j.update = Some(id.clone());
             (j.from, j.to) = (Some(from.into()), Some(to.into()));
             j.stores = vec![];
+            Ok(())
         })?;
         Ok(id)
+    }
+
+    /// The first write of a change of this Mac's role, and the only one before its end: commands wait from here on. Refused while an
+    /// update is open, also one that is only being tried. Looking and writing are one step, so the two can never both begin.
+    ///
+    /// `swaps` goes up here and not at the end. A command that waits for something then ends at its next look, whatever happens
+    /// after this. If nothing comes of the change, it is only started once more.
+    pub fn begin_role(&self, stores: &[Change]) -> Result<()> {
+        self.change_if(|j| {
+            if j.state != State::None {
+                return Err(busy("an update is not finished yet"));
+            }
+            j.state = State::Holding;
+            j.stores = stores.to_vec();
+            j.swaps += 1;
+            Ok(())
+        })
     }
 
     /// From here on commands wait, if a store changes. Written before the lock is asked for, or new commands would keep
@@ -290,6 +328,15 @@ impl Pen {
     /// The end of an update. The file stays, and so does the number of swaps.
     pub fn clear(&self) -> Result<()> {
         self.change(|j| *j = Journal::none(j.swaps))
+    }
+
+    /// After an error of `begin_role`, which can have been written all the same. That of an update stays.
+    pub fn clear_role(&self) -> Result<()> {
+        self.change(|j| {
+            if j.is_role() {
+                *j = Journal::none(j.swaps);
+            }
+        })
     }
 
     /// Clear what an earlier app left. Nothing if it says something else by now: then a new update has begun.
