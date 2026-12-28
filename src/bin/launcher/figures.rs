@@ -1,7 +1,8 @@
 //! Which pictures an agent tool may send to the Mac with the records: part 6 of docs/mac-agreement.md.
 //!
-//! An agent's connection runs outside the sandbox that its commands may have, so it could read any file of the user. It reads a PNG from the
-//! folder that the session works in, from a temporary folder, or from the home folder without what is hidden there, and nothing else.
+//! An agent's connection runs outside the sandbox that its commands may have, so it could read any file of the user. It sends a PNG from the
+//! folder that the session works in, from a temporary folder, or from the home folder without what is hidden there, and nothing else. To see
+//! whether it is one, it reads a plain file in these places.
 //! **Drafting Desk has the same rule for a session on its own Mac.** The cases in tests/figures/cases.json are for both. Where they differ
 //! about folders and links, the stricter one is right.
 

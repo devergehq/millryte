@@ -5,7 +5,7 @@
 //! made are ever deleted, and only there.**
 
 use super::calls::steady;
-use super::check::{Code, Incoming, Refused, Sent};
+use super::check::{Code, Incoming, Refused, Sent, FILES};
 use crate::update::release::sha256_of;
 use crate::update::store::{self, Problem};
 use std::collections::{BTreeMap, BTreeSet};
@@ -154,7 +154,9 @@ impl Folders {
     /// The name, and the room for its files. Nothing of it is on the disk yet, so **what others were promised counts, too, and all of this is
     /// one step.**
     fn take(&self, mac: &str, files: &Incoming) -> Result<Folder, Refused> {
-        let bytes = files.files.iter().map(|(_, f)| f.size).sum::<u64>();
+        // What an export may write is taken before its tool starts: that notes the export, and it must not fail for room after that.
+        let out = if files.out.is_some() { FILES.0 } else { 0 };
+        let bytes = files.files.iter().map(|(_, f)| f.size).sum::<u64>() + out;
         let folders = files.many_folders();
         let mut all = self.all.lock().unwrap();
         let held = all.held.get(mac).copied().unwrap_or_default();
@@ -164,7 +166,7 @@ impl Folders {
                 "Files of other calls of this Mac take all the room there. Try again in a minute";
             return Err(unavailable(why));
         }
-        if !files.files.is_empty() {
+        if bytes > 0 || !files.files.is_empty() {
             has_room(self, all.to_come + bytes)?;
         }
         let name = new_name();
@@ -467,6 +469,35 @@ mod tests {
             .unwrap_err();
         assert!(no.text.contains("too full"), "{no:?}");
         assert_eq!(there(&f), 0);
+    }
+
+    /// Before its tool starts, and so before Drafting Desk notes the export.
+    #[test]
+    fn the_ninth_export_of_a_mac_is_refused_and_one_that_ended_makes_room() {
+        let home = tempfile::tempdir().unwrap();
+        let mut f = Folders::new(home.path());
+        f.room = |_, _| Ok(());
+        let mut export = files(&[]);
+        export.out = Some(("0".into(), "docs/desk/*".into()));
+        let bring = |mac| f.bring(mac, &export, &mut std::io::empty(), steady() + LONG);
+        let mut all: Vec<_> = (0..8).map(|_| bring("m").unwrap()).collect();
+        assert_eq!(f.all.lock().unwrap().to_come, 512 << 20);
+        let no = bring("m").unwrap_err();
+        assert!(no.text.contains("take all the room there"), "{no:?}");
+        drop(bring("other").unwrap());
+        all.pop();
+        all.push(bring("m").unwrap());
+        drop(all);
+        let left = f.all.lock().unwrap();
+        assert!(left.to_come == 0 && left.held.is_empty());
+        drop(left);
+        // And not if the disk could not take it.
+        f.room = |_, half| match half {
+            n if n < 32 << 20 => Ok(()),
+            _ => Err(Problem::NoSpace { need: 0, free: 0 }),
+        };
+        let no = f.bring("m", &export, &mut std::io::empty(), steady() + LONG);
+        assert!(no.unwrap_err().text.contains("too full"));
     }
 
     /// Whatever comes together, also from two Macs, what has to stay free on the disk stays free.

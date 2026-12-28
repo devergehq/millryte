@@ -2,6 +2,7 @@
 //! calls on and what answers them are the real ones. The link between them is a pair of sockets that a test can break at any byte.
 
 mod budget;
+mod disk;
 
 use budget::Budget;
 use millryte::across::asks::LINE;
@@ -2633,4 +2634,896 @@ fn an_agent_on_a_slow_link_hears_what_to_do_and_nothing_half_added_stays() {
     let id = s.call("drafting_add", what);
     assert_eq!(s.text(id), "added");
     assert_eq!(t.reads("calls"), "x\n");
+}
+
+/// Files that come back: "Out." in part 6.
+impl Two {
+    fn drafts(&self, args: &[&str]) -> Said {
+        said(self.command("drafting-desk", args).spawn().unwrap())
+    }
+
+    /// A repository in the folder of the agent, by its full path.
+    fn repo(&self, name: &str) -> String {
+        let at = self.at("work").join(name);
+        std::fs::create_dir_all(at.join(".git")).unwrap();
+        at.canonicalize().unwrap().to_str().unwrap().into()
+    }
+
+    /// Says this line to the Mac with the records, as an app would pass it on. Its answer, and what stands behind it.
+    fn passes_on(&self, line: &Value) -> (Value, Vec<u8>) {
+        let mut c = self.link.open().unwrap();
+        c.write_all(format!("{line}\n").as_bytes()).unwrap();
+        c.finish().unwrap();
+        let mut all = vec![];
+        c.read_to_end(&mut all).unwrap();
+        let end = all.iter().position(|b| *b == b'\n').unwrap();
+        let rest = all.split_off(end + 1);
+        (serde_json::from_slice(&all).unwrap(), rest)
+    }
+
+    /// The last call, as it was sent.
+    fn last_call(&self) -> Value {
+        let said = String::from_utf8(self.link.said.lock().unwrap().clone()).unwrap();
+        let mut lines = said.lines().rev().map(|l| serde_json::from_str(l).unwrap());
+        lines.find(|l: &Value| l["call"].is_object()).unwrap()
+    }
+
+    /// Nothing that went there, and nothing that is kept there, has this in it.
+    #[track_caller]
+    fn is_not_there(&self, text: &str) {
+        let has = |all: &[u8]| all.windows(text.len()).any(|w| w == text.as_bytes());
+        assert!(!has(&self.link.said.lock().unwrap()), "it was sent");
+        let mut folders = vec![self.there.path().to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for e in std::fs::read_dir(folder).unwrap() {
+                let at = e.unwrap().path();
+                if at.is_dir() {
+                    folders.push(at);
+                } else if at.is_file() {
+                    let all = std::fs::read(&at).unwrap_or_default();
+                    assert!(!has(&all), "it is in {}", at.display());
+                }
+            }
+        }
+    }
+}
+
+/// All files below it, with what they say.
+fn holds(at: impl AsRef<Path>) -> Vec<(String, String)> {
+    let mut all = vec![];
+    for e in std::fs::read_dir(at).into_iter().flatten().flatten() {
+        let name = e.file_name().into_string().unwrap();
+        if e.file_type().unwrap().is_dir() {
+            let inside = holds(e.path()).into_iter();
+            all.extend(inside.map(|(n, text)| (format!("{name}/{n}"), text)));
+        } else {
+            let text = std::fs::read(e.path()).unwrap();
+            all.push((name, String::from_utf8_lossy(&text).into()));
+        }
+    }
+    all.sort();
+    all
+}
+
+fn package(readme: &str) -> Vec<(String, String)> {
+    let file = |name: &str, text: &str| (format!("bread/{name}"), text.to_string());
+    vec![file("README.md", readme), file("sheets/S-1.md", "one")]
+}
+
+/// `export` writes this into the folder $r, which it was given, at $P, and says where. $W is what the README says.
+const WRITES: &str = r#"mkdir -p "$r/$P/bread/sheets"; printf %s "$W" > "$r/$P/bread/README.md"; printf one > "$r/$P/bread/sheets/S-1.md"; "#;
+const OF_A_COMMAND: &str = r#"for a; do case $a in --repo=*) r="${a#*=}" ;; esac; done; "#;
+const OF_A_TOOL: &str = r#"r="${line#*\"repo\":\"}"; r="${r%%\"*}"; "#;
+
+impl Two {
+    fn exports(&self, readme: &str, then: &str) {
+        let does = format!("P=docs/desk; [ $1 = project ] && P=docs/solution; W='{readme}'; {OF_A_COMMAND}{WRITES}{then}");
+        self.writes("does", &does);
+        let call = format!(
+            "P=docs/desk; W='{readme}'; {OF_A_TOOL}{WRITES}TEXT=\"wrote $r/$P/bread\"; {then}"
+        );
+        self.writes("call", &call);
+    }
+}
+
+const EXPORT: [&str; 4] = ["export", "--session", "bread", "--repo"];
+const PLAIN: &str = r#"echo "It is in $r/$P/bread.""#;
+const AS_JSON: &str = r#"echo "{\"dir\":\"$r/$P/bread\"}""#;
+const UNCHANGED: &str = "What was there before is unchanged. Drafting Desk shows the session as exported although the files are not there. Export again, and that is settled.";
+
+#[test]
+fn both_exports_are_written_where_the_user_said_and_say_that_place() {
+    let t = Two::desks();
+    let repo = t.repo("my \"own\" bakery");
+    for (n, (words, place)) in [
+        (&["export", "--session", "bread"][..], "docs/desk"),
+        (&["project", "export", "bread"][..], "docs/solution"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let there = format!("{repo}/{place}");
+        t.exports("first", PLAIN);
+        let s = t.drafts(&[words, &["--repo", "my \"own\" bakery"]].concat());
+        let want = Said {
+            code: Some(0),
+            out: format!("It is in {there}/bread.\n"),
+            err: String::new(),
+        };
+        assert_eq!(s, want);
+        assert_eq!(holds(&there), package("first"));
+        let call = &t.last_call()["call"];
+        assert_eq!(call["args"][1], json!(["--repo", { "out": true }]));
+
+        // Left out, it is the folder of the agent. The old one goes with all that is in it, and what is beside it stays.
+        t.puts(&format!("my \"own\" bakery/{place}/bread/old"), "old");
+        t.puts(&format!("my \"own\" bakery/{place}/oven"), "mine");
+        t.exports("second", AS_JSON);
+        let mut c = t.command("drafting-desk", words);
+        let s = said(c.current_dir(&repo).spawn().unwrap());
+        let v: Value = serde_json::from_str(&s.out).unwrap_or_else(|e| panic!("{e}: {s:?}"));
+        assert_eq!(v["dir"], format!("{there}/bread"));
+        let mut all = holds(&there);
+        assert_eq!(all.pop(), Some(("oven".into(), "mine".into())));
+        assert_eq!(all, package("second"));
+        assert_eq!(t.starts(), 2 * n + 2);
+    }
+    // Each was confirmed, once it was written.
+    t.heard_of(&[0, 1, 2, 3]);
+    t.no_folder_stays();
+    t.is_not_there("bakery");
+}
+
+#[test]
+fn an_agent_tool_exports_into_the_repository_that_the_agent_named() {
+    let t = Two::desks();
+    let repo = t.repo("my-bakery");
+    let mut s = Session::new(&t, "millryte");
+    s.open();
+    let with = json!({ "session": "bread", "repo": repo });
+    for readme in ["first", "second"] {
+        t.exports(readme, "");
+        let id = s.call("drafting_export", with.clone());
+        assert_eq!(s.text(id), format!("wrote {repo}/docs/desk/bread"));
+        assert_eq!(holds(format!("{repo}/docs")).len(), 2);
+        assert_eq!(holds(format!("{repo}/docs/desk")), package(readme));
+    }
+    let call = &t.last_call()["call"];
+    let want = json!({ "session": "bread", "repo": { "out": true } });
+    assert_eq!(call["arguments"], want);
+    // It says no, and has written something all the same. Its own words come, and nothing else.
+    t.exports("third", r#"TEXT=closed; MORE=',"isError":true'"#);
+    let id = s.call("drafting_export", with);
+    assert_eq!(s.text(id), "NO: closed");
+    assert_eq!(holds(format!("{repo}/docs/desk")), package("second"));
+    t.no_folder_stays();
+    t.is_not_there("my-bakery");
+}
+
+#[test]
+fn an_agent_hears_what_is_wrong_with_the_repository_before_anything_leaves_this_mac() {
+    let t = Two::desks();
+    t.exports("never", "");
+    let repo = t.repo("bakery");
+    t.puts("plain/a", "");
+    let plain = t.at("work/plain").canonicalize().unwrap();
+    let linked = t.repo("linked");
+    std::fs::create_dir_all(format!("{linked}/docs")).unwrap();
+    symlink(&plain, format!("{linked}/docs/desk")).unwrap();
+    let mut s = Session::new(&t, "millryte");
+    s.open();
+    let of = |repo: Value| json!({ "session": "bread", "repo": repo });
+    for (tool, with, wants) in [
+        (
+            "drafting_export",
+            of(json!("bakery")),
+            "`bakery` is not a full path.",
+        ),
+        (
+            "drafting_export",
+            of(json!(plain)),
+            "is not the root of a git repository, and a package is written nowhere else.",
+        ),
+        (
+            "drafting_export",
+            of(json!(linked)),
+            "/docs/desk` is a link. A package is written only into the repository itself.",
+        ),
+        (
+            "drafting_export",
+            of(json!(null)),
+            "give `session` and `repo`, or `verify` alone.",
+        ),
+        (
+            "drafting_export",
+            json!({ "repo": repo }),
+            "give `session` and `repo`, or `verify` alone.",
+        ),
+        // What only the connection says, and never an agent.
+        (
+            "drafting_export",
+            of(json!({ "out": true })),
+            "`repo` cannot be used like this.",
+        ),
+        (
+            "drafting_export",
+            of(json!({ "out": true, "at": repo })),
+            "`repo` cannot be used like this.",
+        ),
+        (
+            "drafting_export",
+            of(json!([repo])),
+            "`repo` has to be a full path.",
+        ),
+        (
+            "drafting_find",
+            json!({ "text": { "out": true } }),
+            "`text` cannot be used like this.",
+        ),
+        (
+            "floor_say",
+            json!({ "body": { "out": true } }),
+            "`body` cannot be used like this.",
+        ),
+    ] {
+        let id = s.call(tool, with.clone());
+        let said = s.text(id);
+        assert!(
+            said.starts_with("NO: ") && said.contains(wants),
+            "{with}: {said}"
+        );
+        assert!(said.ends_with(" Nothing was done."), "{said}");
+    }
+    assert_eq!(t.link.numbers("call"), Vec::<String>::new());
+    assert_eq!(t.reads("calls"), "");
+    assert_eq!(holds(&plain).len(), 1);
+}
+
+/// By the Drafting Desk of this Mac, which needs no store for it.
+#[test]
+fn an_agent_has_a_package_looked_at_here_and_nothing_of_it_is_sent() {
+    let t = Two::desks();
+    let app = t.at("M.app/Contents");
+    std::fs::create_dir_all(app.join("Resources")).unwrap();
+    std::fs::write(app.join("Resources/agent-tools.txt"), "drafting_export\n").unwrap();
+    let tool = app.join("Helpers/drafting-desk");
+    std::fs::remove_file(&tool).unwrap();
+    let does = r#"#!/bin/bash
+while read -r line; do
+  id=${line#*\"id\":}; id=${id%%,*}; id=${id%\}}
+  case $line in
+    *'"initialize"'*) echo '{"jsonrpc":"2.0","id":'"$id"',"result":{}}' ;;
+    *tools/call*) echo "$line" >> "$HOME/asked"; echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"content":[{"type":"text","text":"here '"${MILLRYTE_CALLER:-alone}"'"}]}}' ;;
+  esac
+done
+"#;
+    std::fs::write(&tool, does).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut s = Session::new(&t, "millryte");
+    s.open();
+    // Also what is wrong with it is said here, by the tool.
+    for with in [
+        json!({ "verify": "/u/my-bakery/docs/desk/bread" }),
+        json!({ "verify": "/u/my-bakery/docs/desk/bread", "session": "bread" }),
+        json!({ "verify": { "out": true } }),
+    ] {
+        let id = s.call("drafting_export", with.clone());
+        assert_eq!(s.text(id), "here alone");
+        let asked = std::fs::read_to_string(t.at("asked")).unwrap();
+        let last: Value = serde_json::from_str(asked.lines().last().unwrap()).unwrap();
+        assert_eq!(last["params"]["arguments"], with);
+    }
+    assert_eq!(t.link.numbers("call"), Vec::<String>::new());
+    assert_eq!(t.reads("calls"), "");
+    t.is_not_there("my-bakery");
+}
+
+/// Before its files, and inside them. They are not kept, so nobody can get them a second time.
+#[test]
+fn an_export_whose_files_do_not_arrive_changes_nothing_and_is_never_made_twice() {
+    let t = Two::desks();
+    let repo = t.repo("bakery");
+    let there = format!("{repo}/docs/desk");
+    t.exports("old", PLAIN);
+    assert_eq!(t.drafts(&[&EXPORT[..], &["bakery"]].concat()).code, Some(0));
+    let broke = "This ran on Tower, but the link broke before its files arrived.";
+
+    let large = "r".repeat(400_000);
+    t.exports(&large, PLAIN);
+    *t.link.cut_after.lock().unwrap() = Some(200_000);
+    let s = t.drafts(&[&EXPORT[..], &["bakery"]].concat());
+    s.is(74, &[&format!("{broke} {UNCHANGED}")]);
+    assert_eq!(s.out, "", "it would say that the export is there");
+    assert_eq!((holds(&there), t.starts()), (package("old"), 2));
+
+    // While the tool runs.
+    let waits = format!(
+        "touch began; while [ ! -e go ]; do kill -0 $PPID || exit 1; sleep 0.02; done; {PLAIN}"
+    );
+    t.exports("new", &waits);
+    let args = [&EXPORT[..], &["bakery"]].concat();
+    let c = t.command("drafting-desk", &args).spawn().unwrap();
+    t.until("began");
+    t.link.breaks();
+    t.link.up();
+    t.writes("go", "");
+    said(c).is(74, &[broke]);
+    assert_eq!((holds(&there), t.starts()), (package("old"), 3));
+    // Only the first has arrived.
+    t.heard_of(&[0]);
+
+    // Whoever asks later gets the output, and hears the same.
+    let number = t.link.numbers("call").pop().unwrap();
+    let s = said(t.command("millryte", &["call", &number]).spawn().unwrap());
+    let says = "millryte: The files of this export are not kept on Tower. If they did not arrive, export again.";
+    s.is(74, &[says]);
+    assert!(s.out.starts_with("It is in "), "{s:?}");
+    t.no_folder_stays();
+
+    // An agent hears it, too.
+    t.exports(&large, "");
+    let mut agent = Session::new(&t, "millryte");
+    agent.open();
+    *t.link.cut_after.lock().unwrap() = Some(200_000);
+    let id = agent.call(
+        "drafting_export",
+        json!({ "session": "bread", "repo": repo }),
+    );
+    assert_eq!(agent.text(id), format!("NO: {broke} {UNCHANGED}"));
+    assert_eq!(holds(&there), package("old"));
+    assert_eq!(t.reads("calls").lines().count(), 1);
+}
+
+/// A number that is known is answered before anything else, or somebody would hear that nothing was done when it was.
+#[test]
+fn a_launcher_that_cannot_take_an_export_starts_none() {
+    let t = Two::desks();
+    t.repo("bakery");
+    t.exports("new", PLAIN);
+    assert_eq!(t.drafts(&[&EXPORT[..], &["bakery"]].concat()).code, Some(0));
+    let mut call = t.last_call();
+    let at = call["call"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|a| a[0] == "--repo");
+    let at = at.unwrap();
+    let texts = [
+        json!(["--repo", "/u/ann/shop"]),
+        json!(["--accept-findings", "x"]),
+    ];
+    for text in &texts {
+        call["call"]["args"][at] = text.clone();
+        let (line, rest) = t.passes_on(&call);
+        let answer = &line["answer"];
+        assert_eq!(
+            (&answer["state"], &answer["exit"]),
+            (&json!("ended"), &json!(0)),
+            "{line}"
+        );
+        assert_eq!(
+            (&answer["files_gone"], &answer["files"]),
+            (&json!(true), &json!([]))
+        );
+        // The output, and nothing that could be taken for it.
+        assert_eq!(rest.len() as u64, answer["stdout"].as_u64().unwrap());
+    }
+    assert_eq!(t.starts(), 1);
+    for (n, text) in texts.iter().enumerate() {
+        call["call"]["number"] = json!(format!("{n:032x}"));
+        call["call"]["args"][at] = text.clone();
+        let (line, rest) = t.passes_on(&call);
+        assert_eq!(line["refused"]["code"], "file", "{line}");
+        let says = line["refused"]["text"].as_str().unwrap();
+        assert!(
+            says.contains("Update Millryte on your Mac, and open a new session. Nothing was done.")
+        );
+        assert!(
+            !line.to_string().contains("/ann") && rest.is_empty(),
+            "{line}"
+        );
+        assert_eq!(t.starts(), 1 + n);
+        // The number was not noted, so the same one can still run.
+        call["call"]["args"][at] = json!(["--repo", { "out": true }]);
+        let (line, rest) = t.passes_on(&call);
+        let files = line["answer"]["files"].as_array().unwrap();
+        let names: Vec<_> = files.iter().map(|f| &f["name"]).collect();
+        assert_eq!(names, ["bread/README.md", "bread/sheets/S-1.md"]);
+        assert!(line["answer"]["files_gone"].is_null() && rest.ends_with(b"newone"));
+    }
+}
+
+#[test]
+fn an_export_that_cannot_be_written_leaves_the_old_one_and_is_not_confirmed() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Two::desks();
+    let repo = t.repo("bakery");
+    let there = format!("{repo}/docs/desk");
+    t.exports("old", PLAIN);
+    assert_eq!(t.drafts(&[&EXPORT[..], &["bakery"]].concat()).code, Some(0));
+    let mode = |m| std::fs::set_permissions(&there, std::fs::Permissions::from_mode(m)).unwrap();
+    t.exports("new", PLAIN);
+    mode(0o555);
+    let s = t.drafts(&[&EXPORT[..], &["bakery"]].concat());
+    mode(0o755);
+    let why = "This ran on Tower, but its files cannot be written to `bakery/docs/desk/bread`: ";
+    s.is(74, &[why, UNCHANGED]);
+    assert_eq!((&*s.out, holds(&there)), ("", package("old")));
+    t.heard_of(&[0]);
+    assert_eq!(t.drafts(&[&EXPORT[..], &["bakery"]].concat()).code, Some(0));
+    assert_eq!(holds(&there), package("new"));
+
+    // One that is no folder is heard of before anything is sent.
+    let s = t.drafts(&[&EXPORT[..], &["nowhere"]].concat());
+    s.is(64, &["`nowhere` is no folder on this Mac, and the export is written into it. Nothing was done."]);
+    let twice = [&EXPORT[..], &["bakery", "--repo=bakery"]].concat();
+    t.drafts(&twice).is(
+        64,
+        &["--repo of `drafting-desk export` is given twice. Nothing was done."],
+    );
+    assert_eq!(t.starts(), 3);
+}
+
+#[test]
+#[ignore = "attaches a small disk image, which a stopped run would leave behind: cargo test --test far a_full_disk -- --ignored"]
+fn a_full_disk_leaves_the_old_export() {
+    let t = Two::desks();
+    let disk = disk::Disk::of("40m", "APFS");
+    let repo = disk.at().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let args = [&EXPORT[..], &[repo.to_str().unwrap()]].concat();
+    let there = repo.join("docs/desk");
+    t.exports("old", PLAIN);
+    assert_eq!(t.drafts(&args).code, Some(0));
+    t.exports(&"r".repeat(600_000), PLAIN);
+    disk.fill();
+    let s = t.drafts(&args);
+    s.is(
+        74,
+        &["its files cannot be written to", "No space left", UNCHANGED],
+    );
+    assert_eq!((&*s.out, holds(&there)), ("", package("old")));
+    t.heard_of(&[0]);
+    std::fs::remove_file(disk.at().join("filler")).unwrap();
+    assert_eq!(t.drafts(&args).code, Some(0));
+    assert_eq!(holds(&there)[0].1.len(), 600_000);
+}
+
+#[test]
+fn what_is_no_export_or_too_large_is_said_and_a_command_that_failed_has_its_own_words() {
+    let t = Two::desks();
+    let repo = t.repo("bakery");
+    let there = format!("{repo}/docs");
+    let project = ["project", "export", "bread", "--repo", "bakery"];
+    let before = "What was there before is unchanged.";
+    // Beside its place, and nothing at all.
+    for then in [r#"touch "$r/docs/x""#, r#"rm -r "$r/docs""#] {
+        t.exports("new", &format!("{then}; {PLAIN}"));
+        let no = "This ran on Tower, but what it wrote there is no export.";
+        t.drafts(&[&EXPORT[..], &["bakery"]].concat())
+            .is(74, &[&format!("{no} {UNCHANGED}")]);
+        t.drafts(&project)
+            .is(74, &[&format!("{no} {before} Export again.")]);
+    }
+    let large = r#"/usr/sbin/mkfile -n 70000000 "$r/$P/bread/large""#;
+    t.exports("", &format!("{large}; {PLAIN}"));
+    t.drafts(&project).is(74, &[&format!("This ran on Tower, but its files are too large to send: 70000003 bytes. {before} At most 64 MB can be sent: export it on Tower itself, or with smaller pictures.")]);
+    t.heard_of(&[]);
+    // It has written all of it, and then says no.
+    t.exports("new", "echo out; echo 'two findings' >&2; exit 3");
+    let s = t.drafts(&project);
+    s.is(3, &["two findings"]);
+    assert_eq!(s.out, "out\n");
+    assert!(holds(&there).is_empty());
+    t.no_folder_stays();
+}
+
+/// Whether and where is decided here, by the list that this app was built with.
+#[test]
+fn an_export_is_written_only_as_the_list_of_this_app_says_whatever_the_other_list_says() {
+    let t = Two::desks();
+    let repo = t.repo("my-bakery");
+    t.exports("new", PLAIN);
+    let args = [&EXPORT[..], &["my-bakery"]].concat();
+    let left_out = &args[..3];
+    for (repo_as, args) in [
+        ("--repo=>docs/*", &args[..]),
+        ("--repo=>docs/solution/*", left_out),
+        ("--repo=>.git/*", &args),
+        // As a text the path would leave this Mac, and as a folder all that is in it.
+        ("--repo=", &args),
+        ("--repo=<", &args),
+        ("--repo=<*/README.md", &args),
+        ("--repo=<*/README.md", left_out),
+    ] {
+        let list = format!("write drafting-desk export --session= {repo_as}\n");
+        t.link.said.lock().unwrap().clear();
+        *t.link.lists.lock().unwrap() = Some(list.clone());
+        t.keeps_list(&list);
+        t.drafts(args)
+            .is(77, &["Update Millryte on this Mac. Nothing was done."]);
+        assert_eq!(t.link.numbers("call"), Vec::<String>::new(), "{repo_as}");
+        t.is_not_there("my-bakery");
+        *t.link.lists.lock().unwrap() = None;
+    }
+    // Another command that is said to write a folder.
+    let list = "write review-desk brief put --review= --file=<- --lint=>docs/desk/*\n";
+    *t.link.lists.lock().unwrap() = Some(list.into());
+    t.keeps_list(list);
+    t.review(&["brief", "put", "--review", "7", "--lint", "my-bakery"])
+        .is(77, &["Update Millryte on this Mac."]);
+    assert_eq!(t.starts(), 0);
+    assert!(holds(repo).is_empty());
+}
+
+/// The names that the other Mac says are looked at here again, and files that nobody asked for are none.
+#[test]
+fn nothing_is_written_that_was_not_asked_for_or_that_leads_elsewhere() {
+    let answer = |names: &[&str]| {
+        let one = |n: &&str| json!({ "name": n, "size": 1, "modified": 1 });
+        let files: Vec<_> = names.iter().map(one).collect();
+        let line = json!({ "answer": { "state": "ended", "exit": 0, "stdout": 3, "stderr": 0, "files": files } });
+        format!("{line}\nok\n{}", "x".repeat(names.len()))
+    };
+    let bad: [&[&str]; 9] = [
+        &["../x"],
+        // Another session than the one that was named.
+        &["oven/a"],
+        &["bread/\u{200c}.git/config"],
+        &["\u{200d}bread/a"],
+        &["bread/../../x"],
+        &["/x/y"],
+        &["bread/.git/config"],
+        &["bread/a", "oven/a"],
+        &["bread/a", "bread/A"],
+    ];
+    for names in bad {
+        let t = Two::of(
+            Path::new(env!("CARGO_BIN_EXE_launcher")),
+            &["drafting-desk"],
+        );
+        let repo = t.repo("bakery");
+        plays(&t, vec![App::Says(0, answer(names))]);
+        let s = t.drafts(&[&EXPORT[..], &["bakery"]].concat());
+        s.is(74, &["what it wrote there is no export."]);
+        assert_eq!((holds(repo).len(), holds(t.at("work")).len()), (0, 0));
+    }
+    let t = Two::alone();
+    // They are not even waited for: this one never comes.
+    let answer = answer(&["docs/desk"]);
+    let without = answer.strip_suffix('x').unwrap().to_owned();
+    plays(&t, vec![App::Says(0, without)]);
+    let s = t.say("x");
+    assert_eq!((s.code, &*s.out, &*s.err), (Some(0), "ok\n", ""));
+    assert!(holds(t.at("work")).is_empty());
+}
+
+/// This Mac has the limits itself, whatever the other one sends.
+#[test]
+fn as_much_as_may_come_is_written_and_nothing_of_more() {
+    const MOST: usize = 64 << 20;
+    let few = |n: usize| vec![1; n];
+    for (sizes, fits) in [
+        (vec![MOST], true),
+        (few(1000), true),
+        (vec![MOST, 1], false),
+        (few(1001), false),
+    ] {
+        let t = Two::of(
+            Path::new(env!("CARGO_BIN_EXE_launcher")),
+            &["drafting-desk"],
+        );
+        let repo = t.repo("bakery");
+        let file = |(n, size)| json!({ "name": format!("bread/{n}"), "size": size, "modified": 1 });
+        let files: Vec<_> = sizes.iter().enumerate().map(file).collect();
+        let line = json!({ "answer": { "state": "ended", "exit": 0, "stdout": 3, "stderr": 0, "files": files } });
+        let all = "x".repeat(sizes.iter().sum());
+        plays(&t, vec![App::Says(0, format!("{line}\nok\n{all}"))]);
+        let s = t.drafts(&[&EXPORT[..], &["bakery"]].concat());
+        if fits {
+            assert_eq!((s.code, &*s.out, &*s.err), (Some(0), "ok\n", ""));
+            assert_eq!(holds(repo).len(), sizes.len());
+        } else {
+            s.is(74, &["what it wrote there is no export."]);
+            assert!(holds(repo).is_empty());
+        }
+    }
+}
+
+/// Writes 701 files that all say what is in the file `v`.
+const MANY: &str = r#"d="$r/$P/bread"; mkdir -p "$d/s"; V=$(cat v); i=0; while [ $i -lt 700 ]; do echo $V > "$d/s/$i"; i=$((i+1)); done; echo $V > "$d/README.md"; echo ok"#;
+
+impl Two {
+    /// The folder of the exports, with a first one.
+    fn many(&self) -> PathBuf {
+        let desk = PathBuf::from(self.repo("bakery")).join("docs/desk");
+        self.writes("does", &format!("P=docs/desk; {OF_A_COMMAND}{MANY}"));
+        self.writes("v", "0");
+        assert_eq!(self.many_again().code, Some(0));
+        assert_eq!(version(&desk), "0");
+        desk
+    }
+    fn many_again(&self) -> Said {
+        self.drafts(&[&EXPORT[..], &["bakery"]].concat())
+    }
+}
+
+/// What the files of the export say, which has to be all there and of one version.
+#[track_caller]
+fn version(desk: &Path) -> String {
+    let all = holds(desk.join("bread"));
+    assert_eq!(all.len(), 701);
+    assert!(all.iter().all(|f| f.1 == all[0].1), "of two versions");
+    all[0].1.trim().into()
+}
+
+fn beside(desk: &Path) -> Vec<String> {
+    let all = std::fs::read_dir(desk).unwrap().flatten();
+    let all = all.map(|e| e.file_name().into_string().unwrap());
+    all.filter(|n| n != "bread").collect()
+}
+
+#[test]
+fn an_export_that_is_killed_leaves_the_old_one_or_the_new_one_whole() {
+    let t = Two::desks();
+    let desk = t.many();
+    for n in 1..=20 {
+        t.writes("v", &n.to_string());
+        let before = version(&desk);
+        let args = [&EXPORT[..], &["bakery"]].concat();
+        let mut c = t.command("drafting-desk", &args).spawn().unwrap();
+        // From when the writing begins, each time a little later.
+        let begins = format!(".bread.millryte-{}-", c.id());
+        let start = Instant::now();
+        while !beside(&desk).iter().any(|n| n.starts_with(&begins)) {
+            if c.try_wait().unwrap().is_some() {
+                break;
+            }
+            assert!(start.elapsed() < LONG, "it does not begin to write");
+        }
+        std::thread::sleep(Duration::from_micros(n * n * 1000));
+        let _ = c.kill();
+        c.wait().unwrap();
+        let after = version(&desk);
+        assert!(after == before || after == n.to_string(), "{after}");
+    }
+    t.writes("v", "last");
+    assert_eq!(t.many_again().code, Some(0));
+    assert_eq!(version(&desk), "last");
+    assert_eq!(beside(&desk), Vec::<String>::new());
+}
+
+#[test]
+fn whoever_reads_an_export_while_others_replace_it_always_finds_one() {
+    let t = Two::desks();
+    let desk = t.many();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (stops, readme) = (stop.clone(), desk.join("bread/README.md"));
+    let reads = std::thread::spawn(move || {
+        let (mut looked, mut missing) = (0, 0);
+        while !stops.load(SeqCst) {
+            looked += 1;
+            missing += u64::from(!readme.exists());
+        }
+        (looked, missing)
+    });
+    for n in 1..4 {
+        t.writes("v", &n.to_string());
+        let args = [&EXPORT[..], &["bakery"]].concat();
+        let start = || t.command("drafting-desk", &args).spawn().unwrap();
+        let all: Vec<_> = (0..4).map(|_| start()).collect();
+        for c in all {
+            let s = said(c);
+            assert_eq!((s.code, &*s.err), (Some(0), ""), "{s:?}");
+        }
+        assert_eq!(version(&desk), n.to_string());
+    }
+    stop.store(true, SeqCst);
+    let (looked, missing) = reads.join().unwrap();
+    assert!(looked > 100, "{looked}");
+    assert_eq!(missing, 0);
+    assert_eq!(beside(&desk), Vec::<String>::new());
+}
+
+#[test]
+fn what_cannot_be_deleted_of_an_old_export_is_said_and_stops_no_other() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Two::desks();
+    let repo = t.repo("bakery");
+    let desk = PathBuf::from(&repo).join("docs/desk");
+    let mode = |folder: &Path, mode| {
+        std::fs::set_permissions(folder.join("mine"), PermissionsExt::from_mode(mode)).unwrap()
+    };
+    let lock = || {
+        t.puts("bakery/docs/desk/bread/mine/a", "mine");
+        mode(&desk.join("bread"), 0o555);
+    };
+    let one_left = |said: &str| {
+        let [left] = &beside(&desk)[..] else {
+            panic!("{:?}", beside(&desk))
+        };
+        assert!(
+            said.contains(&format!("The rest is in `{}/{left}`.", desk.display())),
+            "{said}"
+        );
+        let left = desk.join(left);
+        assert_eq!(
+            std::fs::read_to_string(left.join("mine/a")).unwrap(),
+            "mine"
+        );
+        mode(&left, 0o755);
+        std::fs::remove_dir_all(left).unwrap();
+    };
+    t.exports("old", PLAIN);
+    let args = [&EXPORT[..], &["bakery"]].concat();
+    assert_eq!(t.drafts(&args).code, Some(0));
+    lock();
+    let s = t.drafts(&args);
+    s.is(0, &["drafting-desk: The export is written, but "]);
+    assert!(s.out.starts_with("It is in "), "{s:?}");
+    // The next one tries again, and says the same.
+    let again = t.drafts(&args);
+    assert_eq!((again.code, &again.err), (Some(0), &s.err));
+    one_left(&s.err);
+
+    t.exports("new", "");
+    let mut agent = Session::new(&t, "millryte");
+    agent.open();
+    let with = json!({ "session": "bread", "repo": repo });
+    lock();
+    let id = agent.call("drafting_export", with.clone());
+    let r = agent.answer(id);
+    assert!(r["isError"] != true, "{r}");
+    assert_eq!(r["content"].as_array().unwrap().len(), 2, "{r}");
+    // With the rest still there.
+    let id = agent.call("drafting_export", with);
+    assert!(agent.text(id).starts_with("wrote "));
+    one_left(r["content"][1]["text"].as_str().unwrap());
+    assert_eq!(holds(&desk), package("new"));
+}
+
+/// The user has named the session or project, and only the folder of that is replaced.
+#[test]
+fn a_folder_that_was_not_named_stays_whatever_the_tool_wrote() {
+    let t = Two::desks();
+    let repo = t.repo("bakery");
+    for place in ["desk", "solution"] {
+        t.puts(&format!("bakery/docs/{place}/bread/a"), "old");
+        t.puts(&format!("bakery/docs/{place}/oven/a"), "mine");
+    }
+    let before = holds(&repo);
+    assert_eq!(before.len(), 4);
+    let other = r#"mv "$r/$P/bread" "$r/$P/oven""#;
+    let no = "This ran on Tower, but what it wrote there is no export. What was there before is unchanged.";
+    t.exports("new", &format!("{other}; {PLAIN}"));
+    let project = ["project", "export", "bread", "--repo", "bakery"];
+    for args in [&[&EXPORT[..], &["bakery"]].concat()[..], &project] {
+        t.drafts(args).is(74, &[no]);
+        assert_eq!(holds(&repo), before);
+    }
+    t.exports("new", other);
+    let mut s = Session::new(&t, "millryte");
+    s.open();
+    let id = s.call(
+        "drafting_export",
+        json!({ "session": "bread", "repo": repo }),
+    );
+    let said = s.text(id);
+    assert!(said.contains(no), "{said}");
+    assert_eq!(holds(&repo), before);
+    t.no_folder_stays();
+}
+
+#[test]
+fn on_a_mac_alone_an_export_is_the_same_as_ever() {
+    let t = Two::alone();
+    std::fs::remove_file(t.at(".millryte/mac.json")).unwrap();
+    let tool = t.at("M.app/Contents/Helpers/drafting-desk");
+    std::fs::remove_file(&tool).unwrap();
+    symlink("/bin/echo", &tool).unwrap();
+    let s = t.drafts(&["export", "--session", "a", "--repo", "nowhere", "--repo="]);
+    let want = "export --session a --repo nowhere --repo=\n";
+    assert_eq!((s.code, &*s.out, &*s.err), (Some(0), want, ""));
+    assert_eq!(t.drafts(&["export"]).out, "export\n");
+}
+
+/// It sends the path as a text, and would take the files for something else.
+#[test]
+#[ignore = "needs a launcher from before exports, built for tests: OLD_LAUNCHER=<its path> cargo test --test far older -- --ignored"]
+fn an_older_launcher_exports_nothing_and_hears_what_to_do() {
+    let old = std::env::var_os("OLD_LAUNCHER").expect("OLD_LAUNCHER");
+    let t = Two::of(Path::new(&old), &["floor", "drafting-desk"]);
+    t.opens_the_app();
+    let repo = t.repo("bakery");
+    t.exports("new", PLAIN);
+    for args in [&[&EXPORT[..], &["bakery"]].concat()[..], &EXPORT[..3]] {
+        t.drafts(args).is(
+            64,
+            &["Update Millryte on your Mac, and open a new session. Nothing was done."],
+        );
+    }
+    assert_eq!((t.starts(), t.folders(), holds(repo).len()), (0, 0, 0));
+}
+
+/// With made-up homes on both Macs, and a store that is thrown away.
+#[test]
+#[ignore = "needs a Drafting Desk that works for several Macs: DRAFTING_DESK=<its path> cargo test --test far a_real_drafting_desk -- --ignored"]
+fn a_real_drafting_desk_exports_here_and_looks_at_it_without_opening_a_store() {
+    use std::os::unix::fs::PermissionsExt;
+    let real = std::env::var("DRAFTING_DESK").expect("DRAFTING_DESK");
+    let t = Two::desks();
+    // On the Mac with the records. Never the home of whoever runs this.
+    let desk = t.there.path().join("drafting-desk");
+    std::fs::remove_file(&desk).unwrap();
+    std::fs::create_dir(t.there.path().join("made-up")).unwrap();
+    let runs = format!("#!/bin/bash\nexport HOME=\"$PLACE/made-up\" DRAFTING_DESK_DB=\"$PLACE/made-up/desk.db\"\nexec '{real}' \"$@\"\n");
+    std::fs::write(&desk, runs).unwrap();
+    std::fs::set_permissions(&desk, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let new = Command::new(&desk)
+        .args(["session", "new", "--title", "Rye bread"])
+        .env_clear()
+        .env("PLACE", t.there.path())
+        .output()
+        .unwrap();
+    let new: Value = serde_json::from_slice(&new.stdout).unwrap_or_else(|e| panic!("{e}: {new:?}"));
+    let session = new["slug"].as_str().unwrap();
+
+    // The one of the joined Mac. In the place of its store is something that nobody can open as one.
+    let app = t.at("M.app/Contents");
+    std::fs::create_dir_all(app.join("Resources")).unwrap();
+    std::fs::write(app.join("Resources/agent-tools.txt"), "drafting_export\n").unwrap();
+    std::fs::remove_file(app.join("Helpers/drafting-desk")).unwrap();
+    symlink(&real, app.join("Helpers/drafting-desk")).unwrap();
+    let store = t.at(".drafting-desk");
+    let trap = vec![("desk.db".to_string(), "this is no store ".repeat(100))];
+    std::fs::create_dir(&store).unwrap();
+    std::fs::write(store.join("desk.db"), &trap[0].1).unwrap();
+    // It would be noticed: the same home, on a Mac alone.
+    let alone = tempfile::tempdir().unwrap();
+    std::fs::create_dir(alone.path().join(".drafting-desk")).unwrap();
+    std::fs::write(alone.path().join(".drafting-desk/desk.db"), &trap[0].1).unwrap();
+    let opens = Command::new(&real)
+        .args(["session", "list"])
+        .env_clear()
+        .env("HOME", alone.path())
+        .output()
+        .unwrap();
+    assert!(!opens.status.success(), "{opens:?}");
+
+    let repo = t.repo("bakery");
+    let there = format!("{repo}/docs/desk/{session}");
+    let s = t.drafts(&["export", "--session", session, "--repo", "bakery"]);
+    assert_eq!(s.code, Some(0), "{s:?}");
+    let v: Value = serde_json::from_str(&s.out).unwrap_or_else(|e| panic!("{e}: {s:?}"));
+    assert_eq!(v["dir"], there);
+    let mut agent = Session::new(&t, "millryte");
+    agent.open();
+    let id = agent.call(
+        "drafting_export",
+        json!({ "session": session, "repo": repo }),
+    );
+    let text = agent.text(id);
+    let v: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    assert_eq!(v["dir"], there);
+
+    let calls = t.link.numbers("call").len();
+    assert_eq!(calls, 2);
+    let mut looks = |t: &Two| {
+        let s = t.drafts(&["verify", &there]);
+        let command: Value = serde_json::from_str(&s.out).unwrap_or_else(|e| panic!("{e}: {s:?}"));
+        let id = agent.call("drafting_export", json!({ "verify": there }));
+        let text = agent.text(id);
+        let tool: Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(command["ok"], tool["ok"]);
+        tool["ok"].as_bool().unwrap()
+    };
+    assert!(looks(&t));
+    assert_eq!(holds(&store), trap);
+    // Without a store none is made, and a package that was changed is still noticed.
+    std::fs::remove_dir_all(&store).unwrap();
+    std::fs::write(format!("{there}/README.md"), "other").unwrap();
+    assert!(!looks(&t));
+    assert!(!store.exists());
+    assert_eq!(t.link.numbers("call").len(), calls);
 }

@@ -4,10 +4,11 @@
 
 use super::calls::{steady, Became, No, Output};
 use super::check::{
-    self, is_number, not_approved, Approved, Check, Code, Incoming, Line, Refused, LINE,
+    self, is_number, not_approved, Allowed, Approved, Check, Code, Incoming, Line, Refused, LINE,
 };
 use super::link::{Answers, Stream};
 use super::list::Lists;
+use super::out::{self, Went, Wrong};
 use super::pages::{Pages, Site};
 use super::run::Runner;
 use serde::Deserialize;
@@ -275,13 +276,19 @@ impl<A: Approved + Sync> Records<A> {
         self.send(mac, &mut stream, said.unwrap_or_else(refused));
     }
 
-    pub(super) fn send(&self, mac: &str, stream: &mut Reader, (line, rest): Answer) {
+    pub(super) fn send(&self, mac: &str, stream: &mut Reader, answer: Answer) {
+        self.send_with(mac, stream, answer, &[]);
+    }
+
+    /// With the files of an export behind the outputs. **If they do not all arrive, they are gone**, and whoever asks hears that.
+    fn send_with(&self, mac: &str, stream: &mut Reader, (line, rest): Answer, files: &[Went]) {
         let to = stream.get_mut();
         let mut write = || {
             to.write_all(format!("{line}\n").as_bytes())?;
             if let Some((number, sizes)) = &rest {
                 self.pass_on(mac, number, *sizes, to)?;
             }
+            out::send(files, to)?;
             to.finish()
         };
         // The other Mac asks again by the number if this does not arrive.
@@ -314,12 +321,19 @@ impl<A: Approved + Sync> Records<A> {
 
     /// With `confirm` if the other Mac is to say that this one has arrived, however small it is. It always does so for some: part 8.
     pub(super) fn answer(&self, mac: &str, number: &str, became: Became) -> Answer {
+        let done = matches!(&became, Became::Ended(e) if e.exit == 0);
         let (mut line, rest) = answer(number, became);
+        let about = self.runner.calls.about(mac, number);
+        let (folder, tool, name) = about.unwrap_or_default();
         if rest.is_some() {
             // Paths in it are of this Mac. The joined one puts its own in their place.
-            let folder = self.runner.calls.folder(mac, number).ok().flatten();
             let at = folder.map(|name| self.runner.folders.path(&name));
             line["answer"]["folder"] = json!(at);
+        }
+        let exports = |tool: String, name: String| Lists::built_in().exports(&tool, &name);
+        if done && tool.zip(name).is_some_and(|(t, n)| exports(t, n)) {
+            // They are not kept. Only the call itself gets them.
+            line["answer"]["files_gone"] = json!(true);
         }
         // If the store cannot say, one exchange too many does no harm.
         if rest.is_some() && self.runner.calls.half_full(mac).unwrap_or(true) {
@@ -328,16 +342,44 @@ impl<A: Approved + Sync> Records<A> {
         (line, rest)
     }
 
+    /// Announces what an export has written, in its own answer. Nobody else ever gets it.
+    fn with_files(&self, call: &Allowed, (line, rest): &mut Answer) -> Vec<Went> {
+        let said = &mut line["answer"];
+        let Some((at, which)) = call.out().filter(|_| said["files_gone"] == true) else {
+            return vec![];
+        };
+        // Without its outputs nobody could say what this is.
+        if rest.is_none() {
+            return vec![];
+        }
+        match out::collect(at, which) {
+            Ok(all) => {
+                let files: Vec<_> = all.iter().map(|(_, f)| f).collect();
+                said["files"] = json!(files);
+                said["confirm"] = json!(true);
+                if let Some(said) = said.as_object_mut() {
+                    said.remove("files_gone");
+                }
+                return all;
+            }
+            Err(Wrong::TooLarge(bytes)) => said["files_bytes"] = json!(bytes),
+            Err(Wrong::NoExport) => said["no_export"] = json!(true),
+        }
+        vec![]
+    }
+
     fn listeners(&self) -> std::sync::MutexGuard<'_, Listeners> {
         self.listeners.lock().unwrap()
     }
 
     /// **A number that is known gets its own answer, whatever is wrong with this call:** it can have run before, and then nobody may hear that
-    /// nothing was done. Files can take long to arrive, so a Mac that is not approved any more is told apart here once more.
+    /// nothing was done. Files can take long to arrive, so a Mac that is not approved any more hears that, and nothing else.
     pub(super) fn refuse(&self, mac: &str, line: &[u8], stream: &mut Reader, r: Refused) {
-        let approved = self.macs.while_approved(mac, |_| ());
-        let number = approved.and_then(|()| check::number_in(line));
-        let known = number.and_then(|n| Some((self.runner.calls.knows(mac, &n)?, n)));
+        if self.macs.while_approved(mac, |_| ()).is_none() {
+            return self.send(mac, stream, (json!({ "refused": not_approved() }), None));
+        }
+        let known =
+            check::number_in(line).and_then(|n| Some((self.runner.calls.knows(mac, &n)?, n)));
         let said = match known {
             Some((became, number)) => self.answer(mac, &number, became),
             None => (json!({ "refused": r }), None),
@@ -434,7 +476,9 @@ impl<A: Approved + Sync> Records<A> {
                     return self.send(mac, stream, refused(r));
                 }
             }
-            self.send(mac, stream, self.answer(mac, call.number(), became));
+            let mut answer = self.answer(mac, call.number(), became);
+            let files = self.with_files(&call, &mut answer);
+            self.send_with(mac, stream, answer, &files);
         });
     }
 
@@ -937,7 +981,8 @@ pub(super) mod tests {
         s.shutdown(std::net::Shutdown::Write).unwrap();
         let mut said = String::new();
         BufReader::new(&s).read_line(&mut said).unwrap();
-        assert!(said.starts_with("{\"refused\""), "{said}");
+        let said: Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(said["refused"]["code"], "not_approved", "{said}");
     }
 
     /// Whatever is in the way of its files the second time.
@@ -986,6 +1031,28 @@ pub(super) mod tests {
         // With other contents it is another call.
         assert_eq!(said(1, "TEXT")["refused"]["code"], "malformed");
         assert_eq!(p.starts(), 2);
+    }
+
+    /// Neither gets as far as the check.
+    #[test]
+    fn a_known_number_is_answered_when_its_line_has_no_weight_or_too_much() {
+        let p = Place::new();
+        assert_eq!(p.ask(say(1, "echo first")).1, "first\n");
+        let said = |line: String| {
+            let all = p.raw(LAPTOP, format!("{line}\n").as_bytes());
+            let end = all.iter().position(|b| *b == b'\n').unwrap();
+            serde_json::from_slice::<Value>(&all[..end]).unwrap()
+        };
+        let twice = |n| {
+            let number = number_of(n);
+            format!(r#"{{"call":{{"number":"{number}","kind":"command","args":[1],"args":[]}}}}"#)
+        };
+        let small_parts = |n| command(n, "say", json!(vec![json!([]); 300_000])).to_string();
+        assert_eq!(said(twice(1))["answer"]["state"], "ended");
+        assert_eq!(said(small_parts(1))["answer"]["state"], "ended");
+        assert_eq!(said(twice(2))["refused"]["code"], "malformed");
+        assert_eq!(said(small_parts(2))["refused"]["code"], "too_large");
+        assert_eq!(p.starts(), 1);
     }
 
     #[test]

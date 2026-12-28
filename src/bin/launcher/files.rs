@@ -5,8 +5,10 @@
 //!
 //! For an agent tool these are pictures, and `figures.rs` says which.
 
+use super::export::Place;
+use super::far::is_number;
 use super::figures;
-use super::list::{Lists, Takes};
+use super::list::{out, Lists, Takes};
 use super::words::Sent;
 use serde::de::IgnoredAny;
 use serde_json::{json, Value};
@@ -20,6 +22,8 @@ use std::time::SystemTime;
 /// The files of one call: how many bytes together, and how many files.
 const BYTES: u64 = 64 << 20;
 const MANY: usize = 1000;
+/// How many bytes longer an answer may become with the paths of the agent.
+const GROWS: usize = 8 << 20;
 
 pub struct Files {
     /// What the line says of each.
@@ -28,6 +32,8 @@ pub struct Files {
     /// Which of them is standard input.
     pub stdin: Option<usize>,
     pub places: Places,
+    /// Where what comes back is written.
+    pub export: Option<Place>,
     left: u64,
     there: String,
 }
@@ -58,6 +64,7 @@ impl Files {
             contents: vec![],
             stdin: None,
             places: Places::default(),
+            export: None,
             left: BYTES,
             there: there.into(),
         }
@@ -67,7 +74,25 @@ impl Files {
     /// everywhere.
     pub fn of_a_tool(name: &str, arguments: &mut Value, there: &str) -> Result<Files, Not> {
         let mut all = Files::none(there);
-        let marked = Lists::built_in().files_of(name, arguments);
+        let lists = Lists::built_in();
+        // Only this program says this, below. An agent that does would get files for a place that nobody has looked at. The other Mac can have a
+        // tool that this list does not, so it is looked for in all of them.
+        let marks = arguments.as_object().into_iter().flatten();
+        if let Some((at, _)) = marks.into_iter().find(|(_, v)| v.get("out").is_some()) {
+            return Err(nothing(format!("`{}` cannot be used like this", shown(at))));
+        }
+        let export = match lists.out_of(name) {
+            Some((at, which)) => Some((at, of_an_export(arguments, at, which)?)),
+            None => None,
+        };
+        if let Some((at, place)) = export {
+            // Behind those of its files, as the other Mac counts them.
+            let many = lists.files_of(name, arguments).len();
+            all.places.0.insert(many, place.before());
+            all.export = Some(place);
+            arguments[at] = out();
+        }
+        let marked = lists.files_of(name, arguments);
         if marked.is_empty() {
             return Ok(all);
         }
@@ -122,7 +147,13 @@ impl Files {
                     texts.insert(name.into(), i);
                 }
                 Takes::Folder(which) => folders.push((*n, path, which.clone())),
-                // One to write to. The other Mac says that this cannot be done yet.
+                // `which` is that of this app's own list, or `apart` would have said no. The path itself goes nowhere.
+                Takes::Out(which) => {
+                    let place = Place::of_a_command(&path, which, exported(&sent.args))?;
+                    all.places.0.insert(*n, place.before());
+                    all.export = Some(place);
+                    sent.args[*n][1] = out();
+                }
                 _ => {}
             }
         }
@@ -293,6 +324,32 @@ impl Files {
     }
 }
 
+/// The session or project that a command exports: `--session`, or the one word behind the command. The folder will be called so.
+fn exported(args: &[Value]) -> Option<&str> {
+    let of = |name: &str| {
+        let named = args.iter().filter(|a| a[0] == name);
+        named.filter_map(|a| a[1].as_str()).collect::<Vec<_>>()
+    };
+    let session = of("--session");
+    let named = if session.is_empty() { of("") } else { session };
+    match named[..] {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
+/// What an agent has to name for an export, as Drafting Desk says it.
+fn of_an_export(arguments: &Value, at: &str, which: &str) -> Result<Place, Not> {
+    let session = arguments["session"].as_str().filter(|s| !s.is_empty());
+    match &arguments[at] {
+        Value::String(path) if session.is_some() => Place::of_a_tool(path, which, session),
+        Value::String(_) | Value::Null => Err(nothing(format!(
+            "give `session` and `{at}`, or `verify` alone"
+        ))),
+        _ => Err(nothing(format!("`{at}` has to be a full path"))),
+    }
+}
+
 /// For contents without a time that anything goes by.
 fn now() -> i64 {
     let now = SystemTime::UNIX_EPOCH.elapsed();
@@ -351,9 +408,21 @@ fn collect(v: &Value, parts: &[&str], names: &mut BTreeSet<String>) {
 impl Places {
     /// The paths of the agent in the place of those in the folder of the call, which are of the other Mac.
     pub fn put_back(&self, folder: &str, all: Vec<u8>) -> Vec<u8> {
+        self.put(folder, all, &mut { GROWS })
+    }
+
+    /// The same in every text of an answer for an agent. One can be JSON itself.
+    pub fn put_back_in(&self, folder: &str, v: &mut Value) {
+        self.put_in(folder, v, &mut { GROWS });
+    }
+
+    /// `left` is how many bytes longer it may still become. What is behind that stays as it came.
+    fn put(&self, folder: &str, all: Vec<u8>, left: &mut usize) -> Vec<u8> {
         // macOS has two names for some folders, and tools print either.
         let folder = folder.strip_prefix("/private").unwrap_or(folder);
-        if !folder.starts_with('/') || folder.len() < 2 {
+        // The other Mac says which it is. A short one would be found everywhere in the answer.
+        let name = folder.rsplit_once('/').map(|(_, name)| name);
+        if !folder.starts_with('/') || !name.is_some_and(is_number) {
             return all;
         }
         let Some(first) = find(&all, folder.as_bytes()) else {
@@ -366,32 +435,44 @@ impl Places {
         let mut rest = &all[..];
         let mut next = Some(first);
         while let Some(at) = next {
-            let before = &rest[..at];
-            new.extend(before.strip_suffix(b"/private").unwrap_or(before));
-            rest = &rest[at + folder.len()..];
-            let (path, used) = self.path(rest).unwrap_or((&here, 0));
+            let after = &rest[at + folder.len()..];
+            let (path, used) = self.path(after).unwrap_or((&here, 0));
+            let mut path = path.to_string();
             if is_json {
                 let text = json!(path).to_string();
-                new.extend(&text.as_bytes()[1..text.len() - 1]);
-            } else {
-                new.extend(path.as_bytes());
+                path = text[1..text.len() - 1].to_string();
             }
-            rest = &rest[used..];
+            let Some(less) = left.checked_sub(path.len().saturating_sub(folder.len() + used))
+            else {
+                break;
+            };
+            *left = less;
+            let before = &rest[..at];
+            new.extend(before.strip_suffix(b"/private").unwrap_or(before));
+            new.extend(path.as_bytes());
+            rest = &after[used..];
             next = find(rest, folder.as_bytes());
         }
         new.extend(rest);
         new
     }
 
-    /// The same in every text of an answer for an agent. One can be JSON itself.
-    pub fn put_back_in(&self, folder: &str, v: &mut Value) {
+    fn put_in(&self, folder: &str, v: &mut Value, left: &mut usize) {
         match v {
             Value::String(s) => {
-                let new = self.put_back(folder, std::mem::take(s).into_bytes());
+                let new = self.put(folder, std::mem::take(s).into_bytes(), left);
                 *s = String::from_utf8_lossy(&new).into_owned();
             }
-            Value::Array(all) => all.iter_mut().for_each(|v| self.put_back_in(folder, v)),
-            Value::Object(all) => all.values_mut().for_each(|v| self.put_back_in(folder, v)),
+            Value::Array(all) => {
+                for v in all {
+                    self.put_in(folder, v, left);
+                }
+            }
+            Value::Object(all) => {
+                for v in all.values_mut() {
+                    self.put_in(folder, v, left);
+                }
+            }
             _ => {}
         }
     }
@@ -425,4 +506,77 @@ fn is_json(all: &[u8]) -> bool {
     let first = all.iter().find(|b| !b.is_ascii_whitespace());
     let mut values = serde_json::Deserializer::from_slice(all).into_iter::<IgnoredAny>();
     matches!(first, Some(b'{' | b'[' | b'"')) && values.all(|v| v.is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NAME: &str = "0123456789abcdef0123456789abcdef";
+
+    fn places(before: &str) -> Places {
+        Places([(0, before.to_string())].into())
+    }
+
+    #[test]
+    fn only_the_folder_of_a_call_gives_way_to_the_paths_of_the_agent() {
+        let all = places("/work/run/");
+        let put = |folder: &str| {
+            let text = format!("see /private{folder}/0/a.png, {folder}/0/b.png");
+            let new = all.put_back(folder, text.clone().into_bytes());
+            (text, String::from_utf8(new).unwrap())
+        };
+        let (_, new) = put(&format!("/other/calls/{NAME}"));
+        assert_eq!(new, "see /work/run/a.png, /work/run/b.png");
+        for folder in [
+            "",
+            "/",
+            "/a",
+            "/other/calls",
+            NAME,
+            &format!("/{}", &NAME[1..]),
+            &format!("/{NAME}0"),
+            &format!("/{}", NAME.to_uppercase()),
+            &format!("/{NAME}/"),
+        ] {
+            let (text, new) = put(folder);
+            assert_eq!(new, text, "{folder}");
+        }
+    }
+
+    #[test]
+    fn a_command_names_one_session_or_project() {
+        let of = |args: Value| exported(args.as_array().unwrap()).map(String::from);
+        let bread = Some("bread".to_string());
+        assert_eq!(of(json!([["--session", "bread"], ["--repo", "x"]])), bread);
+        assert_eq!(of(json!([["", "bread"], ["--repo", "x"]])), bread);
+        assert_eq!(of(json!([["--with-source"], ["--repo", "x"]])), None);
+        assert_eq!(of(json!([["--session", "a"], ["--session", "b"]])), None);
+        assert_eq!(of(json!([["", "a"], ["", "b"]])), None);
+    }
+
+    /// The path of the agent can be much longer than the one it takes the place of.
+    #[test]
+    fn an_answer_grows_by_so_much_and_not_more() {
+        let before = format!("/{}", "long/".repeat(200));
+        let folder = format!("/{NAME}");
+        let one = format!("{folder}/0/a.png\n");
+        let mut answer = json!(vec![one.repeat(4000); 5]);
+        let was = answer.to_string().len();
+        places(&before).put_back_in(&folder, &mut answer);
+        let texts = answer.as_array().unwrap();
+        let now: usize = answer.to_string().len();
+        assert!(now > was + GROWS / 2 && now <= was + GROWS, "{was}, {now}");
+        // Each line is there, with one path or the other.
+        let count = |of: &str| -> usize {
+            let lines = |t: &Value| t.as_str().unwrap().lines().filter(|l| *l == of).count();
+            texts.iter().map(lines).sum()
+        };
+        let (new, old) = (count(&format!("{before}a.png")), count(one.trim_end()));
+        assert!(new > 0 && old > 0, "{new}, {old}");
+        assert_eq!(new + old, 20_000);
+        // Output of a command, too.
+        let out = places(&before).put_back(&folder, one.repeat(20_000).into_bytes());
+        assert!(out.len() <= one.len() * 20_000 + GROWS, "{}", out.len());
+    }
 }

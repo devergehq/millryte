@@ -8,7 +8,7 @@
 //! passphrase, and every agent on this Mac could read a file. `calls.db` has the line of the list and the status.
 
 use super::calls::{steady, Became, No};
-use super::check::{Allowed, Approved, Change, Check, Code, Refused, What};
+use super::check::{not_approved, Allowed, Approved, Change, Check, Code, Refused, What};
 use super::list::Lists;
 use super::pages::Page;
 use super::serve::{Reader, Records, Share, HELD};
@@ -108,9 +108,11 @@ impl<A: Approved + Sync> Records<A> {
         let (call, _held) = match self.arrives(mac, change, weight, stream) {
             Ok(Some(it)) => it,
             Ok(None) => return Ok(Made::Cut),
-            // The same number can have come over another stream meanwhile.
-            // A Mac that was removed while the body arrived hears nothing of it.
-            Err(No::Refused(r)) if self.macs.while_approved(mac, |_| ()).is_some() => {
+            Err(No::Refused(r)) => {
+                // While the body arrived, this Mac can have been removed, and the same number can have come over another stream.
+                if self.macs.while_approved(mac, |_| ()).is_none() {
+                    return Err(not_approved());
+                }
                 let now = self.runner.calls.known_change(mac, &again);
                 return now.map_or_else(known, |()| Err(r));
             }
@@ -772,7 +774,7 @@ mod tests {
             late.write_all(b"\"").unwrap();
             let said = line_of(late);
             if removed {
-                assert_eq!(said["refused"]["code"], "unavailable", "{said}");
+                assert_eq!(said["refused"]["code"], "not_approved", "{said}");
             } else {
                 assert_eq!(said["answer"]["status"], 200, "{said}");
             }

@@ -21,7 +21,7 @@
 use super::far::{self, Call, End, Far, Tries};
 use super::files::Files;
 use super::journal::{self, Commands};
-use super::list::READS;
+use super::list::{Lists, READS};
 use super::lock::{self, Lock};
 use super::mac::{self, Mac, Role};
 use super::theirs;
@@ -760,7 +760,7 @@ impl Mcp {
             arguments = json!({});
         }
         let files = Files::of_a_tool(name, &mut arguments, &mac.name).map_err(No::Because)?;
-        let places = files.places;
+        let (places, export) = (files.places, files.export);
         let call = Call {
             number: far::new_number(),
             made: far::steady(),
@@ -777,6 +777,7 @@ impl Mcp {
             start_by: r.until(),
             tries: Tries::Until(r.until()),
             waits: false,
+            takes_files: export.is_some(),
             look: self.look(),
         };
         let reads = READS.iter().any(|m| (m.0, m.1) == (self.name, name));
@@ -816,13 +817,22 @@ impl Mcp {
                 Err(RecvTimeoutError::Disconnected) => return Err(nobody_knows()),
             }
         };
+        let mut left = None;
         let (out, folder, got) = match end {
             End::Ran {
+                exit,
                 out,
                 confirm,
                 folder,
+                export: came,
                 ..
-            } => (out, folder, (reads || confirm).then_some(number)),
+            } => {
+                // A tool that said no has written nothing. Its own words say why.
+                if let Some(place) = export.filter(|_| exit == 0) {
+                    left = place.keep(came, &mac.name).map_err(No::Because)?;
+                }
+                (out, folder, (reads || confirm).then_some(number))
+            }
             End::Said(s) => return Err(No::Because(s.text)),
         };
         // A whole answer of the server there, with the number of the call in place of the session's id.
@@ -833,6 +843,12 @@ impl Mcp {
                 if let Some(v) = said.get_mut(what) {
                     places.put_back_in(&folder, v);
                 }
+            }
+        }
+        if let Some(left) = left {
+            let content = said.as_mut().and_then(|a| a.pointer_mut("/result/content"));
+            if let Some(content) = content.and_then(Value::as_array_mut) {
+                content.push(json!({ "type": "text", "text": left }));
             }
         }
         match said.and_then(|a| theirs::answer(&r.id, &a)) {
@@ -899,6 +915,8 @@ impl Mcp {
                         let caller = match mac::role(&self.home, self.name) {
                             Ok(Role::Normal) => None,
                             Ok(Role::Records(this)) => Some(this.caller()),
+                            // It looks at a folder of this Mac, and needs no store. Nothing of it is sent.
+                            Ok(Role::Joined(_)) if self.is_for_this_mac(r) => None,
                             // The lock is let go here. No store is opened on this Mac.
                             Ok(Role::Joined(there)) => return Ok(Asked::There(there, swaps)),
                             Err(why) => return because(why),
@@ -919,6 +937,15 @@ impl Mcp {
             self.expire();
             std::thread::sleep(lock::TRY);
         }
+    }
+
+    /// By this app's own list.
+    fn is_for_this_mac(&self, r: &Request) -> bool {
+        let asked: Value = serde_json::from_slice(&r.line).unwrap_or_default();
+        let name = asked["params"]["name"].as_str().unwrap_or_default();
+        r.method == "tools/call"
+            && name.starts_with(prefix(self.name))
+            && Lists::built_in().is_here(name, &asked["params"]["arguments"])
     }
 
     fn waited(&self) -> String {

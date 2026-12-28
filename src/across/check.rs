@@ -3,10 +3,10 @@
 //! **Only this file can make an [`Allowed`]**, and what starts a tool for another Mac takes nothing else. So there is no second way in,
 //! and the words that were checked are the words that the tool gets.
 
-use super::asks::wrong_with;
 pub use super::asks::LINE;
+use super::asks::{can_be_a_name, wrong_with};
 use super::folder::Folder;
-use super::list::{How, Lists, Page, Takes, Unlisted};
+use super::list::{out, How, Lists, Page, Takes, Unlisted};
 use super::request::{announces_a_body, Asked, Header, CHANGES, READS};
 use serde::de::{Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -21,11 +21,9 @@ pub(super) const PAGE: usize = 64 << 10;
 /// The largest body of a change on a page. None of the tools takes more.
 pub(super) const BODY: u64 = 4 << 20;
 /// The files of one call: how many bytes together, and how many files.
-const FILES: (u64, usize) = (64 << 20, 1000);
+pub(super) const FILES: (u64, usize) = (64 << 20, 1000);
 /// The folders that these are in.
 const FOLDERS: usize = 2000;
-/// The name of a file: how many bytes, and how many parts.
-const NAME: (usize, usize) = (1024, 16);
 
 /// The words for programs, part 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -122,6 +120,8 @@ pub struct Incoming {
     pub for_an_agent: bool,
     /// The paths for the arguments of an agent tool that are files, in their order.
     arguments: Vec<String>,
+    /// The folder in it that the tool writes to, and which folder may come out of that: `docs/desk/*`.
+    pub out: Option<(String, String)>,
 }
 
 impl Incoming {
@@ -384,6 +384,7 @@ pub struct Allowed {
     sum: Option<String>,
     folder: Option<Folder>,
     stdin: Option<PathBuf>,
+    out: Option<(PathBuf, String)>,
 }
 
 impl Allowed {
@@ -431,6 +432,11 @@ impl Allowed {
     /// The file that is standard input.
     pub fn stdin(&self) -> Option<&Path> {
         self.stdin.as_deref()
+    }
+    /// The folder that the tool writes to, and which one may come out of it. Then the other Mac takes files.
+    pub fn out(&self) -> Option<(&Path, &str)> {
+        let (at, which) = self.out.as_ref()?;
+        Some((at, which))
     }
     /// For `MILLRYTE_CALLER`, part 2.
     pub fn caller(&self) -> &str {
@@ -600,6 +606,11 @@ impl<A: Approved> Check<'_, A> {
                 for (v, path) in files.into_iter().zip(&incoming.arguments) {
                     *v = json!(format!("{at}/{path}"));
                 }
+                if let Some(((name, _), (n, _))) =
+                    self.lists.out_of(name).zip(incoming.out.as_ref())
+                {
+                    arguments[name] = json!(format!("{at}/{n}"));
+                }
             }
             // It does not come this way, and has no paths.
             What::Page(..) => {}
@@ -618,6 +629,7 @@ impl<A: Approved> Check<'_, A> {
                 start_within: incoming.start_within,
                 sum,
                 stdin: incoming.stdin.map(|f| folder.at().join(f)),
+                out: incoming.out.map(|(n, which)| (folder.at().join(n), which)),
                 folder: Some(folder),
             };
             let lost = note(&allowed)?;
@@ -749,6 +761,7 @@ impl<A: Approved> Check<'_, A> {
                 sum: None,
                 folder: None,
                 stdin: None,
+                out: None,
             };
             note(&allowed)?;
             Ok(allowed)
@@ -864,7 +877,14 @@ impl<A: Approved> Check<'_, A> {
                 (Some(Takes::File { .. } | Takes::Folder(_)), Some(Value::String(_))) => {
                     return Err(no_path())
                 }
-                (Some(Takes::Out(_)), Some(_)) => return Err(no_export()),
+                // A launcher that cannot take what comes out sends the path. It would take the files for something else.
+                (Some(Takes::Out(_)), Some(Value::String(_))) => return Err(no_export()),
+                (Some(Takes::Out(which)), Some(v)) if *v == out() && incoming.out.is_none() => {
+                    incoming.out = Some((n.to_string(), which.clone()));
+                    incoming.folders.push(n.to_string());
+                    incoming.words.push((all.len(), name.len() + 1));
+                    all.push(format!("{name}={n}"));
+                }
                 (Some(Takes::File { .. }), Some(v)) => {
                     let file = files.take(index(only(v, "file")?), n)?;
                     incoming.words.push((all.len(), name.len() + 1));
@@ -893,7 +913,7 @@ impl<A: Approved> Check<'_, A> {
                 Takes::File { needed: true, .. } if !given.contains(&name) => {
                     return Err(not_allowed(&format!("run without {name}")))
                 }
-                Takes::Out(_) => return Err(no_export()),
+                Takes::Out(_) if incoming.out.is_none() => return Err(no_export()),
                 _ => {}
             }
         }
@@ -944,6 +964,12 @@ impl<A: Approved> Check<'_, A> {
                     let path = files.take(index(only(v, "file")?), n)?;
                     incoming.arguments.push(path);
                 }
+                if let Some((_, which)) = self.lists.out_of(name) {
+                    // Behind the folders of its files.
+                    let n = incoming.arguments.len().to_string();
+                    incoming.folders.push(n.clone());
+                    incoming.out = Some((n, which.into()));
+                }
                 incoming.files = files.all()?;
                 Ok(What::AgentTool {
                     name: name.clone(),
@@ -956,6 +982,10 @@ impl<A: Approved> Check<'_, A> {
             }
             Err(Unlisted::Path) => Err(no_path()),
             Err(Unlisted::Folder) => Err(no_export()),
+            Err(Unlisted::Here) => {
+                let why = "This looks at a folder on your Mac, and that is done there. Update Millryte on your Mac, and open a new session";
+                Err(Refused::new(Code::File, why))
+            }
             Err(Unlisted::Argument(a)) => {
                 let a = named(&a);
                 Err(not_allowed(format!(
@@ -1122,22 +1152,15 @@ impl Files<'_> {
     }
 }
 
-/// One or more plain parts with `/` between them, and not too many. So it can only be inside the folder that it is put in.
-fn can_be_a_name(name: &str) -> bool {
-    let plain = |part: &str| !["", ".", ".."].contains(&part) && !part.contains(char::is_control);
-    let (bytes, parts) = NAME;
-    name.len() <= bytes && name.split('/').count() <= parts && name.split('/').all(plain)
-}
-
 /// A path as a text comes from a launcher that cannot send files yet.
 fn no_path() -> Refused {
     let why = "A path on your Mac means nothing there. Update Millryte on your Mac, and it sends the file itself";
     Refused::new(Code::File, why)
 }
 
-// Still to come: DEV-1996.
+/// Before its number is noted and before the tool starts, which would note an export that nobody gets.
 fn no_export() -> Refused {
-    let why = "This writes a folder, and that does not work from another Mac yet. Run it on the Mac with the records";
+    let why = "This writes a folder, and the Millryte that sent this call cannot take one yet. Update Millryte on your Mac, and open a new session";
     Refused::new(Code::File, why)
 }
 
@@ -1718,10 +1741,11 @@ mod tests {
             let args = json!([["--review", "7"], ["--file", { "file": 0 }], ["--dir", { "files": which }]]);
             with("review-desk", "evidence put", args, json!(all))
         };
-        assert!(ask(evidence(vec![deep(NAME.1)])).is_ok());
-        refused(evidence(vec![deep(NAME.1 + 1)]), Code::File);
-        assert!(ask(evidence(vec!["a".repeat(NAME.0)])).is_ok());
-        refused(evidence(vec!["a".repeat(NAME.0 + 1)]), Code::File);
+        // 1,024 bytes and 16 parts.
+        assert!(ask(evidence(vec![deep(16)])).is_ok());
+        refused(evidence(vec![deep(17)]), Code::File);
+        assert!(ask(evidence(vec!["a".repeat(1024)])).is_ok());
+        refused(evidence(vec!["a".repeat(1025)]), Code::File);
         // 0 and 1 are the folders of the two arguments.
         let names = |n: usize| -> Vec<String> {
             let two = |i| format!("{i}/x/f");
@@ -1822,6 +1846,63 @@ mod tests {
         let bring = |_: &Incoming| panic!("it was brought");
         let said = check.call(LAPTOP, line.as_bytes(), bring, |_| Ok::<_, Refused>(vec![]));
         assert_eq!(said.unwrap_err().code, Code::Malformed);
+    }
+
+    /// Only a program that writes there itself what comes back may say so, and the path of the user is not here.
+    #[test]
+    fn an_export_writes_into_the_folder_of_its_call() {
+        let project = |repo| json!([["", "bread"], ["--repo", repo]]);
+        let call = command("drafting-desk", "project export", project(out()));
+        let allowed = ask(call).unwrap();
+        let at = allowed.folder().unwrap().join("1");
+        let repo = format!("--repo={}", at.display());
+        let words = ["project", "export", &repo, "--", "bread"];
+        assert_eq!(allowed.what(), &What::Command(words.map(Into::into).into()));
+        assert_eq!(allowed.out(), Some((at.as_path(), "docs/solution/*")));
+
+        let tool = |with| agent_tool("drafting-desk", "drafting_export", with);
+        let allowed = ask(tool(json!({ "session": "bread", "repo": out() }))).unwrap();
+        let at = allowed.folder().unwrap().join("0");
+        assert_eq!(allowed.out(), Some((at.as_path(), "docs/desk/*")));
+        let What::AgentTool { arguments, .. } = allowed.what() else {
+            panic!()
+        };
+        assert_eq!(arguments, &json!({ "session": "bread", "repo": at }));
+
+        // From one that cannot take them yet. What it sends is not said again.
+        let old = [
+            command("drafting-desk", "project export", project(json!("/u/ann"))),
+            command("drafting-desk", "project export", json!([["", "bread"]])),
+            command("drafting-desk", "export", json!([["--repo", "."]])),
+            tool(json!({ "session": "bread", "repo": "/u/ann" })),
+            tool(json!({ "session": "bread" })),
+        ];
+        for call in old {
+            let said = refused(call, Code::File);
+            assert_eq!(said, "This writes a folder, and the Millryte that sent this call cannot take one yet. Update Millryte on your Mac, and open a new session. Nothing was done.");
+        }
+        for bad in [
+            json!({}),
+            json!({ "out": false }),
+            json!({ "out": "/u/ann" }),
+            json!({ "out": true, "at": "/u/ann" }),
+            json!({ "files": [] }),
+            json!([true]),
+            json!(true),
+        ] {
+            let call = command("drafting-desk", "project export", project(bad.clone()));
+            assert!(!refused(call, Code::Malformed).contains("/ann"));
+            let said = refused(tool(json!({ "repo": bad })), Code::NotAllowed);
+            assert!(!said.contains("/ann"), "{said}");
+        }
+        let twice = json!([["", "bread"], ["--repo", out()], ["--repo", out()]]);
+        let twice = command("drafting-desk", "project export", twice);
+        refused(twice, Code::Malformed);
+        // Nowhere else.
+        let elsewhere = command("floor", "say", json!([["", out()]]));
+        refused(elsewhere, Code::Malformed);
+        let elsewhere = agent_tool("floor", "floor_say", json!({ "body": out() }));
+        refused(elsewhere, Code::NotAllowed);
     }
 
     /// The same number with other contents would otherwise be answered with what became of the first ones.

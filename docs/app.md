@@ -203,6 +203,7 @@ the link to the app, and notices a command that was replaced. Nothing puts the c
 | `joined.rs` | One command: from its words to its exit code. Also `millryte call <number>` |
 | `words.rs` | Takes the words apart by the fixed list. It decides nothing |
 | `files.rs` | Reads the files that the list marks, before anything is sent, and puts the agent's paths back into the outputs |
+| `export.rs` | Writes on this Mac the folder that an export has written on the other one, whole or not at all |
 | `figures.rs` | Which pictures an agent tool may send. Drafting Desk has the same rule, and both are tested with `tests/figures/cases.json` |
 | `far.rs` | One call, sent once, with its files. After a break it asks for the number |
 
@@ -211,7 +212,7 @@ the link to the app, and notices a command that was replaced. Nothing puts the c
 - After Ctrl-C it says that the command may go on over there, if it was sent and does not wait for anything.
 - If the app hangs after it has taken a call, that looks the same as a command that runs long, and the launcher waits on.
 - It takes in `asks.rs`, `list.rs`, `socket.rs` and `speaks.rs` of the library as files, too, so that each rule is written once. By `asks.rs` it refuses a
-  call that is too long, and leaves out a name that the other Mac would refuse.
+  call that is too long, leaves out a name that the other Mac would refuse, and looks at the names in an export.
 - `tests/far.rs` has both Macs in two folders, and a link between them that breaks where a test wants it to. `tests/across.rs` has two whole apps
   and the real link, and kills an app at each step.
 
@@ -531,6 +532,8 @@ scripts/check-release.sh
 scripts/check-waits.sh
 cargo test --test links -- --ignored --test-threads 4
 cargo test --test full -- --ignored
+cargo test --test far a_full_disk -- --ignored
+DRAFTING_DESK=<a build of it> cargo test --test far a_real_drafting_desk -- --ignored
 scripts/check-launchd.sh
 ```
 

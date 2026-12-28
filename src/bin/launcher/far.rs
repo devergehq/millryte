@@ -27,6 +27,8 @@ const DOES_NOT_FIT: i32 = 78;
 
 /// What follows a line at most, and a line itself. That of the lists has the descriptions of all agent tools in it.
 const BYTES: u64 = 64 << 20;
+/// Of an export.
+const FILES: usize = 1000;
 /// Of a file, in one write. Each has its own time.
 const PART: usize = 64 << 10;
 /// An answer of so many bytes is confirmed, whatever it was for: part 8. Few are so long, and they are what takes the room there.
@@ -55,8 +57,23 @@ pub enum End {
         confirm: bool,
         /// The folder of the call on the other Mac, whose path can be in the outputs.
         folder: Option<String>,
+        /// Means something only for a command that writes a folder, and only if it ended with 0.
+        export: Export,
     },
     Said(Said),
+}
+
+/// What an export has written on the other Mac.
+#[derive(Debug, PartialEq)]
+pub enum Export {
+    /// Each file by its name, with all that is in it. Nobody has looked at the names yet.
+    Files(Vec<(String, Vec<u8>)>),
+    /// It wrote some, and they are not kept there.
+    Gone,
+    /// So many bytes.
+    TooLarge(u64),
+    /// Nothing that is an export.
+    Nothing,
 }
 
 /// What this Mac says in place of the tool.
@@ -108,6 +125,8 @@ pub struct Call {
     pub tries: Tries,
     /// It waits for hours, and ends when nobody listens.
     pub waits: bool,
+    /// It has said that files may come back, and there is a place for them here. To any other call none come, whatever the answer says.
+    pub takes_files: bool,
     /// How to look whether it was done.
     pub look: String,
 }
@@ -128,6 +147,12 @@ struct Refusal {
 }
 
 #[derive(Deserialize)]
+struct OneFile {
+    name: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
 struct Answer {
     state: String,
     exit: Option<i32>,
@@ -143,6 +168,13 @@ struct Answer {
     no_room: bool,
     #[serde(default)]
     confirm: bool,
+    #[serde(default)]
+    files: Vec<OneFile>,
+    #[serde(default)]
+    files_gone: bool,
+    files_bytes: Option<u64>,
+    #[serde(default)]
+    no_export: bool,
     folder: Option<String>,
     text: Option<String>,
 }
@@ -297,14 +329,20 @@ impl Far {
             "ended" => {
                 let exit = a.exit?;
                 let large = u128::from(a.stdout) + u128::from(a.stderr);
+                let then = if a.files_gone {
+                    "The files of this export are not kept there either: export again."
+                } else {
+                    "Do not run it again for that."
+                };
                 if a.too_large || large > BYTES.into() {
-                    return say(RAN_BUT, format!("This ran on {there} and ended with {exit}, but its output is too large to send: {large} bytes. Do not run it again for that."));
+                    return say(RAN_BUT, format!("This ran on {there} and ended with {exit}, but its output is too large to send: {large} bytes. {then}"));
                 }
                 if a.no_room {
-                    return say(RAN_BUT, format!("This ran on {there} and ended with {exit}, but {there} had no room to keep its output: {large} bytes. Do not run it again for that."));
+                    return say(RAN_BUT, format!("This ran on {there} and ended with {exit}, but {there} had no room to keep its output: {large} bytes. {then}"));
                 }
                 if a.gone {
-                    return say(RAN_BUT, format!("This ran on {there} and ended with {exit}, but its output is not kept there any more."));
+                    let then = if a.files_gone { format!(" {then}") } else { String::new() };
+                    return say(RAN_BUT, format!("This ran on {there} and ended with {exit}, but its output is not kept there any more.{then}"));
                 }
                 let mut piece = |size: u64| {
                     let mut all = vec![];
@@ -313,12 +351,29 @@ impl Far {
                 };
                 let (out, err) = (piece(a.stdout)?, piece(a.stderr)?);
                 let confirm = a.confirm || large >= LARGE;
+                let bytes: u128 = a.files.iter().map(|f| u128::from(f.size)).sum();
+                let fit = a.files.len() <= FILES && bytes <= BYTES.into();
+                let export = if let Some(bytes) = a.files_bytes {
+                    Export::TooLarge(bytes)
+                } else if a.no_export {
+                    Export::Nothing
+                } else if a.files_gone {
+                    Export::Gone
+                } else if c.takes_files && !a.files.is_empty() && fit {
+                    // If one is cut off, it is asked for again, and then they are gone.
+                    let files = a.files.into_iter();
+                    let files = files.map(|f| Some((f.name, piece(f.size)?)));
+                    Export::Files(files.collect::<Option<_>>()?)
+                } else {
+                    Export::Nothing
+                };
                 Some(End::Ran {
                     exit,
                     out,
                     err,
                     confirm,
                     folder: a.folder,
+                    export,
                 })
             }
             "never" => say(super::TRY_AGAIN, format!("The link to {there} broke before the call arrived. Nothing was done. You can run it again.")),
@@ -340,6 +395,7 @@ impl Far {
             start_by: Instant::now(),
             tries: Tries::Until(Instant::now()),
             waits: false,
+            takes_files: false,
             look: "Look before you repeat it.".into(),
         };
         let until = Instant::now() + patience(10);
