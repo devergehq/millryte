@@ -22,6 +22,18 @@ const HOUR: i64 = 60 * MINUTE;
 /// How long a result is kept, and a number.
 const RESULT: i64 = 24 * HOUR;
 const NUMBER: i64 = 30 * 24 * HOUR;
+/// Until a call counts as lost whose answer nobody said they got.
+const GOT: i64 = 2 * MINUTE;
+
+/// What marks messages as read, and whether it asks for an inbox: part 8. Commands and agent tools.
+const READS: [(&str, &str, bool); 5] = [
+    ("floor", "inbox", true),
+    ("floor", "read", false),
+    ("floor", "floor_inbox", true),
+    ("floor", "floor_read", false),
+    ("drafting-desk", "inbox", true),
+];
+
 /// The app writes down once a minute that it runs. After a longer pause nobody knows what is missing.
 const PAUSE: i64 = 5 * MINUTE;
 
@@ -55,8 +67,8 @@ pub enum Became {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum No {
     Refused(Refused),
-    /// The number was there already.
-    Known(Became),
+    /// The number was there already, and what became of it.
+    Known(String, Became),
 }
 
 impl From<Refused> for No {
@@ -149,11 +161,17 @@ impl Calls {
             "DELETE FROM calls WHERE at <= ?1 AND state NOT IN ('arrived', 'started')",
             [now - NUMBER],
         )?;
+        t.execute(
+            "DELETE FROM carried WHERE NOT EXISTS (SELECT 1 FROM calls c WHERE c.mac = carried.mac AND c.number = carried.number)",
+            [],
+        )?;
         t.commit()
     }
 
     /// For the check, in its last step. After this the number can never be run again, and only the caller of the check may run it now.
-    pub fn note(&self, call: &Allowed) -> Result<(), No> {
+    ///
+    /// Gives the calls whose messages never reached this agent, if this one asks for an inbox. The tool gives those messages out again.
+    pub fn note(&self, call: &Allowed) -> Result<Vec<String>, No> {
         let cannot = |e: rusqlite::Error| {
             No::Refused(Refused::new(
                 Code::Unavailable,
@@ -174,13 +192,28 @@ impl Calls {
             .map_err(cannot)?;
         match before {
             None => {
+                let reads = READS
+                    .iter()
+                    .find(|r| (r.0, r.1) == (call.tool(), call.name()));
+                let lost = match call.agent().filter(|_| reads.is_some_and(|r| r.2)) {
+                    Some(agent) => lost(&t, call.mac(), agent, call.tool(), now).map_err(cannot)?,
+                    None => vec![],
+                };
                 t.execute(
-                    "INSERT INTO calls (mac, number, tool, command, sum, at, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'arrived')",
-                    params![key.0, key.1, call.tool(), call.name(), call.sum(), now],
+                    "INSERT INTO calls (mac, number, tool, command, sum, at, state, agent, reads) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'arrived', ?7, ?8)",
+                    params![key.0, key.1, call.tool(), call.name(), call.sum(), now, call.agent(), reads.is_some()],
                 )
                 .map_err(cannot)?;
+                for number in &lost {
+                    t.execute(
+                        "INSERT INTO carried (mac, number, lost) VALUES (?1, ?2, ?3)",
+                        (key.0, key.1, number),
+                    )
+                    .map_err(cannot)?;
+                }
                 // An error here can also come after it was written. Then the number is known, and the call is not run.
-                t.commit().map_err(cannot)
+                t.commit().map_err(cannot)?;
+                Ok(lost)
             }
             Some(Some(sum)) if sum != call.sum() => {
                 let why = "This number belongs to another call";
@@ -188,7 +221,7 @@ impl Calls {
             }
             Some(_) => {
                 drop(t);
-                Err(No::Known(all.became(key.0, key.1)))
+                Err(No::Known(key.1.into(), all.became(key.0, key.1)))
             }
         }
     }
@@ -272,6 +305,33 @@ impl Calls {
         self.news.notify_all();
     }
 
+    /// The agent was given the answer to this call. If the call ended well and carried lost ones, their messages were in that answer.
+    pub fn got(&self, mac: &str, number: &str) -> rusqlite::Result<()> {
+        let mut all = self.lock();
+        let t = all.db.transaction()?;
+        t.execute(
+            "UPDATE calls SET got = 1 WHERE mac = ?1 AND number = ?2",
+            (mac, number),
+        )?;
+        t.execute(
+            "UPDATE calls SET got = 1 WHERE mac = ?1 AND number IN (SELECT lost FROM carried WHERE mac = ?1 AND number = ?2)
+             AND EXISTS (SELECT 1 FROM calls WHERE mac = ?1 AND number = ?2 AND state = 'ended' AND exit = 0)",
+            (mac, number),
+        )?;
+        t.commit()
+    }
+
+    /// Nobody waits for the answer any more. So it is lost at once, and not after a while.
+    pub fn unwanted(&self, mac: &str, number: &str) -> rusqlite::Result<()> {
+        self.lock()
+            .db
+            .execute(
+                "UPDATE calls SET unwanted = 1 WHERE mac = ?1 AND number = ?2",
+                (mac, number),
+            )
+            .map(|_| ())
+    }
+
     /// The answer to an `ask`. `age` is how many seconds ago the number was made, by a clock that goes on during sleep. With `wait`, a call
     /// that runs is waited for, for that long.
     pub fn became(&self, mac: &str, number: &str, age: Option<u64>, wait: Duration) -> Became {
@@ -306,8 +366,14 @@ fn open(at: &Path, now: i64) -> Result<(Connection, i64), Box<dyn std::error::Er
                 sum TEXT,               -- SHA-256 of what is run. Never the arguments themselves
                 at INTEGER NOT NULL, ended INTEGER,
                 state TEXT NOT NULL CHECK (state IN ('arrived', 'started', 'ended', 'never', 'unknown', 'stopped')),
-                why TEXT, exit INTEGER, out_size INTEGER, err_size INTEGER, large INTEGER, out BLOB, err BLOB,
+                why TEXT, agent TEXT,
+                reads INTEGER NOT NULL DEFAULT 0,       -- it marks messages as read
+                unwanted INTEGER NOT NULL DEFAULT 0, got INTEGER NOT NULL DEFAULT 0, exit INTEGER, out_size INTEGER, err_size INTEGER, large INTEGER, out BLOB, err BLOB,
                 PRIMARY KEY (mac, number));
+             CREATE INDEX lost ON calls (mac, agent, tool) WHERE reads AND NOT got;
+             -- Which lost calls a call for an inbox was given.
+             CREATE TABLE carried (mac TEXT NOT NULL, number TEXT NOT NULL, lost TEXT NOT NULL,
+                PRIMARY KEY (mac, number, lost)) WITHOUT ROWID;
              CREATE TABLE whole (since INTEGER NOT NULL, alive INTEGER NOT NULL);
              PRAGMA user_version = 1;",
         )?,
@@ -336,6 +402,22 @@ fn open(at: &Path, now: i64) -> Result<(Connection, i64), Box<dyn std::error::Er
     )?;
     t.commit()?;
     Ok((db, whole))
+}
+
+/// The calls of this agent to this tool that marked messages as read, and whose answer it never got.
+fn lost(
+    db: &Connection,
+    mac: &str,
+    agent: &str,
+    tool: &str,
+    now: i64,
+) -> rusqlite::Result<Vec<String>> {
+    db.prepare_cached(
+        "SELECT number FROM calls WHERE mac = ?1 AND agent = ?2 AND tool = ?3 AND reads AND NOT got
+         AND state IN ('ended', 'stopped', 'unknown') AND (unwanted OR ended <= ?4) AND ended > ?5 ORDER BY at, number",
+    )?
+    .query_map(params![mac, agent, tool, now - GOT, now - RESULT], |r| r.get(0))?
+    .collect()
 }
 
 impl Inner {
@@ -487,7 +569,7 @@ mod tests {
         let p = Place::new();
         let c = p.open();
         let known = |c: &Calls| match send(c, LAPTOP, 1, "a") {
-            Err(No::Known(b)) => b,
+            Err(No::Known(_, b)) => b,
             other => panic!("{other:?}"),
         };
         let a = send(&c, LAPTOP, 1, "a").unwrap();
@@ -540,7 +622,7 @@ mod tests {
         assert_eq!(ask(&c, 1, 10), Became::Never);
         assert_eq!(
             send(&c, LAPTOP, 1, "a").unwrap_err(),
-            No::Known(Became::Never)
+            No::Known(number(1), Became::Never)
         );
         // Not whole since then, or nobody knows since when.
         assert_eq!(ask(&c, 2, 100), Became::Unknown);
@@ -548,7 +630,7 @@ mod tests {
         for n in [2, 3] {
             assert_eq!(
                 send(&c, LAPTOP, n, "a").unwrap_err(),
-                No::Known(Became::Unknown)
+                No::Known(number(n), Became::Unknown)
             );
         }
         // Made in the second before it was whole.
@@ -643,6 +725,143 @@ mod tests {
         assert_eq!(
             c.became(LAPTOP, &number(2), Some(0), short),
             Became::Running
+        );
+    }
+
+    const NOTHING: [u32; 0] = [];
+
+    fn inbox(
+        c: &Calls,
+        mac: &str,
+        n: u32,
+        tool: &str,
+        words: &str,
+        from: serde_json::Value,
+    ) -> Allowed {
+        let check = Check {
+            lists: Lists::built_in(),
+            me: TOWER,
+            macs: &All,
+        };
+        let args = if words == "read" {
+            json!([["", "7"]])
+        } else {
+            json!([])
+        };
+        let line = json!({ "call": { "number": number(n), "kind": "command", "tool": tool, "command": words,
+            "args": args, "stdin": null, "start_within": 41, "from": from } });
+        let a = check
+            .call(mac, line.to_string().as_bytes(), |a| c.note(a))
+            .unwrap();
+        c.started(&a).unwrap();
+        a
+    }
+
+    fn lost_in(a: &Allowed) -> Vec<u32> {
+        let caller: serde_json::Value = serde_json::from_str(a.caller()).unwrap();
+        let all = caller["lost"].as_array().unwrap().iter();
+        all.map(|n| u32::from_str_radix(n.as_str().unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    /// As in part 8: the answer is lost, then another command, then an answer that is lost too, then one that arrives.
+    #[test]
+    fn messages_that_never_arrived_are_asked_for_until_they_have() {
+        let p = Place::new();
+        let c = p.open();
+        let me = || json!({ "workspace": "9f2c1a7b", "session": "a" });
+        let run = |n, words, from| {
+            let a = inbox(&c, LAPTOP, n, "floor", words, from);
+            let e = Ended {
+                exit: 0,
+                ..end("messages")
+            };
+            c.ended(&a, &e);
+            lost_in(&a)
+        };
+        assert_eq!(run(1, "inbox", me()), NOTHING);
+        // The answer can still be on its way.
+        assert_eq!(run(2, "inbox", me()), NOTHING);
+        c.got(LAPTOP, &number(2)).unwrap();
+        c.unwanted(LAPTOP, &number(1)).unwrap();
+        // `read` marks messages as read, and does not ask for an inbox.
+        assert_eq!(run(3, "read", me()), NOTHING);
+        assert_eq!(run(4, "inbox", me()), [1]);
+        // 4 is lost, and 3 as well. After `/clear` it is the same agent.
+        p.run(&c, GOT);
+        let later = json!({ "workspace": "9f2c1a7b", "session": "b" });
+        assert_eq!(run(5, "inbox", later), [1, 3, 4]);
+        c.got(LAPTOP, &number(5)).unwrap();
+        assert_eq!(run(6, "inbox", me()), NOTHING);
+        c.got(LAPTOP, &number(6)).unwrap();
+        p.run(&c, GOT);
+        assert_eq!(run(7, "inbox", me()), NOTHING);
+    }
+
+    #[test]
+    fn a_lost_call_belongs_to_one_agent_one_tool_and_one_mac() {
+        let p = Place::new();
+        let c = p.open();
+        let me = json!({ "session": "a" });
+        for (n, from) in [(1, me.clone()), (2, json!({}))] {
+            let a = inbox(&c, LAPTOP, n, "floor", "inbox", from);
+            c.stopped(&a, "gone");
+            c.unwanted(LAPTOP, &number(n)).unwrap();
+        }
+        // Not known who it is, another agent, one in Allele with that name, another tool, another Mac.
+        for (n, mac, tool, from) in [
+            (3, LAPTOP, "floor", json!({})),
+            (4, LAPTOP, "floor", json!({ "session": "b" })),
+            (
+                5,
+                LAPTOP,
+                "floor",
+                json!({ "session": "a", "workspace": "9f2c1a7b" }),
+            ),
+            (6, LAPTOP, "drafting-desk", me.clone()),
+            (7, DESK, "floor", me.clone()),
+        ] {
+            assert_eq!(
+                lost_in(&inbox(&c, mac, n, tool, "inbox", from)),
+                NOTHING,
+                "{n}"
+            );
+        }
+        assert_eq!(lost_in(&inbox(&c, LAPTOP, 8, "floor", "inbox", me)), [1]);
+    }
+
+    #[test]
+    fn a_number_stays_lost_until_an_inbox_ended_well_or_for_a_day() {
+        let p = Place::new();
+        let c = p.open();
+        let me = || json!({ "session": "a" });
+        let first = inbox(&c, LAPTOP, 1, "floor", "inbox", me());
+        // While it runs, nothing is lost.
+        c.unwanted(LAPTOP, &number(1)).unwrap();
+        let second = inbox(&c, LAPTOP, 2, "floor", "inbox", me());
+        assert_eq!(lost_in(&second), NOTHING);
+        c.lost_sight(&first);
+        let third = inbox(&c, LAPTOP, 3, "floor", "inbox", me());
+        assert_eq!(lost_in(&third), [1]);
+        // It was got, and had failed: `end` is one with 3.
+        c.ended(&third, &end("no"));
+        c.got(LAPTOP, &number(3)).unwrap();
+        let fourth = inbox(&c, LAPTOP, 4, "floor", "inbox", me());
+        assert_eq!(lost_in(&fourth), [1]);
+        // Another Mac cannot say it.
+        c.got(DESK, &number(1)).unwrap();
+        drop(c);
+        // Also over a restart. Those that ran are unknown by then, and lost after a while.
+        let c = p.open();
+        p.run(&c, GOT);
+        assert_eq!(
+            lost_in(&inbox(&c, LAPTOP, 5, "floor", "inbox", me())),
+            [1, 2, 4]
+        );
+        p.run(&c, RESULT);
+        assert_eq!(
+            lost_in(&inbox(&c, LAPTOP, 6, "floor", "inbox", me())),
+            NOTHING
         );
     }
 

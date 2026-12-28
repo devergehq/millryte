@@ -174,6 +174,31 @@ impl Lists {
             .find(|c| c.tool == tool && c.words == words)
     }
 
+    /// The names of the agent tools that belong to one of the four.
+    pub fn agent_tools_of(&self, tool: &str) -> Vec<&str> {
+        let begins = TOOLS.iter().find(|t| t.0 == tool).map(|t| t.1);
+        let of = |n: &&str| begins.is_some_and(|b| n.starts_with(b));
+        self.agent_tools
+            .keys()
+            .map(String::as_str)
+            .filter(of)
+            .collect()
+    }
+
+    /// The text of the commands and that of the changes on pages, for the other Mac.
+    pub fn texts() -> (String, String) {
+        let (mut commands, mut pages) = (String::new(), String::new());
+        for (_, parts) in lines(COMMANDS) {
+            let to = match parts[0] {
+                "free" | "sign-off" => &mut pages,
+                _ => &mut commands,
+            };
+            to.push_str(&parts.join(" "));
+            to.push('\n');
+        }
+        (commands, pages)
+    }
+
     /// Whether an agent tool may be called with this. An error is the argument that is not on the list.
     pub fn agent_tool(&self, tool: &str, name: &str, with: &Value) -> Result<(), Unlisted> {
         let begins = TOOLS.iter().find(|t| t.0 == tool).map(|t| t.1);
@@ -605,6 +630,14 @@ mod tests {
         ] {
             assert_eq!(l.agent_tool(tool, name, &json!({})), Err(Unlisted::Tool));
         }
+    }
+
+    #[test]
+    fn the_other_mac_reads_the_same_list() {
+        let (commands, pages) = Lists::texts();
+        let l = Lists::read(&(commands + &pages), AGENT_TOOLS).unwrap();
+        let ours = Lists::built_in();
+        assert_eq!((&l.commands, &l.pages), (&ours.commands, &ours.pages));
     }
 
     #[test]

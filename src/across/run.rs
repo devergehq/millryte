@@ -5,6 +5,7 @@
 
 use super::calls::{steady, Calls, Ended, No};
 use super::check::{Allowed, Code, Refused, What};
+use super::list::Lists;
 use crate::spawn::{self, Exit, Program};
 use crate::update::journal::{self, Commands};
 use crate::update::lock::{self, Lock};
@@ -14,7 +15,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, PipeReader, Read, Write};
 use std::os::fd::AsFd;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -31,8 +32,6 @@ const AGENT_WAITS: Duration = Duration::from_secs(45);
 
 /// The lock's number in the tool.
 const LOCK: i32 = 3;
-/// The id of our own first request to a server.
-const HELLO: &str = "hello";
 
 /// How one of the four tools is started.
 pub struct Tool {
@@ -46,6 +45,8 @@ pub struct Runner {
     pub tools: BTreeMap<String, Tool>,
     pub calls: Arc<Calls>,
     now: Mutex<Now>,
+    /// What each tool offers to agents, and after how many swaps it said so.
+    offers: Mutex<BTreeMap<String, (u64, Value)>>,
     /// A call is over.
     news: Condvar,
 }
@@ -88,6 +89,7 @@ impl Runner {
             tools,
             calls,
             now: Mutex::default(),
+            offers: Mutex::default(),
             news: Condvar::new(),
         }
     }
@@ -97,18 +99,18 @@ impl Runner {
     }
 
     /// For the check, in its last step. From here on the call can be stopped, so that a `stop` right behind it is not lost.
-    pub fn note(&self, call: &Allowed) -> Result<(), No> {
+    pub fn note(&self, call: &Allowed) -> Result<Vec<String>, No> {
         let mut now = self.now();
         if let Some(why) = &now.closed {
             return Err(No::Refused(why.clone()));
         }
-        self.calls.note(call)?;
+        let lost = self.calls.note(call)?;
         let run = Run {
             waits: call.waits(),
             ..Run::default()
         };
         now.all.insert(key(call), run);
-        Ok(())
+        Ok(lost)
     }
 
     /// Runs a call that was noted, and returns when its tool has ended. **What came of it is in the store**, for an agent tool already
@@ -131,11 +133,12 @@ impl Runner {
         let tool = self.tools.get(name).ok_or_else(no_tool)?;
         let (lock, swaps) = self.wait(call, key, came)?;
         self.calls.started(call)?;
-        let env = self.env(tool, call, swaps);
+        let env = self.env(tool, Some(call), swaps);
         match call.what() {
             What::Command(words) => self.command(call, key, tool, words, &env, lock),
             What::AgentTool { name, arguments } => {
-                self.agent_tool(call, key, tool, (name, arguments), &env, lock)
+                let until = until(call, came);
+                self.agent_tool(call, key, tool, (name, arguments), &env, (lock, until))
             }
         }
     }
@@ -144,8 +147,7 @@ impl Runner {
     fn wait(&self, call: &Allowed, key: &Key, came: i64) -> Result<(Lock, u64), Refused> {
         let cannot = |e| unavailable(format!("The lock of Millryte cannot be opened there: {e}"));
         let lock = Lock::open(&self.home).map_err(cannot)?;
-        // Also while the Mac sleeps. The agent has given up by then.
-        let until = came + call.start_within() as i64 * 1000;
+        let until = until(call, came);
         loop {
             {
                 let now = self.now();
@@ -171,14 +173,16 @@ impl Runner {
         }
     }
 
-    fn env(&self, tool: &Tool, call: &Allowed, swaps: u64) -> Vec<(OsString, OsString)> {
+    fn env(&self, tool: &Tool, call: Option<&Allowed>, swaps: u64) -> Vec<(OsString, OsString)> {
         let path = crate::env::known_path()
             .or_else(|| std::env::var("PATH").ok())
             .unwrap_or_default();
         let mut extra = tool.env.clone();
         extra.insert(lock::FD.into(), LOCK.to_string());
         extra.insert("MILLRYTE_SWAPS".into(), swaps.to_string());
-        extra.insert("MILLRYTE_CALLER".into(), call.caller().into());
+        if let Some(call) = call {
+            extra.insert("MILLRYTE_CALLER".into(), call.caller().into());
+        }
         crate::env::for_tool(std::env::vars_os(), &path, &extra)
     }
 
@@ -282,72 +286,94 @@ impl Runner {
         call: &Allowed,
         key: &Key,
         tool: &Tool,
-        (name, arguments): (&str, &Value),
+        with: (&str, &Value),
         env: &[(OsString, OsString)],
-        lock: Lock,
+        (lock, until): (Lock, i64),
     ) -> Result<(), Refused> {
-        let cannot = |e| cannot_start(call, e);
-        let (input, mut to) = std::io::pipe().map_err(cannot)?;
-        let (from, output) = std::io::pipe().map_err(cannot)?;
-        let pid = spawn::start(&Program {
-            path: &tool.program,
-            args: &["mcp"],
-            env,
-            dir: Some(&crate::env::home()),
-            fds: &[
-                (input.as_fd(), 0),
-                (output.as_fd(), 1),
-                (lock.as_fd(), LOCK),
-            ],
-        })
-        .map_err(cannot)?;
-        drop((lock, input, output));
-        self.started(key, pid);
-        let from = lines(from);
-        let (send, all) = channel::<Vec<u8>>();
-        // Apart, or a server that does not read would hold this up for good. It ends when the server has.
-        std::thread::spawn(move || all.iter().all(|l| to.write_all(&l).is_ok()));
-        let say = |v: Value| {
-            let _ = send.send(format!("{v}\n").into_bytes());
-        };
-
-        let me = json!({ "name": "millryte", "version": crate::version() });
-        let hello =
-            json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": me });
-        say(json!({ "jsonrpc": "2.0", "id": HELLO, "method": "initialize", "params": hello }));
-        let early = Instant::now() + AGENT_WAITS * 2 / 9;
-        let result = match answer(&from, HELLO, &say, || Instant::now() < early) {
-            None => {
-                let why = format!("{} ended before this call reached it", call.tool());
-                Err(unavailable(why))
-            }
-            Some(_) => {
-                say(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
-                let params = json!({ "name": name, "arguments": arguments });
-                let id = call.number();
-                // From here on it counts as done.
-                say(
-                    json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params }),
-                );
-                match answer(&from, id, &say, || self.wanted(key)) {
-                    Some((size, line)) => {
-                        let ended = Ended {
-                            exit: 0,
-                            sizes: (size, 0),
-                            too_large: line.is_none(),
-                            said: line.map(|l| (l, vec![])),
-                        };
-                        self.calls.ended(call, &ended);
-                    }
-                    None => self.calls.lost_sight(call),
+        let server = Server::start(tool, env, lock).map_err(|e| cannot_start(call, e))?;
+        self.started(key, server.pid);
+        let result = if server.hello(|| steady() < until).is_some() {
+            let params = json!({ "name": with.0, "arguments": with.1 });
+            // From here on it counts as done.
+            match server.ask(call.number(), "tools/call", params, || self.wanted(key)) {
+                Some((size, line)) => {
+                    let ended = Ended {
+                        exit: line.as_ref().is_some_and(|l| has_failed(l)).into(),
+                        sizes: (size, 0),
+                        too_large: line.is_none(),
+                        said: line.map(|l| (l, vec![])),
+                    };
+                    self.calls.ended(call, &ended);
                 }
-                Ok(())
+                None => self.calls.lost_sight(call),
             }
+            Ok(())
+        } else {
+            let why = format!("{} did not get to this call", call.tool());
+            Err(unavailable(why))
         };
-        // Its input is closed, and it ends by itself.
-        drop(send);
-        self.ended(key, pid, true);
+        self.end_server(key, server);
         result
+    }
+
+    fn end_server(&self, key: &Key, server: Server) {
+        // With its input closed it ends by itself.
+        drop(server.to);
+        self.ended(key, server.pid, true);
+    }
+
+    /// What each tool says to `initialize` and `tools/list`, as far as agents may see it. One that gives no answer is left out.
+    ///
+    /// Asked once for each version of the app, because it takes a server.
+    pub fn offers(&self, lists: &Lists) -> Value {
+        let ask = |name: &str| {
+            let allowed = lists.agent_tools_of(name);
+            let tool = self.tools.get(name).filter(|_| !allowed.is_empty())?;
+            let Commands::Run(swaps) = journal::commands(&self.home) else {
+                return None;
+            };
+            let known = self.offers.lock().unwrap().get(name).cloned();
+            if let Some((_, offer)) = known.filter(|(of, _)| *of == swaps) {
+                return Some(offer);
+            }
+            let lock = Lock::open(&self.home).ok().filter(Lock::try_shared)?;
+            // Read under the lock. Before it, the answer could be out of date by now.
+            let Commands::Run(swaps) = journal::commands(&self.home) else {
+                return None;
+            };
+            let env = self.env(tool, None, swaps);
+            let server = Server::start(tool, &env, lock).ok()?;
+            let until = Instant::now() + AGENT_WAITS;
+            let go_on = || Instant::now() < until;
+            let result = |line: Line| -> Option<Value> {
+                let mut line: Value = serde_json::from_slice(&line.1?).ok()?;
+                Some(line["result"].take()).filter(Value::is_object)
+            };
+            let offer = (|| {
+                let hello = result(server.hello(go_on)?)?;
+                let mut list = result(server.ask("list", "tools/list", json!({}), go_on)?)?;
+                let Value::Array(mut tools) = list["tools"].take() else {
+                    return None;
+                };
+                tools.retain(|t| allowed.iter().any(|a| t["name"] == *a));
+                Some(json!({ "initialize": hello, "tools": tools }))
+            })();
+            self.end_server(&Key::default(), server);
+            let offer = offer?;
+            let new = (swaps, offer.clone());
+            self.offers.lock().unwrap().insert(name.into(), new);
+            Some(offer)
+        };
+        let all = std::thread::scope(|s| {
+            let ask = &ask;
+            let each = self.tools.keys().map(|n| (n, s.spawn(move || ask(n))));
+            let each: Vec<_> = each.collect();
+            let done = each
+                .into_iter()
+                .filter_map(|(n, a)| Some((n.clone(), a.join().ok()??)));
+            done.collect::<serde_json::Map<_, _>>()
+        });
+        Value::Object(all)
     }
 
     /// Somebody waits for the answer, or did until a moment ago.
@@ -405,6 +431,11 @@ fn stop_one(run: &mut Run, why: &str) -> bool {
     run.waits
 }
 
+/// When its tool has to have it, by [`steady`]: also while the Mac sleeps. The agent has given up by then.
+fn until(call: &Allowed, came: i64) -> i64 {
+    came + call.start_within() as i64 * 1000
+}
+
 fn key(call: &Allowed) -> Key {
     (call.mac().into(), call.number().into())
 }
@@ -455,6 +486,82 @@ impl Output {
     }
 }
 
+/// A tool's MCP server, for one call.
+struct Server {
+    pid: i32,
+    /// Lines on their way to its input, which is closed after the last one.
+    to: Sender<Vec<u8>>,
+    from: Receiver<Line>,
+}
+
+impl Server {
+    fn start(tool: &Tool, env: &[(OsString, OsString)], lock: Lock) -> std::io::Result<Server> {
+        let (input, mut to_it) = std::io::pipe()?;
+        let (from, output) = std::io::pipe()?;
+        let pid = spawn::start(&Program {
+            path: &tool.program,
+            args: &["mcp"],
+            env,
+            dir: Some(&crate::env::home()),
+            fds: &[
+                (input.as_fd(), 0),
+                (output.as_fd(), 1),
+                (lock.as_fd(), LOCK),
+            ],
+        })?;
+        let (to, all) = channel::<Vec<u8>>();
+        // Apart, or a server that does not read would hold up its caller for good. It ends when the server has.
+        std::thread::spawn(move || all.iter().all(|l| to_it.write_all(&l).is_ok()));
+        let from = lines(from);
+        Ok(Server { pid, to, from })
+    }
+
+    fn say(&self, v: Value) {
+        let _ = self.to.send(format!("{v}\n").into_bytes());
+    }
+
+    /// What it says to a request. `None` if it ends first, or once `go_on` says no.
+    fn ask(&self, id: &str, method: &str, params: Value, go_on: impl Fn() -> bool) -> Option<Line> {
+        self.say(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        while go_on() {
+            let (size, line) = match self.from.recv_timeout(Duration::from_millis(50)) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return None,
+            };
+            // Too large to be read. Nothing else that a server says is that large.
+            let Some(line) = line else {
+                return Some((size, None));
+            };
+            let m: Value = serde_json::from_slice(&line).unwrap_or_default();
+            if m["method"].is_null() {
+                if m["id"] == id {
+                    return Some((size, Some(line)));
+                }
+            } else if !m["id"].is_null() {
+                let no = json!({ "code": -32601, "message": "not passed on" });
+                self.say(json!({ "jsonrpc": "2.0", "id": m["id"], "error": no }));
+            }
+        }
+        None
+    }
+
+    /// Before anything else.
+    fn hello(&self, go_on: impl Fn() -> bool) -> Option<Line> {
+        let me = json!({ "name": "millryte", "version": crate::version() });
+        let with = json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": me });
+        let said = self.ask("hello", "initialize", with, go_on)?;
+        self.say(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        Some(said)
+    }
+}
+
+/// The tool ran, and says that it did not work.
+fn has_failed(reply: &[u8]) -> bool {
+    let reply: Value = serde_json::from_slice(reply).unwrap_or_default();
+    !reply["error"].is_null() || reply["result"]["isError"] == true
+}
+
 /// Its size, and the line itself unless it is too large to be sent.
 type Line = (i64, Option<Vec<u8>>);
 
@@ -494,38 +601,8 @@ fn lines(from: PipeReader) -> Receiver<Line> {
     all
 }
 
-/// What the server says to the request `id`. `None` if it ends first, or once `go_on` says no.
-fn answer(
-    from: &Receiver<Line>,
-    id: &str,
-    say: &impl Fn(Value),
-    go_on: impl Fn() -> bool,
-) -> Option<Line> {
-    while go_on() {
-        let (size, line) = match from.recv_timeout(Duration::from_millis(50)) {
-            Ok(line) => line,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return None,
-        };
-        // Too large to be read. Nothing else that a server says is that large.
-        let Some(line) = line else {
-            return Some((size, None));
-        };
-        let m: Value = serde_json::from_slice(&line).unwrap_or_default();
-        if m["method"].is_null() {
-            if m["id"] == id {
-                return Some((size, Some(line)));
-            }
-        } else if !m["id"].is_null() {
-            let no = json!({ "code": -32601, "message": "not passed on" });
-            say(json!({ "jsonrpc": "2.0", "id": m["id"], "error": no }));
-        }
-    }
-    None
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::calls::Became;
     use super::super::check::{Approved, Check, Mac};
     use super::super::list::Lists;
@@ -545,9 +622,10 @@ case $1 in
   mcp)
     while read -r line; do
       case $line in
-        *'"initialize"'*) [ -e mute ] && exit 1
+        *'"initialize"'*) echo x >> hellos; [ -e mute ] && exit 1
           echo '{"jsonrpc":"2.0","method":"notifications/message"}'
           echo '{"jsonrpc":"2.0","id":"hello","result":{}}' ;;
+        *tools/list*) cat list ;;
         *tools/call*) echo "$line" > asked; . ./call ;;
       esac
     done ;;
@@ -565,6 +643,24 @@ esac
         }
     }
 
+    /// Its tool is the one above, in the folder.
+    pub(in crate::across) fn runner() -> (tempfile::TempDir, Runner) {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("floor");
+        std::fs::write(&program, TOOL).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let place = dir.path().to_str().unwrap().to_string();
+        let tool = Tool {
+            program,
+            env: [("PLACE".into(), place)].into(),
+        };
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let calls = Arc::new(Calls::open(&home).unwrap());
+        let r = Runner::new(home, [("floor".into(), tool)].into(), calls);
+        (dir, r)
+    }
+
     struct Place {
         dir: tempfile::TempDir,
         r: Runner,
@@ -572,7 +668,7 @@ esac
     }
 
     /// Ends the tests when one takes too long. A call that is never given up would otherwise hold them up for good.
-    fn in_time() -> Arc<()> {
+    pub(in crate::across) fn in_time() -> Arc<()> {
         let test = Arc::new(());
         let (still, start) = (Arc::downgrade(&test), Instant::now());
         let name = std::thread::current().name().unwrap_or_default().to_owned();
@@ -594,19 +690,7 @@ esac
 
     impl Place {
         fn new() -> Place {
-            let dir = tempfile::tempdir().unwrap();
-            let program = dir.path().join("floor");
-            std::fs::write(&program, TOOL).unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let place = dir.path().to_str().unwrap().to_string();
-            let tool = Tool {
-                program,
-                env: [("PLACE".into(), place)].into(),
-            };
-            let home = dir.path().join("home");
-            std::fs::create_dir(&home).unwrap();
-            let calls = Arc::new(Calls::open(&home).unwrap());
-            let r = Runner::new(home, [("floor".into(), tool)].into(), calls);
+            let (dir, r) = runner();
             Place {
                 dir,
                 r,
@@ -872,6 +956,45 @@ esac
         let no = p.r.run(&p.tool(2), steady()).unwrap_err();
         assert_eq!((no.code, p.became(2)), (Code::Unavailable, Became::Never));
         assert_eq!(p.read("asked").lines().count(), 1);
+    }
+
+    #[test]
+    fn a_tool_that_says_no_has_ended_with_1() {
+        let p = Place::new();
+        for (n, reply) in [
+            (1, r#""result":{"isError":true}"#),
+            (2, r#""error":{"code":1}"#),
+        ] {
+            p.write(
+                "call",
+                &format!(r#"echo '{{"id":"{}",{reply}}}'"#, number(n)),
+            );
+            p.r.run(&p.tool(n), steady()).unwrap();
+            assert!(
+                matches!(p.became(n), Became::Ended(e) if e.exit == 1),
+                "{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn agents_are_offered_what_is_on_the_list_and_it_is_asked_once() {
+        let p = Place::new();
+        let tools = json!([{ "name": "floor_say", "x": 1 }, { "name": "floor_close" }]);
+        let list = json!({ "id": "list", "result": { "tools": tools } });
+        p.write("list", &format!("{list}\n"));
+        let want =
+            json!({ "floor": { "initialize": {}, "tools": [{ "name": "floor_say", "x": 1 }] } });
+        assert_eq!(p.r.offers(Lists::built_in()), want);
+        assert_eq!(p.r.offers(Lists::built_in()), want);
+        assert_eq!(p.starts(), 1);
+        assert!(p.lock_is_free());
+        // Not while an update goes on, and never something from before it.
+        p.updating(true);
+        assert_eq!(p.r.offers(Lists::built_in()), json!({}));
+        let p = Place::new();
+        p.write("mute", "");
+        assert_eq!(p.r.offers(Lists::built_in()), json!({}));
     }
 
     #[test]
