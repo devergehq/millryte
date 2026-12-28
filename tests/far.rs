@@ -44,6 +44,8 @@ struct Link {
     down: AtomicBool,
     connection: AtomicU64,
     streams: Mutex<Vec<UnixStream>>,
+    /// How often a stream was asked for, also while there is no link.
+    opened: AtomicU64,
     /// Of the next answer only so many bytes arrive.
     cut_after: Mutex<Option<usize>>,
     /// The next stream breaks before anything of it arrives.
@@ -87,6 +89,7 @@ impl Stream for Cut {
 
 impl Road for Link {
     fn open(&self) -> Result<Box<dyn Stream>, Refused> {
+        self.opened.fetch_add(1, SeqCst);
         if self.down.load(SeqCst) {
             return Err(Refused::new(Code::Unavailable, "Tower cannot be reached"));
         }
@@ -112,7 +115,21 @@ impl Link {
         self.down.store(true, SeqCst);
         self.records.broke(self.connection.load(SeqCst));
         for s in self.streams.lock().unwrap().drain(..) {
-            let _ = s.shutdown(std::net::Shutdown::Both);
+            // Not `Both`: macOS refuses that once the other side has said everything, and then nothing breaks. One that has ended
+            // already refuses this, too.
+            let _ = s.shutdown(std::net::Shutdown::Write);
+        }
+    }
+
+    /// Broken for a moment, and whoever used it has noticed.
+    #[track_caller]
+    fn breaks(&self) {
+        let before = self.opened.load(SeqCst);
+        self.cut();
+        let start = Instant::now();
+        while self.opened.load(SeqCst) == before {
+            assert!(start.elapsed() < LONG, "nobody noticed the break");
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -179,6 +196,7 @@ impl Two {
             down: false.into(),
             connection: 1.into(),
             streams: Mutex::default(),
+            opened: 0.into(),
             cut_after: Mutex::default(),
             loses_next: false.into(),
         };
@@ -243,6 +261,7 @@ impl Two {
         std::fs::read_to_string(self.there.path().join(name)).unwrap_or_default()
     }
 
+    /// Of commands. A list and an agent tool take a server.
     fn starts(&self) -> usize {
         self.reads("starts").lines().count()
     }
@@ -328,7 +347,8 @@ fn a_command_runs_on_the_other_mac_as_if_it_was_this_one() {
         "say --json --topic=a b --lesson -- echo hi\n"
     );
     // What looks like an option after `--` is a text.
-    assert_eq!(t.floor(&["say", "--", "--help"]).code, Some(127));
+    t.floor(&["say", "--", "--help"]);
+    assert_eq!(t.reads("words"), "say -- --help\n");
 }
 
 #[test]
@@ -452,8 +472,7 @@ fn a_break_while_a_command_runs_ends_nothing() {
     let does = "touch began; while [ ! -e go ]; do sleep 0.02; done; echo done";
     let c = t.begins(&["say", does]);
     t.until("began");
-    t.link.cut();
-    std::thread::sleep(Duration::from_millis(700));
+    t.link.breaks();
     t.link.up();
     t.writes("go", "");
     assert_eq!(said(c).out, "done\n");
@@ -512,9 +531,8 @@ fn a_command_that_waits_survives_a_short_break_and_ends_after_a_long_one() {
     );
     let c = t.begins(&["inbox", "--wait"]);
     t.until("waits");
-    t.link.cut();
+    t.link.breaks();
     t.writes("news", "hello\n");
-    std::thread::sleep(Duration::from_millis(700));
     t.link.up();
     assert_eq!(said(c).out, "hello\n");
     assert_eq!(t.starts(), 1);
@@ -644,7 +662,8 @@ fn the_list_of_the_other_mac_counts() {
     std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
     let old = json!({ "format": 1, "mac": TOWER, "commands": "read floor who --project=\n" });
     std::fs::write(&kept, old.to_string()).unwrap();
-    assert_eq!(t.say("echo ok").out, "ok\n");
+    let said = t.say("echo ok");
+    assert_eq!(said.out, "ok\n", "{said:?}");
     let now: Value = serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
     assert!(now["commands"]
         .as_str()
@@ -653,7 +672,8 @@ fn the_list_of_the_other_mac_counts() {
     // That of another Mac is none.
     let other = json!({ "format": 1, "mac": LAPTOP, "commands": "read floor nothing\n" });
     std::fs::write(&kept, other.to_string()).unwrap();
-    assert_eq!(t.say("echo ok").out, "ok\n");
+    let said = t.say("echo ok");
+    assert_eq!(said.out, "ok\n", "{said:?}");
 }
 
 /// An agent's connection.
@@ -780,7 +800,8 @@ fn a_session_keeps_its_tools_while_the_other_mac_is_away() {
     let all = Session::new(&t, "millryte").open();
     assert_eq!(all.1, ["floor_say", "floor_inbox"]);
     t.link.cut();
-    let starts = t.starts();
+    let calls = || t.reads("calls").lines().count();
+    assert_eq!(calls(), 0);
     let mut s = Session::new(&t, "millryte");
     assert_eq!(s.open().1, all.1, "as the last one had them");
     let id = s.call("floor_say", json!({ "body": "x" }));
@@ -789,7 +810,7 @@ fn a_session_keeps_its_tools_while_the_other_mac_is_away() {
         no.starts_with("NO: ") && no.contains("Tower") && no.contains("Nothing was done"),
         "{no}"
     );
-    assert_eq!(t.starts(), starts);
+    assert_eq!(calls(), 0);
     t.link.up();
     let id = s.call("floor_say", json!({ "body": "x" }));
     assert_eq!(s.text(id), "hi", "and goes on when it is back");
@@ -806,8 +827,7 @@ fn an_agent_tool_is_never_run_twice_and_the_agent_hears_what_became_of_it() {
     s.open();
     let id = s.call("floor_say", json!({ "body": "x" }));
     t.until("began");
-    t.link.cut();
-    std::thread::sleep(Duration::from_millis(300));
+    t.link.breaks();
     t.link.up();
     t.writes("go", "");
     assert_eq!(s.text(id), "done");

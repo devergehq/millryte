@@ -1,8 +1,9 @@
 #!/bin/bash
 # Plays the Floor on the Mac with the records, for tests/far.rs. It does what the files in $PLACE say, and the text of `say` is what it
-# does, as a line of shell. Each start leaves a line in `starts`.
+# does, as a line of shell. Each start of a command leaves a line in `starts`, and each
+# call of an agent tool one in `calls`.
 cd "$PLACE" || exit 9
-echo x >> starts
+[ "$1" = mcp ] || echo x >> starts
 echo "$*" > words
 echo "$MILLRYTE_CALLER" > caller
 case $1 in
@@ -13,7 +14,7 @@ case $1 in
       case $line in
         *'"initialize"'*) echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"floor","version":"there"},"instructions":"from there"}}' ;;
         *tools/list*) echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"tools":[{"name":"floor_say","inputSchema":{"type":"object"}},{"name":"floor_inbox","inputSchema":{"type":"object"}},{"name":"floor_secret","inputSchema":{"type":"object"}}]}}' ;;
-        *tools/call*) . ./call; echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"content":[{"type":"text","text":"'"$TEXT"'"}]}}' ;;
+        *tools/call*) echo x >> calls; . ./call; echo '{"jsonrpc":"2.0","id":'"$id"',"result":{"content":[{"type":"text","text":"'"$TEXT"'"}]}}' ;;
       esac
     done ;;
   *) for last; do :; done; eval "$last" ;;
