@@ -1,6 +1,7 @@
 //! Two Macs, played by two links in one process, over the encrypted link on this Mac. Nothing leaves it, and nothing is asked of
 //! macOS: `localhost` is no name on the network.
 
+use calls::Desk;
 use millryte::link::net::{self, Endpoint, Id, Key};
 use millryte::link::wire::{self, why, Line, Lines};
 use millryte::link::{
@@ -16,6 +17,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[path = "link/calls.rs"]
+mod calls;
+
 const PACE: Pace = Pace {
     window: Duration::from_secs(60),
     people: Duration::from_secs(30),
@@ -25,13 +29,18 @@ const PACE: Pace = Pace {
     again_at_most: Duration::from_millis(400),
 };
 
-/// None twice in this program, and none that macOS gives to a connection by itself (from 49152). Programs that run at once have a
-/// hundred each, below those that `program.rs` takes.
+/// How many ports one run of this program may use. It takes more than 200.
+const PORTS: u16 = 500;
+
+/// None twice in this program: a port that a test keeps closed on purpose would lead it to another test's Mac. And none that macOS gives
+/// to a connection by itself (from 49152). Programs that run at once have a range each, below those that `program.rs` takes.
 fn free() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let from = 10000 + (std::process::id() % 95) as u16 * 100;
+    let from = 10000 + (std::process::id() % 19) as u16 * PORTS;
     loop {
-        let port = from + NEXT.fetch_add(1, Relaxed) % 100;
+        let n = NEXT.fetch_add(1, Relaxed);
+        assert!(n < PORTS, "no port is left: raise PORTS");
+        let port = from + n;
         // Also none where a program listens on this one address only: it would get what is meant for the test.
         if !taken(port) && TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
             return port;
@@ -45,6 +54,7 @@ struct Mac {
     port: u16,
     name: &'static str,
     pace: Pace,
+    desk: Option<Desk>,
 }
 
 impl Mac {
@@ -53,22 +63,28 @@ impl Mac {
     }
 
     fn with(name: &'static str, pace: Pace) -> Mac {
+        Mac::with_desk(name, pace, None)
+    }
+
+    fn with_desk(name: &'static str, pace: Pace, desk: Option<Desk>) -> Mac {
         let dir = tempfile::tempdir().unwrap();
         let port = free();
-        let link = start(dir.path(), port, name, pace);
+        let link = start_with(dir.path(), port, name, pace, find::at_home, desk.clone());
         Mac {
             link,
             dir,
             port,
             name,
             pace,
+            desk,
         }
     }
 
     /// The app ends and starts again. The old one's network goes with it.
     fn restart(&mut self) {
         self.link.shut_down();
-        self.link = start(self.dir.path(), self.port, self.name, self.pace);
+        let (at, desk) = (self.dir.path(), self.desk.clone());
+        self.link = start_with(at, self.port, self.name, self.pace, find::at_home, desk);
     }
 
     fn at(&self) -> String {
@@ -163,6 +179,17 @@ fn start(home: &Path, port: u16, name: &str, pace: Pace) -> Link {
 }
 
 fn start_near(home: &Path, port: u16, name: &str, pace: Pace, near: fn(Ipv4Addr) -> bool) -> Link {
+    start_with(home, port, name, pace, near, None)
+}
+
+fn start_with(
+    home: &Path,
+    port: u16,
+    name: &str,
+    pace: Pace,
+    near: fn(Ipv4Addr) -> bool,
+    desk: Option<Desk>,
+) -> Link {
     Link::start(With {
         near,
         home: home.into(),
@@ -174,6 +201,7 @@ fn start_near(home: &Path, port: u16, name: &str, pace: Pace, near: fn(Ipv4Addr)
             Box::new(move || n.clone())
         },
         tools: Box::new(|| [("floor".to_owned(), "1.0.0".to_owned())].into()),
+        calls: desk.map(|d| Box::new(d) as _),
     })
 }
 
