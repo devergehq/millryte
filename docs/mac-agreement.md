@@ -563,13 +563,11 @@ write review-desk review release --review=
 | Command | Why |
 |---|---|
 | `serve` of all four | It opens a page on the other Mac. A joined Mac has the pages at its own ports |
-| `floor mcp`, `rulebook mcp`, `review-desk mcp` | They stay on the joined Mac as the agent's connection. Each call goes over by itself, as an agent tool |
+| `mcp` of all four | They stay on the joined Mac as the agent's connection. Each call goes over by itself, as an agent tool |
 | `review-desk db path`, `review-desk db version` | They tell where the store is. That is a path on the other Mac, and nothing an agent can use |
 | `review-desk harvest --from` | A folder of recorded answers, for tests. It would write made-up answers into the real record |
 | `drafting-desk --db` | It names a store by its path |
 | `drafting-desk linear refresh` without `--file`, with `--out` and `--workspace` | It makes a folder on the other Mac and prints commands with that Mac's paths. From a joined Mac: `linear show --area` names the tickets. Get them, and record them with `linear refresh --file` |
-
-**Drafting Desk has no agent tools** at 0.23.9, and its commands are all there is.
 
 **What runs with the other Mac's means.** `review-desk post` and `harvest` use `gh` and `git` there, with the login of that Mac. The rulebook starts the
 Floor there, and Review Desk the rulebook. `floor freeze`, `thaw`, `notices`, `close` and `reopen` are for the user or on the user's word. They are
@@ -581,12 +579,20 @@ allowed as on the Mac with the records, they hold for all Macs, and they decide 
 
 ### Agent tools
 
-All 36 of `agent-tools.txt` are allowed from a joined Mac: 19 of the Floor, 9 of the rulebook, 8 of Review Desk. That list was made so that none of
-them signs off, answers for the user or changes what the user decided, and **none of them reads or writes a file**. So there is nothing to mark. A tool
-that names a file later needs a mark in that list first.
+`agent-tools.txt` has 44 tools: 19 of the Floor, 9 of the rulebook, 8 of Drafting Desk and 8 of Review Desk. That list was made so that none of
+them signs off, answers for the user or changes what the user decided. **They are allowed from a joined Mac, except where one names a file or a folder**.
+The path would be one on the wrong Mac. The list marks such an argument, and the check goes by the mark:
 
-These change nothing in the store: `floor_guide`, `rulebook_for`, `rulebook_list`, `rulebook_show`, `rulebook_guide`, `review_find` and
-`review_read`, except that `review_read` with `messages` may note that they were read. All others are to be taken as `write`. The tools of the Floor also
+| Mark | What it is | From a joined Mac, until files can be sent |
+|---|---|---|
+| `=<`, `=<*` | A file or a folder that is read: `figures[].png` of `drafting_add`, `verify` of `drafting_export` | A call with this argument is refused: `file` |
+| `=>docs/desk/*` | A folder that is written to: `repo` of `drafting_export` | The whole tool is refused, also without the argument: `file` |
+
+A tool that names a file later needs its mark in that list first. A mark that cannot be read makes the whole list invalid.
+
+These change nothing in the store: `floor_guide`, `rulebook_for`, `rulebook_list`, `rulebook_show`, `rulebook_guide`, `drafting_find`,
+`drafting_read`, `review_find` and `review_read`, except that `review_read` with `messages` may note that they were read. `drafting_inbox` marks what it
+gives out as read, as `floor_inbox` does. All others are to be taken as `write`. The tools of the Floor also
 note that the agent was there.
 
 ### Changes on pages
@@ -654,7 +660,7 @@ Reading an inbox marks the messages as read, and then the answer can be lost for
 
 | | Which |
 |---|---|
-| **They mark messages as read** | `floor inbox`, `floor read`, `drafting-desk inbox`, and the agent tools `floor_inbox` and `floor_read` |
+| **They mark messages as read** | `floor inbox`, `floor read`, `drafting-desk inbox`, and the agent tools `floor_inbox`, `floor_read` and `drafting_inbox` |
 | **They ask for an inbox** | The same without the two that read one thread |
 
 1. Whoever gave the answer to the agent says so: the launcher when it has written the whole output without an error, the MCP process when it has written the reply. Not if the output was too large to send. It sends `{"got":{"number":"…"}}` over `calls.sock`, for the calls in the first row only, and the app
