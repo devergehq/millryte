@@ -40,6 +40,7 @@ pub trait Own: Send + Sync {
     fn put_back(&self, write: &mut dyn FnMut() -> bool) -> Result<(), String>;
 
     /// What `mac.json` and the disk say now, and whether nothing is left to do. `None`: this Mac uses its own records.
+    /// **It waits for nobody who moves them**: the link asks with its lock held, and `wanted` and `write` take that lock.
     fn now(&self) -> Option<(Old, bool)>;
 
     /// At a start, before anybody can join: deletes what was prepared for a join that came to nothing.

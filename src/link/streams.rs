@@ -674,23 +674,50 @@ mod tests {
         assert!(came >= 8 * u64::from(net::UNREAD), "no room again: {came}");
     }
 
-    #[test]
-    fn a_mac_that_comes_too_late_to_saving_does_not_join() {
-        let dir = tempfile::tempdir().unwrap();
-        let (link, _notes) = link(dir.path());
+    fn joins_studio(link: &Link) -> keep::Records {
         let host = "Studio.local".to_owned();
         link.0.lock().joining = Some(Joining::Looking {
             host: host.clone(),
             so_far: None,
         });
-        let records = keep::Records {
+        keep::Records {
             id: "aa".into(),
             name: "Studio".into(),
             host,
             last: None,
             removed: false,
             more: Default::default(),
-        };
+        }
+    }
+
+    /// The disk fails just after `mac.json` was replaced. Taken for a no, the other Mac would take this one off its list, and the next start
+    /// would find a joined Mac.
+    #[test]
+    fn a_first_join_counts_once_the_file_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, _notes) = link(dir.path());
+        let records = joins_studio(&link);
+        // Or writing the key would be what fails.
+        let (_, key) = keep::begin(dir.path(), "Mac").unwrap();
+        let c = connected();
+        let by = Instant::now() + Duration::from_secs(60);
+        keep::fails::NEXT.set(true);
+        let done = joined(&link.0, (0, by), &c.here, records, key);
+        assert!(!keep::fails::NEXT.get(), "nothing failed");
+        assert_eq!(done, Ok(()));
+        assert!(link.handle().joined());
+        let (role, _) = keep::role(dir.path()).unwrap().unwrap();
+        assert_eq!(role, Role::Joined);
+        c.rt.block_on(c.there.closed());
+        assert_eq!(net::closed(&c.there), Some(why::DONE));
+        link.shut_down();
+    }
+
+    #[test]
+    fn a_mac_that_comes_too_late_to_saving_does_not_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, _notes) = link(dir.path());
+        let records = joins_studio(&link);
         let (c, again) = (connected(), records.clone());
         let by = Instant::now() - Duration::from_millis(1);
         let done = joined(&link.0, (0, by), &c.here, records, Key::generate());
