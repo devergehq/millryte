@@ -288,6 +288,11 @@ pub fn this_mac(home: &Path) -> Result<Option<(String, String)>> {
     Ok(Some((b.id, b.name)))
 }
 
+/// Whether the file says exactly this.
+pub(super) fn is_saved(home: &Path, b: &Book) -> bool {
+    matches!(book(home), Ok(Some(there)) if there == *b)
+}
+
 fn fresh(key: &Key, name: &str) -> Book {
     Book {
         format: FORMAT,

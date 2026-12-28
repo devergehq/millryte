@@ -583,6 +583,8 @@ enum GivesUp {
     AnotherNumber,
     StopJoining,
     TimeIsUp,
+    /// Millryte is quit. Nobody sees its state any more, and its next start goes by the file.
+    Quits,
 }
 
 /// Laptop gives up at the moment when `hub` approves it: first a little before, and later with each round. It is on its way to join, and
@@ -604,6 +606,10 @@ fn gives_up_while_it_is_approved(mac: &Mac, hub: &Mac, how: GivesUp, round: u32)
         t.spawn(|| hub.link.answer(q.ticket, true));
         // Saving and the way over the network take a few milliseconds.
         std::thread::sleep(Duration::from_micros(700) * round);
+        if how == GivesUp::Quits {
+            mac.link.shut_down();
+            return None;
+        }
         Some(match how {
             GivesUp::AnotherNumber => mac.link.same_number(&q.number, false),
             _ => mac.link.stop_joining(),
@@ -615,8 +621,11 @@ fn gives_up_while_it_is_approved(mac: &Mac, hub: &Mac, how: GivesUp, round: u32)
     });
     // What is still on its way arrives.
     std::thread::sleep(Duration::from_millis(300));
-    let to = mac.link.status().and_then(|s| s.joined);
-    let joined = to.is_some_and(|j| j.name == hub.name && j.host == hub.at());
+    let file = std::fs::read(keep::file(mac.dir.path())).unwrap_or_default();
+    let file: Option<keep::Book> = serde_json::from_slice(&file).ok();
+    let joined = file
+        .and_then(|b| b.records)
+        .is_some_and(|r| r.name == hub.name && r.host == hub.at());
     match said {
         Some(Answered::Already(name)) => assert!(joined && name == hub.name, "{how:?} {round}"),
         // Before, it can have been joined to this very Mac.
@@ -637,6 +646,7 @@ fn each_way(rounds: u32, f: impl Fn(GivesUp, u32, Pace) + Sync) {
         t.spawn(move || (0..rounds).for_each(|n| f(GivesUp::AnotherNumber, n, PACE)));
         t.spawn(move || (0..rounds).for_each(|n| f(GivesUp::StopJoining, n, PACE)));
         t.spawn(move || (0..rounds.min(4)).for_each(|n| f(GivesUp::TimeIsUp, n, short)));
+        t.spawn(move || (0..rounds.max(8)).for_each(|n| f(GivesUp::Quits, n, PACE)));
     });
 }
 
@@ -657,10 +667,13 @@ fn giving_up_at_the_moment_of_the_approval_leaves_both_macs_agreed() {
 #[test]
 fn giving_up_a_second_join_to_the_same_mac_keeps_the_first() {
     each_way(4, |how, round, pace| {
-        let (mut hub, mac) = (Mac::new("Studio"), Mac::with("Laptop", pace));
+        let (mut hub, mut mac) = (Mac::new("Studio"), Mac::with("Laptop", pace));
         mac.joins(&hub);
         joins_while_the_old_link_comes_back(&mut hub, &mac, None);
         gives_up_while_it_is_approved(&mac, &hub, how, round);
+        if how == GivesUp::Quits {
+            mac.restart();
+        }
         assert_eq!(hub.now().macs.len(), 1, "{how:?} {round}");
         mac.state(LinkState::Connected);
     });
@@ -670,12 +683,15 @@ fn giving_up_a_second_join_to_the_same_mac_keeps_the_first() {
 fn giving_up_a_join_to_another_mac_keeps_the_link_to_the_first() {
     each_way(4, |how, round, pace| {
         let (mut old, new) = (Mac::new("Studio"), Mac::new("Mini"));
-        let mac = Mac::with("Laptop", pace);
+        let mut mac = Mac::with("Laptop", pace);
         mac.joins(&old);
         joins_while_the_old_link_comes_back(&mut old, &mac, Some(&new));
         let joined = gives_up_while_it_is_approved(&mac, &new, how, round);
         let has = |m: &Mac| m.link.status().is_some_and(|s| !s.macs.is_empty());
         assert_eq!((has(&new), has(&old)), (joined, !joined), "{how:?} {round}");
+        if how == GivesUp::Quits {
+            mac.restart();
+        }
         mac.state(LinkState::Connected);
     });
 }
@@ -1573,10 +1589,22 @@ fn while_the_tools_stop_for_the_first_mac_both_users_can_still_say_no() {
     assert!(!keep::file(mac.dir.path()).exists());
     none(&h);
 
-    // A tool does not stop.
+    // A tool does not stop. A second Mac waits behind the first one, and its question is gone by then: nothing stops for that.
     let mac = half(&h, &begins);
+    let other = Mac::new("Other");
+    other.link.join(&h.at()).unwrap();
+    let q = h.until("no second question", |s| {
+        s.asking.iter().find(|a| a.name == "Other").cloned()
+    });
+    h.link.answer(q.ticket, true);
+    other.same(true);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(h.link.answer(q.ticket, false), Answered::InTime);
     go.send(Err("a tool could not be stopped".into())).unwrap();
     assert!(matches!(mac.failed(), NotJoined::NotSaved(_)));
+    other.failed();
+    let again = begins.recv_timeout(Duration::from_secs(1));
+    assert!(again.is_err(), "the tools stop for nobody");
     none(&h);
     let why = h.now().wrong.unwrap();
     assert!(why.contains("a tool could not be stopped"), "{why}");

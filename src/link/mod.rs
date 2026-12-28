@@ -341,6 +341,8 @@ struct State {
     approved_by: Vec<(u64, String)>,
     /// The number that was compared when this Mac joined.
     joined_by: Option<String>,
+    /// Which Mac this one was joined to when the app began to end. The mode does not say it any more, and `mac.json` still does.
+    was_joined: Option<String>,
 }
 
 impl State {
@@ -348,6 +350,17 @@ impl State {
         match &self.mode {
             Mode::Known(b, _) | Mode::JoinAgain(b) => Some(b),
             _ => None,
+        }
+    }
+
+    /// The id of the Mac that this one is joined to, unless it was removed there.
+    fn joined_to(&self) -> Option<&str> {
+        match &self.mode {
+            Mode::Broken(_) => self.was_joined.as_deref(),
+            _ => {
+                let to = self.book()?.records.as_ref()?;
+                (!to.removed).then_some(to.id.as_str())
+            }
         }
     }
 
@@ -567,6 +580,7 @@ impl Link {
                 wrong: None,
                 approved_by: vec![],
                 joined_by: None,
+                was_joined: None,
             }),
             before: Mutex::new(None),
             runtime: OnceLock::new(),
@@ -611,6 +625,10 @@ impl Link {
             s.stop_link.take(),
         ];
         stops.iter().flatten().for_each(|stop| stop.notify_one());
+        // For a join that ends with this: see `goodbye`. Not if this is called again, when nobody knows it any more.
+        if let Some(to) = s.joined_to().map(str::to_owned) {
+            s.was_joined = Some(to);
+        }
         // Nothing starts again, and this Mac does not join another one while its tools end.
         s.mode = Mode::Broken("Millryte is ending".into());
         s.joining = None;
@@ -1013,6 +1031,52 @@ mod tests {
         assert_eq!(link.0.on_list(1), Err(wire::why::NOT_SAVED));
         assert_eq!(link.0.lock().lets(&other), Lets::NotApproved);
         link.shut_down();
+    }
+
+    /// Only the very list that was to be written counts. An older one can have the same Mac on it.
+    #[test]
+    fn an_older_list_on_the_disk_lets_nobody_in_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = Link::start(With {
+            home: dir.path().into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(BTreeMap::new),
+            still: at_once(),
+        });
+        let mac = |sign_off| keep::Mac {
+            id: wire::hex(Key::generate().public().as_bytes()),
+            name: "Laptop".into(),
+            sign_off,
+            more: Default::default(),
+        };
+        let (mut b, k) = keep::begin(dir.path(), "Mac").unwrap();
+        b.macs = vec![mac(false), mac(true)];
+        let (gone, stays) = (b.macs[0].id.clone(), b.macs[1].id.clone());
+        keep::save(dir.path(), &b).unwrap();
+        link.0.lock().mode = Mode::Known(Box::new(b), k);
+        let full = dir.path().join("mac.json.new");
+        std::fs::create_dir(&full).unwrap();
+
+        // It asks again, and nothing can be written. Its old entry may sign off, and the new one may not.
+        asks(&link, &stays);
+        assert_eq!(link.0.on_list(1), Err(wire::why::NOT_SAVED));
+        // The other one is removed, and the file still has it.
+        link.remove(&gone);
+        asks(&link, &stays);
+        assert_eq!(link.0.on_list(1), Err(wire::why::NOT_SAVED));
+        assert_eq!(link.0.lock().lets(&gone), Lets::NotApproved);
+        assert!(link.0.lock().unsaved);
+
+        // The app ends. The file has this Mac, and nothing begins again.
+        link.shut_down();
+        asks(&link, &stays);
+        assert_eq!(link.0.on_list(1), Err(wire::why::NOT_SAVED));
+        let s = link.0.lock();
+        assert!(matches!(s.mode, Mode::Broken(_)) && s.stop_listening.is_none());
     }
 
     #[test]

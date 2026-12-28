@@ -1,6 +1,6 @@
 //! The Mac with the records: listening, letting a Mac in, and removing it.
 
-use super::keep::{Found, Mac, Role};
+use super::keep::{Mac, Role};
 use super::net::Lets;
 use super::wire::{self, code, hex, why, Cut, Fit, Greeting, Line, Lines, SHORT};
 use super::{
@@ -361,10 +361,19 @@ impl Inner {
             if known() {
                 return self.on_list(ticket);
             }
-            if let Some(a) = self.lock().asked(ticket) {
-                a.until = a.until.max(now() + FIRST);
-                a.shown.waits_for_other = false;
-                a.shown.adding = true;
+            // It can have waited for another approval that failed. No tool stops for a question that is gone, or for a Mac that is.
+            let there = match self.lock().asked(ticket) {
+                Some(a) if conn.close_reason().is_none() => {
+                    a.until = a.until.max(now() + FIRST);
+                    a.shown.waits_for_other = false;
+                    a.shown.adding = true;
+                    true
+                }
+                _ => false,
+            };
+            if !there {
+                self.drop_question(ticket);
+                return Err(why::REFUSED);
             }
             let mut done = Err(why::REFUSED);
             let held = (self.with.still)(&mut || {
@@ -397,18 +406,24 @@ impl Inner {
             sign_off: false,
             more: serde_json::Map::new(),
         };
-        let id = mac.id.clone();
+        let mut new = None;
         let saved = s.keep(self, |b| {
             b.macs.retain(|m| m.id != mac.id);
             b.macs.push(mac);
+            new = Some(b.clone());
         });
-        // An error can come after the file has changed. Then this Mac would be told no, and be let in at the next start.
-        let saved = saved.or_else(|e| match keep::load(&self.with.home, &self.with.name) {
-            Ok(Found::Good(b, k)) if b.macs.iter().any(|m| m.id == id) => {
-                s.mode = Mode::Known(b, k);
-                Ok(())
+        // An error can come after the file has changed. Then this Mac would be told no, and be let in at the next start. Only the very list
+        // that was to be written counts. An older one can have this Mac too, and others that were removed since. While the app ends there
+        // is no new one, and nothing begins again.
+        let saved = saved.or_else(|e| {
+            let there = new.filter(|new| keep::is_saved(&self.with.home, new));
+            match (&mut s.mode, there) {
+                (Mode::Known(b, _), Some(new)) => {
+                    **b = new;
+                    Ok(())
+                }
+                _ => Err(e),
             }
-            _ => Err(e),
         });
         // One click lets one Mac join. Those that are on the screen already stay there.
         s.window = None;
