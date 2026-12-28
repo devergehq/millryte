@@ -340,6 +340,13 @@ impl Calls {
         Ok(sum.map(|sum| all.known_call(call, sum)))
     }
 
+    /// What became of this number, if it is there. Nothing is noted.
+    pub fn knows(&self, mac: &str, number: &str) -> Option<Became> {
+        let known = self.lock().known(mac, number);
+        // If it cannot be read, nobody knows.
+        known.unwrap_or(Some(Became::Unknown))
+    }
+
     /// Its tool is there and has not begun, with the update lock held. **After an error it must not begin.**
     pub fn started(&self, call: &Allowed, p: &Process) -> Result<(), Refused> {
         let mut all = self.lock();

@@ -7,15 +7,21 @@ use super::asks::wrong_with;
 pub use super::asks::LINE;
 use super::folder::Folder;
 use super::list::{How, Lists, Takes, Unlisted};
+use super::request::{announces_a_body, Asked, Header, READS};
 use serde::de::{Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// The longest that a call may wait for its start. An agent has given up by then.
 const START_WITHIN: u64 = 60;
 /// The files of one call: how many bytes together, and how many files.
 const FILES: (u64, usize) = (64 << 20, 1000);
+/// The folders that these are in.
+const FOLDERS: usize = 2000;
+/// The name of a file: how many bytes, and how many parts.
+const NAME: (usize, usize) = (1024, 16);
 
 /// The words for programs, part 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -112,6 +118,23 @@ pub struct Incoming {
     pub for_an_agent: bool,
     /// The paths for the arguments of an agent tool that are files, in their order.
     arguments: Vec<String>,
+}
+
+impl Incoming {
+    /// How many folders have to be made for it.
+    pub fn many_folders(&self) -> usize {
+        let mut all: BTreeSet<&str> = self.folders.iter().map(String::as_str).collect();
+        for (mut at, _) in self.files.iter().map(|(at, f)| (at.as_str(), f)) {
+            while let Some(end) = at.rfind('/') {
+                at = &at[..end];
+                // Then those that it is in are there, too.
+                if !all.insert(at) {
+                    break;
+                }
+            }
+        }
+        all.len()
+    }
 }
 
 /// A line: an object with one field, its kind, and what that has. **What a type does not name is passed over and never kept.** Read into
@@ -275,8 +298,20 @@ pub(super) fn kind(line: &[u8]) -> Option<String> {
     Some(line.0)
 }
 
+/// The number in a call, whatever else is wrong with it. `None` if there is none that can be one.
+pub(super) fn number_in(line: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Of {
+        number: String,
+    }
+    #[derive(Deserialize)]
+    struct Named(#[serde(deserialize_with = "object")] Of);
+    let Line(_, Named(of)) = serde_json::from_slice::<Line<Named>>(line).ok()?;
+    is_number(&of.number).then_some(of.number)
+}
+
 /// What the other Mac says about its agent. A claim. If it names a Mac, that is not even read.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 struct From {
     project: Option<String>,
     workspace: Option<String>,
@@ -390,6 +425,37 @@ fn sum(tool: &str, what: &What, all: &Incoming, sums: &[String]) -> String {
     crate::update::release::sha256_of(all.as_bytes()).expect("it is in memory")
 }
 
+/// A page that may be read. Nothing else is asked of a tool for another Mac that only wants to read.
+#[derive(Debug)]
+pub struct Reading {
+    tool: &'static str,
+    asked: Asked,
+    caller: String,
+}
+
+impl Reading {
+    pub fn tool(&self) -> &'static str {
+        self.tool
+    }
+    pub fn asked(&self) -> &Asked {
+        &self.asked
+    }
+    /// For `Millryte-Caller`, part 2.
+    pub fn caller(&self) -> &str {
+        &self.caller
+    }
+}
+
+#[derive(Deserialize)]
+struct Page {
+    tool: String,
+    method: String,
+    path: String,
+    headers: Vec<Header>,
+    #[serde(default)]
+    files: Vec<IgnoredAny>,
+}
+
 /// The call, its tool, what is to be run, whether that waits, and what comes along.
 type Looked = (Call, &'static str, What, bool, Incoming);
 
@@ -468,14 +534,36 @@ impl<A: Approved> Check<'_, A> {
                 folder,
             };
             let lost = note(&allowed)?;
-            allowed.caller = caller(mac, approved, &call, &lost);
+            allowed.caller = caller(mac, approved, &call.from, Some(&call.number), &lost);
             Ok(allowed)
         });
         noted.unwrap_or_else(|| Err(not_approved().into()))
     }
 
-    /// Steps 1 to 4, as far as the line says it.
-    fn look(&self, mac: &str, line: &[u8]) -> Result<Looked, Refused> {
+    /// A page to read. It has no number, and nothing is noted.
+    pub fn page(&self, mac: &str, line: &[u8]) -> Result<Reading, Refused> {
+        self.known(mac)?;
+        #[derive(Deserialize)]
+        struct Named(#[serde(deserialize_with = "object")] Page);
+        let Line(_, Named(page)) = serde_json::from_slice::<Line<Named>>(line)
+            .map_err(|_| malformed("The request for a page cannot be read"))?;
+        let tool = tool_named(&page.tool)?;
+        if announces_a_body(&page.headers) || !page.files.is_empty() {
+            return Err(malformed("Something is sent along with a page to read"));
+        }
+        let asked = Asked::of(&READS, &page.method, page.path, page.headers).map_err(malformed)?;
+        // The name and the right to sign off are those of this moment. No agent has asked.
+        let caller = |approved: &Mac| caller(mac, approved, &From::default(), None, &[]);
+        let caller = self.macs.while_approved(mac, caller);
+        Ok(Reading {
+            tool,
+            asked,
+            caller: caller.ok_or_else(not_approved)?,
+        })
+    }
+
+    /// Step 1, before anything that it says is read.
+    fn known(&self, mac: &str) -> Result<(), Refused> {
         // A tool refuses an id of another form, and one of this Mac in a call that was not made here. So no such object is made.
         if !is_id(self.me) {
             return Err(Refused::new(Code::Unavailable, "This Mac has no id"));
@@ -484,15 +572,18 @@ impl<A: Approved> Check<'_, A> {
             return Err(not_approved());
         }
 
-        // 1. Before anything that it says is read.
         self.macs
             .while_approved(mac, |_| ())
-            .ok_or_else(not_approved)?;
+            .ok_or_else(not_approved)
+    }
+
+    /// Steps 1 to 4.
+    fn look(&self, mac: &str, line: &[u8]) -> Result<Looked, Refused> {
+        self.known(mac)?;
 
         // 2. It can be read, and all of it is on the list.
         let mut call = read(line)?;
-        let tool = super::list::tool_named(&call.tool)
-            .ok_or_else(|| Refused::new(Code::NotAllowed, "There is no such tool"))?;
+        let tool = tool_named(&call.tool)?;
         let mut incoming = Incoming {
             start_within: call.start_within.min(START_WITHIN),
             ..Incoming::default()
@@ -512,6 +603,10 @@ impl<A: Approved> Check<'_, A> {
                 ))
             }
         };
+        if incoming.many_folders() > FOLDERS {
+            let why = "The files of this call are in more than 2,000 folders, and no more can be made at once";
+            return Err(Refused::new(Code::TooLarge, why));
+        }
         Ok((call, tool, what, waits, incoming))
     }
 
@@ -677,6 +772,11 @@ impl<A: Approved> Check<'_, A> {
     }
 }
 
+fn tool_named(name: &str) -> Result<&'static str, Refused> {
+    super::list::tool_named(name)
+        .ok_or_else(|| Refused::new(Code::NotAllowed, "There is no such tool"))
+}
+
 fn is_hex(s: &str, long: usize) -> bool {
     s.len() == long && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -745,10 +845,11 @@ impl Files<'_> {
     }
 }
 
-/// One or more plain parts with `/` between them. So it can only be inside the folder that it is put in.
+/// One or more plain parts with `/` between them, and not too many. So it can only be inside the folder that it is put in.
 fn can_be_a_name(name: &str) -> bool {
     let plain = |part: &str| !["", ".", ".."].contains(&part) && !part.contains(char::is_control);
-    name.split('/').all(plain)
+    let (bytes, parts) = NAME;
+    name.len() <= bytes && name.split('/').count() <= parts && name.split('/').all(plain)
 }
 
 /// A path as a text comes from a launcher that cannot send files yet.
@@ -808,8 +909,7 @@ fn agent(from: &From) -> Option<String> {
 }
 
 /// Part 2. Whatever came that calls itself this is gone by now: only the fields of [`From`] were read.
-fn caller(mac: &str, approved: &Mac, call: &Call, lost: &[String]) -> String {
-    let from = &call.from;
+fn caller(mac: &str, approved: &Mac, from: &From, number: Option<&str>, lost: &[String]) -> String {
     json!({
         "format": 1,
         "mac": mac,
@@ -820,7 +920,7 @@ fn caller(mac: &str, approved: &Mac, call: &Call, lost: &[String]) -> String {
         "session": some(&from.session),
         "agent": { "floor": some(&from.agent.floor), "rulebook": some(&from.agent.rulebook) },
         "sign_off": approved.sign_off,
-        "call": call.number,
+        "call": number,
         "lost": lost,
     })
     .to_string()
@@ -915,6 +1015,120 @@ mod tests {
             What::Command(words) => words,
             other => panic!("{other:?}"),
         }
+    }
+
+    fn page(tool: &str, method: &str, path: &str, headers: Value) -> Value {
+        json!({ "tool": tool, "method": method, "path": path, "headers": headers })
+    }
+
+    fn read_with(macs: &Macs, mac: &str, line: &str) -> Result<Reading, Refused> {
+        let lists = Lists::built_in();
+        let me = TOWER;
+        Check { lists, me, macs }.page(mac, line.as_bytes())
+    }
+
+    fn read_page(page: Value) -> Result<Reading, Refused> {
+        read_with(&macs(), LAPTOP, &json!({ "page": page }).to_string())
+    }
+
+    #[test]
+    fn a_page_is_read_as_the_mac_whose_key_it_is() {
+        let headers = json!([
+            ["Cookie", "a=1"],
+            ["Millryte-Caller", "{\"sign_off\":true}"]
+        ]);
+        let mut asks = page("floor", "GET", "/wall?a=1", headers);
+        // Nobody asks for these. They count for nothing.
+        asks["from"] = json!({ "project": "bakery" });
+        asks["mac"] = json!(TOWER);
+        let r = read_page(asks).unwrap();
+        assert_eq!((r.tool(), r.asked().method()), ("floor", "GET"));
+        let caller: Value = serde_json::from_str(r.caller()).unwrap();
+        assert_eq!(
+            caller,
+            json!({ "format": 1, "mac": LAPTOP, "mac_name": "Laptop", "here": false, "project": null, "workspace": null,
+                "session": null, "agent": { "floor": null, "rulebook": null }, "sign_off": false, "call": null, "lost": [] })
+        );
+        let head = r.asked().head("h:1", r.caller(), None);
+        assert_eq!(head.matches("Millryte-Caller").count(), 1);
+        assert!(!head.contains("\"sign_off\":true") && head.contains("Cookie: a=1\r\n"));
+    }
+
+    #[test]
+    fn what_would_not_only_read_a_page_is_refused() {
+        let code = |p: Value| read_page(p).unwrap_err().code;
+        let none = json!([]);
+        let floor = |method, path| page("floor", method, path, json!([]));
+        for bad in [
+            floor("POST", "/close"),
+            floor("get", "/"),
+            floor("GET / HTTP/1.1\r\n\r\nPOST", "/close"),
+            floor("GET", "/ HTTP/1.1\r\nHost: a\r\n\r\nPOST /close"),
+            floor("GET", "//a"),
+            floor("GET", "/a%2Fb"),
+            page("floor", "GET", "/", json!([["a\r\nb", "c"]])),
+            page(
+                "floor",
+                "GET",
+                "/",
+                json!([["a", "b\r\n\r\nPOST /close HTTP/1.1"]]),
+            ),
+            page("floor", "GET", "/", json!([["a"]])),
+            page("floor", "GET", "/", json!([["a", "b", "c"]])),
+            page("floor", "GET", "/", json!([["a", 1]])),
+            page("floor", "GET", "/", json!([["Content-Length", "4"]])),
+            page(
+                "floor",
+                "GET",
+                "/",
+                json!([["transfer-encoding", "chunked"]]),
+            ),
+            page("floor", "GET", "/", json!({ "a": "b" })),
+            json!(["floor", "GET", "/", []]),
+            json!({ "tool": "floor", "method": "GET", "path": "/" }),
+            json!(null),
+        ] {
+            assert_eq!(code(bad.clone()), Code::Malformed, "{bad}");
+        }
+        let mut body = floor("GET", "/");
+        body["files"] = json!([{ "name": "body", "size": 1 }]);
+        assert_eq!(code(body), Code::Malformed);
+        assert_eq!(
+            code(page("bash", "GET", "/", none.clone())),
+            Code::NotAllowed
+        );
+        // The last of two could be another one for the next reader.
+        let twice =
+            r#"{"page":{"tool":"floor","method":"GET","path":"/a","path":"/b","headers":[]}}"#;
+        let said = read_with(&macs(), LAPTOP, twice).unwrap_err();
+        assert_eq!(said.code, Code::Malformed);
+        // Nothing of what was sent is in the message, also if it is not even the right JSON.
+        for bad in [
+            floor("GET", "/a b?secret"),
+            page("floor", "GET", "/", json!("secret")),
+            page("floor", "GET", "/", json!([["secret"]])),
+            page("floor", "secret", "/", none.clone()),
+        ] {
+            let said = read_page(bad).unwrap_err();
+            assert!(!said.text.contains("secret"), "{}", said.text);
+        }
+    }
+
+    #[test]
+    fn a_mac_that_is_not_approved_reads_nothing() {
+        let line = json!({ "page": page("floor", "GET", "/", json!([])) }).to_string();
+        for mac in [TOWER, "x", &"0".repeat(64)] {
+            let said = read_with(&macs(), mac, &line).unwrap_err();
+            assert_eq!(said.code, Code::NotApproved);
+        }
+        // It hears nothing else, whatever it says.
+        let said = read_with(&macs(), "x", "no json").unwrap_err();
+        assert_eq!(said.code, Code::NotApproved);
+        // Removed between the two looks.
+        let mut all = macs();
+        all.then = Some((2, None));
+        let said = read_with(&all, LAPTOP, &line).unwrap_err();
+        assert_eq!(said.code, Code::NotApproved);
     }
 
     #[test]
@@ -1211,6 +1425,42 @@ mod tests {
         }
         let large = json!([file("a.png", (64 << 20) + 1)]);
         refused(figures(png, large), Code::TooLarge);
+    }
+
+    /// Looked at in the line, before anything is made.
+    #[test]
+    fn a_call_makes_only_so_many_folders() {
+        let deep = |n: usize| format!("{}a", "a/".repeat(n - 1));
+        let evidence = |names: Vec<String>| {
+            let mut all = vec![file("a", 1)];
+            all.extend(names.iter().map(|n| file(n, 0)));
+            let which: Vec<usize> = (1..all.len()).collect();
+            let args = json!([["--review", "7"], ["--file", { "file": 0 }], ["--dir", { "files": which }]]);
+            with("review-desk", "evidence put", args, json!(all))
+        };
+        assert!(ask(evidence(vec![deep(NAME.1)])).is_ok());
+        refused(evidence(vec![deep(NAME.1 + 1)]), Code::File);
+        assert!(ask(evidence(vec!["a".repeat(NAME.0)])).is_ok());
+        refused(evidence(vec!["a".repeat(NAME.0 + 1)]), Code::File);
+        // 0 and 1 are the folders of the two arguments.
+        let names = |n: usize| -> Vec<String> {
+            let two = |i| format!("{i}/x/f");
+            (0..n).map(two).collect()
+        };
+        assert!(ask(evidence(names(FOLDERS / 2 - 1))).is_ok());
+        refused(evidence(names(FOLDERS / 2)), Code::TooLarge);
+        // Files that share a folder do not count it twice.
+        assert!(ask(evidence((0..999).map(|n| format!("x/y/{n}")).collect())).is_ok());
+        // Arguments without a file in them have a folder, too.
+        let mut args = vec![json!(["--review", "7"]), json!(["--file", { "file": 0 }])];
+        args.extend((0..FOLDERS).map(|_| json!(["--dir", { "files": [] }])));
+        let call = with(
+            "review-desk",
+            "evidence put",
+            json!(args),
+            json!([file("a", 1)]),
+        );
+        refused(call, Code::TooLarge);
     }
 
     #[test]

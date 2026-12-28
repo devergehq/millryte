@@ -31,6 +31,7 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
         // What this app was built with is nearly always the same, and the other Mac looks at everything itself.
         let theirs = text.as_deref().and_then(|t| Lists::read(t, "").ok());
         let lists = theirs.as_ref().unwrap_or_else(|| Lists::built_in());
+        let mut last = older as fn(&str, &[String], &Mac, Said) -> Said;
         let (said, unread) = match apart(lists, name, &args) {
             Ok(Words::Here) => {
                 let held = held.take().unwrap_or_else(|| {
@@ -89,11 +90,16 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
                 }
             }
             Err(Not::Wrong(why)) => (far::wrong_words(format!("{why}. Nothing was done.")), true),
+            Err(Not::Unknown(why)) => {
+                // This Mac is the older one, or the other list is not to be trusted. Neither is to be updated over there.
+                last = |_, _, _, said| said;
+                (far::not_listed(format!("{why}. Nothing was done.")), true)
+            }
             Err(Not::Listed(why)) => (far::not_listed(format!("{why}. Nothing was done.")), true),
         };
         // Nothing was done so far. Perhaps the other Mac has another list by now.
         if fresh {
-            fail(name, &args, &older(name, &args, there, said))
+            fail(name, &args, &last(name, &args, there, said))
         }
         fresh = true;
         drop(held.take());
@@ -104,7 +110,7 @@ pub fn run(name: &str, home: &Path, there: &Mac, held: (Lock, u64), start: Insta
                 text = Some(new);
             }
             // The same, or none that can be read.
-            Ok(_) => fail(name, &args, &older(name, &args, there, said)),
+            Ok(_) => fail(name, &args, &last(name, &args, there, said)),
             // Whoever cannot reach the other Mac hears that, and not what an old list says.
             Err(e) => fail(name, &args, if unread { &e } else { &said }),
         }

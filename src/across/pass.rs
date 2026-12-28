@@ -2,9 +2,11 @@
 //!
 //! The launcher and the MCP process know the number of their call and ask again after a break. Here every connection is one stream, and
 //! nothing in it is changed. One thing is added: when the program is gone, the other Mac is told that nobody waits any more.
+//!
+//! **Only what is for agents is passed on**, by a fixed list: [`for_agents`]. Pages and sign-ins are for the browser and the menu.
 
 use super::calls::steady;
-use super::check::{Refused, LINE};
+use super::check::{object, Code, Line, Refused, LINE};
 use super::link::{Road, Socket};
 use crate::link::speaks::{self, fits, Fit, SPEAKS};
 use serde::de::IgnoredAny;
@@ -90,6 +92,9 @@ fn one(c: UnixStream, hello: &Hello, road: &dyn Road) -> Option<()> {
         return None;
     }
     let first = line(&mut from, LINE as u64 + 1)?;
+    if let Err(why) = for_agents(&first) {
+        return refuse(&c, &why);
+    }
     // The age in it counts from here. All that follows can take long.
     let came = steady();
     let mut far = match road.open() {
@@ -143,6 +148,32 @@ fn one(c: UnixStream, hello: &Hello, road: &dyn Road) -> Option<()> {
         }
     });
     Some(())
+}
+
+/// Whether a program at `calls.sock` may say this. The other Mac looks at everything again, but it cannot see who has asked here.
+fn for_agents(line: &[u8]) -> std::result::Result<(), Refused> {
+    #[derive(Deserialize)]
+    struct Of {
+        kind: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Named(#[serde(deserialize_with = "object")] Of);
+    let read = serde_json::from_slice::<Line<Named>>(line);
+    let Line(kind, Named(of)) = read.map_err(|_| {
+        let why = "This cannot be read, so it was not passed on";
+        Refused::new(Code::Malformed, why)
+    })?;
+    match (&*kind, of.kind.as_deref()) {
+        ("ask" | "stop" | "got" | "list", _) | ("call", Some("command" | "tool")) => Ok(()),
+        ("page" | "sign_in", _) | ("call", Some("page")) => {
+            let why = "Pages and sign-ins cannot be asked for by a command";
+            Err(Refused::new(Code::NotAllowed, why))
+        }
+        _ => {
+            let why = "This kind of exchange is not passed on from here";
+            Err(Refused::new(Code::UnknownKind, why))
+        }
+    }
 }
 
 /// With its end. `None` if it is longer, or cut off.
@@ -707,7 +738,7 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             let road = Arc::new(Quick(before, limits.clone()));
             serve(home.path(), Arc::new(hello), road).unwrap();
-            let call = json!({ "x": {} });
+            let call = json!({ "list": {} });
             assert_eq!(
                 rest(send(&home, &format!("fits\n{call}\nmore"))),
                 said,
@@ -717,12 +748,36 @@ mod tests {
         }
     }
 
+    /// It could take an error while it writes for a break, and not look at the answer.
+    #[test]
+    fn a_program_can_say_everything_although_it_was_refused_already() {
+        let home = tempfile::tempdir().unwrap();
+        let road = Arc::new(Quick("more", Arc::default()));
+        serve(home.path(), Arc::new(hello), road).unwrap();
+        let mut c = UnixStream::connect(home.path().join("calls.sock")).unwrap();
+        c.write_all(
+            format!(
+                "fits\n{}\n",
+                json!({ "call": { "kind": "command", "number": number_of(1) } })
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let piece = [b'a'; 64 * 1024];
+        for n in 0..64 {
+            let said = c.write_all(&piece);
+            assert!(said.is_ok(), "piece {n}: {said:?}");
+        }
+        c.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(rest(c), "ours\nearly\n");
+    }
+
     #[test]
     fn no_more_is_passed_on_than_a_call_may_have() {
         let (home, heard) = ear();
         let send = |more: u64| {
             let mut c = UnixStream::connect(home.path().join("calls.sock")).unwrap();
-            c.write_all(format!("fits\n{}\n", json!({ "x": {} })).as_bytes())
+            c.write_all(format!("fits\n{}\n", json!({ "list": {} })).as_bytes())
                 .unwrap();
             let _ = std::io::copy(&mut std::io::repeat(b'a').take(BYTES + more), &mut c);
             let _ = c.shutdown(Shutdown::Write);
@@ -753,6 +808,58 @@ mod tests {
         println!("{each} files for each command that waits");
         assert!(each <= 4);
         drop(all);
+    }
+
+    #[test]
+    fn only_what_is_for_agents_is_passed_on() {
+        joined!(p, link, home);
+        let send = |line: &str| {
+            let said = rest(send(&home, &format!("fits\n{line}\n")));
+            let said = said.lines().nth(1).expect("an answer").to_owned();
+            serde_json::from_str::<Value>(&said).unwrap()["refused"]["code"].take()
+        };
+        let kind = |kind: Value| {
+            let mut call = say(1, "echo a");
+            call["call"]["kind"] = kind;
+            call.to_string()
+        };
+        let page =
+            json!({ "page": { "tool": "floor", "method": "GET", "path": "/", "headers": [] } });
+        for (line, code) in [
+            (r#"{"sign_in":{"tool":"floor"}}"#.into(), "not_allowed"),
+            (r#"{"sign\u005fin":{"tool":"floor"}}"#.into(), "not_allowed"),
+            (page.to_string(), "not_allowed"),
+            (kind(json!("page")), "not_allowed"),
+            (kind(json!("other")), "unknown_kind"),
+            (kind(json!(null)), "unknown_kind"),
+            (json!({ "sessions": {} }).to_string(), "unknown_kind"),
+            (json!({ "hello": {} }).to_string(), "unknown_kind"),
+            // What the next reader could take for something else.
+            (
+                r#"{"list":{},"sign_in":{"tool":"floor"}}"#.into(),
+                "malformed",
+            ),
+            (
+                r#"{"call":{"kind":"command","kind":"page"}}"#.into(),
+                "malformed",
+            ),
+            (r#"{"call":["page"]}"#.into(), "malformed"),
+            (kind(json!(1)), "malformed"),
+            ("[]".into(), "malformed"),
+            ("no json".into(), "malformed"),
+        ] {
+            assert_eq!(send(&line), code, "{line}");
+        }
+        assert_eq!((link.opened(), p.starts()), (0, 0));
+        // The five that are.
+        let of = |n| json!({ "number": number_of(n), "age": 1 });
+        assert_eq!(send(&say(1, "echo a").to_string()), Value::Null);
+        for kind in ["ask", "stop", "got"] {
+            assert_eq!(send(&json!({ kind: of(1) }).to_string()), Value::Null);
+        }
+        assert_eq!((link.opened(), p.starts()), (4, 1));
+        // Not sent: its answer would start the servers of the tools.
+        assert_eq!(for_agents(br#"{"list":{}}"#), Ok(()));
     }
 
     #[test]

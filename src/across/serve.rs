@@ -8,6 +8,7 @@ use super::check::{
 };
 use super::link::{Answers, Stream};
 use super::list::Lists;
+use super::pages::{Pages, Site};
 use super::run::Runner;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -39,6 +40,7 @@ pub struct Records<A> {
     large: Mutex<BTreeMap<String, usize>>,
     /// Bytes that calls take, by their Mac.
     held: Mutex<BTreeMap<String, usize>>,
+    pub(super) pages: Pages,
 }
 
 /// All files of a command have to be there after so long: a quarter of an hour, in which 64 MB arrive at 0.6 Mbit/s. **It is not what ends one
@@ -80,14 +82,14 @@ fn too_slow_for_an_agent() -> Refused {
 pub(super) type Reader = BufReader<Box<dyn Stream>>;
 
 /// So much of what one Mac may have here at once: places for a long line, or bytes. Given back when it is dropped, at the end of the call.
-struct Share<'a> {
+pub(super) struct Share<'a> {
     of_all: &'a Mutex<BTreeMap<String, usize>>,
     mac: &'a str,
     n: usize,
 }
 
 impl<'a> Share<'a> {
-    fn of(
+    pub(super) fn of(
         of_all: &'a Mutex<BTreeMap<String, usize>>,
         mac: &'a str,
         n: usize,
@@ -201,7 +203,19 @@ impl<A: Approved + Sync> Records<A> {
             listeners: Mutex::default(),
             large: Mutex::default(),
             held: Mutex::default(),
+            pages: Pages::default(),
         }
+    }
+
+    /// With the pages of these tools. Without them, every `page` is refused.
+    pub fn showing(mut self, site: Option<Arc<dyn Site>>) -> Records<A> {
+        self.pages.site = site;
+        self
+    }
+
+    /// This connection has not ended yet.
+    pub(super) fn is_there(&self, connection: u64) -> bool {
+        self.listeners().connections.contains(&connection)
     }
 
     /// Answers one stream of this connection, of which nothing was read yet. **A call runs to its end whatever becomes of the stream.**
@@ -243,6 +257,9 @@ impl<A: Approved + Sync> Records<A> {
         }
         // Only its kind is looked at here. The check reads a call itself.
         let said = match check::kind(&line) {
+            Some(kind) if kind == "page" => {
+                return self.page(mac, connection, line, stream.get_mut().as_mut())
+            }
             Some(kind) if kind != "call" => self.other(mac, &kind, line, connection),
             _ => return self.call(mac, line, (came, connection), &mut stream),
         };
@@ -306,6 +323,18 @@ impl<A: Approved + Sync> Records<A> {
         self.listeners.lock().unwrap()
     }
 
+    /// **A number that is known gets its own answer, whatever is wrong with this call:** it can have run before, and then nobody may hear that
+    /// nothing was done.
+    fn refuse(&self, mac: &str, line: &[u8], stream: &mut Reader, r: Refused) {
+        let number = check::number_in(line).filter(|_| r.code != Code::NotApproved);
+        let known = number.and_then(|n| Some((self.runner.calls.knows(mac, &n)?, n)));
+        let said = match known {
+            Some((became, number)) => self.answer(mac, &number, became),
+            None => (json!({ "refused": r }), None),
+        };
+        self.send(mac, stream, said);
+    }
+
     fn call(&self, mac: &str, line: Vec<u8>, (came, connection): (i64, u64), stream: &mut Reader) {
         let refused = |r: Refused| (json!({ "refused": r }), None);
         // The check looks again, and as one step with noting the call. A Mac that is not approved hears nothing else.
@@ -315,16 +344,16 @@ impl<A: Approved + Sync> Records<A> {
         // Before anything is made of it. Without a weight it goes no further.
         let takes = match check::weight(&line) {
             Ok(takes) => takes,
-            Err(r) => return self.send(mac, stream, refused(r)),
+            Err(r) => return self.refuse(mac, &line, stream, r),
         };
         if takes > READ {
             let why = "The call has too many small parts, and is too large with them";
-            return self.send(mac, stream, refused(Refused::new(Code::TooLarge, why)));
+            return self.refuse(mac, &line, stream, Refused::new(Code::TooLarge, why));
         }
         let Some(_held) = Share::of(&self.held, mac, takes, HELD) else {
             let why =
                 "The calls of this Mac that run there are too large together. Try again later";
-            return self.send(mac, stream, refused(Refused::new(Code::Unavailable, why)));
+            return self.refuse(mac, &line, stream, Refused::new(Code::Unavailable, why));
         };
         let check = Check {
             lists: Lists::built_in(),
@@ -336,36 +365,45 @@ impl<A: Approved + Sync> Records<A> {
         let ready = Cell::new(came);
         let bring = |all: &Incoming| {
             let folders = &self.runner.folders;
-            if all.for_an_agent && !all.files.is_empty() {
+            let agent = all.for_an_agent && !all.files.is_empty();
+            let folder = if agent {
                 let until = came + all.start_within as i64 * 1000;
                 let mut from = InTime {
                     from: stream,
                     until,
                 };
                 let folder = folders.bring(mac, all, &mut from, until);
-                return folder.map_err(|r| match r.code {
+                folder.map_err(|r| match r.code {
                     Code::Updating => too_slow_for_an_agent(),
                     _ => r,
-                });
-            }
-            let until = steady() + FILES.as_millis() as i64;
-            let folder = folders.bring(mac, all, stream, until)?;
-            if !all.files.is_empty() {
+                })
+            } else {
+                let until = steady() + FILES.as_millis() as i64;
+                folders.bring(mac, all, stream, until)
+            };
+            let folder = folder?;
+            if !agent && !all.files.is_empty() {
                 ready.set(steady());
             }
             Ok(folder)
         };
-        let call = check.call(mac, &line, bring, |a| self.runner.note(a));
-        // It can run for hours.
-        drop(line);
+        // Where it is noted, its number is looked up by itself.
+        let looked = Cell::new(false);
+        let call = check.call(mac, &line, bring, |a| {
+            looked.set(true);
+            self.runner.note(a)
+        });
         let call = match call {
             Ok(call) => call,
-            Err(No::Refused(r)) => return self.send(mac, stream, refused(r)),
+            Err(No::Refused(r)) if looked.get() => return self.send(mac, stream, refused(r)),
+            Err(No::Refused(r)) => return self.refuse(mac, &line, stream, r),
             // As if it had asked.
             Err(No::Known(number, became)) => {
                 return self.send(mac, stream, self.answer(mac, &number, became))
             }
         };
+        // It can run for hours.
+        drop(line);
         let key = (mac.to_string(), call.number().to_string());
         self.listeners().runs(&key, connection);
         let ready = ready.get();
@@ -445,7 +483,7 @@ impl<A: Approved + Sync> Records<A> {
                 let agents = self.runner.offers(Lists::built_in());
                 json!({ "list": { "commands": commands, "pages": pages, "agents": agents } })
             }
-            // To read a page and to sign in: DEV-1998. Also whatever a newer Millryte has.
+            // To sign in: DEV-1998. Also whatever a newer Millryte has.
             _ => {
                 let why = "This kind of exchange is not known there";
                 return Err(Refused::new(Code::UnknownKind, why));
@@ -462,7 +500,9 @@ impl<A: Approved + Sync> Records<A> {
 
     /// Said by the link. Its streams have nobody at the other end any more.
     pub fn broke(&self, connection: u64) {
+        // First, so that a page that begins now sees it: it is noted before it looks. No test can hit that moment.
         self.listeners().broke(connection);
+        self.pages.broke(connection);
         self.runner.calls.look_again();
     }
 
@@ -607,19 +647,23 @@ pub(super) mod tests {
 
     impl Place {
         pub(in crate::across) fn new() -> Place {
-            Place::of(runner())
+            Place::of(runner(), None)
         }
 
         fn with_a_desk() -> Place {
-            Place::of(runner_with_a_desk())
+            Place::of(runner_with_a_desk(), None)
         }
 
-        fn of((dir, r): (tempfile::TempDir, Runner)) -> Place {
+        pub(in crate::across) fn showing(site: impl Site + 'static) -> Place {
+            Place::of(runner(), Some(Arc::new(site)))
+        }
+
+        fn of((dir, r): (tempfile::TempDir, Runner), site: Option<Arc<dyn Site>>) -> Place {
             let macs = Macs(Mutex::new(vec![LAPTOP, DESK]));
             Place {
                 dir,
                 records: {
-                    let records = Records::new(r, macs, TOWER.into());
+                    let records = Records::new(r, macs, TOWER.into()).showing(site);
                     records.connected(1);
                     records.connected(2);
                     Arc::new(records)
@@ -643,7 +687,7 @@ pub(super) mod tests {
         }
 
         /// The stand-in for the link: the end of the other Mac.
-        fn open(&self, mac: &'static str) -> UnixStream {
+        pub(in crate::across) fn open(&self, mac: &'static str) -> UnixStream {
             let (ours, theirs) = UnixStream::pair().unwrap();
             let records = self.records.clone();
             let connection = self.connections.lock().unwrap()[mac];
@@ -692,6 +736,9 @@ pub(super) mod tests {
                 assert!(start.elapsed() < Duration::from_secs(20));
                 std::thread::sleep(Duration::from_millis(5));
             }
+        }
+        pub(in crate::across) fn removes_all(&self) {
+            self.records.macs.0.lock().unwrap().clear();
         }
         pub(in crate::across) fn write(&self, name: &str, text: &str) {
             std::fs::write(self.dir.path().join(name), text).unwrap();
@@ -779,6 +826,52 @@ pub(super) mod tests {
         assert_eq!(p.starts(), 0);
     }
 
+    /// Whatever is in the way of its files the second time.
+    #[test]
+    fn a_call_that_ran_and_comes_again_never_hears_that_nothing_was_done() {
+        let p = Place::with_a_desk();
+        let line = |n| {
+            let mut call = command(
+                n,
+                "brief put",
+                json!([["--review", "7"], ["--file", { "file": 0 }]]),
+            );
+            call["call"]["tool"] = json!("review-desk");
+            call["call"]["files"] = json!([{ "name": "a.md", "size": 4, "modified": 1 }]);
+            format!("{call}\n")
+        };
+        let said = |n, bytes: &str| {
+            let all = p.raw(LAPTOP, format!("{}{bytes}", line(n)).as_bytes());
+            let end = all.iter().position(|b| *b == b'\n').unwrap();
+            serde_json::from_slice::<Value>(&all[..end]).unwrap()
+        };
+        assert_eq!(said(1, "text")["answer"]["state"], "ended");
+        // This time not all of it arrives.
+        assert_eq!(said(1, "te")["answer"]["state"], "ended");
+        // One that never ran does hear so, and it is not known after that.
+        let no = said(2, "te");
+        let text = no["refused"]["text"].as_str().unwrap();
+        assert!(text.ends_with("Nothing was done."), "{no}");
+        assert_eq!(said(2, "text")["answer"]["state"], "ended");
+        // Nor with any other refusal: one that is not on the list, one that cannot be read, or while there is no room for it.
+        let mut call = command(1, "nowhere", json!([]));
+        assert_eq!(p.ask(call.clone()).0["answer"]["state"], "ended");
+        call["call"]["kind"] = json!("nothing");
+        assert_eq!(p.ask(call).0["answer"]["state"], "ended");
+        let full = Share::of(&p.records.held, LAPTOP, HELD, HELD).unwrap();
+        assert_eq!(said(1, "text")["answer"]["state"], "ended");
+        assert_eq!(said(3, "text")["refused"]["code"], "unavailable");
+        drop(full);
+        // It is another Mac's number.
+        assert_eq!(
+            p.ask_as(DESK, command(1, "nowhere", json!([]))).0["refused"]["code"],
+            "not_allowed"
+        );
+        // With other contents it is another call.
+        assert_eq!(said(1, "TEXT")["refused"]["code"], "malformed");
+        assert_eq!(p.starts(), 2);
+    }
+
     #[test]
     fn a_call_whose_stream_broke_runs_on_and_can_be_asked_for() {
         let p = Place::new();
@@ -829,7 +922,8 @@ pub(super) mod tests {
         };
         for (line, code) in [
             (command(1, "serve", json!([])), "not_allowed"),
-            (json!({ "page": {} }), "unknown_kind"),
+            (json!({ "page": {} }), "malformed"),
+            (json!({ "sign_in": { "tool": "floor" } }), "unknown_kind"),
             (json!({ "sing": {} }), "unknown_kind"),
             (json!({ "ask": {} }), "malformed"),
             (json!({ "ask": { "number": "x", "age": 1 } }), "malformed"),

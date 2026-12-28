@@ -1284,6 +1284,46 @@ pub(super) mod tests {
         p.r.run(&a, steady()).unwrap();
         let want = format!("{} {}", a.folder().display(), home.display());
         assert!(p.out(2).contains(&want), "{}", p.out(2));
+
+        // Whatever the app itself was started with. A shell would put a wrong PWD right by itself.
+        let mut tool = tools_in(p.dir.path()).remove("floor").unwrap();
+        for name in ["HOME", "PWD"] {
+            tool.env.insert(name.into(), "/nowhere".into());
+        }
+        let env = p.r.env(&tool, Some(&a), 0);
+        for (name, want) in [("HOME", &*home), ("PWD", a.folder())] {
+            let all: Vec<_> = env.iter().filter(|(k, _)| k == name).collect();
+            assert_eq!(all, [&(name.into(), want.into())]);
+        }
+    }
+
+    /// launchd starts the app without some of what a shell has. The same test in a process of its own.
+    #[test]
+    fn a_tool_knows_the_home_of_the_user_also_if_the_app_was_not_told() {
+        let test = "across::run::tests::a_tool_works_in_the_folder_of_its_call_and_knows_the_home_of_the_user";
+        let o = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env_remove("HOME")
+            .env("PWD", "/nowhere")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[test]
+    fn if_nobody_knows_which_tools_run_no_folder_is_deleted() {
+        let p = Place::new();
+        let left = p.r.home.join("calls").join("a".repeat(32));
+        std::fs::create_dir_all(&left).unwrap();
+        let db = rusqlite::Connection::open(p.r.home.join("calls.db")).unwrap();
+        db.busy_timeout(LONG).unwrap();
+        db.execute("ALTER TABLE calls RENAME TO away", []).unwrap();
+        p.r.tidy();
+        assert!(left.exists());
+        db.execute("ALTER TABLE away RENAME TO calls", []).unwrap();
+        p.r.tidy();
+        assert!(!left.exists());
     }
 
     /// The next app ends only what is paused and was started for a call.

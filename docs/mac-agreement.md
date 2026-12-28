@@ -6,7 +6,7 @@ This is version **1** of the link.
 
 - **The Mac with the records** has the four stores. **A joined Mac** has none in use, and passes every call on.
 - *Must* means a test fails without it. The design says why; `D-` and `R-` numbers point there.
-- It is the text that the app and the tools are built from. Not built yet: files that come back (DEV-1996), notices (DEV-1997), pages (DEV-1998) and moving the records (DEV-2006).
+- It is the text that the app and the tools are built from. Not built yet: files that come back (DEV-1996), notices (DEV-1997), of the pages (DEV-1998) everything but reading them there, and moving the records (DEV-2006).
 - A Mac that never joined another one is in **normal mode**. For it, [nothing changes](#10-normal-mode).
 
 | Part | The answer in one line |
@@ -115,6 +115,8 @@ after one at most 64 MB together. A call that is larger is refused. [An answer t
 | Lines of more than 64 KB at once | 8 | `unavailable` |
 | One call, once it is read | 4 MB. A line of many small parts takes a hundred times its size | `too_large`, before anything is made of it |
 | All calls that run, once they are read | 32 MB | `unavailable` |
+| Pages that are being read | 96 | `unavailable` |
+| The line of a `page` | 64 KB. The tools take no more either | `too_large` |
 
 ### The call
 
@@ -161,7 +163,7 @@ output is its reply. For a page there are `status` and `headers`, and standard o
 | `"gone":true` | The result is older than 24 hours, or [made room for others](#what-is-kept-of-an-output) | "This ran on Tower and ended with 0, but its output is not kept there any more." |
 | `"gone":true,"no_room":true` | There was [no room](#what-is-kept-of-an-output) for it while the call ran, also on a full disk | "This ran on Tower and ended with 0, but Tower had no room to keep its output: 70000000 bytes. Do not run it again for that." |
 
-**`folder`** is the path of [the call's folder](#6-files) on the Mac with the records, with every output that is there. It is deleted by then, and only stands in the outputs.
+**`folder`** is the path of [the call's folder](#6-files) on the Mac with the records, with every output that is there. It is deleted once this answer was sent, so whoever reads it takes it only for a word in the outputs.
 
 The launcher ends with 74, and not with the call's own code: a script would take that for a success with nothing to say. An agent tool says the same as a result with `isError`. A reader that does not know `no_room` says that the output is not kept
 there any more, which is true as well.
@@ -204,7 +206,7 @@ An unknown `code` is shown with its text and ends with 77. **Refused always mean
 
 The launcher and the MCP process give their calls to the Millryte on their own Mac, at `~/.millryte/calls.sock`, mode 0600. It is a socket of its own, because `app.sock` takes one short line. **What is said
 there is the same as between the Macs:** a connection stands for a stream, and begins with a [`hello`](#4-versions) each way, so that a launcher or an MCP process that is a release older or newer is judged by the same rule. Then
-comes one exchange, `call`, `ask`, `stop`, `got` or `list`, with its bytes. The app passes it on and changes nothing in it.
+comes one exchange, `call`, `ask`, `stop`, `got` or `list`, with its bytes. The app passes it on and changes nothing in it. **Anything else is refused there**, also a `call` of kind `page`: pages and sign-ins are for the browser and the menu.
 
 1. The launcher reads `mac.json`, then the journal under the shared lock, as [today](tool-agreement.md#the-launcher). While commands must wait on this Mac, it waits, for up to 60 seconds, and ends with 75. **It lets the lock
    go before it sends the call**: no store is opened here, and an update of this Mac must not wait for the other one.
@@ -246,7 +248,11 @@ On a joined Mac, Millryte holds the tools' usual ports, on that Mac only, and pa
 
 ```json
 {"page":{"tool":"floor","method":"GET","path":"/wall","headers":[["accept","text/html"],["cookie","…"]]}}
+{"answer":{"status":200,"headers":[["content-type","text/html"],["set-cookie","…"]],"stdout":412}}
 ```
+
+The second line is the answer, and the body follows it. `stdout` is its size, or `null` if the tool sends it in chunks, so that only its end shows it. An answer with neither a length nor chunks is refused, but for `HEAD`, `204` and `304`, which have no body: nobody could tell its end from a break. **The Mac with the records finishes the stream only after the whole body.** So the other
+one never takes a page that was cut off for a whole one. A refusal comes in place of the answer, never after a part of it.
 
 **Signing in from the menu.** The joined Mac sends `{"sign_in":{"tool":"floor"}}`. The other one gets a link from its tool as in
 [part 7](tool-agreement.md#7-the-sign-in-link) and answers `{"sign_in":{"fragment":"sign-in=…"}}`: only what stands after `#`. The joined
@@ -398,11 +404,12 @@ The joined Mac looks at its own copy of the list first, to save a trip and to gi
 | The value of a header | Visible ASCII characters, spaces and tabs |
 | A body | Only in a `call`. A `page` that announces one is refused |
 
-- **These headers are thrown away and set anew by Millryte**, in any spelling: `Host`, `Origin`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `Expect`, `TE`, `Trailer`, every one that begins with `Proxy-`, and
-  `Millryte-Caller`. `Content-Length` is the size of the body that really came.
+- **These headers are thrown away and set anew by Millryte**, in any spelling: `Host`, `Origin`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `Expect`, `TE`, `Trailer`, and every one that
+  begins with `Proxy-` or `Millryte-`. Of the last kind there are `Millryte-Caller` and `Millryte-Says`, and a later version can have more. `Content-Length` is the size of the body that really came.
 - **Every request has a connection of its own** to the tool, with `Connection: close`. Millryte reads one answer from it and closes it.
 - **A `{…}` in the list stands for exactly one part of the path**, compared before anything is decoded. What stands after `?` is not compared, and is passed on.
-- The joined Mac holds the headers of an answer to the same two rules before it gives them to the browser.
+- **The headers of an answer are held to the same two rules**, on the Mac with the records and again on the joined one, before the browser gets them. The same ones are thrown away, and an answer that breaks a rule is refused as a whole.
+- A tool is asked only while Millryte itself knows that it runs. At any other time its port could be another program's, and a request can hold a sign-in.
 
 **The object can only take rights away.** A tool must hold to this:
 
@@ -498,6 +505,7 @@ memory, on both Macs, and nothing of it is written to a file, a log or an error 
 
 
 - **A number that is known never runs again.** Whatever arrives under it gets the answer that an `ask` would get. If its arguments have another SHA-256, which only a command and an agent tool have, it is refused as `malformed`, because it is another call.
+- **A number that is known is answered before anything else is refused**, for every kind of call: what is not on the list, too large, without room, or with files that did not arrive. So nobody hears that nothing was done when it was. Only two refusals come first: the Mac is not approved, or the line was not read to its end, because too many long ones of that Mac are there.
 - **Results are kept for 24 hours, numbers for 30 days.** An `ask` for an older one is answered `too_old`.
 - **A number that is not known counts as never arrived only if the numbers are whole since it was made.** `calls.db` says from when on it is whole, and the app writes the time into it once a minute while it runs. When the app opens it and
   that time is missing, in the future or more than five minutes ago, it is whole only from now on. That is so for a new one, for one that was put back from a copy, and after a longer pause. An `ask` whose `age` reaches
@@ -589,6 +597,8 @@ Deliver a call late, after its `ask`: it does not run. Let a call run, put an ol
 **The Mac with the records never reads or writes a path that the other Mac names** (D-11). It gets names and contents.
 
 **In.** The joined Mac reads the files that the agent named in the arguments that the fixed list marks, or that such a folder holds by the pattern in the list, and no others.
+**What leaves a Mac, and what is written on it, is decided by that Mac alone:** it opens or writes a file only where the list built into its own app marks that argument of that command, with the same pattern, and never because the other Mac's list says so. If that list wants more, the command is refused with 77
+before anything is opened, and the message says to update Millryte on this Mac. The same holds for the pictures of an agent tool, and for the place where a command writes a folder.
 If the JSON that names them cannot be read, only that file is sent, and the tool says what is wrong with it.
 
 - It opens them all and checks the sizes before it sends anything. One that is missing, is no plain file, cannot be read, or makes the call too
@@ -597,7 +607,8 @@ If the JSON that names them cannot be read, only that file is sent, and the tool
 - **A file named by a command is opened by the command's own process**, with the rights of the agent that started it, also in a sandbox. That process never asks the app or the agent's connection to open one, and the app takes contents only, never a path.
 - **An agent tool may send pictures only** (`figures[].png` of `drafting_add`). The joined Mac reads one only from the folder that the session works in, a temporary folder, or the home folder without `~/Library` and without what lies below a folder whose name begins with a dot. It has to be a PNG
   by its content, of at most 8 MiB. What is behind its end does not matter. The real path counts, after all links. The open file is asked again where it is, and the bytes that were checked are the bytes that are sent. Drafting Desk has the same rule for its own Mac, and both are tested with the same cases. Where they differ, the stricter one is right.
-- **Contents go straight to the disk**: 64 MB for a call, and 512 MB for all calls of one Mac together. A call that finds too little room is refused, and the message says so. At least 100 MB stay free on the disk. At most 1,000 files go with one call.
+- **Contents go straight to the disk**: 64 MB for a call, and 512 MB for all calls of one Mac together. A call that finds too little room is refused, and the message says so. At least 100 MB stay free on the disk, and what was promised to other calls that are still arriving, of every Mac, counts as used. At most 1,000 files go with one call.
+- **Folders are limited, too**: a `name` has at most 1,024 bytes and 16 parts, the files of a call are in at most 2,000 folders, and those of all calls of one Mac together in at most 10,000. This is looked at before anything is made.
 - **The files may take as long as they need, but not stand still.** If nothing arrives for 30 seconds, or they are not all there after 15 minutes, the call is refused with `updating`. So 64 MB arrive over a link of 0.6 Mbit/s, and a Mac that sends one byte now and then does not hold room for ever.
   For an agent tool they have to be there within its `start_within`, because the agent gives up then. The refusal comes by that time, also if the link stands still, and names the way in the shell: `drafting-desk figure add`. The tool was not started, so nothing of the call was added.
 - **What an app that was killed left behind** is deleted at the next start and once a minute after it, but for the folder of a tool that still runs. Only folders with such random names in `~/.millryte/calls` are deleted, and never by a path that came from the other Mac.
@@ -607,7 +618,7 @@ If the JSON that names them cannot be read, only that file is sent, and the tool
   argument share it, so two files with the same name do not meet. Two names in one folder that differ only in capitals are refused. The time of the last change is set as sent, because
   `drafting-desk linear refresh` takes it for the time of fetching.
 - The folder is the tool's working folder too, for an agent tool as well, and is empty except for these. `HOME` is the user's home folder on that Mac, so the tool, `git` and `gh` find what is theirs. **No tool may use its working folder for anything else** when `here` is `false`.
-- **When the tool has ended, what came in is deleted.** A tool that needs a file later makes a copy beside its store, so that it moves with the records. Review Desk does this for
+- **When the tool has ended and its answer was sent, or could not be, what came in is deleted.** A tool that needs a file later makes a copy beside its store, so that it moves with the records. Review Desk does this for
   evidence, whole, before the row is written. Drafting Desk already keeps its pictures in its store.
 
 **Out.** Some commands write a folder. The tool writes it into the call's folder, and the joined Mac gets the files and writes them where
