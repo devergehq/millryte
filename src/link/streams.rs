@@ -707,7 +707,7 @@ mod tests {
 
     /// Whoever leaves can come again at once, also if one of its calls goes on for hours.
     #[test]
-    fn the_port_is_free_after_the_end_although_a_call_still_runs() {
+    fn the_port_is_free_after_the_end_although_calls_still_run() {
         let dir = tempfile::tempdir().unwrap();
         let (link, notes) = link(dir.path());
         let (ends, runs) = mpsc::channel::<()>();
@@ -718,8 +718,19 @@ mod tests {
         *notes.then.lock().unwrap() = Some(("serve", Arc::new(call)));
         let c = connected();
         take(&link.0, "laptop", &c.there);
-        let (mut to, _from) = c.rt.block_on(c.here.open_bi()).unwrap();
-        c.rt.block_on(to.write_all(b"{}\n")).unwrap();
+        // More than one, for the link has to let go of each of them, and not only of the newest.
+        c.there.set_max_concurrent_bi_streams(3u32.into());
+        let calls = [(); 3].map(|()| {
+            let opens = async {
+                let (mut to, from) = c.here.open_bi().await.unwrap();
+                to.write_all(b"{}\n").await.unwrap();
+                (to, from)
+            };
+            let limit = Duration::from_secs(5);
+            let call =
+                c.rt.block_on(async { tokio::time::timeout(limit, opens).await });
+            call.expect("no more calls are let in")
+        });
         let until = |what: &str, f: &dyn Fn() -> bool| {
             let end = Instant::now() + Duration::from_secs(5);
             while !f() {
@@ -727,19 +738,19 @@ mod tests {
                 thread::sleep(Duration::from_millis(10));
             }
         };
-        until("it is not served", &|| link.0.sending.load(SeqCst) == 1);
+        until("they are not served", &|| link.0.sending.load(SeqCst) == 3);
         c.here.close(wire::code(why::LEFT), b"");
         broke(&notes);
-        // Nothing but the call can have the port now.
+        // Nothing but the calls can have the port now.
         let port = c.port;
         c.rt.block_on(c._ends[0].close());
-        drop(c);
+        drop((calls, c));
         until("the port is still taken", &|| {
             UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
         });
-        assert_eq!(link.0.sending.load(SeqCst), 1, "the call has ended");
+        assert_eq!(link.0.sending.load(SeqCst), 3, "a call has ended");
         drop(ends);
-        until("its place is still taken", &|| {
+        until("their places are still taken", &|| {
             link.0.sending.load(SeqCst) == 0
         });
     }
