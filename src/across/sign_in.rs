@@ -264,6 +264,9 @@ mod tests {
     }
 
     /// What comes of an answer. `ends`: the other side finishes the stream.
+    ///
+    /// Whoever asks stops at an answer that is too long, and then the rest cannot be written. Here that is certain: the rest is only written
+    /// once nobody reads any more.
     fn answered(
         said: &str,
         ends: bool,
@@ -277,11 +280,23 @@ mod tests {
             let mut ask = String::new();
             (&theirs).read_to_string(&mut ask).unwrap();
             assert_eq!(ask, "{\"sign_in\":{\"tool\":\"floor\"}}\n");
-            (&theirs).write_all(said.as_bytes()).unwrap();
-            if ends {
-                theirs.shutdown(std::net::Shutdown::Write).unwrap();
+            let (first, rest) = said.as_bytes().split_at(said.len().min(ANSWER + 1));
+            let mut wrote = (&theirs).write_all(first);
+            if rest.is_empty() && ends {
+                wrote = wrote.and_then(|()| theirs.shutdown(std::net::Shutdown::Write));
             }
-            asks.join().unwrap()
+            let answer = asks.join().unwrap();
+            if !rest.is_empty() {
+                assert!(start.elapsed() < LONG / 2, "it did not stop by itself");
+                wrote = wrote.and_then(|()| (&theirs).write_all(rest));
+                assert!(wrote.is_err(), "somebody still reads");
+            }
+            if let Err(e) = wrote {
+                // macOS says the second if the other end closes at that moment.
+                let gone = [ErrorKind::BrokenPipe, ErrorKind::NotConnected].contains(&e.kind());
+                assert!(gone && answer.is_err(), "{e:?}, {answer:?}");
+            }
+            answer
         })
     }
 

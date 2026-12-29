@@ -10,8 +10,13 @@ my %seen;
 my @names = grep { length > 2 } $ENV{HOME}, (getpwuid $<)[0, 6], (split /\./, hostname)[0];
 sub plain {
   my $t = shift // "";
-  # First whole, because a name can have a space or end the text. Not inside a word: on GitHub the user is `runner`, and we have a `Runner`.
+  # First whole, because a name can have a space or end the text.
   $t =~ s{(?<!\w)\Q$_\E(?!\w)}{...}gi for @names;
+  without_folders($t);
+}
+# For the name of a function, which comes from a program and not from this Mac: on GitHub the user is `runner`, and we have a `Runner`.
+sub without_folders {
+  my $t = shift // "";
   $t =~ s{/Users/[^/]*}{...}g; $t =~ s{/\S*/}{.../}g; $t =~ s/[^\x20-\x7e]/?/g;
   substr $t, 0, 200;
 }
@@ -37,7 +42,7 @@ while (1) {
     for my $f (@{$thread->{frames} // []}[0 .. 39]) {
       last unless $f;
       my $image = ($r->{usedImages} // [])->[$f->{imageIndex} // 0] // {};
-      print "    ", plain($image->{name} // "?"), "  ", plain($f->{symbol} // "?"), "\n";
+      print "    ", plain($image->{name} // "?"), "  ", without_folders($f->{symbol} // "?"), "\n";
     }
     exit 0 unless $own;
   }

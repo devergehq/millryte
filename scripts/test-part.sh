@@ -43,6 +43,16 @@ ALL="$(sed -n 's/^ *Executable \(unittests \)\{0,1\}\([^ ]*\)\.rs (\(.*\))$/\2 \
 [[ "$(grep -c '^ *Executable' target/part-build.txt)" == "$(wc -l <<< "$ALL" | tr -d ' ')" ]] || {
   echo "Not every test program of cargo's list is understood:"; grep '^ *Executable' target/part-build.txt; exit 1; }
 
+# Whether a program has said its own result: one for as many tests as it named at its start. A program that a test has started can say its
+# result there, too. One with exactly the same number of tests is not told apart. tests/settings.rs names no number, so its tests are counted.
+said_its_result() { # <what it said>
+  awk '
+    /^running [0-9]+ tests?$/ && began == "" { began = $2 }
+    /^test [^ ]+ \.\.\. ok$/ { passed++ }
+    /^test result: ok/ { n = 0; for (i = 2; i <= NF; i++) if ($i ~ /^(passed|failed|ignored|measured);?$/) n += $(i - 1); results[n] = 1 }
+    END { if (began == "") began = passed; exit !((began + 0) in results) }' "$1"
+}
+
 FAILED=""
 run() { # <name> <program> [<arguments>]
   local LIMIT BEGAN DATE CODE=0 OUT=target/part-output.txt
@@ -54,7 +64,7 @@ run() { # <name> <program> [<arguments>]
   cat "$OUT"
   if [[ $CODE == 0 ]]; then
     # One that ends in the middle of its tests can still end with 0.
-    grep -q '^test result: ok' "$OUT" || { echo "== $1 ended before its tests were over."; FAILED+=" $1"; return 0; }
+    said_its_result "$OUT" || { echo "== $1 ended before its tests were over."; FAILED+=" $1"; return 0; }
     # The second is how tests/settings.rs says it, which is not Rust's own kind of test.
     [[ "$EMPTY" == *" $1 "* ]] || grep -qE '^running [1-9][0-9]* tests?$|^test [^ ]+ \.\.\. ok$' "$OUT" || {
       echo "== $1 ran no test. If it has none, name it in EMPTY, at the top of $0."; FAILED+=" $1"; }

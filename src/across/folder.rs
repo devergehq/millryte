@@ -221,7 +221,7 @@ impl Drop for Folder {
     fn drop(&mut self) {
         match std::fs::remove_dir_all(&self.at) {
             Err(e) if e.kind() != ErrorKind::NotFound => {
-                crate::tell!("The folder of a call cannot be deleted yet: {e}");
+                crate::tell!("millryte: The folder of a call cannot be deleted yet: {e}");
             }
             _ => {}
         }
