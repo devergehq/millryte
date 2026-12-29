@@ -12,9 +12,10 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const LONG: Duration = Duration::from_secs(45);
@@ -310,7 +311,13 @@ fn a_command_of_a_joined_mac_runs_on_the_one_with_the_records() {
     for m in [&hub, &mac] {
         assert_eq!(m.say("echo here").1, "here\n");
         assert_eq!(m.starts(), 1);
-        for f in ["mac.json", "calls.db", "calls.sock"] {
+        for f in [
+            "mac.json",
+            "calls.db",
+            "calls.sock",
+            "sessions.sock",
+            "notices.db",
+        ] {
             assert!(!m.at(".millryte").join(f).exists(), "{f}");
         }
     }
@@ -1432,4 +1439,180 @@ fn a_click_without_a_sign_in_opens_the_page_and_says_so_until_this_mac_leaves() 
     let before = new.asked();
     signs_in(&mac, &mac.opens());
     assert_eq!(new.asked(), before + 1);
+}
+
+/// In the place of the Allele of a Mac, where a test copy asks. It has one session, `s1`.
+struct Allele {
+    i: Arc<(Mutex<Heard>, Condvar)>,
+}
+
+#[derive(Default)]
+struct Heard {
+    all: Vec<Value>,
+    /// It does not answer this request until it may go on.
+    stops_at: &'static str,
+    stands: bool,
+}
+
+impl Allele {
+    fn of(m: &Mac) -> Allele {
+        let l = UnixListener::bind(m.at(".millryte/stand-in-allele.sock")).unwrap();
+        let i = Arc::<(Mutex<Heard>, Condvar)>::default();
+        let mine = i.clone();
+        // Until the test program ends.
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let (c, i) = (c.unwrap(), mine.clone());
+                std::thread::spawn(move || answers(&c, &i));
+            }
+        });
+        Allele { i }
+    }
+    fn stops_at(&self, op: &'static str) {
+        self.i.0.lock().unwrap().stops_at = op;
+    }
+    #[track_caller]
+    fn stands(&self) {
+        let s = self.i.0.lock().unwrap();
+        let (s, _) = self.i.1.wait_timeout_while(s, LONG, |s| !s.stands).unwrap();
+        assert!(s.stands, "it was not asked");
+    }
+    fn goes_on(&self) {
+        let mut s = self.i.0.lock().unwrap();
+        (s.stops_at, s.stands) = ("", false);
+        self.i.1.notify_all();
+    }
+    /// How often it has typed this.
+    fn typed(&self, text: &str) -> usize {
+        let s = self.i.0.lock().unwrap();
+        s.all.iter().filter(|v| v["prompt"] == text).count()
+    }
+}
+
+fn answers(mut c: &UnixStream, i: &(Mutex<Heard>, Condvar)) -> Option<()> {
+    for line in BufReader::new(c).lines() {
+        let v: Value = serde_json::from_str(&line.ok()?).ok()?;
+        let op = v["op"].as_str()?.to_owned();
+        let mut s = i.0.lock().unwrap();
+        s.all.push(v);
+        if s.stops_at == op {
+            s.stands = true;
+            i.1.notify_all();
+            s = i.1.wait_timeout_while(s, LONG, |s| s.stands).unwrap().0;
+        }
+        drop(s);
+        let one = json!({ "session_id": "s1", "name": "One", "project": "bakery", "state": "idle",
+            "input": "deliverable_now", "turn": 1, "state_age_secs": 5, "reply_to": null });
+        let says = match &*op {
+            "hello" => {
+                json!({ "result": "hello", "granted": ["observe", "prompt"], "prompt_guards": ["unsent_text"] })
+            }
+            "sessions_list" => json!({ "result": "sessions", "sessions": [one] }),
+            "sessions_status" => json!({ "result": "status", "session": one }),
+            _ => json!({ "result": "prompted", "session": { "session_id": "s1" } }),
+        };
+        c.write_all(format!("{says}\n").as_bytes()).ok()?;
+    }
+    None
+}
+
+/// As a tool asks. `None`: the app ended before it answered.
+fn asks_all(sock: &Path, ask: &Value) -> Option<Value> {
+    let mut c = UnixStream::connect(sock).ok()?;
+    c.set_read_timeout(Some(Duration::from_secs(75))).unwrap();
+    c.write_all(format!("{ask}\n").as_bytes()).ok()?;
+    let mut said = String::new();
+    BufReader::new(c).read_line(&mut said).ok()?;
+    serde_json::from_str(&said).ok()
+}
+
+impl Mac {
+    fn sessions(&self) -> PathBuf {
+        self.at(".millryte/sessions.sock")
+    }
+    /// The Macs in the list of this one, and whether each was reached.
+    fn reaches(&self) -> Vec<bool> {
+        let list = asks_all(&self.sessions(), &json!({ "op": "sessions_list" }));
+        let macs = list.map(|mut l| l["macs"].take()).unwrap_or_default();
+        let macs = macs.as_array().cloned().unwrap_or_default();
+        macs.iter().map(|m| m["reached"] == true).collect()
+    }
+}
+
+#[test]
+fn the_sessions_of_both_macs_are_at_one_socket_for_as_long_as_there_are_records() {
+    let _budget = Budget::take(8);
+    let (mut hub, mac) = (Mac::new(), Mac::new());
+    let (_here, _there) = (Allele::of(&hub), Allele::of(&mac));
+    mac.joins(&hub);
+    hub.waits_for("not both", || hub.reaches() == [true, true]);
+    let list = asks_all(&hub.sessions(), &json!({ "op": "sessions_list" })).unwrap();
+    let of = |i: usize| (&list["sessions"][i]["mac"], &list["macs"][i]["id"]);
+    assert_eq!(list["sessions"].as_array().unwrap().len(), 2);
+    assert!(of(0).0 == of(0).1 && of(1).0 == of(1).1 && of(0).0 != of(1).0);
+    assert!(!mac.sessions().exists(), "a joined Mac has no such socket");
+    mac.leaves();
+    hub.until("it is still on the list", |s| {
+        s["link"]["macs"].as_array().is_none_or(Vec::is_empty)
+    });
+    // Also with no other Mac any more, and after a new start.
+    assert_eq!(hub.reaches(), [true]);
+    hub.kills_its_app();
+    hub.starts_its_app(None);
+    hub.waits_for("the socket is not there again", || hub.reaches() == [true]);
+}
+
+/// Either app is killed before the notice is typed, while it is, and after it. The tool asks again with the same id.
+#[test]
+fn a_notice_is_typed_once_wherever_an_app_is_killed() {
+    let _budget = Budget::take(8);
+    let (mut hub, mut mac) = (Mac::new(), Mac::new());
+    let allele = Allele::of(&mac);
+    mac.joins(&hub);
+    let id = asks_all(&hub.sessions(), &json!({ "op": "sessions_list" })).unwrap()["macs"][1]["id"]
+        .take();
+    for there in [true, false] {
+        for at in ["sessions_status", "sessions_prompt", ""] {
+            let what = format!("floor:{there}:{at}");
+            hub.waits_for("the other Mac is not reached", || {
+                hub.reaches().get(1) == Some(&true)
+            });
+            let ask = json!({ "op": "sessions_prompt", "mac": id, "session_id": "s1", "notice": what, "prompt": what });
+            allele.stops_at(at);
+            let (sock, first) = (hub.sessions(), ask.clone());
+            let first = std::thread::spawn(move || asks_all(&sock, &first));
+            let first = match at {
+                "" => {
+                    let said = first.join().unwrap().unwrap();
+                    assert_eq!(said["result"], "prompted", "{what}: {said}");
+                    None
+                }
+                _ => {
+                    allele.stands();
+                    Some(first)
+                }
+            };
+            let killed = if there { &mut mac } else { &mut hub };
+            killed.kills_its_app();
+            allele.goes_on();
+            killed.starts_its_app(None);
+            // The tool's first question has no answer from Allele. What the link says to it is that nobody knows.
+            if let Some(said) = first.and_then(|f| f.join().unwrap()) {
+                assert_eq!(said["code"], "not_known", "{what}: {said}");
+            }
+            hub.waits_for("the other Mac does not come back", || {
+                hub.reaches().get(1) == Some(&true)
+            });
+            let said = asks_all(&hub.sessions(), &ask).unwrap();
+            // Killed while Allele typed it: nobody can know, so it is not typed again.
+            match there && at == "sessions_prompt" {
+                true => assert_eq!(
+                    said["code"], "prompt_delivery_unconfirmed",
+                    "{what}: {said}"
+                ),
+                false => assert_eq!(said["result"], "prompted", "{what}: {said}"),
+            }
+            assert_eq!(allele.typed(&what), 1, "{what}");
+        }
+    }
 }

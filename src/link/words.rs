@@ -65,10 +65,10 @@ pub fn broken(why: &str) -> String {
 /// joined one those to its own.
 pub fn not_told(file: &str, all: bool) -> String {
     let who = match all {
-        true => "No agent is told of new posts and questions at the moment, on this Mac or on another one",
+        true => "Agents are not told of new posts and questions at the moment, on this Mac or on another one",
         false => "Agents on this Mac are not told of new posts and questions at the moment",
     };
-    format!("{who}: Millryte cannot use its file {file}. Nothing is lost, and it keeps trying. The log says why.")
+    format!("{who}. Millryte cannot use its file {file}. It keeps trying, and the log says why.")
 }
 
 pub fn not_begun(why: &str) -> String {

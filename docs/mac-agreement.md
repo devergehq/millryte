@@ -1108,6 +1108,9 @@ and the answer is Allele's own, unchanged, or an error of the same form with one
   `sessions.sock` then, so the notices to all Macs stop, also those to its own sessions. On a joined Mac only its own do. The tools keep the notices. Millryte tries again
   after 1 second, then after twice as long each time, up to 30. After a minute the menu and `millryte status` say so until it works again. **It never deletes or replaces
   the file by itself.**
+- **A damaged `notices.db` is set aside by the user only**, with Millryte quit: `notices.db`, `notices.db-wal` and `notices.db-shm` go into another folder and are kept
+  there. The next start makes an empty one. Only for a file that the log calls malformed or not a database: a full disk, missing rights and a file of a newer version go away without it. **The price:** a notice whose
+  answer was lost just before can be typed a second time, and a session whose workspace is closed at that moment counts as ended until Allele names it again.
 - **While an answer is `not_known`, the tool sends that session nothing else**, and keeps the text of that notice as it was. An id always has the same text.
 - An id is made by the tool, up to 200 plain characters, and begins with the tool's name. It names one notice to one session.
 - **A notice needs an Allele that looks for unsent text** (`unsent_text` in `prompt_guards`). The Millryte beside it checks that, and answers `cannot_reach` with a text that
