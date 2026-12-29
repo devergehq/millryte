@@ -89,6 +89,19 @@ pub struct Moved {
     pub id: String,
     /// What the other Mac is called.
     pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_on: Option<MadeOn>,
+}
+
+/// The hardware that a mark was made on: see `keep::made_on`. **It stands in the file and nowhere else**, so it does not print itself.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MadeOn(pub String);
+
+impl std::fmt::Debug for MadeOn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MadeOn(..)")
+    }
 }
 
 impl About {
@@ -588,6 +601,72 @@ pub fn put_aside(home: &Path, places: &[Place], archive: &Path, quiet: &Quiet) -
     Ok(a)
 }
 
+// ---------------------------------------------------------------- they move to another Mac
+
+/// Beside the four folders, from the line `gives` on: the list as it was sent, and `calls.db` as it was then. **With them the same copy can be made
+/// again** if both Macs have lost theirs. `only_ours` knows neither, so an archive with one of them is never taken for an unused one.
+pub fn list_of(archive: &Path) -> PathBuf {
+    archive.join("list.json")
+}
+
+/// **It holds what calls have said**, so it goes as soon as the answers have to: see `forget_answers`.
+pub fn calls_of(archive: &Path) -> PathBuf {
+    archive.join("calls.db")
+}
+
+/// Marks an archive from `prepare` as one whose records move, after the line `gives` and before `mac.json`. `list` and `calls` are those of the
+/// copy that was sent. **The mark comes last**, so where it is, both are whole and on the disk. It can be done again after a stop.
+pub fn mark(archive: &Path, list: &Path, calls: &Path, moved: Moved) -> std::io::Result<()> {
+    for (from, to) in [(list, list_of(archive)), (calls, calls_of(archive))] {
+        remove_file(&to)?;
+        clone(from, &to)?;
+        File::open(&to)?.sync_all()?;
+    }
+    File::open(archive)?.sync_all()?;
+    crate::kill_here("move", "beside", || {});
+    let mut a = about(archive).map_err(Error::other)?;
+    a.moved = Some(moved);
+    save(archive, &a)
+}
+
+/// The move goes back, and the folders are in their places: the mark goes, and then what only a move needs. Before the line `undone`, or the
+/// archive would be kept for good, and with it what calls have said.
+pub fn unmark(archive: &Path) -> std::io::Result<()> {
+    match there(&archive.join(ABOUT))? {
+        Some(_) => {
+            let mut a = about(archive).map_err(Error::other)?;
+            if a.moved.take().is_some() {
+                save(archive, &a)?;
+            }
+        }
+        None if there(archive)?.is_none() => return Ok(()),
+        None => {}
+    }
+    crate::kill_here("move", "unmarked", || {});
+    forget_answers(archive)?;
+    remove_file(&list_of(archive))?;
+    File::open(archive)?.sync_all()
+}
+
+/// After the line `done`. The list stays: it has names, sizes and numbers, and nothing that a call has said.
+pub fn forget_answers(archive: &Path) -> std::io::Result<()> {
+    if there(archive)?.is_none() {
+        return Ok(());
+    }
+    // First what SQLite may have put beside it, also what is not in `PARTS`: any file that is left would keep the archive for good.
+    for part in ["-shm", "-journal", "-wal", ""] {
+        remove_file(&beside(&calls_of(archive), part))?;
+    }
+    File::open(archive)?.sync_all()
+}
+
+fn remove_file(at: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(at) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
 /// Somebody has looked who has these stores open. One that is not there needs no look.
 fn covered(places: &[Place], archive: &Path, quiet: &Quiet) -> Result<()> {
     for s in stores(places, archive) {
@@ -888,5 +967,107 @@ mod tests {
         let says = "could not be made: unable to open database file. This Mac is still joined, and nothing was changed. \
                     Try again in a minute";
         assert!(e.ends_with(says), "{e}");
+    }
+
+    // ------------------------------------------------------------ they move to another Mac
+
+    fn an_archive() -> (tempfile::TempDir, PathBuf, Moved) {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = all(dir.path()).join("20261230T000000.000Z");
+        std::fs::create_dir_all(&archive).unwrap();
+        let a = About {
+            format: FORMAT,
+            made: "20261230T000000.000Z".into(),
+            millryte: None,
+            finished: false,
+            moved: None,
+            tools: vec![],
+        };
+        save(&archive, &a).unwrap();
+        std::fs::write(dir.path().join("list"), "the list").unwrap();
+        std::fs::write(dir.path().join("calls"), "what a call said").unwrap();
+        let moved = Moved {
+            mac: "a".repeat(64),
+            id: "1".into(),
+            to: "Tower".into(),
+            made_on: Some(MadeOn("5e".repeat(32))),
+        };
+        (dir, archive, moved)
+    }
+
+    fn names(at: &Path) -> Vec<String> {
+        let all = std::fs::read_dir(at).unwrap();
+        let mut all: Vec<_> = all
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn the_mark_proves_that_the_list_and_the_calls_are_there() {
+        let (dir, archive, moved) = an_archive();
+        let (list, calls) = (dir.path().join("list"), dir.path().join("calls"));
+        // Without one of them there is no mark.
+        let no = dir.path().join("none");
+        assert!(mark(&archive, &list, &no, moved.clone()).is_err());
+        assert_eq!(about(&archive).unwrap().moved, None);
+        // Again after that stop, and once more.
+        for _ in 0..2 {
+            mark(&archive, &list, &calls, moved.clone()).unwrap();
+            assert_eq!(about(&archive).unwrap().moved, Some(moved.clone()));
+            assert_eq!(std::fs::read(list_of(&archive)).unwrap(), b"the list");
+            assert_eq!(
+                std::fs::read(calls_of(&archive)).unwrap(),
+                b"what a call said"
+            );
+        }
+        assert!(may_come_back(dir.path(), &archive).is_err());
+        clear_unused(dir.path(), None).unwrap();
+        assert!(archive.exists());
+    }
+
+    #[test]
+    fn after_going_back_nothing_of_the_move_is_left_and_the_empty_archive_goes() {
+        let (dir, archive, moved) = an_archive();
+        let (list, calls) = (dir.path().join("list"), dir.path().join("calls"));
+        mark(&archive, &list, &calls, moved).unwrap();
+        for part in ["-wal", "-shm", "-journal"] {
+            std::fs::write(beside(&calls_of(&archive), part), "more").unwrap();
+        }
+        for _ in 0..2 {
+            unmark(&archive).unwrap();
+            assert_eq!(names(&archive), ["about.json"]);
+            assert_eq!(about(&archive).unwrap().moved, None);
+        }
+        assert!(may_come_back(dir.path(), &archive).is_ok());
+        clear_unused(dir.path(), None).unwrap();
+        assert!(!archive.exists());
+        unmark(&archive).unwrap();
+    }
+
+    #[test]
+    fn after_the_move_only_what_calls_have_said_goes() {
+        let (dir, archive, moved) = an_archive();
+        let (list, calls) = (dir.path().join("list"), dir.path().join("calls"));
+        mark(&archive, &list, &calls, moved.clone()).unwrap();
+        std::fs::write(beside(&calls_of(&archive), "-shm"), "more").unwrap();
+        for _ in 0..2 {
+            forget_answers(&archive).unwrap();
+            assert_eq!(names(&archive), ["about.json", "list.json"]);
+        }
+        assert_eq!(about(&archive).unwrap().moved, Some(moved));
+    }
+
+    #[test]
+    fn the_hardware_of_a_mark_is_in_the_file_and_is_never_printed() {
+        let (dir, archive, moved) = an_archive();
+        let (list, calls) = (dir.path().join("list"), dir.path().join("calls"));
+        mark(&archive, &list, &calls, moved.clone()).unwrap();
+        let on = "5e".repeat(32);
+        assert!(std::fs::read_to_string(archive.join(ABOUT))
+            .unwrap()
+            .contains(&on));
+        assert!(!format!("{moved:?}").contains(&on));
     }
 }

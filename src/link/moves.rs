@@ -657,6 +657,7 @@ mod tests {
             mac: id(mac),
             id: "1".into(),
             to: "Tower".into(),
+            made_on: None,
         };
         let marked = |mac| of_old_id(dir.path(), &id("a"), None, &[mark(mac)]);
         assert!(marked("a").is_unfinished() && !marked("c").is_unfinished());
