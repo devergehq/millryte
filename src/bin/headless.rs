@@ -21,6 +21,9 @@
 //! its own tools run, and holds everything for a moment if a store changes version. It prints what came of it, and goes on
 //! running. Nothing is swapped. With `--stop-at` it prints the step and goes no further, so that it can be killed there.
 
+#[path = "../click.rs"]
+mod click;
+
 use millryte::config::{Config, Timing};
 use millryte::link::Joining;
 use millryte::links::Links;
@@ -107,8 +110,7 @@ fn main() {
     };
     let (tools, clicked) = (app.tools.clone(), config.home.join("test-link"));
     std::thread::spawn(move || loop {
-        let clicks = std::fs::read_to_string(&clicked).unwrap_or_default();
-        if std::fs::remove_file(&clicked).is_ok() {
+        if let Some(clicks) = click::click_in(&clicked) {
             for c in clicks.lines() {
                 match (c.strip_prefix("open "), &links) {
                     (Some(tool), Some(links)) => links.open(tool),
@@ -139,8 +141,7 @@ fn main() {
     });
     while let Some(when) = &when {
         std::thread::sleep(Duration::from_millis(50));
-        let agreed = std::fs::read_to_string(when).unwrap_or_default();
-        if std::fs::remove_file(when).is_ok() {
+        if let Some(agreed) = click::click_in(when) {
             let agreed: Vec<String> = agreed.lines().map(str::to_owned).collect();
             if let Some(o) = &offers {
                 if let Some(waits) = app.tools.status().offer {
@@ -347,4 +348,43 @@ fn click_each(tools: &Arc<Supervisor>, service: &str, file: String) -> Links {
         std::thread::sleep(Duration::from_millis(100));
     }
     links
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    /// One after the other, each as soon as the one before is gone, while somebody looks all the time.
+    #[test]
+    fn no_click_is_lost_whenever_it_comes() {
+        const ALL: usize = 5000;
+        let dir = tempfile::tempdir().unwrap();
+        let (file, new) = (dir.path().join("click"), dir.path().join("new"));
+        let end = Instant::now() + Duration::from_secs(40);
+        let clicks = || {
+            for n in 0..ALL {
+                std::fs::write(&new, n.to_string()).unwrap();
+                std::fs::rename(&new, &file).unwrap();
+                while file.exists() {
+                    assert!(Instant::now() < end, "nobody takes click {n}");
+                }
+            }
+        };
+        let got: Vec<String> = std::thread::scope(|s| {
+            let clicks = s.spawn(clicks);
+            let mut got = vec![];
+            loop {
+                // Before the look, or the last one could come after it.
+                let last = clicks.is_finished();
+                match super::click::click_in(&file) {
+                    Some(click) => got.push(click),
+                    None if last => break got,
+                    None => {}
+                }
+            }
+        });
+        let lost = (0..ALL).filter(|n| got.get(*n) != Some(&n.to_string()));
+        assert_eq!((lost.count(), got.len()), (0, ALL));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 }

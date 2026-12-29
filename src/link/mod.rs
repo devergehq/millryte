@@ -1153,16 +1153,22 @@ mod tests {
         assert_eq!((kept.role, kept.name.as_str()), (Role::Records, "New"));
     }
 
-    /// Saving can take seconds. `status` and the greeting go on, also with more tasks waiting for the lock than the link has threads.
-    #[test]
-    fn nothing_but_a_change_waits_for_the_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = free.local_addr().unwrap().port();
-        drop(free);
+    /// What the link says to whoever wants to join.
+    fn greeting(port: u16) -> Option<String> {
+        let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let some = Duration::from_secs(5);
+        let mut c = std::net::TcpStream::connect_timeout(&at, some).ok()?;
+        c.set_read_timeout(Some(some)).unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut c, &mut text).ok()?;
+        Some(text)
+    }
+
+    /// A link that lets a Mac join on this port, or why there is none.
+    fn lets_join(home: &std::path::Path, port: u16) -> Result<Link, String> {
         let link = Link::start(With {
             own: None,
-            home: dir.path().into(),
+            home: home.into(),
             real: false,
             port,
             pace: Pace::default(),
@@ -1173,16 +1179,40 @@ mod tests {
             still: at_once(),
         });
         link.let_join();
-        let greeting = || {
-            let mut text = String::new();
-            let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
-            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            std::io::Read::read_to_string(&mut c, &mut text).ok()?;
-            Some(text)
-        };
-        while greeting().is_none() {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !greeting(port).is_some_and(|g| g.contains("millryte")) {
+            let now = link.status().unwrap_or_default();
+            if now.port_taken || std::time::Instant::now() > end {
+                link.shut_down();
+                let wrong = now.wrong.unwrap_or_default();
+                return Err(format!(
+                    "no greeting on port {port}. The link says: {wrong:?}"
+                ));
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
+        Ok(link)
+    }
+
+    /// Saving can take seconds. `status` and the greeting go on, also with more tasks waiting for the lock than the link has threads.
+    #[test]
+    fn nothing_but_a_change_waits_for_the_disk() {
+        // Anybody can take a free port before the link does. Here somebody has the first one.
+        let has = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let mut port = has.local_addr().unwrap().port();
+        let mut tries = 0;
+        let (_dir, link) = loop {
+            let dir = tempfile::tempdir().unwrap();
+            match lets_join(dir.path(), port) {
+                Ok(link) => break (dir, link),
+                Err(why) => assert!(tries < 3, "{why}"),
+            }
+            tries += 1;
+            let free = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            port = free.local_addr().unwrap().port();
+        };
+        assert!(tries > 0, "it has a port that is taken");
+        let greeting = || greeting(port);
         let was = link.status();
         let (end, wait) = std::sync::mpsc::channel::<()>();
         let (begun, begins) = std::sync::mpsc::channel();
@@ -1194,7 +1224,8 @@ mod tests {
                 let _ = wait.recv_timeout(Duration::from_secs(20));
             });
         });
-        begins.recv().unwrap();
+        let begins = begins.recv_timeout(Duration::from_secs(20));
+        begins.expect("it does not begin to save");
         for _ in 0..4 {
             let i = link.0.clone();
             link.0.spawn(async move { drop(i.lock()) });
