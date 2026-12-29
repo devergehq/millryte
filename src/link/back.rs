@@ -408,7 +408,7 @@ mod tests {
         let over = Over(Holds::default());
         let link = with(dir.path(), Box::new(over.0.clone()));
         let c = connected();
-        answer(&link.0, "studio", &c.there);
+        answer(&link.0, ("studio", "1"), false, &c.there);
         // More than one, for each of them has to be let go of.
         let asked = [(); 3].map(|()| {
             let asks = async {
@@ -444,7 +444,7 @@ mod tests {
             if ended {
                 c.there.close(wire::code(why::REMOVED), b"");
             }
-            answer(&link.0, "studio", &c.there);
+            answer(&link.0, ("studio", "1"), false, &c.there);
             if ended {
                 thread::sleep(Duration::from_millis(500));
                 assert_eq!(over.0.begun.load(SeqCst), 0);

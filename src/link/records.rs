@@ -576,7 +576,7 @@ async fn link(i: &Arc<Inner>, conn: Connection, stranger: Place<Ipv4Addr>) {
     let Some(id) = net::id(&conn).map(|id| hex(id.as_bytes())) else {
         return;
     };
-    {
+    let only_moves = {
         // Looked up and noted as one step, so a Mac that is removed now is either not let in, or closed by `remove`.
         let mut s = i.lock();
         match s.lets(&id) {
@@ -593,8 +593,10 @@ async fn link(i: &Arc<Inner>, conn: Connection, stranger: Place<Ipv4Addr>) {
         if let Some(old) = s.open.insert(id.clone(), open) {
             old.conn.close(code(why::REPLACED), b"");
         }
-    }
-    drop(stranger);
+        s.only_moves(&id)
+    };
+    // One that is here only because of a move counts as a stranger until it goes.
+    let _stranger = only_moves.then_some(stranger);
     let said = timeout(i.with.pace.line, hello(i, &id, &conn)).await;
     let (fit, millryte) = match said {
         Ok(Ok(f)) => f,

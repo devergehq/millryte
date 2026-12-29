@@ -18,10 +18,13 @@ use std::path::Path;
 /// Checks a copy that has arrived in this folder, see `moving::check_arrived`.
 pub type Check = Box<dyn Fn(&Path, &Sent) -> Result<Ready, Vec<String>> + Send + Sync>;
 
+/// Makes the steps of a move for this link. The handle does not keep the link alive.
+pub type Begins = Box<dyn Fn(&Handle) -> Arc<dyn Steps> + Send + Sync>;
+
 /// What the link needs so that records can move over it.
 pub struct Moving {
     /// Asked for once, at the start, before the link opens anything.
-    pub steps: Box<dyn Fn(&Handle) -> Arc<dyn Steps> + Send + Sync>,
+    pub steps: Begins,
     /// The tools of this Mac, by name. A list has to have the same.
     pub tools: Vec<String>,
     pub check: Check,
@@ -230,6 +233,17 @@ impl Inner {
 
     pub(in crate::link) fn can_move(&self) -> bool {
         self.moves().is_some()
+    }
+
+    /// The answer to `open` between two test copies, which are on one Mac. `Answer::read` takes only a name on the network.
+    fn test_host(&self, to: &What, text: &[u8]) -> Option<Answer> {
+        if self.with.real || *to != What::Open {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_slice(text).ok()?;
+        let host = v["open"]["host"].as_str()?.to_owned();
+        host.starts_with("localhost:")
+            .then_some(Answer::Open { host })
     }
 
     /// That Mac says that this one is not on its list. It can wait for the disk.
@@ -461,7 +475,8 @@ impl Other for To {
         let goes_on = || link.upgrade().is_some_and(|i| !i.quits.load(SeqCst));
         let mut stream: Reader = BufReader::new(Box::new(stream));
         let text = line(&mut stream, end, &goes_on).ok()?;
-        let answer = Answer::read(&l.what, &text)?;
+        let of_a_test = || self.link.upgrade()?.test_host(&l.what, &text);
+        let answer = of_a_test().or_else(|| Answer::read(&l.what, &text))?;
         if let Answer::Open { host } = &answer {
             let i = self.link.upgrade()?;
             if !joined::reaches(&i, &self.mac, host, end) {
@@ -1144,7 +1159,7 @@ mod tests {
         }
         // And New says no to an Old that does.
         let (conn, _) = new.link.0.lock().connected_to(&old.id).unwrap();
-        answer(&new.link.0, (&old.id, "0.0.1"), false, &conn);
+        back::answer(&new.link.0, (&old.id, "0.0.1"), false, &conn);
         old.link.0.lock().open.get_mut(&new.id).unwrap().millryte = crate::version();
         // Two threads take the streams of this connection now, so it is asked until the new one has had each of them.
         let mut seen = false;
@@ -1215,9 +1230,12 @@ mod tests {
                 .map(|f| {
                     let text = format!("this is {f}").repeat(2000);
                     let to = at.join(tool).join(f);
-                    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-                    std::fs::write(&to, &text).unwrap();
-                    let sha256 = crate::moving::sha256_of(text.as_bytes()).unwrap();
+                    // One name is too long for this disk on purpose.
+                    if f.len() < 500 {
+                        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                        std::fs::write(&to, &text).unwrap();
+                    }
+                    let sha256 = crate::update::release::sha256_of(text.as_bytes()).unwrap();
                     let bytes = text.len() as u64;
                     ((*f).to_owned(), Seen { bytes, sha256 })
                 })
@@ -1285,7 +1303,7 @@ mod tests {
             copy: copy(),
             wrong,
         };
-        assert_eq!(new.steps.came()[1..], [checked.clone()]);
+        assert_eq!(new.steps.came()[1..], *std::slice::from_ref(&checked));
         let wrong = vec![];
         let compared = Came::Compared {
             copy: copy(),
@@ -1338,8 +1356,8 @@ mod tests {
     #[test]
     fn a_list_that_the_disk_of_new_cannot_have_is_said_with_checked() {
         let (old, new) = two(true, true);
-        // Two names for Old, and one for this disk.
-        makes_a_copy(&old, &["files/A.txt"]);
+        // The list alone does not show it: how long a path is depends on the folder that it is in.
+        makes_a_copy(&old, &[&vec!["n".repeat(250); 4].join("/")]);
         old.carries(&new, &offer(true)).unwrap();
         becomes("not offered", || !new.steps.came().is_empty());
         new.carries(&old, &fetch(None)).unwrap();
