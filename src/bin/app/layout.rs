@@ -148,13 +148,12 @@ pub fn steps(old: &[Entry], new: &[Entry]) -> Vec<Step> {
     gone.into_iter().rev().chain(come).collect()
 }
 
-/// Whether it is a line, what it stands for, and how many before it stand for the same. A line stands for the group below it.
-type Key<'a> = (bool, &'a str, usize);
+/// Whether it is a line, and what it stands for. A line stands for the group below it.
+type Key<'a> = (bool, &'a str);
 
 fn keys(all: &[Entry]) -> Vec<Key<'_>> {
     let has_label = |e: &Entry| !e.label.is_empty();
-    let mut keys: Vec<Key> = Vec::new();
-    for (n, e) in all.iter().enumerate() {
+    let key = |(n, e): (usize, &Entry)| {
         let says = all[n..].iter().find(|e| has_label(e));
         let says = says.map_or("", |e| {
             if e.id.is_empty() {
@@ -164,10 +163,9 @@ fn keys(all: &[Entry]) -> Vec<Key<'_>> {
             }
         });
         let line = !has_label(e);
-        let before = keys.iter().filter(|k| (k.0, k.1) == (line, says)).count();
-        keys.push((line, says, before));
-    }
-    keys
+        (line, says)
+    };
+    all.iter().enumerate().map(key).collect()
 }
 
 fn mark(s: State) -> Mark {
@@ -748,6 +746,11 @@ mod tests {
             l.unwrap().number
         };
         assert_eq!(leave(&a), leave(&b));
+
+        let (before, after) = goes("removed", "leaving");
+        let (a, b) = (joined(&before), joined(&after));
+        assert_ne!(a.shows.label, b.shows.label);
+        assert_eq!(a.number, b.number);
     }
 
     #[test]
@@ -765,6 +768,11 @@ mod tests {
             steps(&with(3), &with(1)),
             [Step::Remove(2), Step::Remove(1)]
         );
+        // Other words in as many rows: nothing moves.
+        let (old, new) = (rows(&"word ".repeat(40)), rows(&"text ".repeat(40)));
+        assert!(old.len() > 1 && old.len() == new.len());
+        assert_ne!(old, new);
+        assert_eq!(steps(&old, &new), []);
     }
 
     #[test]
