@@ -808,7 +808,7 @@ mod tests {
     #[test]
     fn a_click_from_before_gives_no_right_to_a_mac_that_has_joined_again() {
         use millryte::link::{Joining, LinkStatus, Pace, With};
-        use std::net::{Ipv4Addr, UdpSocket};
+        use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
         let start = |name: &'static str, port: u16| {
             let dir = tempfile::tempdir().unwrap();
             let link = Link::start(With {
@@ -841,7 +841,12 @@ mod tests {
         }
         // Below those that the other test programs take, and that macOS gives to a connection.
         let from = 9000 + (std::process::id() % 900) as u16;
-        let is_free = |p: &u16| UdpSocket::bind((Ipv4Addr::UNSPECIFIED, *p)).is_ok();
+        // The link takes both. A program that listens on this one address only would get what is meant for the test.
+        let is_free = |p: &u16| {
+            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, *p)).is_ok()
+                && TcpListener::bind((Ipv4Addr::UNSPECIFIED, *p)).is_ok()
+                && TcpStream::connect((Ipv4Addr::LOCALHOST, *p)).is_err()
+        };
         let port = (from..from + 50).find(is_free).expect("a port");
         let ((hub, _a), (mac, _b)) = (start("Studio", port), start("Laptop", port));
         let joins = || {
