@@ -14,8 +14,12 @@
 #   trial.sh records <word>    makes one made-up record in each of the four tools, with this word in it
 #   trial.sh run <command...>  runs a command of this trial, such as `floor search <word>` or `millryte status`
 #   trial.sh watch             writes what the menu says to watch.log, with the time, whenever it changes. Until `end`
+#   trial.sh allele            a stand-in for Allele with one session, `trial`. It types nothing and writes down what it was given. Until `end`
+#   trial.sh notice <word>     on the Mac with the records: gives a notice for that session to the other Mac, twice with the same id
+#   trial.sh typed <word>      on the other Mac: whether its stand-in was given that notice exactly once
 #   trial.sh end               stop it, remove it and the folder, and say whether anything is left
 #
+# **This copy cannot ask the user's Allele**: it asks only the stand-in in its own folder, and the app itself decides that. `check` asks it.
 # **The real tools cannot get at the user's own records.** scripts/trial-tool.c is linked into each and shuts it in
 # before its first line, also when somebody starts the file by hand.
 #
@@ -115,6 +119,8 @@ walled() { # <program>
 kept_in() { # <tool>
   [[ "$(within $PATIENCE "$APP/Contents/Helpers/$1" --kept-in 2>&1)" == "$1 is kept in $DIR" ]]
 }
+# The app says itself where it would look for Allele.
+asks_its_own() { [[ "$(within $PATIENCE "${CLEAN[@]}" "$APP/Contents/Helpers/millryte" allele-socket 2>/dev/null)" == "$DIR/.millryte/stand-in-allele.sock" ]]; }
 only_mine() { [[ "$(stat -f '%u %Lp' "$DIR")" == "$(id -u) 700" ]]; }
 # Until the first `show`, nothing may be in the folder but what was unpacked. `shown` names the build that was shown.
 unmixed() {
@@ -127,6 +133,7 @@ ready() {
   whole "$DIR"
   that "it was unpacked into a folder of its own, with nothing old in it" unmixed
   that "only this user can open its folder" only_mine
+  that "it asks only its own stand-in, and never this user's Allele" asks_its_own
   for t in "${TOOLS[@]}"; do that "$t can reach nothing outside of it" kept_in "$t"; done
 }
 
@@ -301,6 +308,70 @@ records() { # <word>
     && (run review-desk review open --repo "trial/$w" --pr 1 --head 1111111111111111111111111111111111111111 --title "Made up: $w")
 }
 
+# What a stand-in and a tool say to each other: one line of JSON each. macOS brings all of this along. The path of a socket may have 103
+# bytes, so it is named from inside its folder.
+SAYS='use strict; use warnings; use JSON::PP; use IO::Socket::UNIX; use IO::Handle; $| = 1;
+  my ($do, $dir, $word) = @ARGV; my $json = JSON::PP->new->canonical;
+  chdir "$dir/.millryte" or die "the app has not made its folder yet: use `show` first\n";
+  sub asks { my ($at, $ask) = @_;
+    my $c = IO::Socket::UNIX->new(Peer => $at) or die "nobody answers at $at\n";
+    local $SIG{ALRM} = sub { die "no answer in 90 seconds\n" }; alarm 90;
+    print $c $json->encode($ask), "\n"; $c->flush; my $said = <$c>; alarm 0;
+    defined $said or die "it hung up without an answer\n"; return $json->decode($said) }
+'
+
+# One session, which is always ready. It ends when the folder of the trial is gone.
+allele() {
+  exec /usr/bin/perl -e "$SAYS"'my $at = "stand-in-allele.sock"; my $log = "$dir/typed.log";
+    die "a stand-in runs already\n" if IO::Socket::UNIX->new(Peer => $at);
+    die "$at is no socket, so it stays\n" if (-e $at || -l $at) && (-l $at || !-S $at);
+    unlink $at; umask 077; $SIG{CHLD} = "IGNORE"; $SIG{PIPE} = "IGNORE";
+    my $l = IO::Socket::UNIX->new(Local => $at, Listen => 20) or die "$at cannot be made: $!\n";
+    print "the stand-in answers\n";
+    while (-e "$dir/trial") {
+      my $in = ""; vec($in, fileno($l), 1) = 1; next unless select($in, undef, undef, 1) > 0;
+      my $c = $l->accept or next; next if fork; close $l;
+      while (my $line = <$c>) {
+        my $v = eval { $json->decode($line) } or last; my $op = $v->{op} // ""; my $id = $v->{session_id} // "";
+        my $one = { session_id => "trial", name => "Trial", project => "trial", state => "idle", input => "deliverable_now",
+          turn => 1, state_age_secs => 5, reply_to => undef };
+        my $no = { result => "error", code => "session_not_found", message => "It is not here" }; my $say;
+        if ($op eq "hello") { $say = { result => "hello", granted => $v->{capabilities}, prompt_guards => ["unsent_text"] } }
+        elsif ($op eq "sessions_list") { $say = { result => "sessions", sessions => [$one] } }
+        elsif ($id ne "trial") { $say = $no }
+        elsif ($op eq "sessions_status") { $say = { result => "status", session => $one } }
+        elsif ($op eq "sessions_prompt") {
+          open(my $f, ">>", $log) or last; syswrite $f, $json->encode({ prompt => $v->{prompt} }) . "\n"; close $f;
+          $say = { result => "prompted", session => { session_id => "trial" } } }
+        else { $say = { result => "error", code => "bad_request", message => "The stand-in does not know this" } }
+        print $c $json->encode($say), "\n"; $c->flush;
+      }
+      exit 0;
+    }' allele "$DIR"
+}
+
+a_word() { [[ "${1:-}" =~ ^[a-z]+$ ]] || fail "it needs a word of small letters"; }
+
+# The second time stands for a tool that had no answer the first time. The id has the time in it, so that a word can be used again.
+notice() { # <word>
+  a_word "${1:-}"
+  /usr/bin/perl -e "$SAYS"'my $list = asks("sessions.sock", { op => "sessions_list" });
+    my $own = $json->decode(do { local $/; open(my $f, "<", "mac.json") or die "mac.json cannot be read\n"; <$f> })->{id} // "";
+    my @far = grep { $_->{id} ne $own && $_->{reached} } @{ $list->{macs} // [] };
+    @far == 1 or die scalar(@far) . " other Macs are reached, and it has to be one\n";
+    my $ask = { op => "sessions_prompt", mac => $far[0]{id}, session_id => "trial", notice => "trial-$word-" . time, prompt => "made up: $word" };
+    for my $n (1, 2) { my $said = asks("sessions.sock", $ask); my $is = $said->{result} // "";
+      print "$n: ", $json->encode($said), "\n"; $is eq "prompted" or die "it was not given to the other session\n" }
+    print "ok    both times it says that the notice was given. Now use `typed $word` on the other Mac\n"' notice "$DIR" "$1"
+}
+
+typed() { # <word>
+  a_word "${1:-}"
+  local n; n="$(grep -cxF "{\"prompt\":\"made up: $1\"}" "$DIR/typed.log" 2>/dev/null)"
+  that "the stand-in was given \"$1\" once (it was given ${n:-0} times)" test "${n:-0}" = 1
+  exit $BAD
+}
+
 # Ends with the trial. The file is opened once, so that `end` can delete it.
 watch() {
   local now before=""
@@ -366,9 +437,9 @@ main() {
     build) shift; build "$@" ;;
     check) is_ours || fail "$DIR is not there, or not this trial's"; facts; ready; exit $BAD ;;
     show) show ;;
-    records | run | watch) is_ours || fail "$DIR is not there, or not this trial's"; "$@" ;;
+    records | run | watch | allele | notice | typed) is_ours || fail "$DIR is not there, or not this trial's"; "$@" ;;
     end) end ;;
-    *) sed -n '2,20p' "${BASH_SOURCE[0]}"; exit 64 ;;
+    *) sed -n '2,21p' "${BASH_SOURCE[0]}"; exit 64 ;;
   esac
   exit
 }

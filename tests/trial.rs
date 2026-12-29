@@ -3,8 +3,13 @@
 //! **A trial may be running on this Mac, and no test can touch it**: each runs a copy of the script with another identifier, folder and
 //! ports, and `launchctl` is a stand-in there. So nothing here can name the trial's own.
 
+#[allow(dead_code)]
+mod budget;
+
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -113,17 +118,20 @@ impl Trial {
     }
 
     fn script(&self, what: &str) -> (bool, String) {
+        let done = self.command(&[what]).output().unwrap();
+        let said = [done.stdout, done.stderr].concat();
+        (done.status.success(), String::from_utf8_lossy(&said).into())
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
         let bin = self.dir.path().join("bin");
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
         let mut c = Command::new("/bin/bash");
-        c.arg(self.dir.path().join("end.sh")).arg(what);
-        let done = c
+        c.arg(self.dir.path().join("end.sh"))
+            .args(args)
             .env("HOME", &self.home)
-            .env("PATH", path)
-            .output()
-            .unwrap();
-        let said = [done.stdout, done.stderr].concat();
-        (done.status.success(), String::from_utf8_lossy(&said).into())
+            .env("PATH", path);
+        c
     }
 
     fn ends_clean(&self) -> String {
@@ -370,6 +378,14 @@ fn check_refuses_a_tool_that_was_built_without_the_wall() {
     let wall = Path::new(WALL);
     made(&helpers.join("floor"), &t.own, &[&bare, wall]);
     made(&helpers.join("rulebook"), &t.own, &[&bare]);
+    let says = |at: &str| {
+        write_program(&helpers.join("millryte"), &format!("echo '{at}'"));
+        let said = t.script("check").1;
+        said.contains("ok    it asks only its own stand-in, and never this user's Allele")
+    };
+    let own = t.own.join(".millryte/stand-in-allele.sock");
+    assert!(says(own.to_str().unwrap()));
+    assert!(!says("/somebody/.allele/control.sock"));
     let (well, said) = t.script("check");
     assert!(!well, "{said}");
     for line in [
@@ -508,4 +524,83 @@ fn a_port_that_is_still_in_use_is_said() {
         .filter_map(|l| l.strip_prefix("LEFT  port in use: "))
         .flat_map(str::split_whitespace);
     assert!(!well && who.any(|pid| pid == me), "{said}");
+}
+
+/// The stand-in for Allele, and a made-up `sessions.sock` that passes on what it is asked, as the app does: a notice only once.
+#[test]
+fn a_notice_that_is_given_twice_is_counted_by_the_stand_in() {
+    let t = Trial::new();
+    let folder = t.own.join(".millryte");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("mac.json"), r#"{"id":"here"}"#).unwrap();
+    // The path of a socket may have only 103 bytes.
+    let short = tempfile::tempdir_in(budget::short()).unwrap();
+    let near = short.path().join("m");
+    symlink(&folder, &near).unwrap();
+    let mut stand_in = t
+        .command(&["allele"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let allele = near.join("stand-in-allele.sock");
+    let end = Instant::now() + Duration::from_secs(20);
+    while UnixStream::connect(&allele).is_err() {
+        assert!(Instant::now() < end, "the stand-in does not answer");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!t.script("allele").0, "a second one");
+
+    let ask = |line: &str| {
+        let mut c = UnixStream::connect(&allele).unwrap();
+        c.write_all(format!("{line}\n").as_bytes()).unwrap();
+        let mut said = String::new();
+        BufReader::new(c).read_line(&mut said).unwrap();
+        said
+    };
+    let hello = ask(r#"{"op":"hello","capabilities":["observe","prompt"]}"#);
+    assert!(
+        hello.contains(r#""granted":["observe","prompt"]"#),
+        "{hello}"
+    );
+    let other = ask(r#"{"op":"sessions_prompt","session_id":"x","prompt":"made up: tea"}"#);
+    assert!(other.contains("session_not_found"), "{other}");
+    let count = |word: &str| t.command(&["typed", word]).status().unwrap().success();
+    assert!(!count("tea"), "it was not given yet");
+
+    let l = UnixListener::bind(near.join("sessions.sock")).unwrap();
+    let app = std::thread::spawn(move || {
+        let mut heard = vec![];
+        for c in l.incoming().take(3) {
+            let mut c = c.unwrap();
+            let mut line = String::new();
+            BufReader::new(&c).read_line(&mut line).unwrap();
+            let says = match line.contains("sessions_list") {
+                true => r#"{"macs":[{"id":"here","reached":true},{"id":"far","reached":true}]}"#,
+                false => r#"{"result":"prompted"}"#,
+            };
+            c.write_all(format!("{says}\n").as_bytes()).unwrap();
+            heard.push(line);
+        }
+        heard
+    });
+    let done = t.command(&["notice", "tea"]).output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+    let heard = app.join().unwrap();
+    assert!(heard[1].contains(r#""mac":"far""#), "{heard:?}");
+    assert_eq!(heard[1], heard[2], "the same notice with the same id");
+    ask(&heard[1]);
+    assert!(count("tea"));
+    ask(&heard[2]);
+    assert!(!count("tea"), "it was given twice");
+
+    // It goes with the folder.
+    std::fs::remove_file(t.own.join("trial")).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while stand_in.try_wait().unwrap().is_none() {
+        if Instant::now() > end {
+            stand_in.kill().unwrap();
+            panic!("the stand-in did not end");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
