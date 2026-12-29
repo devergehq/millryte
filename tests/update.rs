@@ -2,6 +2,7 @@
 //! ports.
 
 mod budget;
+mod quit;
 
 use budget::Budget;
 use millryte::config::{Config, StorePlace, Timing, ToolConfig};
@@ -1381,11 +1382,16 @@ impl App {
 
     fn start(dir: tempfile::TempDir, more: &[&str]) -> App {
         let budget = Budget::take(3);
+        // Of all apps that had this folder.
+        let mut log = std::fs::OpenOptions::new();
+        let log = log.create(true).append(true);
+        let log = log.open(dir.path().join("app.log")).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_headless"))
             .arg(dir.path().join("now.json"))
             .args(more)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
+            .stderr(log)
             .spawn()
             .unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
@@ -1456,8 +1462,9 @@ impl App {
 
     /// As at a logout, or when the user quits it.
     fn ask_to_stop(mut self) -> (Option<i32>, tempfile::TempDir) {
-        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
-        (self.child.wait().unwrap().code(), self.leave())
+        let log = self.dir.path().join("app.log");
+        let ended = quit::quits(&mut self.child, |_| logged(&log));
+        (ended.code(), self.leave())
     }
 
     fn leave(&mut self) -> tempfile::TempDir {
@@ -1468,9 +1475,17 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
-        let _ = self.child.wait();
+        let log = self.dir.path().join("app.log");
+        let asked = quit::ask(&mut self.child, |_| logged(&log));
+        if std::thread::panicking() {
+            millryte::tell!("the app said:\n{}", quit::masked(&logged(&log)));
+        }
+        quit::fails(asked);
     }
+}
+
+fn logged(at: &Path) -> String {
+    std::fs::read_to_string(at).unwrap_or_default()
 }
 
 #[test]
@@ -1689,7 +1704,15 @@ fn a_journal_that_cannot_be_read_is_left_alone_and_the_menu_says_why() {
     assert_eq!(std::fs::read(&file).unwrap(), br#"{"format":2}"#);
     // Put away, as the user is told to: the app ends with 1, and macOS starts it afresh.
     std::fs::rename(&file, home.join("put-away")).unwrap();
-    assert_eq!(a.child.wait().unwrap().code(), Some(1));
+    let end = Instant::now() + S(30);
+    let code = loop {
+        if let Some(e) = a.child.try_wait().unwrap() {
+            break e.code();
+        }
+        assert!(Instant::now() < end, "the app goes on");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(code, Some(1));
     let new = tempfile::tempdir().unwrap();
     let dir = std::mem::replace(&mut a.dir, new);
     let a = App::start(dir, &[]);

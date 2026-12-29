@@ -1,6 +1,7 @@
 //! What happens when the user's disk is full. On a small disk of its own, which nobody sees in the Finder.
 
 mod disk;
+mod quit;
 
 use disk::Disk;
 use std::io::Write;
@@ -54,8 +55,9 @@ fn on_a_full_disk_the_app_and_its_tools_go_on() {
     while l.write_all(b"x").is_ok() {}
     let said = millryte(&["restart", "floor"]);
     let ended = app.try_wait().unwrap();
-    unsafe { libc::kill(app.id() as i32, libc::SIGTERM) };
-    app.wait().unwrap();
+    quit::quits(&mut app, |_| {
+        std::fs::read_to_string(&at).unwrap_or_default()
+    });
     // One that starts only now says what is wrong.
     std::fs::remove_dir_all(&home).unwrap();
     d.fill();
