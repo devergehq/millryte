@@ -70,19 +70,28 @@ pub(super) fn offered_here(home: &Path) -> Vec<Copy> {
 /// Whether each file of the list is there and has its SHA-256. It reads all of them.
 pub(super) fn is_as_listed(at: &Path, list: &List) -> Result<bool, String> {
     let sent = list.sent();
-    for r in sent.records.iter().chain([&sent.calls]) {
+    let all = sent.records.iter().chain([&sent.calls]);
+    let names: Vec<_> = all.map(|r| r.tool.as_str()).collect();
+    Ok(not_as_listed(at, list, &names)?.is_empty())
+}
+
+/// The ones of these folders that lack a file of the list, or have another one in its place.
+fn not_as_listed(at: &Path, list: &List, folders: &[&str]) -> Result<Vec<String>, String> {
+    let sent = list.sent();
+    let all = sent.records.iter().chain([&sent.calls]);
+    let text = |e: std::io::Error| e.to_string();
+    let mut bad = vec![];
+    'folders: for r in all.filter(|r| folders.contains(&r.tool.as_str())) {
         for (name, seen) in &r.files {
             let file = at.join(&r.tool).join(name);
-            if old::there(&file).map_err(|e| e.to_string())?.is_none() {
-                return Ok(false);
-            }
-            let is = crate::update::release::sha256(&file).map_err(|e| e.to_string())?;
-            if is != seen.sha256 {
-                return Ok(false);
+            let there = old::there(&file).map_err(text)?.is_some();
+            if !there || crate::update::release::sha256(&file).map_err(text)? != seen.sha256 {
+                bad.push(r.tool.clone());
+                continue 'folders;
             }
         }
     }
-    Ok(true)
+    Ok(bad)
 }
 
 impl State {
@@ -273,28 +282,26 @@ impl Mover {
             let names: Vec<_> = places.iter().map(|p| p.tool.as_str()).collect();
             let list = List::read(&at.join("list.json"), (&line.id, &copy), &sha256, &names);
             let list = list.map_err(|_| words::MOVE_COPY_GONE)?;
-            let sent = list.sent();
-            let mut missing = vec![];
-            for (p, way) in places.iter().zip(&ways) {
-                let has = sent.records.iter().find(|r| r.tool == p.tool);
-                let has = has.is_some_and(|r| r.version.is_some());
-                if has && *way == old::Arrives::NotThere {
-                    missing.push(p.tool.clone());
-                }
-            }
             let any_placed = ways.contains(&old::Arrives::Is);
             let calls = at.join(moving::CALLS).join("calls.db");
-            let there = old::there(&calls).map_err(text)?.is_some();
-            if !there && !any_placed {
-                missing.push(moving::CALLS.into());
-            }
+            // Once a folder is in its place, the calls are in, and their copy is of no use any more.
+            let mut needs = if any_placed {
+                vec![]
+            } else {
+                vec![moving::CALLS]
+            };
+            let still = places.iter().zip(&ways);
+            let still = still.filter(|(_, way)| **way != old::Arrives::Is);
+            needs.extend(still.map(|(p, _)| p.tool.as_str()));
+            // Whole, and not only there: a stop can have cut off the fetching of a folder.
+            let missing = not_as_listed(&at, &list, &needs)?;
             if !missing.is_empty() {
                 i.lock().steps.missing = missing;
                 self.again(&line.other.id);
                 return Err(words::MOVE_COPY_GONE.into());
             }
             i.lock().steps.missing.clear();
-            if there {
+            if !any_placed {
                 let into = i.with.calls.as_ref().ok_or(words::MOVE_NOT_NOW)?;
                 into.take_in(&calls)?;
             }
@@ -317,6 +324,22 @@ impl Mover {
         crate::kill_here("move", "records", || {});
         i.settle(s);
         Ok(())
+    }
+
+    /// The folders that were missing are fetched: whoever finishes the move looks at once. False if some still are not there.
+    pub(super) fn has_come(&self, i: &Inner, line: &Line, missing: &[String]) -> bool {
+        let copy = line.copy.as_deref().unwrap_or_default();
+        let Some(list) = self.list_of(&line.id, copy) else {
+            return false;
+        };
+        let missing: Vec<_> = missing.iter().map(String::as_str).collect();
+        let bad = not_as_listed(&incoming(&i.with.home, copy), &list, &missing);
+        let has = bad.is_ok_and(|b| b.is_empty());
+        if has {
+            i.lock().steps.missing.clear();
+            self.now.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        has
     }
 
     /// Takes the copy away once its records are in their places. With the lock on it.

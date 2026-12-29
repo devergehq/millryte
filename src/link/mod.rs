@@ -1954,6 +1954,10 @@ mod tests {
     }
 
     pub(super) fn quiet_link(home: &std::path::Path) -> Link {
+        quiet_link_with(home, None)
+    }
+
+    pub(super) fn quiet_link_with(home: &std::path::Path, calls: Option<Box<dyn Calls>>) -> Link {
         Link::start(With {
             moving: None,
             own: None,
@@ -1964,13 +1968,19 @@ mod tests {
             near: |_| false,
             name: Box::new(|| "Mac".into()),
             tools: Box::new(BTreeMap::new),
-            calls: None,
+            calls,
             still: at_once(),
         })
     }
 
     /// A joined Mac with these lines about a move with the one that it has joined, as its app finds it at the start.
     pub(super) fn moved(home: &std::path::Path, kinds: &[&str]) -> Link {
+        has_moved(home, kinds);
+        quiet_link(home)
+    }
+
+    /// The same before its app starts.
+    pub(super) fn has_moved(home: &std::path::Path, kinds: &[&str]) {
         let (mut b, _) = keep::begin(home, "Mac").unwrap();
         let to = "ab".repeat(32);
         b.role = Role::Joined;
@@ -1995,7 +2005,6 @@ mod tests {
         let at = moves::file(home);
         std::fs::write(&at, text).unwrap();
         std::fs::set_permissions(at, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-        quiet_link(home)
     }
 
     /// Every click while a move is open. Nothing on the disk changes.

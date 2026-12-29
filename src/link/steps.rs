@@ -49,6 +49,8 @@ pub(super) struct Now {
     /// Old: when New has taken the last offer or asked for a piece, and how many offers there were.
     pub offered: Option<Duration>,
     pub offers: u32,
+    /// Old, after `given`: New has asked for something that is not in the copy any more, so it is made again.
+    pub incomplete: bool,
     /// Old: New will never take the records, or can never get them. Nothing more is said.
     pub ended: bool,
     /// What the user has to know about a move that goes on.
@@ -83,6 +85,7 @@ impl Now {
             checked: false,
             offered: None,
             offers: 0,
+            incomplete: false,
             ended: false,
             why: None,
         }
@@ -275,9 +278,17 @@ impl Link {
     /// Where the records are. **By the last line of `moves.json`, and not by `mac.json`**, which can still say `joined` after `undone` when it could
     /// not be written: the records are on this Mac then.
     pub fn whereabouts(&self) -> Whereabouts {
-        let s = self.0.lock();
-        let Mode::Known(b, _) = &s.mode else {
-            return Whereabouts::Unknown;
+        self.0.lock().whereabouts()
+    }
+}
+
+impl State {
+    fn whereabouts(&self) -> Whereabouts {
+        let s = self;
+        let b = match &s.mode {
+            Mode::Normal => return Whereabouts::Here,
+            Mode::Known(b, _) => b,
+            _ => return Whereabouts::Unknown,
         };
         if s.steps.unsure.is_some() {
             return Whereabouts::Unknown;
@@ -314,6 +325,8 @@ pub struct Mover {
     pub(super) working: Mutex<()>,
     /// The files are written through since the start, so another Mac may hear what they say.
     sure: std::sync::atomic::AtomicBool,
+    /// Something has come that what is left to do has waited for.
+    pub(super) now: std::sync::atomic::AtomicBool,
 }
 
 /// Between two tries to finish what a stop or a fault has left.
@@ -334,6 +347,7 @@ impl Mover {
             tried: Mutex::default(),
             working: Mutex::default(),
             sure: false.into(),
+            now: false.into(),
         })
     }
 
@@ -448,7 +462,7 @@ impl Mover {
                 return;
             }
             let until = std::time::Instant::now() + RETRY;
-            while std::time::Instant::now() < until {
+            while std::time::Instant::now() < until && !self.now.swap(false, SeqCst) {
                 if self.inner().map_or(true, |i| i.quits.load(SeqCst)) {
                     return;
                 }
@@ -656,6 +670,16 @@ impl Mover {
             s.steps.why = Some(why.into());
             Next::Nothing
         };
+        if i.lock().steps.incomplete {
+            match self.has_copy(i, l) {
+                Ok(true) => i.lock().steps.incomplete = false,
+                Ok(false) => return ends(words::MOVE_LOST),
+                Err(e) => {
+                    crate::tell!("millryte: the copy cannot be made again yet: {e}");
+                    return Next::Nothing;
+                }
+            }
+        }
         match self.how(&l.id, other) {
             Some(Word::Done(there)) => {
                 i.lock().steps.why = said_wrong(&there.tools);
@@ -713,11 +737,9 @@ impl Mover {
         mac: &str,
         other: &dyn Other,
     ) -> Next {
-        let (checked, bound) = {
+        let (checked, offered) = {
             let s = i.lock();
-            let b = s.book();
-            let p = b.and_then(|b| b.promised().ok().flatten());
-            (s.steps.checked, p.is_some_and(|p| p.id == c.id))
+            (s.steps.checked, s.steps.comes.as_ref() == Some(c))
         };
         match self.how(&c.id, other) {
             Some(Word::Over) => {
@@ -734,7 +756,7 @@ impl Mover {
                 self.forget_copies(i, &c.id);
                 return Next::Nothing;
             }
-            Some(Word::Given(g)) if bound || checked => {
+            Some(Word::Given(g)) if checked => {
                 // As if it had said the line itself. This Mac can have missed it.
                 self.heard_from(i);
                 let line = said::Line {
@@ -747,7 +769,8 @@ impl Mover {
             Some(_) => self.heard_from(i),
             None => return Next::Nothing,
         }
-        match checked || bound {
+        // Without an offer only the promise is left. Old says `given`, hears that there is no copy, and offers it again.
+        match checked || !offered {
             true => Next::Nothing,
             false => Next::Fetch {
                 id: c.id.clone(),
@@ -838,6 +861,9 @@ impl Steps for MoverRef {
             return m.given_next(&i, l, other);
         }
         if let Some(l) = last.filter(|l| l.kind == Kind::Takes && !missing.is_empty()) {
+            if m.has_come(&i, &l, &missing) {
+                return Next::Nothing;
+            }
             return Next::Fetch {
                 id: l.id,
                 copy: l.copy.unwrap_or_default(),
@@ -942,15 +968,14 @@ impl Mover {
                 s.steps.heard = super::now();
             }
             Came::Compared { copy, wrong } if is_old && this(s, &copy) => {
-                let ends = Phase::Ends(wrong.join(". "));
-                s.phase(
-                    id,
-                    if wrong.is_empty() {
-                        Phase::Agreed
-                    } else {
-                        ends
-                    },
-                );
+                // New says it again after a start, and Old can be further by then. It never leads back a phase.
+                let waits = s.steps.gives.as_ref();
+                let waits = waits.is_some_and(|g| g.phase == Phase::Offered);
+                match wrong.is_empty() {
+                    true if waits => s.phase(id, Phase::Agreed),
+                    true => {}
+                    false => s.phase(id, Phase::Ends(wrong.join(". "))),
+                }
             }
             Came::NotWhole { copy } if is_old && this(s, &copy) => {
                 s.phase(id, Phase::Ends(words::MOVE_NO_COPY.into()));
@@ -960,6 +985,7 @@ impl Mover {
                 why: Stop::Refused { text, .. } | Stop::Wrong(text),
             } if is_old && this(s, &copy) => s.phase(id, Phase::Ends(text)),
             Came::NotWhole { .. } => {
+                s.steps.incomplete = true;
                 // After `given`: it is made again before the next offer, and that takes its time.
                 self.list.lock().unwrap().take();
             }
@@ -997,7 +1023,7 @@ impl Mover {
         }
     }
 
-    fn list_of(&self, id: &str, copy: &str) -> Option<Arc<List>> {
+    pub(super) fn list_of(&self, id: &str, copy: &str) -> Option<Arc<List>> {
         let mut has = self.list.lock().unwrap();
         let is = |l: &&Arc<List>| l.sent().id == id && l.sent().copy == copy;
         if let Some(l) = has.as_ref().filter(is) {
@@ -1022,8 +1048,9 @@ impl Mover {
 mod tests {
     use super::super::keep::{Promised, Role};
     use super::super::moves;
-    use super::super::tests::{moved, quiet_link};
+    use super::super::tests::{has_moved, moved, quiet_link, quiet_link_with};
     use super::*;
+    use crate::across::link::{Answers, Calls};
 
     fn copy(id: &str) -> Copy {
         Copy {
@@ -1178,6 +1205,103 @@ mod tests {
         assert!(link.0.make_sure(&mut s));
         assert!(text(dir.path()).contains("\"given\""));
         drop(s);
+        link.shut_down();
+    }
+
+    /// Notes what it is told.
+    struct Ears(Arc<Mutex<Vec<&'static str>>>);
+
+    impl Calls for Ears {
+        fn answers(&self, _: &Handle) -> Result<Arc<dyn Answers>, String> {
+            Err("not in this test".into())
+        }
+        fn role_changed(&self, _: &Handle) {
+            self.0.lock().unwrap().push("role");
+        }
+        fn records(&self, _: &Handle) {
+            self.0.lock().unwrap().push("records");
+        }
+        fn before_joining(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn ending(&self) {}
+    }
+
+    fn becomes(what: &str, f: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while !f() {
+            assert!(std::time::Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The folders are back and `undone` is written, but `mac.json` still says `joined`: whoever left or joined now would leave the only records
+    /// behind.
+    #[test]
+    fn after_undone_nobody_leaves_until_mac_json_says_so_and_then_the_tools_hear_it() {
+        let dir = tempfile::tempdir().unwrap();
+        has_moved(dir.path(), &["gives"]);
+        let heard = Arc::new(Mutex::new(vec![]));
+        let link = quiet_link_with(dir.path(), Some(Box::new(Ears(heard.clone()))));
+        becomes("the start is not told", || {
+            !heard.lock().unwrap().is_empty()
+        });
+        // Nobody else writes while this is held.
+        let mut s = link.0.lock();
+        let mut line = s.moves.last().unwrap().clone();
+        line.kind = Kind::Undone;
+        keep::fails::ONLY.set(Some(2));
+        let done = link
+            .0
+            .line(&mut s, line)
+            .and_then(|()| link.0.follow(&mut s));
+        assert!(done.is_err());
+        assert_eq!(s.moves.last().unwrap().kind, Kind::Undone);
+        assert_eq!(s.role(), Role::Joined);
+        assert!(s.is_moving() && s.in_the_way().is_some());
+        assert!(
+            !s.connects(),
+            "it would connect to New as the Mac it has joined"
+        );
+        assert_eq!(s.whereabouts(), Whereabouts::Here);
+        heard.lock().unwrap().clear();
+        drop(s);
+        // No new start.
+        becomes("mac.json does not follow", || {
+            link.0.lock().role() == Role::Records
+        });
+        becomes("nobody is told", || {
+            let heard = heard.lock().unwrap();
+            heard.contains(&"role") && heard.contains(&"records")
+        });
+        assert!(!link.0.lock().is_moving());
+        assert_eq!(link.whereabouts(), Whereabouts::Here);
+        link.shut_down();
+    }
+
+    #[test]
+    fn the_last_line_says_where_the_records_are() {
+        let there = || Whereabouts::There("Studio".into());
+        for (kinds, is) in [
+            (&["gives"][..], Whereabouts::Moving),
+            (&["gives", "given"], Whereabouts::Moving),
+            (&["gives", "given", "done"], there()),
+            (&["takes"], Whereabouts::Moving),
+            (&["joined"], there()),
+            (&["gave_up"], there()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let link = moved(dir.path(), kinds);
+            assert_eq!(link.whereabouts(), is, "{kinds:?}");
+            link.shut_down();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let link = quiet_link(dir.path());
+        assert_eq!(
+            link.whereabouts(),
+            Whereabouts::Here,
+            "it never had another Mac"
+        );
         link.shut_down();
     }
 }

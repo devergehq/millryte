@@ -272,12 +272,15 @@ impl Mac {
         self.runs = Some(c.spawn().unwrap());
     }
 
-    /// Starts it again once it was killed.
-    fn goes_on(&mut self) {
+    /// Starts it again once it was killed. `first` comes before the first of these starts.
+    fn goes_on(&mut self, first: impl FnOnce(&Mac)) {
         let ended = self.runs.as_mut().unwrap().try_wait().unwrap();
         if ended.is_some() {
             let by_us = self.at.join(format!("killed-{}", self.killed)).exists();
             assert!(by_us, "it ended by itself: {ended:?}\n{}", self.log());
+            if self.killed == 0 {
+                first(self);
+            }
             self.killed += 1;
             self.starts(false);
         }
@@ -291,7 +294,11 @@ impl Mac {
     }
 
     fn log(&self) -> String {
-        std::fs::read_to_string(self.at.join("log")).unwrap_or_default()
+        let all = std::fs::read_to_string(self.at.join("log")).unwrap_or_default();
+        // What it tries again and again only once.
+        let mut lines: Vec<_> = all.lines().collect();
+        lines.dedup();
+        lines.join("\n")
     }
 
     /// Whether its programs may use the records here, as they find it out themselves.
@@ -382,6 +389,8 @@ fn new_mac(dir: &Path, name: &str, old_id: Option<&str>) -> (Mac, Book) {
 struct Two {
     old: Mac,
     new: Mac,
+    /// What happens to both between the first stop and the start after it.
+    between: fn(&Mac, &Mac),
     _dir: tempfile::TempDir,
     _budget: budget::Budget,
 }
@@ -433,6 +442,7 @@ impl Two {
         Two {
             old: old_mac,
             new: new_mac,
+            between: |_, _| {},
             _dir: dir,
             _budget: budget,
         }
@@ -452,8 +462,9 @@ impl Two {
             // Twice, because nobody can look at both at once. Old gives them out no more once New does.
             let looks = [&self.old, &self.new, &self.old].map(Mac::gives_out);
             assert_ne!(looks, [true; 3], "both\n{}", self.log());
-            self.old.goes_on();
-            self.new.goes_on();
+            let between = self.between;
+            self.old.goes_on(|old| between(old, &self.new));
+            self.new.goes_on(|new| between(&self.old, new));
             let last = |m: &Mac| m.kinds().last().cloned().unwrap_or_default();
             let gone = |m: &Mac, what: &str| {
                 let all = std::fs::read_dir(m.home().join(what));
@@ -545,7 +556,12 @@ fn files(at: &Path, all: &mut Vec<PathBuf>) {
 }
 
 fn stopped(old: &[&'static str], new: &[&'static str], moves: bool) {
+    with(old, new, moves, |_, _| {});
+}
+
+fn with(old: &[&'static str], new: &[&'static str], moves: bool, between: fn(&Mac, &Mac)) {
     let mut two = Two::new();
+    two.between = between;
     (two.old.kills, two.new.kills) = (old.into(), new.into());
     let moved = two.move_them();
     assert_eq!(moved, moves, "{old:?} {new:?}\n{}", two.log());
@@ -599,4 +615,44 @@ fn new_goes_on_after_a_stop_between_the_folders() {
 fn both_can_stop() {
     stopped(&["given"], &["takes", "floor"], true);
     stopped(&["given", "done"], &["records"], true);
+}
+
+/// The one copy that a folder of a Mac has.
+fn copy(m: &Mac, folder: &str) -> PathBuf {
+    let all = std::fs::read_dir(m.home().join(folder)).unwrap();
+    let all: Vec<_> = all.map(|e| e.unwrap().path()).collect();
+    assert_eq!(all.len(), 1, "{all:?}");
+    all[0].clone()
+}
+
+fn lose(at: &Path) {
+    std::fs::remove_dir_all(at).unwrap();
+}
+
+/// Old has nothing but the archive then, and New nothing but its promise.
+#[test]
+fn a_copy_that_is_lost_on_both_macs_is_made_again_from_the_archive() {
+    with(&["given"], &[], true, |old, new| {
+        lose(&copy(old, "outgoing"));
+        lose(&copy(new, "incoming"));
+    });
+}
+
+#[test]
+fn folders_that_are_lost_after_new_has_taken_the_records_are_fetched_again() {
+    with(&[], &["named"], true, |_, new| {
+        lose(&copy(new, "incoming").join("floor"))
+    });
+    with(&[], &["drafting-desk"], true, |old, new| {
+        lose(&copy(new, "incoming").join("review-desk"));
+        lose(&copy(old, "outgoing"));
+    });
+}
+
+/// Its store is there, so it looks as if it had come.
+#[test]
+fn a_folder_that_has_come_in_part_is_not_put_in_its_place() {
+    with(&[], &["calls"], true, |_, new| {
+        std::fs::remove_file(copy(new, "incoming").join("floor/lessons.json")).unwrap();
+    });
 }
