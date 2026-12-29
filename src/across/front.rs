@@ -1551,6 +1551,10 @@ mod tests {
                     format!("year=6; {FLAGS}; Expires=Wed, 31-Dec-2025 23:59:59 GMT")
                 ],
                 ["Set-Cookie", format!("life=7; {FLAGS}; Max-Age=010")],
+                [
+                    "Set-Cookie",
+                    format!("later=8; {FLAGS}; Expires=Fri, 01 Jan 2100 00:00:00 GMT")
+                ],
                 ["Set-Cookie", format!("{good}; Domain=localhost")],
                 ["Set-Cookie", format!("{good}; Path=/a")],
                 ["Set-Cookie", format!("{good}; SameSite=None")],
@@ -1584,6 +1588,7 @@ mod tests {
         let fifth = format!("set-cookie: {OURS}zeros=5; {FLAGS}; Max-Age=0");
         let sixth = format!("set-cookie: {OURS}year=6; {FLAGS}; Max-Age=0");
         let seventh = format!("set-cookie: {OURS}life=7; {FLAGS}");
+        let eighth = format!("set-cookie: {OURS}later=8; {FLAGS}");
         assert_eq!(
             lines,
             [
@@ -1601,6 +1606,7 @@ mod tests {
                 &*fifth,
                 &*sixth,
                 &*seventh,
+                &*eighth,
                 "Content-Length: 5",
                 "Cache-Control: no-store",
                 "Cross-Origin-Resource-Policy: same-origin",

@@ -385,7 +385,7 @@ Mac's app puts it behind its own address and opens it. It never shows it, logs i
 - `"fragment":null` says that there is nothing to sign in with: the rulebook has a passphrase, or that Mac may not sign off. For the
   second, **the rulebook is not asked**, because a new set-up link ends the one before. The plain page opens, and nothing is wrong.
 - Anything else, and no answer within 10 seconds of the click: the plain page opens, and the menu says that it was opened without signing
-  in. It is never asked again by itself. A sign-in that got lost ends in its tool after a minute.
+  in. If this Mac has left the other one meanwhile, or joined another, the menu says nothing: the page is not that Mac's any more. It is never asked again by itself. A sign-in that got lost ends in its tool after a minute.
 - Whether that Mac is still approved, and for `setup` may still sign off, is looked at before the tool is asked and again directly before
   the answer goes out.
 - **A second click joins the first while that one's question is open**: one question, and one page. Two could arrive in the other order. A click after
