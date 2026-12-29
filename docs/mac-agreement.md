@@ -550,7 +550,7 @@ The joined Mac looks at its own copy of the list first, to save a trip and to gi
 
 **The object can only take rights away.** A tool must hold to this:
 
-- **`sign_off:true` gives nothing.** A page change still needs that page's own sign-in, and the rulebook its passphrase. No command and no agent
+- **`sign_off:true` gives nothing that an agent on the Mac with the records could not do.** A page change still needs that page's own sign-in, and the rulebook its passphrase. No command and no agent
   tool signs off, whatever the object says. To a command it is the right of the moment just before it starts, which can be some milliseconds old. Only a
   change on a page is looked at in one step with its start. Only posting a review acts on it at all, by `review-desk post` or by the tool `review_post`.
   Without the right, a review of the user's own pull request does not go out without an approval. And the command chooses by it whether a go-ahead gets
@@ -565,7 +565,7 @@ make it. This is so, and it is acceptable:
 | Such a program could | Is that more than it can do without? |
 |---|---|
 | Leave the header out | No. It is then a program on this Mac, as today, and every change needs the sign-in |
-| Say `sign_off:true` | No. It gives nothing |
+| Say `sign_off:true` | No. It gives nothing that a program on this Mac could not do |
 | Say that it is another Mac | It can put that Mac's name on what it writes, and do what only the owner may: release a review that this Mac took. Today it can write under another session's name in the same way, by its folder or `FLOOR_AGENT` |
 
 A secret from Millryte at a tool's start would close it for the header only. Every agent runs as the user, so it could read or
