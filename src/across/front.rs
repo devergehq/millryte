@@ -1677,6 +1677,33 @@ mod tests {
         }
     }
 
+    /// The other Mac may have made it, so never `unreachable`: a page takes that for "nothing has happened, ask again".
+    #[test]
+    fn a_change_whose_answer_cannot_be_shown_says_what_became_of_it() {
+        let h = Here::new();
+        let bad = json!([["a", "b\r\nSet-Cookie: c"]]);
+        let away = json!([["location", "https://example.com/"]]);
+        let answer = |status: u16, headers: &serde_json::Value| json!({ "answer": { "status": status, "headers": headers, "stdout": 0 } });
+        for (line, word) in [
+            (answer(200, &bad), "done"),
+            (answer(204, &bad), "done"),
+            (answer(403, &bad), "not_done"),
+            (answer(303, &away), "unknown"),
+            (answer(500, &bad), "unknown"),
+            (answer(999, &json!([])), "unknown"),
+            (json!({ "answer": { "status": 200 } }), "unknown"),
+            (json!({ "something": "new" }), "unknown"),
+            (json!([]), "unknown"),
+        ] {
+            let c = h.posts("{}");
+            h.far().answers(line.clone(), "");
+            let said = rest(c);
+            assert_eq!(status(&said), "502", "{line}");
+            assert_eq!(of(&said, "millryte-says"), [word], "{line}");
+        }
+        h.sends_nothing();
+    }
+
     #[test]
     fn how_long_a_page_is_is_said_as_the_tool_says_it() {
         let h = Here::new();
