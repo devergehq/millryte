@@ -1400,7 +1400,93 @@ mod tests {
             let says = new.says(&old, &[text.as_bytes(), b"null"]);
             assert_eq!(code_of(&says), code, "{bytes}");
         }
+        // Whole, and of another copy or another list.
+        let list = makes_a_copy(&old, &[]);
+        let good = found(&old.home, list.sent());
+        type Changes = fn(&mut Ready);
+        let of: [Changes; 3] = [
+            |r| r.id = "f".repeat(32),
+            |r| r.copy = "f".repeat(32),
+            |r| r.sent = "f".repeat(64),
+        ];
+        for other in of {
+            let mut ready = good.clone();
+            other(&mut ready);
+            let ready = serde_json::to_vec(&ready).unwrap();
+            let what = What::Checked(Checked {
+                copy: COPY.into(),
+                wrong: vec![],
+                bytes: ready.len() as u64,
+            });
+            let id = ID.into();
+            let text = format!("{}\n", Line { id, what }.text());
+            let says = new.says(&old, &[text.as_bytes(), &ready]);
+            assert_eq!(code_of(&says), "malformed");
+        }
         assert!(old.steps.came().is_empty(), "nothing was compared");
+    }
+
+    #[test]
+    fn too_many_lines_at_once_are_refused_and_calls_go_on() {
+        let (old, new) = two(false, true);
+        let (go_on, waits) = mpsc::channel::<()>();
+        let waits = Mutex::new(waits);
+        old.steps.does(move |_| {
+            let _ = waits.lock().unwrap().recv_timeout(2 * SOON);
+            None
+        });
+        thread::scope(|s| {
+            let asks = || new.ask(&old, What::How, 2 * SOON);
+            let all: Vec<_> = (0..OF_ONE_MOVE).map(|_| s.spawn(asks)).collect();
+            becomes("they do not arrive", || {
+                old.steps.heard_of(is_how) == OF_ONE_MOVE
+            });
+            assert_eq!(new.no(&old, What::How), "unavailable");
+            assert_eq!(new.says(&old, &[b"a call"]), b"a call");
+            drop(go_on);
+            for a in all {
+                assert!(matches!(a.join().unwrap(), Some(Answer::How(_))));
+            }
+        });
+        assert!(new.ask(&old, What::How, SOON).is_some());
+    }
+
+    #[test]
+    fn only_one_fetch_runs_at_once() {
+        let (old, new) = two(true, true);
+        let runs = new.link.0.fetching.lock().unwrap();
+        for tools in [None, Some(vec!["floor".into()])] {
+            assert_eq!(new.carries(&old, &fetch(tools)), Err(Stop::Busy));
+        }
+        drop(runs);
+        let (copy, why) = (COPY.to_owned(), Stop::Busy);
+        assert_eq!(new.steps.came()[0], Came::Failed { copy, why });
+    }
+
+    /// A second connection to the Mac that this one has joined would end the first, again and again.
+    #[test]
+    fn only_a_mac_that_nothing_else_connects_is_told_by_a_connection_of_its_own() {
+        for (kind, on_list, joined, tells) in [
+            ("takes", false, false, true),
+            ("takes", true, false, false),
+            ("gave_up", false, false, true),
+            ("gave_up", false, true, false),
+            ("records", false, false, false),
+        ] {
+            let (old, mut new) = (New::mac("Studio"), New::mac("Laptop"));
+            if on_list {
+                new.approves(&old);
+            }
+            if joined {
+                new.has_joined(&old);
+            }
+            new.line(kind, &old, &[]);
+            let new = new.starts(true);
+            let s = new.link.0.lock();
+            let to: Vec<_> = s.tells.keys().cloned().collect();
+            let want = Vec::from_iter(tells.then(|| old.book.id.clone()));
+            assert_eq!(to, want, "{kind}, on the list: {on_list}, joined: {joined}");
+        }
     }
 
     #[test]
