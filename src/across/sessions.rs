@@ -266,20 +266,23 @@ impl Sessions {
     ) -> std::result::Result<Value, Lost> {
         let mut stream = self.others.open(mac).map_err(Lost::NoWay)?;
         let line = format!("{}\n", json!({ "sessions": ask }));
-        let mut said = exchange(&mut *stream, line.as_bytes(), until).ok_or(Lost::Broke)?;
-        match said["refused"].take() {
-            Value::Null => Ok(said),
-            why => Err(Lost::Refused(
+        let said = exchange(&mut *stream, line.as_bytes(), until).ok_or(Lost::Broke)?;
+        // Looked up and not indexed: that would put the word into every answer, and this one goes on to the tool as it is.
+        match said.get("refused") {
+            None => Ok(said),
+            Some(why) => Err(Lost::Refused(
                 why["text"].as_str().unwrap_or("That Mac refused it").into(),
             )),
         }
     }
 }
 
+/// `None`: the time is over. The limit itself may fail once the other side has ended. What that has said is still there, and nothing waits then.
 fn left(s: &mut dyn Stream, until: Instant) -> Option<()> {
     let left = until.saturating_duration_since(Instant::now());
     (!left.is_zero()).then_some(())?;
-    s.limit(Some(left)).ok()
+    let _ = s.limit(Some(left));
+    Some(())
 }
 
 /// Its whole answer, or nothing.
@@ -289,11 +292,7 @@ fn exchange(s: &mut dyn Stream, line: &[u8], until: Instant) -> Option<Value> {
     let _ = s.write_all(line).and_then(|()| s.finish());
     let (mut all, mut some) = (vec![], vec![0; 16 << 10]);
     loop {
-        // It may fail once the other side has ended. What that has said is still there, and no read waits then.
-        if Instant::now() >= until {
-            return None;
-        }
-        let _ = left(s, until);
+        left(s, until)?;
         match s.read(&mut some) {
             Ok(0) => break,
             Ok(n) => all.extend_from_slice(&some[..n]),
