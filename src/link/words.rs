@@ -84,6 +84,29 @@ pub const NOT_WHILE_MOVING: &str =
 pub const NOT_FINISHED: &str =
     "The records were being moved when this Mac lost its key, and that was not finished. Nothing was changed, so that no records are lost";
 
+// Why a move ends or waits. Each without the last full stop, and none approved yet: nothing in the app can begin a move.
+pub const MOVE_NOT_NOW: &str = "The records cannot be moved now";
+pub const MOVE_NO_LIST: &str = "The other Mac is not on this Mac's list any more";
+pub const MOVE_LIST_TOO_LONG: &str =
+    "The list of the approved Macs is too long, or has an entry that is damaged";
+pub const MOVE_NO_ANSWER: &str = "The other Mac did not answer in time";
+pub const MOVE_NO_COPY: &str = "The other Mac does not have the copy any more";
+pub const MOVE_CHANGED: &str = "Another program has written to the records meanwhile";
+pub const MOVE_COPY_GONE: &str =
+    "A part of the copy is missing on this Mac. It is fetched again as soon as the other Mac can be reached";
+pub const MOVE_GIVEN_UP: &str =
+    "The other Mac has given the move up, and this one has written down already that the records are there. Nobody uses them now. Change nothing";
+pub const MOVE_LOST: &str =
+    "The copy is gone on both Macs, and cannot be made again from the records in the archive. Nothing was deleted";
+
+pub fn move_ended(why: &str) -> String {
+    format!("The records were not moved, and this Mac uses them as before: {why}.")
+}
+
+pub fn move_tried(what: &str) -> String {
+    format!("The records have been moved, and not every tool is as before: {what}")
+}
+
 /// Without the last full stop.
 pub fn records_have_moved(to: &str) -> String {
     format!(

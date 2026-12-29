@@ -129,6 +129,36 @@ pub fn copy_calls(home: &Path, to: &Path) -> Result<Records> {
     done.map_err(cannot)
 }
 
+/// Makes a copy again from the archive that its records went into, with the code that made it the first time: so its files are the same. `calls` is
+/// the copy of `calls.db` in there. **The archive is only read.** Whether it is the same copy, the list says.
+pub fn copy_again(places: &[Place], archive: &Path, calls: &Path, to: &Path) -> Result<()> {
+    let text = |e: std::io::Error| format!("The copy could not be made again: {e}");
+    let work = beside(to, ".counting");
+    let all = || {
+        for folder in [to, &to.join(CALLS)] {
+            store::folder(folder).map_err(text)?;
+        }
+        for p in places {
+            let of = |e: Problem| format!("The copy of {} could not be made again: {e}", p.title);
+            let from = Place {
+                folder: archive.join(&p.tool),
+                ..p.clone()
+            };
+            one(&from, &to.join(&p.tool), &work, &|_| {}).map_err(of)?;
+        }
+        let at = to.join(CALLS).join("calls.db");
+        clone(calls, &at).map_err(text)?;
+        for part in [&at, &to.join(CALLS), to] {
+            File::open(part).and_then(|f| f.sync_all()).map_err(text)?;
+        }
+        Ok(())
+    };
+    remove(to).map_err(text)?;
+    let done = all();
+    let _ = remove(&work);
+    done
+}
+
 /// The folder of `calls.db` in a copy. No tool has this name.
 pub(crate) const CALLS: &str = "calls";
 

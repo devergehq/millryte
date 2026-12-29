@@ -3,15 +3,22 @@
 
 use crate::config::Config;
 use crate::env;
+use crate::health;
+use crate::link::carry::Moving;
 use crate::link::keep;
+use crate::link::steps::{Hands, Mover, MoverRef};
+use crate::move_lines::Tried;
+use crate::moving::{self, Sent};
 use crate::old_records::{self as old, Old, Place};
 use crate::role;
+use crate::status::State;
 use crate::supervisor::Supervisor;
 use crate::update::hold;
 use crate::update::lock::Alone;
 use crate::update::look::{Looker, NotQuiet, Quiet, LIMIT};
+use crate::update::trial::Says;
 use crate::update::Patience;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -245,6 +252,98 @@ impl Own for Records {
             crate::tell!("millryte: an unused folder for old records stays: {e}");
         }
     }
+}
+
+impl Hands for Records {
+    fn places(&self) -> Result<Vec<Place>, String> {
+        Records::places(self)
+    }
+
+    fn says(&self) -> Result<Vec<(String, Says)>, String> {
+        let one = |t: &crate::config::ToolConfig| {
+            let h = health::check(t, self.patience.health_wait);
+            let h = h.map_err(|e| format!("{} does not say what it has: {e}", t.title))?;
+            Ok((t.name.clone(), Says::of(&h)))
+        };
+        self.config.tools.iter().map(one).collect()
+    }
+
+    fn held(&self, f: &mut dyn FnMut(&Alone) -> Result<(), String>) -> Result<(), String> {
+        let _one = self.one.lock().unwrap();
+        let until = Instant::now() + self.patience.stop + self.patience.hold * 2;
+        let (home, tools) = (&self.config.home, self.tools()?);
+        role::held(home, &tools, &self.patience, until, |lock| f(lock))
+    }
+
+    fn quiet<'a>(&self, lock: &'a Alone, stores: &[PathBuf]) -> Result<Quiet<'a>, String> {
+        self.look(lock, stores, Instant::now() + self.patience.hold)
+    }
+
+    fn tried(&self, sent: Option<&Sent>) -> Option<Vec<Tried>> {
+        let tools = self.tools.upgrade()?;
+        let one = |t: &crate::config::ToolConfig| {
+            let now = tools.tool(&t.name)?;
+            let wrong = match now.state {
+                State::Running => {
+                    // It can have stopped since. Then its state says so the next time.
+                    let h = health::check(t, self.patience.health_wait).ok()?;
+                    let had = sent.and_then(|s| s.says.iter().find(|(n, _)| *n == t.name));
+                    had.and_then(|(_, had)| lacks(had, &Says::of(&h)))
+                }
+                // For the hold, and not by the user.
+                State::Stopped if now.summary == role::WHY => return None,
+                State::Stopped => Some("The user has stopped it".into()),
+                State::GaveUp | State::Refused | State::PortTaken | State::Missing => {
+                    Some(now.reason.unwrap_or(now.summary))
+                }
+                State::Starting | State::Restarting | State::Stopping | State::Elsewhere => {
+                    return None
+                }
+            };
+            let tool = t.name.clone();
+            Some(Tried { tool, wrong })
+        };
+        self.config.tools.iter().map(one).collect()
+    }
+}
+
+/// What moves the records of an app to another Mac. **Nothing that a user can reach begins it**, see `Mover::give_to`.
+pub(crate) fn moves(config: &Config, tools: &Arc<Supervisor>) -> Moving {
+    let hands = Records::of(config, tools);
+    // The steps are asked for once.
+    let hands = Mutex::new(Some(Box::new(hands) as Box<dyn Hands>));
+    let c = config.clone();
+    let check = move |at: &Path, sent: &Sent| {
+        let me = keep::me(&c.home).map_err(|e| vec![e.to_string()])?;
+        let (_, id, name) = me.ok_or_else(|| vec!["This Mac has no id".to_owned()])?;
+        let places = old::places(&c, |_| None).map_err(|e| vec![e])?;
+        let (tools, patience) = (&c.tools, Patience::default());
+        moving::check_arrived(&c.home, tools, &places, at, sent, (&id, &name), &patience)
+    };
+    Moving {
+        steps: Box::new(move |link| {
+            let hands = hands.lock().unwrap().take().expect("asked for once");
+            Arc::new(MoverRef(Mover::new(link, hands)))
+        }),
+        tools: config.tools.iter().map(|t| t.name.clone()).collect(),
+        check: Box::new(check),
+    }
+}
+
+/// What a tool lacks that it had on the other Mac. **More is nothing wrong**: it is in use already.
+fn lacks(had: &Says, has: &Says) -> Option<String> {
+    if had.version != has.version {
+        let (a, b) = (had.version, has.version);
+        return Some(format!("Its store was version {a}, and is {b}"));
+    }
+    if had.old_rows_mac != has.old_rows_mac {
+        return Some("Its old rows would show another Mac".into());
+    }
+    let less = |(what, n): (&String, &i64)| {
+        let now = has.counts.get(what).copied().unwrap_or(0);
+        (now < *n).then(|| format!("{what}: there were {n}, and there are {now}"))
+    };
+    had.counts.iter().find_map(less)
 }
 
 /// How long one try to finish it may take, once this Mac has joined.

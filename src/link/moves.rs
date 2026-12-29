@@ -315,6 +315,24 @@ impl Moves {
         self.lines.iter().rev().find(|l| l.id == id)
     }
 
+    /// The line `given` of that move, also once it is done.
+    pub fn given(&self, id: &str) -> Option<&Line> {
+        let is = |l: &&Line| l.id == id && l.kind == Kind::Given;
+        self.lines.iter().find(is)
+    }
+
+    /// Where Old's records went in that move.
+    pub fn archive_of(&self, id: &str) -> Option<&str> {
+        let is = |l: &&Line| l.id == id && l.kind == Kind::Gives;
+        self.lines.iter().find(is)?.archive.as_deref()
+    }
+
+    /// The newest line in which that Mac was to give its records to this one.
+    pub fn newest_with(&self, mac: &str) -> Option<&Line> {
+        let came = |l: &&Line| matches!(l.kind, Kind::GaveUp | Kind::Takes) && l.other.id == mac;
+        self.lines.iter().rev().find(came)
+    }
+
     /// What `mac.json` has to say after the last line. `None`: it says that already. **Every step of a move and every start writes it with this, and
     /// nothing else decides it**, but for the end of `takes`: that one needs the folders in their places first.
     ///
@@ -452,7 +470,9 @@ impl Moves {
             Kind::Gives | Kind::Given => true,
             // Over only when `mac.json` was written after this line. An older one can say `records` too.
             Kind::Takes => b.role != Role::Records || b.line().ok().flatten() != Some(last.named()),
-            Kind::Done | Kind::Undone | Kind::GaveUp | Kind::Joined | Kind::Records => false,
+            // All is in its place, and `mac.json` could not be written: whoever joins another Mac now would leave the only records behind.
+            Kind::Undone => b.role != Role::Records,
+            Kind::Done | Kind::GaveUp | Kind::Joined | Kind::Records => false,
         };
         open.then_some(&last.other)
     }

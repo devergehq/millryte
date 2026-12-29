@@ -667,6 +667,60 @@ fn remove_file(at: &Path) -> std::io::Result<()> {
     }
 }
 
+/// How one tool's records stand on the Mac that takes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arrives {
+    /// In their place.
+    Is,
+    /// The placeholder is there, and the records are in the copy.
+    Comes,
+    /// The placeholder is there, and the copy has nothing for it: the other Mac had none, or they were lost here.
+    NotThere,
+}
+
+/// `from` is the tool's folder in the copy. **An error if there are records in both:** somebody has moved a folder by hand, and none of them is
+/// ever overwritten.
+pub fn arrives(p: &Place, from: &Path) -> Result<Arrives> {
+    let of = |e: Error| format!("{}: {e}", p.title);
+    let has = |at: &Path| -> std::io::Result<bool> {
+        Ok(there(&at.join(&p.store))?.is_some() && !is_placeholder(at)?)
+    };
+    let ours = is_placeholder(&p.folder).map_err(of)?;
+    let empty = there(&p.folder).map_err(of)?.is_none();
+    match (ours || empty, has(from).map_err(of)?) {
+        (true, true) => Ok(Arrives::Comes),
+        (true, false) => Ok(Arrives::NotThere),
+        (false, false) => Ok(Arrives::Is),
+        (false, true) => Err(format!(
+            "There are records of {} in {} and in the copy that has come. Nothing was moved",
+            p.title,
+            p.folder.display()
+        )),
+    }
+}
+
+/// Puts them in their place. Whoever calls it knows from the list that `NotThere` means that there never were any.
+pub fn bring(p: &Place, from: &Path, way: Arrives) -> Result<()> {
+    let go = || -> std::io::Result<()> {
+        match way {
+            Arrives::Is => Ok(()),
+            Arrives::Comes if there(&p.folder)?.is_none() => put(from, &p.folder),
+            Arrives::Comes => {
+                // macOS does not move a folder that can only be read.
+                mode(&p.folder, 0o700)?;
+                exchange(&p.folder, from)
+            }
+            Arrives::NotThere if there(&p.folder)?.is_none() => Ok(()),
+            Arrives::NotThere => {
+                mode(&p.folder, 0o700)?;
+                std::fs::remove_dir_all(&p.folder)?;
+                File::open(p.folder.parent().unwrap_or(&p.folder))?.sync_all()
+            }
+        }
+    };
+    go().map_err(|e| format!("{} could not be put in its place: {e}", p.folder.display()))
+}
+
 /// Somebody has looked who has these stores open. One that is not there needs no look.
 fn covered(places: &[Place], archive: &Path, quiet: &Quiet) -> Result<()> {
     for s in stores(places, archive) {

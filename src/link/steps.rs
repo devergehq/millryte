@@ -3,10 +3,25 @@
 //! **Every step is a line of `moves.json` first, and then what follows from it**: `mac.json`, the folders, and what the other Mac hears. Here is
 //! the one way to write such a line, what is so and not on the disk yet, and how a user ends a move that cannot go on.
 
-use super::keep;
+use super::giving::{self, Phase};
 use super::moves::{Kind, Line, NotAdded, Peer};
-use super::{words, Inner, Link, Mode, State};
-use std::sync::Arc;
+use super::streams::News;
+use super::wire::{self, why};
+use super::{keep, taking, words, Handle, Inner, Link, Mode, Role, State};
+use crate::across::check::{Code, Refused};
+use crate::fetching::{List, Stop};
+use crate::move_lines::{
+    self as said, Again, Answer, At, Came, Given, May, Next, Other, Standing, Steps, Todo, Tried,
+    What, Word,
+};
+use crate::moving::Sent;
+use crate::old_records::{self as old, Place};
+use crate::update::lock::Alone;
+use crate::update::look::Quiet;
+use crate::update::trial::Says;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// How long Old has to be silent before New's user may give a move up.
@@ -23,14 +38,29 @@ pub(super) struct Now {
     pub lost: Option<Copy>,
     /// A line may or may not be on the disk. Nothing is given out, and nothing is said, until that is known.
     pub unsure: Option<Line>,
-    /// When Old was last heard, or when the app began.
+    /// When the other Mac was last heard, or when the app began.
     pub heard: Duration,
+    /// What New is called on the network, once it has said so.
+    pub host: Option<String>,
+    /// New: the parts of the copy that have to be fetched again, after the line `takes`.
+    pub missing: Vec<String>,
+    /// New: the copy in `comes` is checked, and Old knows it.
+    pub checked: bool,
+    /// Old: when New has taken the last offer or asked for a piece, and how many offers there were.
+    pub offered: Option<Duration>,
+    pub offers: u32,
+    /// Old: New will never take the records, or can never get them. Nothing more is said.
+    pub ended: bool,
+    /// What the user has to know about a move that goes on.
+    pub why: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Giving {
     pub id: String,
     pub to: String,
+    pub copy: Option<String>,
+    pub phase: Phase,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,7 +78,18 @@ impl Now {
             lost: None,
             unsure: None,
             heard: super::now(),
+            host: None,
+            missing: vec![],
+            checked: false,
+            offered: None,
+            offers: 0,
+            ended: false,
+            why: None,
         }
+    }
+
+    pub fn says_why(&mut self, why: Option<String>) {
+        self.why = why;
     }
 
     /// Beside what the lines say: see `State::in_the_way`.
@@ -58,11 +99,11 @@ impl Now {
 }
 
 impl Inner {
-    /// **The one way to write a line of a move.** The line, then `mac.json` as it follows from it, both under the lock on the state.
+    /// **The one way to write a line of a move.** Under the lock on the state. After it comes `follow`, and nothing is said before that.
     ///
     /// After an error nothing was written and all is as before, unless `Now::unsure` is set: then it is written again every second, and until
     /// it is known this Mac says only that it cannot tell.
-    pub(super) fn step(self: &Arc<Self>, s: &mut State, line: Line) -> std::io::Result<()> {
+    pub(super) fn line(self: &Arc<Self>, s: &mut State, line: Line) -> std::io::Result<()> {
         let home = &self.with.home;
         let known = s.moves.clone();
         match self.on_disk(s, || keep::writing().add(home, &known, &line)) {
@@ -73,7 +114,7 @@ impl Inner {
                 return Err(e);
             }
         }
-        self.follow(s)
+        Ok(())
     }
 
     /// `mac.json` after the last line. An error leaves the line: it counts, and the file follows a second later or at the next start.
@@ -82,7 +123,12 @@ impl Inner {
             Mode::Known(b, _) => s.moves.follows(b),
             _ => return Err(keep::bad("this Mac's settings cannot be used")),
         };
-        let Some(new) = new else { return Ok(()) };
+        new.map_or(Ok(()), |new| self.becomes(s, new))
+    }
+
+    /// Writes `mac.json` for a step of a move. **If the role is another one after it, everybody hears of that, whenever it was that the file could
+    /// be written**: the tools, and whoever answers calls.
+    pub(super) fn becomes(self: &Arc<Self>, s: &mut State, new: keep::Book) -> std::io::Result<()> {
         self.on_disk(s, || {
             let files = keep::writing();
             let saved = files.save(&self.with.home, &new);
@@ -91,8 +137,23 @@ impl Inner {
                 false => Err(e),
             })
         })?;
-        if let Mode::Known(b, _) = &mut s.mode {
-            **b = new;
+        let Mode::Known(b, _) = &mut s.mode else {
+            return Err(keep::bad("this Mac's settings cannot be used"));
+        };
+        let role = new.role;
+        let changed = b.role != role;
+        **b = new;
+        if changed {
+            if let Some(c) = s.up.take() {
+                c.close(wire::code(why::DONE), b"");
+            }
+            s.joined_by = None;
+            s.old = None;
+            self.roles.fetch_add(1, SeqCst);
+            self.news(News::Role);
+            if role == Role::Records {
+                self.news(News::Records);
+            }
         }
         Ok(())
     }
@@ -108,6 +169,7 @@ impl Inner {
             }
             s.steps.unsure = None;
         }
+        // One in `takes` needs its folders in their places first: that is `Mover::finish`, and `follow` leaves the role to it.
         s.moves.last().is_none() || self.follow(s).is_ok()
     }
 }
@@ -166,7 +228,7 @@ impl Link {
             archive: None,
         };
         let id = line.id.clone();
-        let done = i.step(s, line);
+        let done = i.line(s, line);
         // The line counts, also if something after it went wrong.
         if !s.moves.of(&id).is_some_and(|l| l.kind == Kind::GaveUp) {
             return done.map_err(|e| e.to_string());
@@ -177,6 +239,729 @@ impl Link {
         let _ = s.keep(i, |b| b.no_promise());
         i.settle(s);
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- the steps, for the link
+
+/// What the steps need of this Mac's records and tools. `own` has the one of an app.
+pub trait Hands: Send + Sync {
+    /// Where the tools have their records.
+    fn places(&self) -> Result<Vec<Place>, String>;
+    /// What each tool says of its records, from the ones that run now.
+    fn says(&self) -> Result<Vec<(String, Says)>, String>;
+    /// Runs `f` while no tool runs and no command: see `role::held`. An error of `f` is passed on.
+    fn held(&self, f: &mut dyn FnMut(&Alone) -> Result<(), String>) -> Result<(), String>;
+    fn quiet<'a>(&self, lock: &'a Alone, stores: &[PathBuf]) -> Result<Quiet<'a>, String>;
+    /// What became of the start of each tool since the records came, and whether it has what it had in `sent`. `None`: one of them is still being
+    /// tried. **One that the user has stopped counts as tried**, and says so. It can take seconds.
+    fn tried(&self, sent: Option<&Sent>) -> Option<Vec<Tried>>;
+}
+
+/// The steps of a move on this Mac, whichever of the two it is.
+pub struct Mover {
+    link: Handle,
+    pub(super) hands: Box<dyn Hands>,
+    again: OnceLock<Again>,
+    /// The one that counts. It can be large, and is asked for with each piece of a file.
+    list: Mutex<Option<Arc<List>>>,
+    /// New: what became of the tools with the records that have come. Found out on a thread, because whoever answers another Mac cannot wait.
+    tried: Mutex<Option<Vec<Tried>>>,
+    /// Held by whoever moves folders or deletes copies. There is one at a time.
+    pub(super) working: Mutex<()>,
+    /// The files are written through since the start, so another Mac may hear what they say.
+    sure: std::sync::atomic::AtomicBool,
+}
+
+/// Between two tries to finish what a stop or a fault has left.
+const RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+const ASKS: Duration = Duration::from_secs(30);
+/// New listens, and Old tries to reach it. macOS can be asking the user meanwhile.
+const OPENS: Duration = Duration::from_secs(120);
+/// New has asked for nothing for so long: the same copy is offered again if it does not know it.
+const QUIET: Duration = Duration::from_secs(60);
+
+impl Mover {
+    pub fn new(link: &Handle, hands: Box<dyn Hands>) -> Arc<Mover> {
+        Arc::new(Mover {
+            link: link.clone(),
+            hands,
+            again: OnceLock::new(),
+            list: Mutex::default(),
+            tried: Mutex::default(),
+            working: Mutex::default(),
+            sure: false.into(),
+        })
+    }
+
+    pub(super) fn inner(&self) -> Result<Arc<Inner>, String> {
+        self.link.inner().ok_or_else(|| "Millryte is ending".into())
+    }
+
+    pub(super) fn again(&self, mac: &str) {
+        if let Some(again) = self.again.get() {
+            again(mac);
+        }
+    }
+
+    pub(super) fn remember(&self, list: &Arc<List>) {
+        *self.list.lock().unwrap() = Some(list.clone());
+    }
+
+    pub(super) fn tool_names<'a>(&self, i: &'a Inner) -> Vec<&'a str> {
+        let all = i.with.moving.iter().flat_map(|m| &m.tools);
+        all.map(String::as_str).collect()
+    }
+
+    /// How this move stands here. **Whoever asks holds the lock on the state** until the answer is chosen or written.
+    pub(super) fn standing(&self, i: &Inner, s: &State, id: &str, from: &str) -> Standing {
+        let Mode::Known(b, _) = &s.mode else {
+            return Standing::Unclear;
+        };
+        if s.steps.unsure.is_some() || !self.sure.load(SeqCst) {
+            return Standing::Unclear;
+        }
+        let of = |other: &str, at| Standing::Of {
+            other: other.into(),
+            at,
+        };
+        let named = |l: &Line| b.line().ok().flatten() == Some(l.named());
+        if let Some(l) = s.moves.of(id) {
+            let given = |l: &Line| Given {
+                copy: l.copy.clone().unwrap_or_default(),
+                macs: l.macs.clone().unwrap_or_default(),
+            };
+            let at = match l.kind {
+                Kind::Gives => match s.steps.gives.as_ref().filter(|g| g.id == id) {
+                    Some(g) if !matches!(g.phase, Phase::Ends(_)) => At::OldOpen {
+                        copy: g.copy.clone(),
+                    },
+                    _ => At::OldUnsure,
+                },
+                Kind::Given if named(l) => At::OldGiven(given(l)),
+                Kind::Given => At::OldUnsure,
+                Kind::Done => {
+                    let was = s.moves.given(id);
+                    was.map_or(At::OldUnsure, |l| At::OldDone(given(l)))
+                }
+                Kind::Undone if b.role != Role::Records => At::OldUnsure,
+                Kind::Undone => return Standing::NoSuch,
+                Kind::Takes if s.moves.open_with(b).is_some() => At::NewTaking,
+                Kind::Takes => {
+                    let tried = self.tried.lock().unwrap().clone();
+                    let done = tried.map(|tools| said::Done {
+                        tools,
+                        macs: s.open.keys().cloned().collect(),
+                    });
+                    let listed = b.macs.iter().any(|m| m.id == l.other.id);
+                    match done {
+                        Some(_) if !listed && b.role == Role::Records => At::NewWithoutOld,
+                        done => At::NewFinished { done },
+                    }
+                }
+                Kind::GaveUp => At::NewGaveUp,
+                Kind::Joined | Kind::Records => return Standing::Unclear,
+            };
+            return of(&l.other.id, at);
+        }
+        if let Some(g) = s.steps.gives.as_ref().filter(|g| g.id == id) {
+            let copy = g.copy.clone();
+            return of(&g.to, At::OldOpen { copy });
+        }
+        let Some(r) = b.records.as_ref().filter(|_| b.role == Role::Joined) else {
+            return Standing::NoSuch;
+        };
+        if r.id != from {
+            return of(&r.id, At::NewBusy { whole: None });
+        }
+        let Ok(whole) = taking::whole(&i.with.home, id, &self.tool_names(i)) else {
+            return Standing::Unclear;
+        };
+        match s.is_free_for(id) {
+            false => of(&r.id, At::NewBusy { whole }),
+            true => {
+                let aside = i.with.own.as_ref().and_then(|o| o.now());
+                let own_aside = aside.is_some_and(|(_, done)| done);
+                of(&r.id, At::NewJoined { whole, own_aside })
+            }
+        }
+    }
+
+    /// Whatever a stop or a fault has left to do here, again and again until nothing is.
+    fn goes_on(self: &Arc<Self>) {
+        loop {
+            let Ok(i) = self.inner() else { return };
+            if i.quits.load(SeqCst) {
+                return;
+            }
+            // Before another Mac hears what they say: the last write can be lost with the power.
+            let none = i.lock().moves.last().is_none();
+            let writes = || keep::writing().once_more(&i.with.home).is_ok();
+            let sure = none || self.sure.load(SeqCst) || writes();
+            self.sure.store(sure, SeqCst);
+            let over = sure && self.once(&i);
+            drop(i);
+            if over {
+                return;
+            }
+            let until = std::time::Instant::now() + RETRY;
+            while std::time::Instant::now() < until {
+                if self.inner().map_or(true, |i| i.quits.load(SeqCst)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    /// One try. True if there is no more to do.
+    fn once(self: &Arc<Self>, i: &Arc<Inner>) -> bool {
+        let Ok(_one) = self.working.try_lock() else {
+            return false;
+        };
+        let last = {
+            let s = i.lock();
+            if s.steps.gives.is_some() {
+                return true;
+            }
+            s.moves.last().cloned()
+        };
+        let Some(l) = last else {
+            self.clear(i);
+            return true;
+        };
+        match l.kind {
+            Kind::Gives => {
+                let done = self.hands.held(&mut |lock| self.back(i, lock));
+                let over = done.is_ok();
+                self.came_to(i, done);
+                over
+            }
+            Kind::Takes => {
+                let open = {
+                    let s = i.lock();
+                    s.book().is_some_and(|b| s.moves.is_open(b))
+                };
+                if !open {
+                    return self.tries(i, &l);
+                }
+                let done = self.hands.held(&mut |lock| self.finish(i, lock));
+                let over = done.is_ok();
+                self.came_to(i, done);
+                over && self.tries(i, &l)
+            }
+            Kind::Done | Kind::Undone => self.tidy(i, &l),
+            Kind::Given => true,
+            Kind::Joined | Kind::Records | Kind::GaveUp => {
+                self.clear(i);
+                true
+            }
+        }
+    }
+
+    /// New has the records. It waits for the tools, notes what became of them, and takes the copy away. False if the app ends before that.
+    fn tries(&self, i: &Arc<Inner>, l: &Line) -> bool {
+        let copy = l.copy.as_deref().unwrap_or_default();
+        // It goes with the copy. Without it nobody knows the numbers any more, and they were compared before.
+        let list = self.list_of(&l.id, copy);
+        let tried = loop {
+            if i.quits.load(SeqCst) {
+                return false;
+            }
+            if let Some(tried) = self.hands.tried(list.as_ref().map(|l| l.sent())) {
+                break tried;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        let wrong = said_wrong(&tried);
+        *self.tried.lock().unwrap() = Some(tried);
+        i.lock().steps.says_why(wrong);
+        self.forget_copy(i, copy);
+        self.list.lock().unwrap().take();
+        self.again(&l.other.id);
+        true
+    }
+
+    /// What a move that is over leaves on Old: the answers of calls in the archive, and the copy that was sent.
+    pub(super) fn tidy(&self, i: &Inner, last: &Line) -> bool {
+        let archive = {
+            let s = i.lock();
+            s.moves.archive_of(&last.id).map(str::to_owned)
+        };
+        let archive = archive.and_then(|a| old::folder(&i.with.home, &a).ok());
+        let done = archive.map_or(Ok(()), |a| match last.kind {
+            Kind::Done => old::forget_answers(&a),
+            _ => old::unmark(&a),
+        });
+        if let Err(e) = &done {
+            crate::tell!("millryte: what a move needed stays in the archive: {e}");
+            return false;
+        }
+        self.clear(i);
+        true
+    }
+
+    fn how(&self, id: &str, other: &dyn Other) -> Option<Word> {
+        let line = said::Line {
+            id: id.into(),
+            what: What::How,
+        };
+        match other.ask(&line, ASKS) {
+            Some(Answer::How(word)) => Some(word),
+            _ => None,
+        }
+    }
+
+    fn heard_from(&self, i: &Inner) {
+        i.lock().steps.heard = super::now();
+    }
+
+    /// Old, before the line `given`.
+    fn gives_next(&self, i: &Arc<Inner>, g: &Giving, other: &dyn Other) -> Next {
+        let id = &g.id;
+        let (line, now) = (
+            |what| said::Line {
+                id: id.clone(),
+                what,
+            },
+            super::now(),
+        );
+        match (&g.phase, &g.copy) {
+            (Phase::Opening, _) => {
+                let answer = other.ask(&line(What::Open), OPENS);
+                let mut s = i.lock();
+                match answer {
+                    Some(Answer::Open { host }) => {
+                        s.steps.heard = super::now();
+                        s.steps.host = Some(host);
+                        s.phase(id, Phase::Copying);
+                    }
+                    Some(Answer::Refused { text, .. }) => s.phase(id, Phase::Ends(text)),
+                    _ => {}
+                }
+                Next::Nothing
+            }
+            (Phase::Offered, Some(copy)) => {
+                let (since, offers) = {
+                    let s = i.lock();
+                    (s.steps.offered, s.steps.offers)
+                };
+                if since.is_some_and(|t| now.saturating_sub(t) < QUIET) {
+                    return Next::Nothing;
+                }
+                if since.is_some() {
+                    match self.how(id, other) {
+                        Some(Word::Unknown) if offers < 2 => {}
+                        // It says so as well while it checks the copy, and that can take minutes.
+                        Some(Word::Unknown)
+                            if since.is_some_and(|t| now.saturating_sub(t) < SILENT) =>
+                        {
+                            return Next::Nothing;
+                        }
+                        Some(Word::Unknown) => {
+                            i.lock().phase(id, Phase::Ends(words::MOVE_NO_COPY.into()));
+                            return Next::Nothing;
+                        }
+                        Some(_) => {
+                            self.heard_from(i);
+                            return Next::Nothing;
+                        }
+                        None => return Next::Nothing,
+                    }
+                }
+                Next::Offer {
+                    id: id.clone(),
+                    copy: copy.clone(),
+                    trial: false,
+                }
+            }
+            (Phase::Asking, Some(copy)) => {
+                let sha256 = {
+                    let s = i.lock();
+                    s.moves.of(id).and_then(|l| l.sha256.clone())
+                };
+                self.still(i, (id, copy), &sha256.unwrap_or_default(), other);
+                Next::Nothing
+            }
+            _ => Next::Nothing,
+        }
+    }
+
+    /// Old, from the line `given` until New says that it has the records.
+    fn given_next(self: &Arc<Self>, i: &Arc<Inner>, l: &Line, other: &dyn Other) -> Next {
+        let copy = l.copy.clone().unwrap_or_default();
+        let given = |i: &Inner| {
+            let s = i.lock();
+            matches!(
+                self.standing(i, &s, &l.id, &l.other.id),
+                Standing::Of {
+                    at: At::OldGiven(_),
+                    ..
+                }
+            ) && !s.steps.ended
+        };
+        if !given(i) {
+            return Next::Nothing;
+        }
+        let ends = |why: &str| {
+            let mut s = i.lock();
+            s.steps.ended = true;
+            s.steps.why = Some(why.into());
+            Next::Nothing
+        };
+        match self.how(&l.id, other) {
+            Some(Word::Done(there)) => {
+                i.lock().steps.why = said_wrong(&there.tools);
+                if let Err(e) = self.done(i, &l.id) {
+                    crate::tell!("millryte: the end of a move is not written yet: {e}");
+                    return Next::Nothing;
+                }
+                self.starts();
+                return Next::Nothing;
+            }
+            Some(Word::GaveUp) => return ends(words::MOVE_GIVEN_UP),
+            Some(Word::Taking) => return Next::Nothing,
+            Some(_) => {}
+            None => return Next::Nothing,
+        }
+        let line = said::Line {
+            id: l.id.clone(),
+            what: What::Given(Given {
+                copy: copy.clone(),
+                macs: l.macs.clone().unwrap_or_default(),
+            }),
+        };
+        match other.ask(&line, taking::TAKES) {
+            Some(Answer::Given(false)) => ends(words::MOVE_GIVEN_UP),
+            Some(Answer::Refused { code, .. }) if code == "no_copy" => {
+                // Without end from here on: nobody else can have the records.
+                match self.has_copy(i, l) {
+                    Ok(true) => Next::Offer {
+                        id: l.id.clone(),
+                        copy,
+                        trial: false,
+                    },
+                    Ok(false) => ends(words::MOVE_LOST),
+                    Err(e) => {
+                        crate::tell!("millryte: the copy cannot be made again yet: {e}");
+                        Next::Nothing
+                    }
+                }
+            }
+            _ => Next::Nothing,
+        }
+    }
+
+    /// On a thread of its own, whatever is left to do.
+    pub(super) fn starts(self: &Arc<Self>) {
+        let m = self.clone();
+        std::thread::spawn(move || m.goes_on());
+    }
+
+    /// New, joined to `mac`, with a copy on its way.
+    fn comes_next(
+        self: &Arc<Self>,
+        i: &Arc<Inner>,
+        c: &Copy,
+        mac: &str,
+        other: &dyn Other,
+    ) -> Next {
+        let (checked, bound) = {
+            let s = i.lock();
+            let b = s.book();
+            let p = b.and_then(|b| b.promised().ok().flatten());
+            (s.steps.checked, p.is_some_and(|p| p.id == c.id))
+        };
+        match self.how(&c.id, other) {
+            Some(Word::Over) => {
+                let mut s = i.lock();
+                s.steps.comes = None;
+                s.steps.checked = false;
+                // Old goes back only without `given`, so nothing holds this Mac any more.
+                let _ = s.keep(i, |b| b.no_promise());
+                return Next::Nothing;
+            }
+            Some(Word::Given(g)) if bound || checked => {
+                // As if it had said the line itself. This Mac can have missed it.
+                self.heard_from(i);
+                let line = said::Line {
+                    id: c.id.clone(),
+                    what: What::Given(g.given),
+                };
+                self.heard(mac, &line);
+                return Next::Nothing;
+            }
+            Some(_) => self.heard_from(i),
+            None => return Next::Nothing,
+        }
+        match checked || bound {
+            true => Next::Nothing,
+            false => Next::Fetch {
+                id: c.id.clone(),
+                copy: c.copy.clone(),
+                tools: None,
+            },
+        }
+    }
+
+    /// New has something to tell a Mac that nothing else connects it to, until that one has confirmed it.
+    fn tells_next(&self, i: &Arc<Inner>, id: &str, other: &dyn Other) {
+        let word = self.how(id, other);
+        let mut s = i.lock();
+        let s = &mut *s;
+        let Some(said) = s.book().and_then(|b| s.moves.still_to_say(b, id)) else {
+            return;
+        };
+        let confirmed = match (said, word) {
+            (keep::Said::GaveUp, Some(Word::Over)) => true,
+            (keep::Said::Done, Some(Word::Given(g))) => g.done,
+            _ => false,
+        };
+        if confirmed {
+            self.was_told(i, s, id, said);
+        }
+    }
+
+    fn was_told(&self, i: &Arc<Inner>, s: &mut State, id: &str, said: keep::Said) {
+        if let Err(e) = s.keep(i, |b| b.add_told(id, said)) {
+            crate::tell!(
+                "millryte: that the other Mac knows the end of a move is not saved yet: {e}"
+            );
+        }
+        i.settle(s);
+    }
+}
+
+/// For the user, on both Macs. The records are there all the same.
+fn said_wrong(tried: &[Tried]) -> Option<String> {
+    let one = |t: &Tried| Some(format!("{}: {}", t.tool, t.wrong.as_ref()?));
+    let all: Vec<_> = tried.iter().filter_map(one).collect();
+    (!all.is_empty()).then(|| words::move_tried(&all.join(". ")))
+}
+
+impl Steps for MoverRef {
+    fn begin(&self, again: Again) {
+        let _ = self.0.again.set(again);
+        if let Ok(i) = self.0.inner() {
+            // The one of a move that is open: the promise says it, and before that only the disk.
+            let all = taking::offered_here(&i.with.home);
+            let mut s = i.lock();
+            let open = |c: &Copy| s.is_free_for(&c.id) && s.moves.of(&c.id).is_none();
+            let joined = s.is_joined();
+            let c = all.into_iter().rfind(open);
+            s.steps.comes = c.filter(|_| joined);
+        }
+        self.0.starts();
+    }
+
+    fn connected(&self, mac: &str, other: &dyn Other) -> Next {
+        let m = &self.0;
+        let Ok(i) = m.inner() else {
+            return Next::Nothing;
+        };
+        let (gives, last, coming, to_tell, missing) = {
+            let s = i.lock();
+            let Some(b) = s.book() else {
+                return Next::Nothing;
+            };
+            let coming = s.could_take().filter(|c| {
+                let to = b.records.as_ref();
+                s.is_joined() && to.is_some_and(|r| r.id == mac) && s.moves.of(&c.id).is_none()
+            });
+            let newest = s.moves.newest_with(mac).map(|l| l.id.clone());
+            let to_tell = newest.filter(|id| s.moves.still_to_say(b, id).is_some());
+            (
+                s.steps.gives.clone().filter(|g| g.to == mac),
+                s.moves.last().filter(|l| l.other.id == mac).cloned(),
+                coming,
+                to_tell,
+                s.steps.missing.clone(),
+            )
+        };
+        if let Some(g) = gives {
+            return m.gives_next(&i, &g, other);
+        }
+        if let Some(l) = last.as_ref().filter(|l| l.kind == Kind::Given) {
+            return m.given_next(&i, l, other);
+        }
+        if let Some(l) = last.filter(|l| l.kind == Kind::Takes && !missing.is_empty()) {
+            return Next::Fetch {
+                id: l.id,
+                copy: l.copy.unwrap_or_default(),
+                tools: Some(missing),
+            };
+        }
+        if let Some(id) = to_tell {
+            m.tells_next(&i, &id, other);
+        }
+        coming.map_or(Next::Nothing, |c| m.comes_next(&i, &c, mac, other))
+    }
+
+    fn heard(&self, from: &str, line: &said::Line) -> May {
+        self.0.heard(from, line)
+    }
+
+    fn came(&self, from: &str, id: &str, what: Came) {
+        self.0.came(from, id, what);
+    }
+
+    fn not_approved(&self, mac: &str) {
+        let Ok(i) = self.0.inner() else { return };
+        let mut s = i.lock();
+        let s = &mut *s;
+        let newest = s.moves.newest_with(mac).map(|l| l.id.clone());
+        let to_say = |id: &String| s.moves.still_to_say(s.book()?, id);
+        let says = newest.as_ref().and_then(to_say);
+        // Only a Mac that has its records in use says it. After `takes` that would be two, and this one goes on asking.
+        if let (Some(id), Some(keep::Said::GaveUp)) = (newest, says) {
+            return self.0.was_told(&i, s, &id, keep::Said::GaveUp);
+        }
+        let to = s.book().and_then(|b| b.records.as_ref()).map(|r| &r.id);
+        if to.is_some_and(|to| to == mac) {
+            // Old does not know the move any more. The user may give it up, and nobody else does.
+            s.steps.lost = s.could_take();
+        }
+    }
+
+    fn list(&self, id: &str, copy: &str) -> Option<Arc<List>> {
+        self.0.list_of(id, copy)
+    }
+}
+
+/// `Steps` for a `Mover` that somebody else holds, too.
+pub struct MoverRef(pub Arc<Mover>);
+
+impl Mover {
+    fn heard(self: &Arc<Self>, from: &str, line: &said::Line) -> May {
+        let unclear = || May::No(Refused::new(Code::Unavailable, "Millryte is ending"));
+        let Ok(i) = self.inner() else {
+            return unclear();
+        };
+        let (may, standing) = {
+            let mut s = i.lock();
+            let standing = self.standing(&i, &s, &line.id, from);
+            let may = said::may(line, from, &standing);
+            if matches!(&standing, Standing::Of { other, .. } if other == from) {
+                s.steps.heard = super::now();
+                if matches!(line.what, What::Fetch(_)) {
+                    s.steps.offered = Some(super::now());
+                }
+            }
+            (may, standing)
+        };
+        let whole = match standing {
+            Standing::Of {
+                at: At::NewJoined { whole, .. },
+                ..
+            } => whole,
+            _ => None,
+        };
+        match (may, &line.what, whole) {
+            (May::Do(Todo::HashAnew), _, Some(w)) => self.still_has(&i, from, &line.id, &w),
+            (May::Do(Todo::WriteTaking), What::Given(g), _) => self.takes(&i, from, &line.id, g),
+            (may, ..) => may,
+        }
+    }
+
+    fn came(self: &Arc<Self>, from: &str, id: &str, what: Came) {
+        let Ok(i) = self.inner() else { return };
+        let mut s = i.lock();
+        let s = &mut *s;
+        let is_old = s
+            .steps
+            .gives
+            .as_ref()
+            .is_some_and(|g| g.id == id && g.to == from);
+        let this = |s: &State, copy: &str| {
+            s.steps
+                .gives
+                .as_ref()
+                .is_some_and(|g| g.copy.as_deref() == Some(copy))
+        };
+        let coming = |s: &State, copy: &str| {
+            let c = s.steps.comes.as_ref();
+            c.is_some_and(|c| c.id == id && c.copy == copy)
+        };
+        match what {
+            Came::Accepted { copy } if is_old && this(s, &copy) => {
+                s.steps.offered = Some(super::now());
+                s.steps.offers += 1;
+                s.steps.heard = super::now();
+            }
+            Came::Compared { copy, wrong } if is_old && this(s, &copy) => {
+                let ends = Phase::Ends(wrong.join(". "));
+                s.phase(
+                    id,
+                    if wrong.is_empty() {
+                        Phase::Agreed
+                    } else {
+                        ends
+                    },
+                );
+            }
+            Came::NotWhole { copy } if is_old && this(s, &copy) => {
+                s.phase(id, Phase::Ends(words::MOVE_NO_COPY.into()));
+            }
+            Came::Failed {
+                copy,
+                why: Stop::Refused { text, .. } | Stop::Wrong(text),
+            } if is_old && this(s, &copy) => s.phase(id, Phase::Ends(text)),
+            Came::NotWhole { .. } => {
+                // After `given`: it is made again before the next offer, and that takes its time.
+                self.list.lock().unwrap().take();
+            }
+            // After New's yes. The user can have left since, or be on the way.
+            Came::Offered { copy, trial: false } => {
+                let to = s.book().and_then(|b| b.records.as_ref());
+                let joined = s.is_joined() && to.is_some_and(|r| r.id == from);
+                if joined && s.is_free_for(id) && s.moves.of(id).is_none() {
+                    s.steps.comes = Some(Copy {
+                        id: id.into(),
+                        copy,
+                    });
+                    s.steps.checked = false;
+                }
+            }
+            Came::Checked { copy, wrong } if coming(s, &copy) => match wrong.is_empty() {
+                true => s.steps.checked = true,
+                false => s.steps.comes = None,
+            },
+            Came::Failed {
+                copy,
+                why: Stop::Refused { code, .. },
+            } if coming(s, &copy) => {
+                if code == "no_copy" {
+                    s.steps.lost = s.steps.comes.clone();
+                } else {
+                    s.steps.comes = None;
+                }
+            }
+            Came::Failed {
+                copy,
+                why: Stop::Wrong(_),
+            } if coming(s, &copy) => s.steps.comes = None,
+            _ => {}
+        }
+    }
+
+    fn list_of(&self, id: &str, copy: &str) -> Option<Arc<List>> {
+        let mut has = self.list.lock().unwrap();
+        let is = |l: &&Arc<List>| l.sent().id == id && l.sent().copy == copy;
+        if let Some(l) = has.as_ref().filter(is) {
+            return Some(l.clone());
+        }
+        let i = self.inner().ok()?;
+        let line = i.lock().moves.of(id).cloned()?;
+        let at = match line.kind {
+            Kind::Given => giving::list_at(&i.with.home, copy),
+            Kind::Takes => taking::incoming(&i.with.home, copy).join("list.json"),
+            _ => return None,
+        };
+        let sha256 = line.sha256?;
+        let list = List::read(&at, (id, copy), &sha256, &self.tool_names(&i)).ok()?;
+        let list = Arc::new(list);
+        *has = Some(list.clone());
+        Some(list)
     }
 }
 
@@ -330,7 +1115,11 @@ mod tests {
         let mut line = s.moves.last().unwrap().clone();
         line.kind = Kind::Given;
         keep::fails::ONLY.set(Some(2));
-        assert!(link.0.step(&mut s, line).is_err());
+        assert!(link
+            .0
+            .line(&mut s, line)
+            .and_then(|()| link.0.follow(&mut s))
+            .is_err());
         assert_eq!(s.moves.last().unwrap().kind, Kind::Given);
         assert!(!text(dir.path()).contains("\"given\""));
         assert!(link.0.make_sure(&mut s));

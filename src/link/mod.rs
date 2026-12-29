@@ -26,6 +26,7 @@
 //! (src/control.rs) can only read the state, because any program and any agent can use them.
 
 pub mod find;
+mod giving;
 mod joined;
 pub mod keep;
 pub mod moves;
@@ -34,8 +35,9 @@ mod number;
 pub(crate) mod places;
 mod records;
 pub mod speaks;
-mod steps;
+pub mod steps;
 mod streams;
+mod taking;
 pub mod wire;
 pub mod words;
 
@@ -530,7 +532,9 @@ impl State {
     fn connects(&self) -> bool {
         match &self.mode {
             Mode::Known(b, _) => {
-                let gives = self.moves.last().is_some_and(|l| l.kind == Kind::Gives);
+                // Nor one that has gone back, until `mac.json` says so.
+                let own = |l: &moves::Line| matches!(l.kind, Kind::Gives | Kind::Undone);
+                let gives = self.moves.last().is_some_and(own);
                 b.role == Role::Joined && !gives
             }
             _ => false,
@@ -793,6 +797,7 @@ impl Link {
         let port = port.and_then(|p| p.parse().ok()).unwrap_or(PORT + 1);
         let own = Box::new(own::Records::of(config, tools));
         let calls = Box::new(Wired::of(config, tools));
+        let moving = own::moves(config, tools);
         let tools = Arc::downgrade(tools);
         let (all, home) = (tools.clone(), config.home.clone());
         Link::start(With {
@@ -813,7 +818,7 @@ impl Link {
             }),
             calls: Some(calls),
             own: Some(own),
-            moving: None,
+            moving: Some(moving),
         })
     }
 
