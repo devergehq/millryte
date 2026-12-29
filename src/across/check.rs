@@ -2060,6 +2060,51 @@ mod tests {
     }
 
     #[test]
+    fn a_mac_that_may_not_sign_off_can_take_a_review_and_release_it() {
+        let round = json!([["--repo", "a/b"], ["--pr", "7"], ["--head", "c0ffee"]]);
+        let taken = json!([["--review", "7"], ["--session", "a"]]);
+        for (words, args) in [
+            ("review take", round),
+            ("review take", taken),
+            ("review release", json!([["--review", "7"]])),
+        ] {
+            let allowed = ask(command("review-desk", words, args)).unwrap();
+            let caller: Value = serde_json::from_str(allowed.caller()).unwrap();
+            assert_eq!(caller["sign_off"], false, "{words}");
+        }
+        let more = json!([["--review", "7"], ["--approve"]]);
+        let said = ask(command("review-desk", "review take", more));
+        assert_eq!(said.unwrap_err().code, Code::NotAllowed);
+    }
+
+    /// Review Desk goes by the right in the caller: without it, `review_post` posts only what the user has approved.
+    #[test]
+    fn posting_a_review_goes_over_with_the_right_of_that_mac_and_no_word_of_a_go_ahead() {
+        let good = json!({ "review": 12, "session": "a" });
+        for right in [false, true] {
+            let macs = Macs {
+                mac: RefCell::new(mac("Laptop", right)),
+                ..macs()
+            };
+            let line = json!({ "call": agent_tool("review-desk", "review_post", good.clone()) });
+            let allowed = ask_with(&macs, LAPTOP, line.to_string().as_bytes()).unwrap();
+            let want = What::AgentTool {
+                name: "review_post".into(),
+                arguments: good.clone(),
+            };
+            assert_eq!(allowed.what(), &want);
+            let caller: Value = serde_json::from_str(allowed.caller()).unwrap();
+            assert_eq!(caller["sign_off"], right);
+        }
+        for more in ["go_ahead_at", "go_ahead_file", "sign_off", "basis"] {
+            let mut with = good.clone();
+            with[more] = json!("x");
+            let said = ask(agent_tool("review-desk", "review_post", with));
+            assert_eq!(said.unwrap_err().code, Code::NotAllowed, "{more}");
+        }
+    }
+
+    #[test]
     fn what_cannot_be_read_is_refused() {
         let line = |l: &str| ask_with(&macs(), LAPTOP, l.as_bytes()).unwrap_err().code;
         for l in [
