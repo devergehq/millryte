@@ -167,6 +167,11 @@ impl Side {
         self.0.look();
     }
 
+    #[cfg(test)]
+    pub(super) fn is_ending(&self) -> bool {
+        self.0.now().ending
+    }
+
     /// The app ends. Returns within `TO_END`, and at once if no call runs.
     pub fn ending(&self) {
         let (why, stopped) = ends();

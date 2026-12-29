@@ -90,7 +90,7 @@ fn is_own(at: &Path) -> bool {
 pub struct Allele {
     /// Allele's socket. `None` where this app may not ask one.
     at: Option<PathBuf>,
-    known: Notices,
+    pub(super) known: Notices,
     pace: Pace,
     /// The notices that are with Allele now.
     now: Mutex<BTreeMap<String, Arc<One>>>,

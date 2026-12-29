@@ -446,7 +446,7 @@ All in `~/.millryte`, for this user only (0600):
 | `moves.json` | Each step of a move of the records from or to this Mac. There is none on a Mac whose records have never moved. No version writes it yet |
 | `notices.db` | Which notices this Mac's Allele was given, so that none is typed twice, and which sessions it has named |
 
-**If the menu says that Millryte cannot use its file `notices.db`**, look at the reason in `app.log`. A full disk, missing rights and a file of a
+**If the menu says that Millryte cannot use its file `notices.db`**, also after it has worked for a while, look at the reason in `app.log`. A full disk, missing rights and a file of a
 newer version go away without it, and then it works again by itself. Only if the reason is that the file is malformed or not a database: quit
 Millryte, move `notices.db`, `notices.db-wal` and `notices.db-shm` into another folder, keep them, and open Millryte again. **The price:** a
 notice whose answer was lost just before can be typed a second time, and a session whose workspace is closed at that moment counts as ended
