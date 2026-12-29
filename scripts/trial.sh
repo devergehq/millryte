@@ -141,6 +141,8 @@ asks_this_one() { # <tool> <its folder>
     $service = s/"\Q$ENV{OLD}\E\.links"/"$ENV{NEW}.links"/g; $app = s/identifier \\"\Q$ENV{OLD}\E\\"/identifier \\"$ENV{NEW}\\"/g;
     END { $? = $service == 1 && $app == 1 ? 0 : 1 }' "$2/$file" || fail "$1 does not name Millryte's service and its app once each in $file"
   [[ "$(git -C "$2" diff --no-ext-diff --numstat)" == $'2\t2\t'"$file" ]] || fail "$1 differs from its commit in more than two lines"
+  # asks_no_other cannot see every such place: the linker keeps equal texts only once.
+  ! git -C "$2" grep -qF "$REAL.links" || fail "$1 names Millryte's service in another place, too"
 }
 # What keeps the tool in names the real service as well, to forbid it. Nothing else in the program may.
 asks_no_other() { # <program> <what keeps it in>
