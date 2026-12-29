@@ -7,6 +7,7 @@ pub mod commands;
 pub mod config;
 pub mod control;
 pub mod env;
+pub mod fetching;
 pub mod health;
 pub mod hosts;
 pub mod http;
