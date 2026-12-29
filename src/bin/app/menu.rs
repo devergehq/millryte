@@ -2,7 +2,7 @@
 
 use crate::ask as window;
 use crate::icon;
-use crate::layout::{self, Action, Entry, Mark, Question};
+use crate::layout::{self, Action, Entry, Mark, Question, Step};
 use crate::macs::Click;
 use crate::notify;
 use crate::settings;
@@ -516,32 +516,50 @@ impl Menu {
         let want = layout::menu(&now);
         if *i.shown.borrow() != want {
             let mut actions = Vec::new();
-            self.show(&i.menu, &want, &mut actions, mtm);
+            self.show(&i.menu, &i.shown.borrow(), &want, &mut actions, mtm);
             i.actions.replace(actions);
             i.shown.replace(want);
         }
     }
 
-    /// Make a menu show these entries. Items are changed in place, so that an open menu stays open and still.
-    fn show(&self, m: &NSMenu, want: &[Entry], actions: &mut Vec<Action>, mtm: MainThreadMarker) {
-        for (n, e) in want.iter().enumerate() {
-            let n = n as isize;
-            let line = e.label.is_empty();
-            // Asking for an item that is not there ends the app.
-            let old = (n < m.numberOfItems()).then(|| m.itemAtIndex(n)).flatten();
-            let old = old.filter(|o| o.isSeparatorItem() == line);
-            let it = old.unwrap_or_else(|| {
-                let new = if line {
-                    NSMenuItem::separatorItem(mtm)
-                } else {
-                    NSMenuItem::new(mtm)
-                };
-                m.insertItem_atIndex(&new, n);
-                new
-            });
-            if line {
+    /// Make a menu that shows `old` show `want`. What stays is changed in place, so that an open menu stays open and still.
+    fn show(
+        &self,
+        m: &NSMenu,
+        old: &[Entry],
+        want: &[Entry],
+        actions: &mut Vec<Action>,
+        mtm: MainThreadMarker,
+    ) {
+        // Which old entry each item stands for.
+        let mut stand: Vec<Option<&Entry>> = old.iter().map(Some).collect();
+        for step in layout::steps(old, want) {
+            match step {
+                Step::Remove(n) => {
+                    if let Some(it) = m.itemAtIndex(n as isize) {
+                        close(&it);
+                    }
+                    m.removeItemAtIndex(n as isize);
+                    stand.remove(n);
+                }
+                Step::Insert(n) => {
+                    let new = if want[n].label.is_empty() {
+                        NSMenuItem::separatorItem(mtm)
+                    } else {
+                        NSMenuItem::new(mtm)
+                    };
+                    m.insertItem_atIndex(&new, n as isize);
+                    stand.insert(n, None);
+                }
+            }
+        }
+        for (n, (e, was)) in want.iter().zip(stand).enumerate() {
+            if e.label.is_empty() {
                 continue;
             }
+            let Some(it) = m.itemAtIndex(n as isize) else {
+                continue;
+            };
             words(&it, &e.label, &e.below);
             it.setImage(e.mark.and_then(symbol).as_deref());
             it.setKeyEquivalent(&NSString::from_str(e.key));
@@ -557,6 +575,7 @@ impl Menu {
                 None => unsafe { it.setAction(None) },
             }
             if e.children.is_empty() {
+                close(&it);
                 it.setSubmenu(None);
             } else {
                 let sub = it.submenu().unwrap_or_else(|| {
@@ -565,12 +584,17 @@ impl Menu {
                     it.setSubmenu(Some(&s));
                     s
                 });
-                self.show(&sub, &e.children, actions, mtm);
+                let was = was.map_or(&[][..], |w| &w.children);
+                self.show(&sub, was, &e.children, actions, mtm);
             }
         }
-        while m.numberOfItems() > want.len() as isize {
-            m.removeItemAtIndex(want.len() as isize);
-        }
+    }
+}
+
+/// Before an item loses its submenu. If that may be open, it would stay on the screen, and nothing would change its old text any more.
+fn close(it: &NSMenuItem) {
+    if let Some(sub) = it.submenu().filter(|_| it.isHighlighted()) {
+        sub.cancelTracking();
     }
 }
 

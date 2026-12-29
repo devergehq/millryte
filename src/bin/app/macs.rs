@@ -105,7 +105,7 @@ fn asking(a: &Asking) -> Entry {
         can.push(click("Approve…", Click::Approve(a.ticket, q)));
     }
     can.push(click("Refuse", Click::Refuse(a.ticket)));
-    under(words::asking(a), mark, can)
+    under(words::asking(a), mark, can).id(format!("asking {}", a.ticket))
 }
 
 /// Whether the local network may be the reason, and System Settings has a page for it.
@@ -147,7 +147,7 @@ fn joining(j: &Joining) -> Entry {
         }
     };
     let (label, below) = words::joining(j);
-    match j {
+    let it = match j {
         // The reason can be long, and it is the whole point. So is what to do while it looks on.
         Joining::Failed { .. }
         | Joining::Looking {
@@ -164,7 +164,8 @@ fn joining(j: &Joining) -> Entry {
             under((label, at_once.trim_end_matches('.').into()), mark, all)
         }
         _ => under((label, below), mark, can),
-    }
+    };
+    it.id("joining")
 }
 
 /// It can have joined again since its own records were set aside, also another Mac, so with a day the text says neither that it joined then,
@@ -189,7 +190,7 @@ fn to_leave(name: &str, old: Option<&Old>) -> Question {
 
 fn joined(j: &Joined, l: &LinkStatus) -> Entry {
     if l.leaving {
-        return under(words::leaving(j), Mark::Busy, vec![]);
+        return under(words::leaving(j), Mark::Busy, vec![]).id("joined");
     }
     // On its way to join one again.
     let busy = l.joining.is_some();
@@ -229,7 +230,7 @@ fn joined(j: &Joined, l: &LinkStatus) -> Entry {
         ));
     }
     can.push(click(&format!("Leave {}…", j.name), Click::Leave(q)));
-    under((label, String::new()), mark, can)
+    under((label, String::new()), mark, can).id("joined")
 }
 
 fn approved(m: &Approved, all: &[Approved]) -> Entry {
@@ -245,7 +246,7 @@ fn approved(m: &Approved, all: &[Approved]) -> Entry {
         "Remove",
     );
     let remove = click("Remove…", Click::Remove(m.id.clone(), q));
-    under((name, words::approved(m)), mark, vec![remove])
+    under((name, words::approved(m)), mark, vec![remove]).id(&m.id)
 }
 
 /// This Mac's own records are not all set aside.
@@ -293,7 +294,7 @@ pub fn entries(l: Option<&LinkStatus>) -> Option<Entry> {
         let (label, below) = words::letting(*minutes, host);
         all.push(Entry {
             below,
-            ..entry(&label, None)
+            ..entry(&label, None).id("letting")
         });
         all.push(click("Stop Letting Macs Join", Click::StopLetting));
     } else if l.joined.is_none() && l.joining.is_none() && !l.broken {
@@ -304,7 +305,7 @@ pub fn entries(l: Option<&LinkStatus>) -> Option<Entry> {
         all.push(click("Join Another Mac…", Click::Join(String::new())));
     }
     if let Some(t) = words::listens(l) {
-        all.extend([line(), entry(t, None)]);
+        all.extend([line(), entry(t, None).id("listens")]);
     }
     let below = match (&l.wrong, calm, l.macs.len()) {
         (Some(_), ..) => "Something needs your attention".into(),

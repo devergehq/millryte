@@ -76,6 +76,8 @@ pub enum Mark {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Entry {
+    /// What the entry stands for, if its label can change while it still stands for the same. Otherwise empty. See `steps`.
+    pub id: String,
     /// Empty for a line between two groups.
     pub label: String,
     pub below: String,
@@ -99,6 +101,75 @@ pub fn entry(label: &str, action: Option<Action>) -> Entry {
     }
 }
 
+impl Entry {
+    pub fn id(self, id: impl Into<String>) -> Entry {
+        let id = id.into();
+        Entry { id, ..self }
+    }
+}
+
+/// What makes one menu into the next, in this order. After that, each entry has its item at its place.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Step {
+    Remove(usize),
+    /// A new item, before the one that is at this place.
+    Insert(usize),
+}
+
+/// An item never becomes another entry: the pointer can rest on it, and its submenu can be open. So items are matched by what they stand
+/// for, and not by their place.
+pub fn steps(old: &[Entry], new: &[Entry]) -> Vec<Step> {
+    let (was, is) = (keys(old), keys(new));
+    // The most that can stay in the same order. `most[o][n]`: of the entries from `o` and `n` on.
+    let mut most = vec![vec![0; is.len() + 1]; was.len() + 1];
+    for o in (0..was.len()).rev() {
+        for n in (0..is.len()).rev() {
+            most[o][n] = if was[o] == is[n] {
+                most[o + 1][n + 1] + 1
+            } else {
+                most[o + 1][n].max(most[o][n + 1])
+            };
+        }
+    }
+    let (mut gone, mut come) = (vec![], vec![]);
+    let (mut o, mut n) = (0, 0);
+    while o < was.len() || n < is.len() {
+        if o < was.len() && n < is.len() && was[o] == is[n] {
+            (o, n) = (o + 1, n + 1);
+        } else if n == is.len() || o < was.len() && most[o + 1][n] >= most[o][n + 1] {
+            gone.push(Step::Remove(o));
+            o += 1;
+        } else {
+            come.push(Step::Insert(n));
+            n += 1;
+        }
+    }
+    // From the end, so that the places before stay right.
+    gone.into_iter().rev().chain(come).collect()
+}
+
+/// Whether it is a line, what it stands for, and how many before it stand for the same. A line stands for the group below it.
+type Key<'a> = (bool, &'a str, usize);
+
+fn keys(all: &[Entry]) -> Vec<Key<'_>> {
+    let has_label = |e: &Entry| !e.label.is_empty();
+    let mut keys: Vec<Key> = Vec::new();
+    for (n, e) in all.iter().enumerate() {
+        let says = all[n..].iter().find(|e| has_label(e));
+        let says = says.map_or("", |e| {
+            if e.id.is_empty() {
+                e.label.as_str()
+            } else {
+                e.id.as_str()
+            }
+        });
+        let line = !has_label(e);
+        let before = keys.iter().filter(|k| (k.0, k.1) == (line, says)).count();
+        keys.push((line, says, before));
+    }
+    keys
+}
+
 fn mark(s: State) -> Mark {
     match s {
         State::Running => Mark::Good,
@@ -109,14 +180,14 @@ fn mark(s: State) -> Mark {
     }
 }
 
-/// Sentences in rows, none of them too wide and nothing left out.
+/// Sentences in rows, none of them too wide and nothing left out. All with the same id: a text that changes stays where it is.
 pub fn rows(text: &str) -> Vec<Entry> {
     let mut all = Vec::new();
     for sentence in text.split_inclusive(". ") {
         let mut row = String::new();
         for word in sentence.split_whitespace() {
             if !row.is_empty() && row.chars().count() + 1 + word.chars().count() > WIDE {
-                all.push(entry(&row, None));
+                all.push(entry(&row, None).id("text"));
                 row.clear();
             }
             if !row.is_empty() {
@@ -125,7 +196,7 @@ pub fn rows(text: &str) -> Vec<Entry> {
             row += word;
         }
         if !row.is_empty() {
-            all.push(entry(&short(&row), None));
+            all.push(entry(&short(&row), None).id("text"));
         }
     }
     all
@@ -293,11 +364,13 @@ fn manage(tools: &[ToolStatus]) -> Vec<Entry> {
         all.push(entry(&t.title, None));
         // Always as many rows, or the ones below would move under the pointer while the menu is open.
         if t.state == State::Elsewhere {
-            all.extend([entry("Start", None), entry("Restart", None)]);
+            all.extend([entry("Start", None).id("start"), entry("Restart", None)]);
         } else if t.state.is_up() {
-            all.extend([act("Stop", Act::Stop), act("Restart", Act::Restart)]);
+            let stop = act("Stop", Act::Stop).id("start");
+            all.extend([stop, act("Restart", Act::Restart)]);
         } else {
-            all.extend([act("Start", Act::Start), entry("Restart", None)]);
+            let start = act("Start", Act::Start).id("start");
+            all.extend([start, entry("Restart", None)]);
         }
         all.extend([entry("Show Log", Some(Action::Log(t.log.clone()))), line()]);
     }
@@ -309,7 +382,7 @@ fn manage(tools: &[ToolStatus]) -> Vec<Entry> {
 fn everybody(open: &[String]) -> Option<Entry> {
     (!open.is_empty()).then(|| Entry {
         children: open.iter().map(|o| entry(&short(o), None)).collect(),
-        ..entry(&format!("Show All {}", open.len()), None)
+        ..entry(&format!("Show All {}", open.len()), None).id("everybody")
     })
 }
 
@@ -338,7 +411,7 @@ fn offer(s: &Status, o: &Offer) -> Entry {
     let action = (!o.trying && s.notice.is_none()).then_some(install);
     Entry {
         below: below.into(),
-        ..entry(&label, action)
+        ..entry(&label, action).id("offer")
     }
 }
 
@@ -361,6 +434,7 @@ fn check(s: &Status, l: &Look) -> Entry {
             &label,
             (l.now.is_none() && !updating).then_some(Action::Check),
         )
+        .id("check")
     }
 }
 
@@ -376,7 +450,7 @@ pub fn although(s: &Status) -> Option<Question> {
 const LOGIN_ITEMS: &str = "Open Login Items in System Settings";
 
 pub fn menu(s: &Status) -> Vec<Entry> {
-    let mut all = vec![entry(&s.heading(), None), line()];
+    let mut all = vec![entry(&s.heading(), None).id("heading"), line()];
     if let Some(n) = &s.notice {
         // No tool can be started, so there is nothing to click.
         all.extend(rows(&n.text));
@@ -538,6 +612,193 @@ mod tests {
             offer: None,
             tools: vec![tool],
         }
+    }
+
+    /// Stands for an item of macOS: its number stays, whatever it shows.
+    #[derive(Debug, Clone)]
+    struct Item {
+        number: usize,
+        shows: Entry,
+        submenu: Vec<Item>,
+    }
+
+    /// What `Menu::show` does, without macOS.
+    fn show(m: &mut Vec<Item>, old: &[Entry], want: &[Entry], next: &mut usize) {
+        let mut stand: Vec<Option<&Entry>> = old.iter().map(Some).collect();
+        for step in steps(old, want) {
+            match step {
+                Step::Remove(n) => {
+                    m.remove(n);
+                    stand.remove(n);
+                }
+                Step::Insert(n) => {
+                    *next += 1;
+                    let (number, shows) = (*next, want[n].clone());
+                    let submenu = vec![];
+                    m.insert(
+                        n,
+                        Item {
+                            number,
+                            shows,
+                            submenu,
+                        },
+                    );
+                    stand.insert(n, None);
+                }
+            }
+        }
+        assert_eq!(m.len(), want.len());
+        for ((it, e), was) in m.iter_mut().zip(want).zip(stand) {
+            assert_eq!(
+                it.shows.label.is_empty(),
+                e.label.is_empty(),
+                "a line stays a line"
+            );
+            it.shows = e.clone();
+            let was = was.map_or(&[][..], |w| &w.children);
+            show(&mut it.submenu, was, &e.children, next);
+        }
+    }
+
+    /// An open menu that goes from one state of the link to another.
+    fn goes(from: &str, to: &str) -> (Vec<Item>, Vec<Item>) {
+        let of = |name: &str| {
+            let mut s = status(State::Running, None);
+            s.look = Some(Look::default());
+            let all = macs::examples();
+            s.link = all.into_iter().find(|e| e.0 == name).expect(name).1;
+            menu(&s)
+        };
+        let (old, new) = (of(from), of(to));
+        let (mut m, mut next) = (vec![], 0);
+        show(&mut m, &[], &old, &mut next);
+        let before = m.clone();
+        show(&mut m, &old, &new, &mut next);
+        (before, m)
+    }
+
+    fn number(m: &[Item], label: &str) -> Option<usize> {
+        let mut with = m.iter().filter(|i| i.shows.label == label);
+        let one = with.next()?.number;
+        with.next().is_none().then_some(one)
+    }
+
+    fn compare(before: &[Item], after: &[Item], what: &str) {
+        for i in before.iter().filter(|i| !i.shows.label.is_empty()) {
+            let label = &i.shows.label;
+            // Two texts can be the same by chance, and nobody clicks on them.
+            if i.shows.id != "text" {
+                if let (Some(a), Some(b)) = (number(before, label), number(after, label)) {
+                    assert_eq!(a, b, "{what}: {label} is in both, and was made anew");
+                }
+            }
+            if let Some(now) = after.iter().find(|n| n.number == i.number) {
+                let same = now.shows.label == *label || !i.shows.id.is_empty();
+                assert!(same, "{what}: {label} became {}", now.shows.label);
+                assert_eq!(now.shows.id, i.shows.id, "{what}: {label}");
+                compare(&i.submenu, &now.submenu, what);
+            }
+        }
+    }
+
+    #[test]
+    fn an_item_of_an_open_menu_never_becomes_another_entry() {
+        let names: Vec<_> = macs::examples().into_iter().map(|e| e.0).collect();
+        assert!(names.len() > 20, "{names:?}");
+        for from in &names {
+            for to in &names {
+                let (before, after) = goes(from, to);
+                compare(&before, &after, &format!("{from} to {to}"));
+            }
+        }
+    }
+
+    #[test]
+    fn when_a_mac_has_joined_the_entries_below_stay_the_same_items() {
+        let (before, after) = goes("looking", "joined");
+        for label in ["Manage Tools", "Settings…", "Licences", "Quit Millryte"] {
+            assert!(number(&before, label).is_some(), "{label}");
+            assert_eq!(number(&before, label), number(&after, label), "{label}");
+        }
+        let joining = before.iter().find(|i| i.shows.id == "joining").unwrap();
+        assert!(after.iter().all(|i| i.number != joining.number));
+    }
+
+    #[test]
+    fn a_submenu_stays_with_its_entry_when_its_label_changes() {
+        let (before, after) = goes("cannot-reach", "removed");
+        let joined = |m: &[Item]| m.iter().find(|i| i.shows.id == "joined").unwrap().clone();
+        let (a, b) = (joined(&before), joined(&after));
+        assert_ne!(a.shows.label, b.shows.label);
+        assert_eq!(a.number, b.number);
+        let leave = |i: &Item| {
+            let l = i
+                .submenu
+                .iter()
+                .find(|i| i.shows.label.starts_with("Leave "));
+            l.unwrap().number
+        };
+        assert_eq!(leave(&a), leave(&b));
+    }
+
+    #[test]
+    fn a_text_that_gets_longer_or_shorter_moves_only_its_own_rows() {
+        let with = |texts: usize| {
+            let mut all = vec![entry("a text", None).id("text"); texts];
+            all.extend([line(), entry("Let It", None), entry("Remove…", None)]);
+            all
+        };
+        assert_eq!(
+            steps(&with(1), &with(3)),
+            [Step::Insert(1), Step::Insert(2)]
+        );
+        assert_eq!(
+            steps(&with(3), &with(1)),
+            [Step::Remove(2), Step::Remove(1)]
+        );
+    }
+
+    #[test]
+    fn entries_that_change_places_still_give_the_wanted_menu() {
+        let all = |names: &[&str]| -> Vec<Entry> { names.iter().map(|n| entry(n, None)).collect() };
+        for (old, new) in [
+            (all(&["A", "B", "C"]), all(&["C", "A", "B"])),
+            (all(&["A", "", "B", "", "A"]), all(&["", "A", "A", ""])),
+            (all(&["A", "A", "B"]), all(&[])),
+        ] {
+            let (mut m, mut next) = (vec![], 0);
+            show(&mut m, &[], &old, &mut next);
+            show(&mut m, &old, &new, &mut next);
+            let shows: Vec<_> = m.into_iter().map(|i| i.shows).collect();
+            assert_eq!(shows, new);
+        }
+        let turned = steps(&all(&["A", "B", "C"]), &all(&["C", "A", "B"]));
+        assert_eq!(
+            turned,
+            [Step::Remove(2), Step::Insert(0)],
+            "only one is made anew"
+        );
+    }
+
+    #[test]
+    fn stopping_a_tool_leaves_the_rows_of_the_others_in_place() {
+        let mut s = status(State::Running, None);
+        let mut other = s.tools[0].clone();
+        (other.name, other.title) = ("rulebook".into(), "Rulebook".into());
+        s.tools.push(other);
+        let old = menu(&s);
+        s.tools[0].state = State::Stopped;
+        let new = menu(&s);
+        assert_eq!(steps(&old, &new), []);
+        let manage = |m: &[Entry]| {
+            m.iter()
+                .find(|e| e.label == "Manage Tools")
+                .unwrap()
+                .children
+                .clone()
+        };
+        assert_ne!(manage(&old), manage(&new));
+        assert_eq!(steps(&manage(&old), &manage(&new)), []);
     }
 
     fn click(state: State) -> Option<Action> {
