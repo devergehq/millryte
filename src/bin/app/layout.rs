@@ -117,7 +117,7 @@ pub enum Step {
 }
 
 /// An item never becomes another entry: the pointer can rest on it, and its submenu can be open. So items are matched by what they stand
-/// for, and not by their place.
+/// for, and not by their place. Stop and Start of a tool are one entry, so that the rows below stay still.
 pub fn steps(old: &[Entry], new: &[Entry]) -> Vec<Step> {
     let (was, is) = (keys(old), keys(new));
     // The most that can stay in the same order. `most[o][n]`: of the entries from `o` and `n` on.
@@ -450,7 +450,7 @@ pub fn although(s: &Status) -> Option<Question> {
 const LOGIN_ITEMS: &str = "Open Login Items in System Settings";
 
 pub fn menu(s: &Status) -> Vec<Entry> {
-    let mut all = vec![entry(&s.heading(), None).id("heading"), line()];
+    let mut all = vec![entry(&s.heading(), None), line()];
     if let Some(n) = &s.notice {
         // No tool can be started, so there is nothing to click.
         all.extend(rows(&n.text));
@@ -581,6 +581,7 @@ pub fn ready(waiting: &mut Vec<Waiting>, s: &Status) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use millryte::link::LinkStatus;
 
     fn status(state: State, reason: Option<&str>) -> Status {
         let tool = ToolStatus {
@@ -662,14 +663,22 @@ mod tests {
 
     /// An open menu that goes from one state of the link to another.
     fn goes(from: &str, to: &str) -> (Vec<Item>, Vec<Item>) {
-        let of = |name: &str| {
+        changes(example(from), example(to))
+    }
+
+    fn example(name: &str) -> Option<LinkStatus> {
+        let all = macs::examples();
+        all.into_iter().find(|e| e.0 == name).expect(name).1
+    }
+
+    fn changes(old: Option<LinkStatus>, new: Option<LinkStatus>) -> (Vec<Item>, Vec<Item>) {
+        let of = |link| {
             let mut s = status(State::Running, None);
             s.look = Some(Look::default());
-            let all = macs::examples();
-            s.link = all.into_iter().find(|e| e.0 == name).expect(name).1;
+            s.link = link;
             menu(&s)
         };
-        let (old, new) = (of(from), of(to));
+        let (old, new) = (of(old), of(new));
         let (mut m, mut next) = (vec![], 0);
         show(&mut m, &[], &old, &mut next);
         let before = m.clone();
@@ -778,6 +787,95 @@ mod tests {
             [Step::Remove(2), Step::Insert(0)],
             "only one is made anew"
         );
+    }
+
+    /// The one item for this id, also in a submenu.
+    fn with_id(m: &[Item], id: &str) -> Item {
+        fn all<'a>(m: &'a [Item], id: &str, to: &mut Vec<&'a Item>) {
+            for i in m {
+                if i.shows.id == id {
+                    to.push(i);
+                }
+                all(&i.submenu, id, to);
+            }
+        }
+        let mut found = vec![];
+        all(m, id, &mut found);
+        assert_eq!(found.len(), 1, "{id}");
+        found[0].clone()
+    }
+
+    fn numbers(i: &Item) -> Vec<usize> {
+        let below = i.submenu.iter().map(|i| i.number);
+        std::iter::once(i.number).chain(below).collect()
+    }
+
+    #[test]
+    fn a_mac_keeps_its_item_when_the_one_above_it_is_removed() {
+        let old = example("macs").unwrap();
+        let mut new = old.clone();
+        new.macs.remove(0);
+        let second = old.macs[1].id.clone();
+        let (before, after) = changes(Some(old), Some(new));
+        let (a, b) = (with_id(&before, &second), with_id(&after, &second));
+        assert!(numbers(&a).len() > 1);
+        assert_eq!(numbers(&a), numbers(&b));
+    }
+
+    #[test]
+    fn a_mac_keeps_its_item_when_another_of_the_same_name_comes() {
+        let old = example("macs").unwrap();
+        let mut new = old.clone();
+        let mut other = new.macs[0].clone();
+        other.id = "another".into();
+        new.macs.insert(0, other);
+        let first = old.macs[0].id.clone();
+        let (before, after) = changes(Some(old), Some(new));
+        let (a, b) = (with_id(&before, &first), with_id(&after, &first));
+        assert_ne!(a.shows.label, b.shows.label, "its key stands there now");
+        assert_eq!(numbers(&a), numbers(&b));
+    }
+
+    #[test]
+    fn who_asks_keeps_the_item_when_another_request_goes() {
+        let mut old = example("asking").unwrap();
+        // Told apart by the ticket alone.
+        let mut other = old.asking[0].clone();
+        other.ticket += 1;
+        let id = format!("asking {}", other.ticket);
+        old.asking.push(other);
+        let mut new = old.clone();
+        new.asking.remove(0);
+        let gone = format!("asking {}", new.asking[0].ticket - 1);
+        let (before, after) = changes(Some(old), Some(new));
+        let (a, b) = (with_id(&before, &id), with_id(&after, &id));
+        assert!(numbers(&a).len() > 1);
+        assert_eq!(numbers(&a), numbers(&b));
+        let gone = numbers(&with_id(&before, &gone));
+        assert!(gone.iter().all(|n| !numbers(&b).contains(n)));
+    }
+
+    #[test]
+    fn an_entry_whose_words_change_stays_the_same_item() {
+        let mut s = status(State::Running, None);
+        s.look = Some(Look::default());
+        s.offer = Some(Offer::default());
+        s.update = Some(Said {
+            text: "It was not begun.".into(),
+            open: vec!["a".into()],
+            ..Said::default()
+        });
+        let old = menu(&s);
+        s.look.as_mut().unwrap().now = Some(Looking::Asking);
+        s.offer.as_mut().unwrap().version = "9.9.9".into();
+        s.update.as_mut().unwrap().open.push("b".into());
+        let new = menu(&s);
+        let labels = |m: &[Entry]| m.iter().map(|e| e.label.clone()).collect::<Vec<_>>();
+        let changed = labels(&old)
+            .into_iter()
+            .filter(|l| !labels(&new).contains(l));
+        assert_eq!(changed.count(), 3, "check, offer and everybody");
+        assert_eq!(steps(&old, &new), []);
     }
 
     #[test]

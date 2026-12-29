@@ -49,8 +49,10 @@ struct Inside {
     shown: RefCell<Vec<Entry>>,
     /// What the icon says now: its description and the word beside it.
     icon: RefCell<(String, &'static str)>,
-    /// An item's tag is a place in this list.
+    /// What a click on an item does. The item's tag is `first` and its place in this list.
     actions: RefCell<Vec<Action>>,
+    /// Higher for each new list, so that no tag is used twice: a click made for an older list finds nothing.
+    first: Cell<isize>,
     /// Tools to open once they run, and until when that is still wanted.
     waiting: RefCell<Vec<layout::Waiting>>,
 }
@@ -79,7 +81,8 @@ define_class!(
         #[unsafe(method(clicked:))]
         fn clicked(&self, sender: &NSMenuItem) {
             let i = self.ivars();
-            let a = i.actions.borrow().get(sender.tag() as usize).cloned();
+            let place = usize::try_from(sender.tag() - i.first.get()).ok();
+            let a = place.and_then(|n| i.actions.borrow().get(n).cloned());
             match a {
                 Some(Action::OpenWhenUp { tool, start }) => {
                     let until = Instant::now() + Duration::from_secs(60);
@@ -458,6 +461,7 @@ impl Menu {
             shown: RefCell::default(),
             icon: RefCell::default(),
             actions: RefCell::default(),
+            first: Cell::new(0),
             waiting: RefCell::default(),
         };
         let this = Self::alloc(mtm).set_ivars(inside);
@@ -516,6 +520,8 @@ impl Menu {
         let want = layout::menu(&now);
         if *i.shown.borrow() != want {
             let mut actions = Vec::new();
+            let used = i.actions.borrow().len() as isize;
+            i.first.set(i.first.get() + used);
             self.show(&i.menu, &i.shown.borrow(), &want, &mut actions, mtm);
             i.actions.replace(actions);
             i.shown.replace(want);
@@ -537,7 +543,7 @@ impl Menu {
             match step {
                 Step::Remove(n) => {
                     if let Some(it) = m.itemAtIndex(n as isize) {
-                        close(&it);
+                        let_go(&it);
                     }
                     m.removeItemAtIndex(n as isize);
                     stand.remove(n);
@@ -566,7 +572,7 @@ impl Menu {
             it.setEnabled(e.action.is_some() || !e.children.is_empty());
             match &e.action {
                 Some(a) => unsafe {
-                    it.setTag(actions.len() as isize);
+                    it.setTag(self.ivars().first.get() + actions.len() as isize);
                     actions.push(a.clone());
                     let me: &AnyObject = self;
                     it.setTarget(Some(me));
@@ -575,7 +581,7 @@ impl Menu {
                 None => unsafe { it.setAction(None) },
             }
             if e.children.is_empty() {
-                close(&it);
+                let_go_below(&it);
                 it.setSubmenu(None);
             } else {
                 let sub = it.submenu().unwrap_or_else(|| {
@@ -591,10 +597,26 @@ impl Menu {
     }
 }
 
+/// Before an item goes. A click that still arrives from it does nothing.
+fn let_go(it: &NSMenuItem) {
+    let_go_below(it);
+    // SAFETY: without an action, nothing is called.
+    unsafe { it.setAction(None) };
+}
+
 /// Before an item loses its submenu. If that may be open, it would stay on the screen, and nothing would change its old text any more.
-fn close(it: &NSMenuItem) {
-    if let Some(sub) = it.submenu().filter(|_| it.isHighlighted()) {
+/// macOS then closes the whole menu.
+fn let_go_below(it: &NSMenuItem) {
+    let Some(sub) = it.submenu() else {
+        return;
+    };
+    if it.isHighlighted() {
         sub.cancelTracking();
+    }
+    for n in 0..sub.numberOfItems() {
+        if let Some(i) = sub.itemAtIndex(n) {
+            let_go(&i);
+        }
     }
 }
 

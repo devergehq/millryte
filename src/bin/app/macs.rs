@@ -294,7 +294,7 @@ pub fn entries(l: Option<&LinkStatus>) -> Option<Entry> {
         let (label, below) = words::letting(*minutes, host);
         all.push(Entry {
             below,
-            ..entry(&label, None).id("letting")
+            ..entry(&label, None)
         });
         all.push(click("Stop Letting Macs Join", Click::StopLetting));
     } else if l.joined.is_none() && l.joining.is_none() && !l.broken {
@@ -305,7 +305,7 @@ pub fn entries(l: Option<&LinkStatus>) -> Option<Entry> {
         all.push(click("Join Another Mac…", Click::Join(String::new())));
     }
     if let Some(t) = words::listens(l) {
-        all.extend([line(), entry(t, None).id("listens")]);
+        all.extend([line(), entry(t, None)]);
     }
     let below = match (&l.wrong, calm, l.macs.len()) {
         (Some(_), ..) => "Something needs your attention".into(),
