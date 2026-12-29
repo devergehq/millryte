@@ -1443,6 +1443,7 @@ fn a_click_without_a_sign_in_opens_the_page_and_says_so_until_this_mac_leaves() 
 
 /// In the place of the Allele of a Mac, where a test copy asks. It has one session, `s1`.
 struct Allele {
+    at: PathBuf,
     i: Arc<(Mutex<Heard>, Condvar)>,
 }
 
@@ -1452,13 +1453,24 @@ struct Heard {
     /// It does not answer this request until it may go on.
     stops_at: &'static str,
     stands: bool,
+    /// It ends instead of the answer that it is waited for.
+    ends: bool,
+    /// No workspace is open: it knows no session, and says `internal` to every notice.
+    closed: bool,
 }
 
 impl Allele {
     fn of(m: &Mac) -> Allele {
-        let l = UnixListener::bind(m.at(".millryte/stand-in-allele.sock")).unwrap();
-        let i = Arc::<(Mutex<Heard>, Condvar)>::default();
-        let mine = i.clone();
+        let a = Allele {
+            at: m.at(".millryte/stand-in-allele.sock"),
+            i: Arc::default(),
+        };
+        a.starts();
+        a
+    }
+    fn starts(&self) {
+        let l = UnixListener::bind(&self.at).unwrap();
+        let mine = self.i.clone();
         // Until the test program ends.
         std::thread::spawn(move || {
             for c in l.incoming() {
@@ -1466,7 +1478,13 @@ impl Allele {
                 std::thread::spawn(move || answers(&c, &i));
             }
         });
-        Allele { i }
+    }
+    /// Nobody can connect any more. Allele leaves its socket behind only if it is killed, and then nobody answers there either.
+    fn quits(&self) {
+        std::fs::remove_file(&self.at).unwrap();
+    }
+    fn is_closed(&self, closed: bool) {
+        self.i.0.lock().unwrap().closed = closed;
     }
     fn stops_at(&self, op: &'static str) {
         self.i.0.lock().unwrap().stops_at = op;
@@ -1499,7 +1517,11 @@ fn answers(mut c: &UnixStream, i: &(Mutex<Heard>, Condvar)) -> Option<()> {
             s.stands = true;
             i.1.notify_all();
             s = i.1.wait_timeout_while(s, LONG, |s| s.stands).unwrap().0;
+            if s.ends {
+                return None;
+            }
         }
+        let closed = s.closed;
         drop(s);
         let one = json!({ "session_id": "s1", "name": "One", "project": "bakery", "state": "idle",
             "input": "deliverable_now", "turn": 1, "state_age_secs": 5, "reply_to": null });
@@ -1507,6 +1529,11 @@ fn answers(mut c: &UnixStream, i: &(Mutex<Heard>, Condvar)) -> Option<()> {
             "hello" => {
                 json!({ "result": "hello", "granted": ["observe", "prompt"], "prompt_guards": ["unsent_text"] })
             }
+            "sessions_list" if closed => json!({ "result": "sessions", "sessions": [] }),
+            "sessions_status" if closed => {
+                json!({ "result": "error", "code": "session_not_found", "message": "none" })
+            }
+            _ if closed => json!({ "result": "error", "code": "internal", "message": "none" }),
             "sessions_list" => json!({ "result": "sessions", "sessions": [one] }),
             "sessions_status" => json!({ "result": "status", "session": one }),
             _ => json!({ "result": "prompted", "session": { "session_id": "s1" } }),
@@ -1615,4 +1642,77 @@ fn a_notice_is_typed_once_wherever_an_app_is_killed() {
             assert_eq!(allele.typed(&what), 1, "{what}");
         }
     }
+}
+
+/// A tool keeps its notice and asks again with the same id, whatever is not there at the moment.
+#[test]
+fn a_notice_waits_for_allele_for_its_workspace_and_for_the_other_mac() {
+    let _budget = Budget::take(8);
+    let (hub, mut mac) = (Mac::new(), Mac::new());
+    let allele = Allele::of(&mac);
+    mac.joins(&hub);
+    let far = |hub: &Mac| hub.reaches().get(1).copied();
+    hub.waits_for("the other Mac is not reached", || far(&hub) == Some(true));
+    let list = || asks_all(&hub.sessions(), &json!({ "op": "sessions_list" })).unwrap();
+    let id = list()["macs"][1]["id"].take();
+    let gives = |what: &str| {
+        let ask = json!({ "op": "sessions_prompt", "mac": id, "session_id": "s1", "notice": what, "prompt": what });
+        asks_all(&hub.sessions(), &ask).unwrap()
+    };
+
+    // Allele restarts: first it is not there, and then it has no workspace open yet.
+    allele.quits();
+    let said = gives("restart");
+    assert_eq!(said["code"], "cannot_reach", "{said}");
+    assert_eq!(
+        far(&hub),
+        Some(false),
+        "without a list no session has ended"
+    );
+    allele.is_closed(true);
+    allele.starts();
+    let said = gives("restart");
+    assert_eq!(said["code"], "session_not_live", "{said}");
+    let now = list();
+    assert_eq!(now["macs"][1]["reached"], true, "{now}");
+    let one = &now["sessions"][0];
+    let is = (&one["session_id"], &one["state"]);
+    assert_eq!(is, (&json!("s1"), &json!("suspended")), "{now}");
+    assert_eq!(allele.typed("restart"), 0);
+    allele.is_closed(false);
+    for _ in 0..2 {
+        let said = gives("restart");
+        assert_eq!(said["result"], "prompted", "{said}");
+    }
+    assert_eq!(allele.typed("restart"), 1);
+
+    // It ends while it types.
+    allele.stops_at("sessions_prompt");
+    std::thread::scope(|s| {
+        let first = s.spawn(|| gives("typing"));
+        allele.stands();
+        allele.i.0.lock().unwrap().ends = true;
+        allele.goes_on();
+        let said = first.join().unwrap();
+        assert_eq!(said["code"], "prompt_delivery_unconfirmed", "{said}");
+    });
+    allele.i.0.lock().unwrap().ends = false;
+    let said = gives("typing");
+    assert_eq!(said["code"], "prompt_delivery_unconfirmed", "{said}");
+    assert_eq!(allele.typed("typing"), 1);
+
+    mac.kills_its_app();
+    hub.until("it still counts as connected", |s| {
+        s["link"]["macs"][0]["connected"] == false
+    });
+    let said = gives("away");
+    assert_eq!(said["code"], "cannot_reach", "{said}");
+    assert_eq!(far(&hub), Some(false));
+    mac.starts_its_app(None);
+    hub.waits_for("the other Mac does not come back", || {
+        far(&hub) == Some(true)
+    });
+    let said = gives("away");
+    assert_eq!(said["result"], "prompted", "{said}");
+    assert_eq!(allele.typed("away"), 1);
 }
