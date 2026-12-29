@@ -61,6 +61,16 @@ pub fn broken(why: &str) -> String {
     format!("Millryte cannot tell whether this Mac has joined another one, so it connects to none. The reason: {why}.")
 }
 
+/// `file` is what Millryte cannot use. On the Mac with the records it stops the notices to the sessions of all Macs, its own too, and on a
+/// joined one those to its own.
+pub fn not_told(file: &str, all: bool) -> String {
+    let who = match all {
+        true => "Agents are not told of new posts and questions at the moment, on this Mac or on another one",
+        false => "Agents on this Mac are not told of new posts and questions at the moment",
+    };
+    format!("{who}. Millryte cannot use its file {file}. It keeps trying, and the log says why.")
+}
+
 pub fn not_begun(why: &str) -> String {
     format!("The other Mac could not be added. The reason: {why}.")
 }
@@ -170,6 +180,15 @@ pub fn just_lost(name: &str) -> String {
 
 pub fn too_many_calls(name: &str) -> String {
     format!("Too many calls from this Mac to {name} are open. Try again in a moment")
+}
+
+/// Why a joined Mac is not asked about its sessions.
+pub fn not_asked(name: &str, fits: Option<Update>) -> String {
+    fits.map_or_else(|| format!("{name} is not connected"), |u| versions(u, name))
+}
+
+pub fn takes_no_questions(name: &str) -> String {
+    format!("{name} takes no questions about its sessions at the moment")
 }
 
 fn versions(u: Update, other: &str) -> String {

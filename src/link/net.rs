@@ -275,8 +275,8 @@ impl Endpoint {
         let text = |e: &dyn fmt::Display| e.to_string();
         let mut quic = TransportConfig::default();
         quic.max_concurrent_uni_streams(0u32.into())
-            // One for the hello. A call raises it once the hello has fitted.
-            .max_concurrent_bidi_streams(1u32.into())
+            // One for the hello, which comes from the Mac that has connected. Whoever answers more raises it once the hello has fitted.
+            .max_concurrent_bidi_streams(u32::from(lets.is_some()).into())
             .stream_receive_window(UNREAD.into())
             .receive_window(UNREAD_IN_ALL.into())
             .datagram_receive_buffer_size(None)

@@ -14,6 +14,7 @@
 //! | `records.rs` | The Mac with the records: who gets in |
 //! | `joined.rs` | The Mac that joins, and stays joined |
 //! | `streams.rs` | Calls: a stream for each, on both Macs |
+//! | `back.rs` | Questions of the Mac with the records about the sessions of a joined one |
 //! | `words.rs` | Every text about it |
 //!
 //! **A Mac in normal mode opens nothing.** Without `mac.json` there is not even a thread for it. This Mac listens only while the user
@@ -27,7 +28,7 @@ mod joined;
 pub mod keep;
 pub mod net;
 mod number;
-mod places;
+pub(crate) mod places;
 mod records;
 pub mod speaks;
 mod streams;
@@ -400,6 +401,8 @@ struct State {
     stop_link: Option<Arc<Notify>>,
     /// What listening came to.
     port_wrong: Option<String>,
+    /// Why no agent is told of anything at the moment. Whoever answers calls says it.
+    not_told: Option<String>,
     /// The last thing that did not work after a click.
     wrong: Option<String>,
     /// The questions that have led to an approval, and the id of the Mac.
@@ -484,14 +487,16 @@ impl State {
         }
         let wrong = match &s.mode {
             Mode::Broken(why) => Some(words::broken(why)),
-            _ => s.wrong().or(s.port_wrong.clone()),
+            _ => s.wrong().or(s.port_wrong.clone()).or(s.not_told.clone()),
         };
         let broken = matches!(s.mode, Mode::Broken(_));
         let port_taken = s.port_wrong.is_some();
         let mut now_is = LinkStatus {
             listens: s.listens(),
             wrong,
-            stays: broken || !s.unsaved.is_empty() || s.wrong.is_none() && port_taken,
+            stays: broken
+                || !s.unsaved.is_empty()
+                || s.wrong.is_none() && (port_taken || s.not_told.is_some()),
             broken,
             port_taken,
             joining: s.joining.clone(),
@@ -752,6 +757,7 @@ impl Link {
                 stop_listening: None,
                 stop_link: None,
                 port_wrong: None,
+                not_told: None,
                 wrong: None,
                 approved_by: vec![],
                 joined_by: None,
@@ -786,8 +792,11 @@ impl Link {
             if s.is_joined() {
                 link.0.news(News::Role);
                 link.0.repair(&mut s);
-            } else if s.book().is_some_and(|b| !b.macs.is_empty()) {
-                link.0.news(News::Wanted);
+            } else if let Some(b) = s.book() {
+                link.0.news(News::Records);
+                if !b.macs.is_empty() {
+                    link.0.news(News::Wanted);
+                }
             }
         }
         link
@@ -1224,6 +1233,45 @@ mod tests {
         let kept: Book =
             serde_json::from_slice(&std::fs::read(keep::file(dir.path())).unwrap()).unwrap();
         assert_eq!((kept.role, kept.name.as_str()), (Role::Records, "New"));
+    }
+
+    /// What is lost at the next start comes first. A click that failed can be put away, and then what lasts is there again.
+    #[test]
+    fn of_several_things_that_are_wrong_the_worst_is_said_first_and_what_lasts_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = Link::start(With {
+            own: None,
+            home: dir.path().into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(BTreeMap::new),
+            calls: None,
+            still: at_once(),
+        });
+        // Held until the end, so that the link itself changes nothing.
+        let mut s = link.0.lock();
+        let (b, k) = keep::begin(dir.path(), "Mac").unwrap();
+        s.mode = Mode::Known(Box::new(b), k);
+        s.unsaved = vec![("laptop".into(), "Not saved.".into())];
+        s.wrong = Some("The click.".into());
+        s.port_wrong = Some("The port.".into());
+        s.not_told = Some("Not told.".into());
+        let is = |s: &State, wrong: &str, stays: bool| {
+            let now = s.shown().unwrap();
+            assert_eq!((now.wrong.as_deref(), now.stays), (Some(wrong), stays));
+        };
+        is(&s, "Not saved. The click.", true);
+        s.unsaved.clear();
+        is(&s, "The click.", false);
+        s.put_away();
+        is(&s, "The port.", true);
+        s.port_wrong = None;
+        is(&s, "Not told.", true);
+        s.not_told = None;
+        assert_eq!(s.shown(), None);
     }
 
     /// What the link says to whoever wants to join.

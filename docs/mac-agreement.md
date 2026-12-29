@@ -6,7 +6,7 @@ This is version **1** of the link.
 
 - **The Mac with the records** has the four stores. **A joined Mac** has none in use, and passes every call on.
 - *Must* means a test fails without it. The design says why; `D-` and `R-` numbers point there.
-- It is the text that the app and the tools are built from. Not built yet: notices (DEV-1997) and moving the records (DEV-2006).
+- It is the text that the app and the tools are built from. Not built yet: moving the records (DEV-2006).
 - A Mac that never joined another one is in **normal mode**. For it, [nothing changes](#10-normal-mode).
 
 | Part | The answer in one line |
@@ -1056,21 +1056,24 @@ one who asks could choose who answers. It speaks `allele.ext/1`, one line of JSO
 covers the sessions of **all** Macs, its own too. A tool uses it when it has a caller object or `mac` in its start line, and Allele's own
 socket otherwise, as today.
 
+**It is there as long as `mac.json` says that this Mac has the records**, also when no other Mac is approved any more, and it goes when they move away. Neither needs a
+new start of the app. While no Mac has it during a move, a tool keeps its notices and tries again.
+
 | Request | What is added to Allele's own |
 |---|---|
 | `hello` | Nothing. Millryte answers it itself, with `"granted":["observe","prompt"]` and `"prompt_guards":["unsent_text"]`, because it makes sure of that guard on each Mac before it passes a notice on |
 | `sessions_list` | Each session has `mac` and `mac_name`. Beside `sessions` stands `"macs":[{"id","name","reached":true}]`, with every approved Mac. `reached` is `true` only if that Mac's Allele gave its list just now. It is `false` when the Mac is away, and also when no Allele runs on it or it gave no answer |
 | `sessions_status` | The request names `mac` |
 | `sessions_prompt` | The request names `mac` and `notice`, the notice's own id |
-| `prompts_verify` | The request names `mac`. Today's Allele does not know it, and Review Desk then records the weaker basis, as today. **A yes from a Mac that may not sign off counts as the weaker basis too**: what is typed there is no go-ahead of the user |
+| `prompts_verify` | The request names `mac`. Today's Allele does not know it, and Review Desk then records the weaker basis, as today. **A yes from a Mac that may not sign off counts as the weaker basis too**: what is typed there is no go-ahead of the user. Millryte then answers `permission_denied` in its place. It looks that up when the yes has come, so a right that was taken away meanwhile does not count |
 
 **These four and nothing else** pass from one Mac to the other. Nothing here starts, interrupts or discards a session. On the way over, the line is:
 
 ```json
-{"sessions":{"op":"sessions_prompt","session_id":"9f2c1a7b-0000-4000-8000-000000000002","notice":"floor:1684:9f2c1a7b","prompt":"[From the Floor, ...] ..."}}
+{"sessions":{"op":"sessions_prompt","session_id":"9f2c1a7b-0000-4000-8000-000000000002","notice":"floor:1684:9f2c1a7b:5d0e93b7a1c4f268","prompt":"[From the Floor, ...] ..."}}
 ```
 
-and the answer is Allele's own, unchanged, or an error of the same form with one of three new codes. A tool that does not know a code tries again later.
+and the answer is Allele's own, unchanged, or an error of the same form with one of four new codes: `cannot_reach`, `not_known` and `not_approved`, below, and `permission_denied` for `prompts_verify`. A tool that does not know a code tries again later.
 
 | Answer | State to show | What to do with a notice |
 |---|---|---|
@@ -1088,7 +1091,7 @@ and the answer is Allele's own, unchanged, or an error of the same form with one
 - **A notice waits in the tool's own store**, on the Mac with the records, until the answer says delivered or ended (D-15). There it survives every restart. Millryte
   keeps no queue. **So a move of the records takes the waiting notices along** with the stores (DEV-2006), and the new Mac sends them. Their ids stay the same, and each Mac keeps its own list
   of the ids that it delivered, so none is typed twice because of a move. So after two days away a session gets one notice with what is new then, and not fifty old ones.
-- **`notice` is what makes it once.** The Mac with the session notes it in `~/.millryte/notices.db`, on the disk, before it asks Allele, and Allele's answer after. If an
+- **`notice` is what makes it once.** Every tool puts random digits into each new id, because a store that was put back can give out a number again. The Mac with the session notes it in `~/.millryte/notices.db`, on the disk, before it asks Allele, and Allele's answer after. If an
   id comes again that was delivered, it gives the same answer and types nothing. If it was noted and has no answer, because Millryte ended in between, that is
   `prompt_delivery_unconfirmed`. Ids are kept for 30 days. **Those are days in which Millryte ran there**, and not what the clock of the Mac says: a clock that is wrong
   once would otherwise forget them all.
@@ -1110,6 +1113,14 @@ and the answer is Allele's own, unchanged, or an error of the same form with one
 - **One odd entry in Allele's list costs no session its notices.** Without a `project` it gets the one it had, or an empty one, and `input` is `unknown`, so nothing is sent to
   it for now. Without a `session_id` it is left out, and its session counts as missing, as above.
 - `notices.db` belongs to its Mac. It is not moved, copied or set aside with the records.
+- **If a Mac cannot open its `notices.db`, no agent there is told of anything**: without the ids a notice could be typed twice. On the Mac with the records there is no
+  `sessions.sock` then, so the notices to all Macs stop, also those to its own sessions. On a joined Mac only its own do. The tools keep the notices. Millryte tries again
+  after 1 second, then after twice as long each time, up to 30. After a minute the menu and `millryte status` say so until it works again. **It never deletes or replaces
+  the file by itself.**
+- **A damaged `notices.db` is set aside by the user only**, with Millryte quit: `notices.db`, `notices.db-wal` and `notices.db-shm` go into another folder and are kept
+  there. The next start makes an empty one. Only for a file that the log calls malformed or not a database: a full disk, missing rights and a file of a newer version go away without it. **The price:** a notice whose
+  answer was lost just before can be typed a second time, and a session whose workspace is closed at that moment counts as ended until Allele names it again.
+  At the very first start the file is empty, too, so a session whose workspace is closed then counts as ended in the same way.
 - **While an answer is `not_known`, the tool sends that session nothing else**, and keeps the text of that notice as it was. An id always has the same text.
 - An id is made by the tool, up to 200 plain characters, and begins with the tool's name. It names one notice to one session.
 - **A notice needs an Allele that looks for unsent text** (`unsent_text` in `prompt_guards`). The Millryte beside it checks that, and answers `cannot_reach` with a text that
@@ -1117,6 +1128,8 @@ and the answer is Allele's own, unchanged, or an error of the same form with one
 - `prompt` follows Allele's own rules: up to 4,000 characters, and a first line that says who writes, and that it is not the user.
 - **An answer is waited for** up to 60 seconds, because Allele waits until it has seen the session start. Each Mac is asked by itself, so one that is away does not slow
   down the others. For one that is not connected the answer is `cannot_reach` at once.
+- **For a list and a state each Mac has 2 seconds**, because Review Desk waits 3 for its answer. One that is slower has `"reached": false` in that list, and the answer for a
+  state is `cannot_reach`. Only a notice has the 60.
 - **To find a session**, take the `mac` and `workspace` stored with it, and look in `sessions_list` for the session of that Mac whose `session_id` begins with the `workspace`. Its `session_id` is what the other requests take. A stored id that
   came from Allele itself, as with `review link --session`, is used as it is.
 
@@ -1388,6 +1401,7 @@ These numbers are a first choice. Nobody has measured them between two real Macs
 | Until files that are on their way are given up | 30 seconds without a byte, 15 minutes for all | DEV-1996 |
 | Until what a page sends with a change is given up | 30 seconds without a byte, 2 minutes for all. 4 MB at 0.6 Mbit/s take about one | DEV-1998 |
 | The answer to a notice, and the first new try | 60 seconds, 5 seconds | DEV-1997 |
+| Another Mac, for a list or a state | 2 seconds | DEV-1997 |
 | Allele on its own Mac: for a list or a state, for its hello and the state before a notice, for the notice | 1.5, 5 and 45 seconds | DEV-1997 |
 
 The 45 seconds for an agent tool are not among them. They come from [the MCP process](tool-agreement.md#the-mcp-process).

@@ -9,11 +9,13 @@
 use super::check::LINE;
 use super::notices::{Before, Notices};
 use super::socket::Socket;
+use crate::config::Config;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,6 +68,24 @@ pub const PACE: Pace = Pace {
     hello: Duration::from_secs(5),
     notice: Duration::from_secs(45),
 };
+
+/// What a test copy asks in the place of Allele. It lies in the copy's own folder.
+pub const STAND_IN: &str = "test-allele.sock";
+
+/// The socket this app asks. **Only the user's own app gets the one of the user's Allele.** A test copy may have a copy of real records, and
+/// a notice from it would be typed into the user's sessions. What the app was built with decides that, and nothing that can be set.
+pub fn socket(config: &Config) -> PathBuf {
+    match config.real {
+        true => crate::env::home().join(".allele/control.sock"),
+        false => config.home.join(STAND_IN),
+    }
+}
+
+/// Whether a socket of this user is there, and not a link: that could lead from a test copy to the user's Allele.
+fn is_own(at: &Path) -> bool {
+    std::fs::symlink_metadata(at)
+        .is_ok_and(|m| m.file_type().is_socket() && m.uid() == unsafe { libc::geteuid() })
+}
 
 pub struct Allele {
     /// Allele's socket. `None` where this app may not ask one.
@@ -385,8 +405,10 @@ impl Allele {
         let Some(at) = &self.at else {
             return Err(cannot_reach("This Millryte does not ask Allele"));
         };
-        let s = UnixStream::connect(at)
-            .map_err(|_| cannot_reach("Allele does not run there, or is just starting"))?;
+        let s = Some(at)
+            .filter(|at| is_own(at))
+            .and_then(|at| UnixStream::connect(at).ok())
+            .ok_or_else(|| cannot_reach("Allele does not run there, or is just starting"))?;
         let mut line = Line {
             s: Socket(s),
             rest: vec![],
@@ -529,4 +551,4 @@ fn again(e: &std::io::Error) -> bool {
 
 #[cfg(test)]
 #[path = "allele_tests.rs"]
-mod tests;
+pub(super) mod tests;
