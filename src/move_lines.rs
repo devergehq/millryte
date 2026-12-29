@@ -214,7 +214,8 @@ pub trait Steps: Send + Sync {
     fn connected(&self, mac: &str, other: &dyn Other) -> Next;
 
     /// A line has come in. `from` is the key that the connection has proved. `Todo::HashAnew` and `Todo::WriteTaking` are done in here and never
-    /// given back: their answer is a `Say`. Every other `Todo` is for the link.
+    /// given back: their answer is a `Say`. **If what has to be written first cannot be written, it is `May::No` with `unavailable`, and never
+    /// `false`**: that would mean that this Mac will never take the records. Every other `Todo` is for the link.
     fn heard(&self, from: &str, line: &Line) -> May;
 
     /// `id` is the move. It can come late, or twice for the same copy, and **an old one changes nothing**: how the move stands is looked at again

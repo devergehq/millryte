@@ -26,6 +26,7 @@ use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const FORMAT: u32 = 1;
 
@@ -87,6 +88,38 @@ const LINE: &str = "line";
 /// The name of the folder with this Mac's own records, while it has joined another one: see `old_records`.
 const ARCHIVE: &str = "old_records";
 
+/// See `Promised`.
+const PROMISED: &str = "promised";
+
+/// See `Told`.
+const TOLD: &str = "told";
+
+/// This Mac has said that it still has the copy, and from then on the other one may have given its records away. **So it neither joins another
+/// one nor leaves, also after a start and without the copy**, until it knows how that ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Promised {
+    #[serde(rename = "move")]
+    pub id: String,
+    pub copy: String,
+    /// The id of the Mac that the copy came from.
+    pub other: String,
+}
+
+/// The other Mac has confirmed that it knows how that move ended here, so it need not be told again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Said {
+    GaveUp,
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Told {
+    #[serde(rename = "move")]
+    pub id: String,
+    pub said: Said,
+}
+
 impl Book {
     pub fn archive(&self) -> Option<&str> {
         self.more.get(ARCHIVE)?.as_str()
@@ -104,9 +137,58 @@ impl Book {
     /// Whenever this Mac gets another id. The lines of the old one count for nothing, so naming one would stop this Mac for good.
     pub(super) fn has_id(&mut self, id: String) {
         if self.id != id {
-            self.more.remove(LINE);
+            for of_old_id in [LINE, PROMISED, TOLD] {
+                self.more.remove(of_old_id);
+            }
         }
         self.id = id;
+    }
+
+    pub(super) fn set_line(&mut self, line: &Named) {
+        self.more.insert(LINE.into(), json(line));
+    }
+
+    /// **It binds only as long as this Mac is joined to just the one that it was given to.** An older app keeps the field when it leaves.
+    pub fn promised(&self) -> Result<Option<Promised>> {
+        let Some(v) = self.more.get(PROMISED) else {
+            return Ok(None);
+        };
+        let p = Promised::deserialize(v)
+            .map_err(|_| bad("`promised` is not as this version of Millryte writes it"))?;
+        let to = self.records.as_ref().filter(|_| self.role == Role::Joined);
+        Ok(Some(p).filter(|p| to.is_some_and(|r| r.id == p.other)))
+    }
+
+    pub(super) fn set_promised(&mut self, p: &Promised) {
+        self.more.insert(PROMISED.into(), json(p));
+    }
+
+    pub(super) fn no_promise(&mut self) {
+        self.more.remove(PROMISED);
+    }
+
+    /// Whether the other Mac of that move has confirmed just this word. An entry that this version cannot read counts for nothing.
+    pub fn has_told(&self, id: &str, said: Said) -> bool {
+        let all = self.more.get(TOLD).and_then(Value::as_array);
+        let is = |v: &Value| Told::deserialize(v).is_ok_and(|t| t.id == id && t.said == said);
+        all.is_some_and(|all| all.iter().any(is))
+    }
+
+    /// **Added, and nothing taken out:** with one entry only, a Mac that gave up two moves would ask both other Macs in turn for ever.
+    pub(super) fn add_told(&mut self, id: &str, said: Said) {
+        if self.has_told(id, said) {
+            return;
+        }
+        let new = json(&Told {
+            id: id.into(),
+            said,
+        });
+        match self.more.get_mut(TOLD) {
+            Some(Value::Array(all)) => all.push(new),
+            _ => {
+                self.more.insert(TOLD.into(), Value::Array(vec![new]));
+            }
+        }
     }
 
     fn away(&self) -> Option<Away> {
@@ -155,6 +237,7 @@ pub struct Away {
 
 /// What the file says at this moment. `None`: this Mac uses its own records.
 pub fn away(home: &Path) -> Result<Option<Away>> {
+    let _files = reading();
     let b = book(home).map_err(named(file(home)))?;
     moves_of(home, b.as_ref())?;
     Ok(b.and_then(|b| b.away()))
@@ -182,6 +265,72 @@ pub fn file(home: &Path) -> PathBuf {
 
 fn key_file(home: &Path) -> PathBuf {
     home.join("mac.key")
+}
+
+fn json(of: &impl Serialize) -> Value {
+    serde_json::to_value(of).expect("plain texts")
+}
+
+/// `moves.json` and `mac.json` together. Whoever reads both in between two writes would find that they do not fit, and stop a tool for good.
+///
+/// **Every function here that is open to others takes it itself, and none of them calls another one that does**: a second time in the same thread
+/// can wait for ever. After `state`, never before it.
+static FILES: RwLock<()> = RwLock::new(());
+
+fn reading() -> RwLockReadGuard<'static, ()> {
+    FILES.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Several writes that nobody sees one by one. See `FILES`.
+pub(super) struct Writing(#[allow(dead_code)] RwLockWriteGuard<'static, ()>);
+
+pub(super) fn writing() -> Writing {
+    Writing(FILES.write().unwrap_or_else(|e| e.into_inner()))
+}
+
+impl Writing {
+    pub fn save(&self, home: &Path, b: &Book) -> Result<()> {
+        save_it(home, b)
+    }
+
+    /// One more line, on the disk when this returns. See `moves::add`.
+    pub fn add(
+        &self,
+        home: &Path,
+        known: &Moves,
+        line: &moves::Line,
+    ) -> std::result::Result<Moves, moves::NotAdded> {
+        moves::add(home, known, line)
+    }
+
+    /// After `NotAdded::Unsure`. See `moves::make_sure`.
+    pub fn make_sure(
+        &self,
+        home: &Path,
+        known: &Moves,
+        line: &moves::Line,
+    ) -> Result<Option<Moves>> {
+        moves::make_sure(home, known, line)
+    }
+
+    /// Both files once more, as they are. **What a start can read may only be in memory**, and after a power cut the older one could be back. So
+    /// before another Mac hears of a line that this app has not written itself.
+    pub fn once_more(&self, home: &Path) -> Result<()> {
+        for at in [moves::file(home), file(home)] {
+            let again = || match read(&at)? {
+                Some(text) => write(&at, &text),
+                None => Ok(()),
+            };
+            again().map_err(named(at.clone()))?;
+        }
+        Ok(())
+    }
+}
+
+/// Which hardware a line was written on. **It never leaves this Mac**: in no line to another one, no log and no page. `None` if macOS does not say.
+pub(super) fn made_on(mac: &str) -> Option<String> {
+    let one = hardware().ok()? + mac;
+    Some(hex(&Sha256::digest(one)))
 }
 
 pub(super) fn bad(why: &str) -> Error {
@@ -216,6 +365,9 @@ fn only_mine(owner: u32, mode: u32) -> bool {
     owner == unsafe { libc::geteuid() } && mode & 0o077 == 0
 }
 
+/// Of one of these files.
+pub(super) const LIMIT: usize = 4 << 20;
+
 /// Never through a link, and never a file that somebody else can read or has put there. `None` if there is none.
 pub(super) fn read(at: &Path) -> Result<Option<Vec<u8>>> {
     let open = File::options()
@@ -231,14 +383,19 @@ pub(super) fn read(at: &Path) -> Result<Option<Vec<u8>>> {
         return Err(bad("other users can read or change it"));
     }
     let mut all = vec![];
-    f.take(4 << 20).read_to_end(&mut all)?;
+    f.take(LIMIT as u64 + 1).read_to_end(&mut all)?;
+    if all.len() > LIMIT {
+        return Err(bad("it is too large"));
+    }
     Ok(Some(all))
 }
 
 /// Whole or not at all, on the disk when this returns, and from its first moment for this user only.
-fn write(at: &Path, text: &[u8]) -> Result<()> {
+pub(super) fn write(at: &Path, text: &[u8]) -> Result<()> {
     let folder = at.parent().ok_or_else(|| bad("no folder"))?;
     safe_folder(folder)?;
+    #[cfg(test)]
+    fails::before()?;
     let mut new = at.as_os_str().to_owned();
     new.push(".new");
     // Left by one that was killed. Whatever it is, a link too, it is not written to.
@@ -334,6 +491,7 @@ pub fn role(home: &Path) -> Result<Option<(Role, String)>> {
 
 /// The same with the name of this Mac, last.
 pub fn me(home: &Path) -> Result<Option<(Role, String, String)>> {
+    let _files = reading();
     let b = book(home).map_err(named(file(home)))?;
     moves_of(home, b.as_ref())?;
     Ok(b.map(|b| (b.role, b.id, b.name)))
@@ -345,10 +503,23 @@ pub fn me(home: &Path) -> Result<Option<(Role, String, String)>> {
 /// **Without a key, or with one of another Mac, no line gives this Mac anything**: see `moves::of_old_id`. A key that cannot be read is no missing
 /// one, and an error.
 pub fn moves(home: &Path) -> Result<Moves> {
+    let _files = reading();
     moves_of(home, book(home).map_err(named(file(home)))?.as_ref())
 }
 
 fn moves_of(home: &Path, b: Option<&Book>) -> Result<Moves> {
+    let all = lines_of(home, b)?;
+    all.fit(b)?;
+    Ok(all)
+}
+
+/// The lines, also if `mac.json` does not say what follows from them: rules 1 to 3 only. **For the start alone**, which puts that right.
+pub(super) fn lines(home: &Path) -> Result<Moves> {
+    let _files = reading();
+    lines_of(home, book(home).map_err(named(file(home)))?.as_ref())
+}
+
+fn lines_of(home: &Path, b: Option<&Book>) -> Result<Moves> {
     let line = b.map_or(Ok(None), Book::line).map_err(named(file(home)))?;
     let marks = old_records::marks(home).map_err(named(old_records::all(home)))?;
     // Nothing has ever moved here. Then not even the key is looked at.
@@ -367,13 +538,12 @@ fn moves_of(home: &Path, b: Option<&Book>) -> Result<Moves> {
     let Some(me) = me else {
         return Ok(Moves::default());
     };
-    let all = moves::load(home, &me, line.as_ref(), &marks)?;
-    all.fit(b)?;
-    Ok(all)
+    moves::load(home, &me, line.as_ref(), &marks)
 }
 
 /// Whether the records are being moved from or to this Mac, or a move was not finished under an old key.
 pub fn is_moving(home: &Path) -> Result<bool> {
+    let _files = reading();
     let b = book(home).map_err(named(file(home)))?;
     let m = moves_of(home, b.as_ref())?;
     Ok(b.is_some_and(|b| m.is_open(&b)))
@@ -382,15 +552,17 @@ pub fn is_moving(home: &Path) -> Result<bool> {
 /// Whether an update has to wait for a move. **Not where nobody can tell how one stands**: then nothing moves here, and a newer version can be
 /// the only one that knows.
 pub fn holds_up_an_update(home: &Path) -> bool {
+    let _files = reading();
     let Ok(Some(b)) = book(home) else {
         return false;
     };
-    moves_of(home, Some(&b)).is_ok_and(|m| m.is_open(&b) && !m.is_unfinished())
+    moves_of(home, Some(&b)).is_ok_and(|m| (m.is_open(&b) || m.binds(&b)) && !m.is_unfinished())
 }
 
 /// For an update: whether the four stores in their places are none of its business. This Mac has joined another one, or nobody can tell whether
 /// it still has the records. **Then none is backed up, and none is ever put back.**
 pub fn leaves_stores_alone(home: &Path) -> Result<bool> {
+    let _files = reading();
     let b = book(home).map_err(named(file(home)))?;
     let joined = b.as_ref().is_some_and(|b| b.role == Role::Joined);
     Ok(joined || moves_of(home, b.as_ref()).is_err())
@@ -413,6 +585,8 @@ fn key_of(home: &Path, b: &Book) -> Result<Option<Key>> {
 /// An error means: nobody knows whether this Mac has joined another. Then nothing may be opened, and nothing taken as normal.
 /// `name` says what this Mac is called now. It is asked only for a list that is begun anew.
 pub fn load(home: &Path, name: &dyn Fn() -> String) -> Result<Found> {
+    // It can write a new list.
+    let _files = writing();
     let Some(b) = book(home).map_err(named(file(home)))? else {
         return Ok(Found::Nothing);
     };
@@ -428,8 +602,10 @@ pub fn load(home: &Path, name: &dyn Fn() -> String) -> Result<Found> {
             let k = new_key(home).map_err(named(key_file(home)))?;
             let mut mine = fresh(&k, &name());
             mine.more = b.more;
-            mine.more.remove(LINE);
-            save(home, &mine)?;
+            for of_old_id in [LINE, PROMISED, TOLD] {
+                mine.more.remove(of_old_id);
+            }
+            save_it(home, &mine)?;
             Ok(Found::Good(Box::new(mine), k))
         }
     }
@@ -449,6 +625,7 @@ pub struct ThisMac {
 /// **Never the id of another Mac.** `load` gives a copied list a new one, and that can fail. A row with the wrong id keeps it for ever.
 /// `InvalidData` means that the files themselves are wrong. Any other error can pass.
 pub fn this_mac(home: &Path) -> Result<Option<ThisMac>> {
+    let _files = reading();
     let Some(b) = book(home).map_err(named(file(home)))? else {
         moves_of(home, None)?;
         return Ok(None);
@@ -472,6 +649,7 @@ pub fn this_mac(home: &Path) -> Result<Option<ThisMac>> {
 
 /// Whether the file says exactly this.
 pub(super) fn is_saved(home: &Path, b: &Book) -> bool {
+    let _files = reading();
     matches!(book(home), Ok(Some(there)) if there == *b)
 }
 
@@ -501,6 +679,15 @@ pub fn begin(home: &Path, name: &str) -> Result<(Book, Key)> {
 #[cfg(test)]
 pub(super) mod fails {
     thread_local!(pub static NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    thread_local!(pub static BEFORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+    /// As when there is no room for the new file at all.
+    pub fn before() -> std::io::Result<()> {
+        match BEFORE.take() {
+            true => Err(std::io::ErrorKind::StorageFull.into()),
+            false => Ok(()),
+        }
+    }
 
     /// As when the disk fails just after the new file is in its place.
     pub fn here() -> std::io::Result<()> {
@@ -512,6 +699,10 @@ pub(super) mod fails {
 }
 
 pub fn save(home: &Path, b: &Book) -> Result<()> {
+    writing().save(home, b)
+}
+
+fn save_it(home: &Path, b: &Book) -> Result<()> {
     let mut text = serde_json::to_vec_pretty(b)?;
     text.push(b'\n');
     write(&file(home), &text).map_err(named(file(home)))

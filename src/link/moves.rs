@@ -11,12 +11,12 @@
 //!
 //! Only lines of this Mac count, by the id of its key. A copy on another Mac, or a Mac with a new key, has none.
 
-use super::keep::{self, Book, Mac, Role};
+use super::keep::{self, Book, Mac, Role, Said};
 use super::wire::unhex;
 use super::words;
 use crate::old_records::Moved;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::io::{Error, Result};
 use std::path::{Path, PathBuf};
 
@@ -105,8 +105,8 @@ pub struct Named {
 pub enum Says {
     /// Each line of a move. Which one counts, `move_lines::may` decides.
     Lines,
-    /// Its records are here now, and the user has taken it off the list. It may ask `how` that move stands, and nothing else: without the answer
-    /// it would wait for good. See `At::NewWithoutOld`.
+    /// Its records are here now, and the user has taken it off the list. Or this Mac has given that move up. It may ask `how` that move stands,
+    /// and nothing else, until it has confirmed the answer: without it, it would wait for good. See `At::NewWithoutOld`.
     OnlyHow,
 }
 
@@ -127,38 +127,133 @@ fn stop(why: &str) -> Error {
     keep::named(file(Path::new("")))(keep::bad(why))
 }
 
-/// `None`: there is no such file.
-fn read(home: &Path, me: &str) -> Result<Option<Moves>> {
-    #[derive(Deserialize)]
-    struct Lines {
-        format: u32,
-        lines: Vec<Value>,
-    }
+/// The whole file, with what this version does not know: other fields, and lines of other Macs. `None`: there is no such file.
+struct Whole {
+    lines: Vec<Value>,
+    /// All beside the lines.
+    more: Map<String, Value>,
+}
+
+fn whole(home: &Path) -> Result<Option<Whole>> {
     let at = file(home);
     let Some(text) = keep::read(&at).map_err(keep::named(at))? else {
         return Ok(None);
     };
-    let all: Lines = serde_json::from_slice(&text).map_err(|e| stop(&e.to_string()))?;
-    if all.format != FORMAT {
+    let mut more: Map<String, Value> =
+        serde_json::from_slice(&text).map_err(|e| stop(&e.to_string()))?;
+    let format = more.get("format").and_then(Value::as_u64);
+    if format.ok_or_else(|| stop("it does not say its format"))? != u64::from(FORMAT) {
         return Err(stop("it is from another version of Millryte"));
     }
-    let mut mine = vec![];
-    for line in all.lines {
-        let mac = line.get("mac").and_then(Value::as_str);
-        // Without it nobody knows whose it is, so it is not taken for another Mac's.
-        if mac.ok_or_else(|| stop("a line does not say which Mac it belongs to"))? != me {
-            continue;
+    let Some(Value::Array(lines)) = more.remove("lines") else {
+        return Err(stop("it has no lines"));
+    };
+    Ok(Some(Whole { lines, more }))
+}
+
+impl Whole {
+    /// The lines of this Mac.
+    fn of(&self, me: &str) -> Result<Moves> {
+        let mut mine = vec![];
+        for line in &self.lines {
+            let mac = line.get("mac").and_then(Value::as_str);
+            // Without it nobody knows whose it is, so it is not taken for another Mac's.
+            if mac.ok_or_else(|| stop("a line does not say which Mac it belongs to"))? != me {
+                continue;
+            }
+            let line = Line::deserialize(line).map_err(|e| stop(&e.to_string()))?;
+            if !line.is_whole() {
+                return Err(stop("a line is not as Millryte writes it"));
+            }
+            mine.push(line);
         }
-        let line = Line::deserialize(line).map_err(|e| stop(&e.to_string()))?;
-        if !line.is_whole() {
-            return Err(stop("a line is not as Millryte writes it"));
-        }
-        mine.push(line);
+        Ok(Moves {
+            lines: mine,
+            unfinished: false,
+        })
     }
-    Ok(Some(Moves {
-        lines: mine,
-        unfinished: false,
-    }))
+
+    fn write(mut self, home: &Path) -> Result<()> {
+        self.more.insert("lines".into(), Value::Array(self.lines));
+        let text = serde_json::to_vec(&self.more)?;
+        // What cannot be read again must not take the place of what can.
+        if text.len() > keep::LIMIT {
+            return Err(stop("it would be too large"));
+        }
+        let at = file(home);
+        keep::write(&at, &text).map_err(keep::named(at))
+    }
+}
+
+fn read(home: &Path, me: &str) -> Result<Option<Moves>> {
+    whole(home)?.map(|w| w.of(me)).transpose()
+}
+
+// ---------------------------------------------------------------- one more line
+
+/// Why a line is not certain to be on the disk.
+#[derive(Debug)]
+pub enum NotAdded {
+    /// It is not there, and all is as before.
+    No(Error),
+    /// It can be there or not. **Nothing is given out and nobody hears of it**, until `make_sure` has an answer.
+    Unsure(Error),
+}
+
+/// Adds `line` after all that is there, and reads it back. `known`: the lines that this app knows of. **If the file does not have just these,
+/// nothing is written**: somebody has put another one there, and the new one would hide that.
+pub(super) fn add(home: &Path, known: &Moves, line: &Line) -> std::result::Result<Moves, NotAdded> {
+    let no = |why: &str| NotAdded::No(stop(why));
+    if !line.is_whole() || known.lines.iter().any(|l| l.mac != line.mac) {
+        return Err(no("the new line is not whole"));
+    }
+    let there = match whole(home).map_err(NotAdded::No)? {
+        Some(w) => w,
+        None if known.lines.is_empty() => Whole {
+            lines: vec![],
+            more: Map::from_iter([("format".into(), FORMAT.into())]),
+        },
+        None => return Err(no("it is missing")),
+    };
+    if there.of(&line.mac).map_err(NotAdded::No)?.lines != known.lines {
+        return Err(no("it does not have the lines that this app knows"));
+    }
+    let mut there = there;
+    let mut new = serde_json::to_value(line).map_err(|e| NotAdded::No(e.into()))?;
+    // Only here, and no field of `Line`, so that nothing can send it or show it.
+    if let Some(on) = keep::made_on(&line.mac) {
+        new["made_on"] = on.into();
+    }
+    there.lines.push(new);
+    let written = there.write(home);
+    let now = read(home, &line.mac).map(Option::unwrap_or_default);
+    match (written, now) {
+        (Ok(()), Ok(now)) if known.with(line) == now.lines => Ok(now),
+        (Ok(()), Ok(_)) => Err(NotAdded::Unsure(stop("the new line is not in it"))),
+        (Err(e), Ok(now)) if now.lines == known.lines => Err(NotAdded::No(e)),
+        (Err(e), _) | (Ok(()), Err(e)) => Err(NotAdded::Unsure(e)),
+    }
+}
+
+/// After `NotAdded::Unsure`, again and again until it is no error. `Some`: the line is on the disk now. `None`: it was never written.
+pub(super) fn make_sure(home: &Path, known: &Moves, line: &Line) -> Result<Option<Moves>> {
+    let there = whole(home)?;
+    let now = match &there {
+        Some(w) => w.of(&line.mac)?,
+        None => Moves::default(),
+    };
+    if now.lines == known.lines {
+        return Ok(None);
+    }
+    if now.lines != known.with(line) {
+        return Err(stop("it does not have the lines that this app knows"));
+    }
+    // What can be read may only be in memory.
+    there.map_or(Ok(()), |w| w.write(home))?;
+    match read(home, &line.mac)? {
+        Some(m) if m == now => Ok(Some(m)),
+        _ => Err(stop("the new line is not in it")),
+    }
 }
 
 /// Also if it cannot be read, or is a link.
@@ -202,6 +297,70 @@ impl Moves {
     /// See the field. The way out is in a later version, so this is no reason against an update.
     pub fn is_unfinished(&self) -> bool {
         self.unfinished
+    }
+
+    fn with(&self, line: &Line) -> Vec<Line> {
+        let mut all = self.lines.clone();
+        all.push(line.clone());
+        all
+    }
+
+    /// The newest line of that move. It says how the move stands here.
+    pub fn of(&self, id: &str) -> Option<&Line> {
+        self.lines.iter().rev().find(|l| l.id == id)
+    }
+
+    /// This Mac has said that it still has a copy, and does not know yet what became of it: see `keep::Promised`. **One that cannot be read binds
+    /// as well.** One of a move that has ended here is from an older `mac.json`.
+    pub fn binds(&self, b: &Book) -> bool {
+        match b.promised() {
+            Ok(None) => false,
+            Ok(Some(p)) => {
+                let over = |l: &Line| matches!(l.kind, Kind::GaveUp | Kind::Takes);
+                !self.lines.iter().any(|l| l.id == p.id && over(l))
+            }
+            Err(_) => b.role == Role::Joined,
+        }
+    }
+
+    /// How the newest move ended here in which that Mac was to give its records to this one, if it still has to hear that. **Not the newest line
+    /// of all:** one that has left it since has a line `records` with its name.
+    fn owes(&self, b: &Book, mac: &str) -> Option<(&Line, Said)> {
+        let came = |l: &&Line| matches!(l.kind, Kind::GaveUp | Kind::Takes) && l.other.id == mac;
+        let last = self.lines.iter().rev().find(came)?;
+        let said = match last.kind {
+            Kind::GaveUp => Said::GaveUp,
+            _ => Said::Done,
+        };
+        // One that is approved here is a joined Mac, and hears it as such.
+        let approved = b.role == Role::Records && b.macs.iter().any(|m| m.id == mac)
+            || self.macs().iter().any(|m| m.id == mac);
+        let hears = said == Said::Done && approved;
+        (!hears && !b.has_told(&last.id, said)).then_some((last, said))
+    }
+
+    /// The Macs that this one connects to only to tell them how a move ended, each with the id of that move. **Not the one that it has joined
+    /// now**: that one hears it on the usual connection, and a second one from here would end the first.
+    pub fn to_tell(&self, b: &Book) -> Vec<(String, Peer)> {
+        let joined = b.records.as_ref().filter(|_| b.role == Role::Joined);
+        let mut all: Vec<(String, Peer)> = vec![];
+        for l in self.lines.iter().rev() {
+            let to = &l.other;
+            if joined.is_some_and(|r| r.id == to.id) || all.iter().any(|(_, p)| p.id == to.id) {
+                continue;
+            }
+            if let Some((l, _)) = self.owes(b, &to.id) {
+                all.push((l.id.clone(), l.other.clone()));
+            }
+        }
+        all
+    }
+
+    /// The word that the other Mac of this move has to confirm, if it is still to hear one.
+    pub fn still_to_say(&self, b: &Book, id: &str) -> Option<Said> {
+        let mac = &self.of(id)?.other.id;
+        let (line, said) = self.owes(b, mac)?;
+        (line.id == id).then_some(said)
     }
 
     fn has(&self, n: &Named) -> bool {
@@ -266,11 +425,11 @@ impl Moves {
         }
         // Also after other moves since: that Mac may have been away all the time.
         let from = |l: &Line| l.kind == Kind::Takes && l.other.id == mac;
-        if !self.lines.iter().any(from) {
-            return None;
-        }
         let approved = b.role == Role::Records && b.macs.iter().any(|m| m.id == mac);
-        Some(if approved { Says::Lines } else { Says::OnlyHow })
+        if approved && self.lines.iter().any(from) {
+            return Some(Says::Lines);
+        }
+        self.owes(b, mac).map(|_| Says::OnlyHow)
     }
 
     /// The Mac that this one gave its records to, if it has not had any since. Those in its archive are old.
@@ -284,7 +443,7 @@ impl Moves {
         if self.unfinished {
             return Some(words::NOT_FINISHED);
         }
-        b.is_some_and(|b| self.is_open(b))
+        b.is_some_and(|b| self.is_open(b) || self.binds(b))
             .then_some(words::NOT_WHILE_MOVING)
     }
 
@@ -503,5 +662,250 @@ mod tests {
         assert!(marked("a").is_unfinished() && !marked("c").is_unfinished());
         let gave_up = Some(named(Kind::GaveUp, "2"));
         assert!(!old(&[line("a", "gave_up", "2")], gave_up).is_unfinished());
+    }
+
+    // ------------------------------------------------------------ one more line
+
+    fn new(kind: Kind, of: &str) -> Line {
+        let name = serde_json::to_value(kind).unwrap();
+        Line::deserialize(line("a", name.as_str().unwrap(), of)).unwrap()
+    }
+
+    fn text(home: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(file(home)).unwrap()).unwrap()
+    }
+
+    fn known(home: &Path) -> Moves {
+        load(home, &id("a"), None, &[]).unwrap()
+    }
+
+    #[test]
+    fn a_new_line_comes_after_all_others_and_changes_none() {
+        let mut strange = line("a", "gives", "1");
+        strange["from_later"] = json!({ "x": [1, null] });
+        let others = line("c", "takes_back", "9");
+        let dir = tempfile::tempdir().unwrap();
+        let before = json!({ "format": 1, "lines": [strange, others], "also": "stays" });
+        write(dir.path(), &before.to_string());
+        let now = add(dir.path(), &known(dir.path()), &new(Kind::Given, "1")).unwrap();
+        assert_eq!(now, known(dir.path()));
+        assert_eq!(now.last().unwrap().kind, Kind::Given);
+        let after = text(dir.path());
+        assert_eq!(after["also"], "stays");
+        assert_eq!(after["lines"][0], before["lines"][0]);
+        assert_eq!(after["lines"][1], before["lines"][1]);
+        assert_eq!(after["lines"].as_array().unwrap().len(), 3);
+    }
+
+    /// The hardware is named in the file, and in nothing that this app has in its hands.
+    #[test]
+    fn each_line_says_which_hardware_it_is_from_and_only_the_file_has_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = add(dir.path(), &Moves::default(), &new(Kind::Gives, "1")).unwrap();
+        let two = add(dir.path(), &one, &new(Kind::Given, "1")).unwrap();
+        let on = keep::made_on(&id("a")).unwrap();
+        assert_ne!(Some(&on), keep::made_on(&id("b")).as_ref());
+        for l in text(dir.path())["lines"].as_array().unwrap() {
+            assert_eq!(l["made_on"], *on);
+        }
+        assert!(!format!("{two:?}").contains(&on));
+        assert!(!serde_json::to_string(two.last().unwrap())
+            .unwrap()
+            .contains(&on));
+    }
+
+    #[test]
+    fn nothing_is_written_from_less_than_was_read() {
+        let of = |lines: &[Value]| known(with(lines).path());
+        let (one, two) = (line("a", "gives", "1"), line("a", "given", "1"));
+        let both = of(&[one.clone(), two.clone()]);
+        let next = new(Kind::Done, "1");
+        // A line is gone, another one has come, and the file is lost or cannot be read.
+        for there in [&[one.clone()][..], &[one.clone(), two.clone(), two.clone()]] {
+            let dir = with(there);
+            let before = std::fs::read(file(dir.path())).unwrap();
+            assert!(matches!(
+                add(dir.path(), &both, &next),
+                Err(NotAdded::No(_))
+            ));
+            assert_eq!(std::fs::read(file(dir.path())).unwrap(), before);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            add(dir.path(), &both, &next),
+            Err(NotAdded::No(_))
+        ));
+        assert!(!file(dir.path()).exists());
+        write(dir.path(), "{");
+        assert!(matches!(
+            add(dir.path(), &both, &next),
+            Err(NotAdded::No(_))
+        ));
+        assert_eq!(std::fs::read(file(dir.path())).unwrap(), b"{");
+    }
+
+    #[test]
+    fn a_line_that_could_not_be_read_again_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut half = new(Kind::Given, "1");
+        half.macs = None;
+        assert!(matches!(
+            add(dir.path(), &Moves::default(), &half),
+            Err(NotAdded::No(_))
+        ));
+        let mut large = new(Kind::Given, "1");
+        large.archive = Some("x".repeat(keep::LIMIT));
+        assert!(matches!(
+            add(dir.path(), &Moves::default(), &large),
+            Err(NotAdded::No(_))
+        ));
+        assert!(!file(dir.path()).exists());
+    }
+
+    /// Before the new file is in its place nothing has happened. After it nobody can tell, until it was written through.
+    #[test]
+    fn after_an_error_it_is_known_whether_the_line_is_there() {
+        let dir = with(&[line("a", "gives", "1")]);
+        let old = known(dir.path());
+        let next = new(Kind::Given, "1");
+        keep::fails::BEFORE.set(true);
+        assert!(matches!(add(dir.path(), &old, &next), Err(NotAdded::No(_))));
+        assert_eq!(known(dir.path()), old);
+        let before = std::fs::read(file(dir.path())).unwrap();
+
+        keep::fails::NEXT.set(true);
+        assert!(matches!(
+            add(dir.path(), &old, &next),
+            Err(NotAdded::Unsure(_))
+        ));
+        // It fails once more, and then not.
+        keep::fails::NEXT.set(true);
+        assert!(make_sure(dir.path(), &old, &next).is_err());
+        let now = make_sure(dir.path(), &old, &next).unwrap().unwrap();
+        assert_eq!(now.last().unwrap().kind, Kind::Given);
+
+        // The older file is back.
+        std::fs::write(file(dir.path()), before).unwrap();
+        assert_eq!(make_sure(dir.path(), &old, &next).unwrap(), None);
+    }
+
+    // ------------------------------------------------------------ what the other Mac still has to hear
+
+    fn book(role: &str, to: &str, macs: &[&str]) -> Book {
+        let macs: Vec<_> = macs
+            .iter()
+            .map(|m| json!({ "id": id(m), "name": "Mac" }))
+            .collect();
+        let mut b =
+            json!({ "format": 1, "role": role, "id": id("a"), "name": "This", "macs": macs });
+        if role == "joined" {
+            b["records"] = json!({ "id": id(to), "name": "Mac", "host": "mac.example" });
+        }
+        serde_json::from_value(b).unwrap()
+    }
+
+    fn from(mac: &str, kind: &str, of: &str) -> Value {
+        let mut l = line("a", kind, of);
+        l["other"]["id"] = id(mac).into();
+        l
+    }
+
+    fn to_tell(lines: &[Value], b: &Book) -> Vec<String> {
+        let all = known(with(lines).path()).to_tell(b);
+        all.into_iter().map(|(of, _)| of).collect()
+    }
+
+    #[test]
+    fn one_that_gave_up_and_left_tells_the_other_mac_until_it_is_confirmed() {
+        // Leaving has a line of its own, with the name of the Mac that was left.
+        let lines = [from("b", "gave_up", "1"), from("b", "records", "x")];
+        let mut b = book("records", "", &[]);
+        assert_eq!(to_tell(&lines, &b), ["1"]);
+        let m = known(with(&lines).path());
+        assert_eq!(m.may_say(&b, &id("b")), Some(Says::OnlyHow));
+        assert_eq!(m.may_say(&b, &id("c")), None);
+        // Joined to it still, or again: the usual connection says it.
+        assert!(to_tell(&lines, &book("joined", "b", &[])).is_empty());
+        assert_eq!(to_tell(&lines, &book("joined", "c", &[])), ["1"]);
+        b.add_told("1", Said::GaveUp);
+        assert!(to_tell(&lines, &b).is_empty());
+        assert_eq!(m.may_say(&b, &id("b")), None);
+    }
+
+    #[test]
+    fn after_a_move_only_a_mac_that_was_taken_off_the_list_is_told() {
+        let lines = [from("b", "takes", "1")];
+        assert!(to_tell(&lines, &book("records", "", &["b"])).is_empty());
+        assert_eq!(to_tell(&lines, &book("records", "", &["c"])), ["1"]);
+        let mut b = book("records", "", &["c"]);
+        b.add_told("1", Said::Done);
+        assert!(to_tell(&lines, &b).is_empty());
+    }
+
+    #[test]
+    fn a_word_that_was_confirmed_counts_only_while_this_mac_would_say_just_that() {
+        let mut b = book("records", "", &[]);
+        b.add_told("1", Said::GaveUp);
+        assert_eq!(to_tell(&[from("b", "takes", "1")], &b), ["1"]);
+        // A word from a later version, and a field that is no list.
+        for told in [
+            json!([{ "move": "1", "said": "later" }]),
+            json!("1"),
+            json!([7]),
+        ] {
+            let mut b = book("records", "", &[]);
+            b.more.insert("told".into(), told);
+            assert_eq!(to_tell(&[from("b", "gave_up", "1")], &b), ["1"]);
+            b.add_told("1", Said::GaveUp);
+            assert!(to_tell(&[from("b", "gave_up", "1")], &b).is_empty());
+        }
+    }
+
+    #[test]
+    fn two_moves_of_two_macs_are_both_told_and_both_end() {
+        let lines = [from("b", "gave_up", "1"), from("c", "gave_up", "2")];
+        let mut b = book("records", "", &[]);
+        assert_eq!(to_tell(&lines, &b), ["2", "1"]);
+        b.add_told("2", Said::GaveUp);
+        assert_eq!(to_tell(&lines, &b), ["1"]);
+        b.add_told("1", Said::GaveUp);
+        assert!(to_tell(&lines, &b).is_empty());
+        // Of one Mac only the newest move counts.
+        let lines = [from("b", "gave_up", "1"), from("b", "gave_up", "2")];
+        assert_eq!(to_tell(&lines, &book("records", "", &[])), ["2"]);
+    }
+
+    #[test]
+    fn a_promise_binds_until_the_move_has_ended_here_and_only_to_its_own_mac() {
+        let p = |of: &str| keep::Promised {
+            id: of.into(),
+            copy: "c1".into(),
+            other: id("b"),
+        };
+        let none = Moves::default();
+        let mut b = book("joined", "b", &[]);
+        assert_eq!(none.in_the_way(Some(&b)), None);
+        b.set_promised(&p("1"));
+        assert_eq!(none.in_the_way(Some(&b)), Some(words::NOT_WHILE_MOVING));
+        // It is from an older mac.json.
+        for kind in ["takes", "gave_up"] {
+            assert!(
+                !known(with(&[from("b", kind, "1")]).path()).binds(&b),
+                "{kind}"
+            );
+            assert!(
+                known(with(&[from("b", kind, "2")]).path()).binds(&b),
+                "{kind}"
+            );
+        }
+        // It has joined another Mac since, or has left.
+        for mut b in [book("joined", "c", &[]), book("records", "", &[])] {
+            b.set_promised(&p("1"));
+            assert!(!none.binds(&b));
+        }
+        b.more.insert("promised".into(), json!(1));
+        assert!(none.binds(&b), "one that cannot be read is no none");
+        b.has_id(id("d"));
+        assert!(!none.binds(&b));
     }
 }
