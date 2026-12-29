@@ -486,6 +486,16 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
                 "updating, try again in a moment\n".into(),
             );
         }
+        // For tests/across.rs: a decision as on Review Desk, noted by the number of its call. It asks for no sign-in.
+        if let Some(place) = std::env::var_os("PLACE").filter(|_| path.starts_with("/api/v1/")) {
+            let from = m.header("millryte-caller").unwrap_or_default();
+            let from: Value = serde_json::from_str(from).unwrap_or_default();
+            let line = format!("{}\n", from["call"].as_str().unwrap_or("none"));
+            let at = std::path::Path::new(&place).join("decided");
+            let f = std::fs::File::options().append(true).create(true).open(at);
+            f.and_then(|mut f| f.write_all(line.as_bytes())).unwrap();
+            return ("204 No Content", String::new(), String::new());
+        }
         if path == "/sign-in" && method == "POST" {
             let v: Value = serde_json::from_slice(&m.body).unwrap_or_default();
             let mut tokens = t.tokens.lock().unwrap();

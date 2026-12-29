@@ -4,7 +4,7 @@
 //! gives the sign-in links only to a launchd job that names the service: see tests/links.rs.
 //!
 //! A line in the file `test-link` in the app's folder is a click in the menu about other Macs: `let`, `stop`, `approve <number>`,
-//! `refuse <number>`, `remove <name>`, `join localhost:<port>`, `yes`, `no` or `leave`. `MILLRYTE_LINK_PORT` is the port to listen on.
+//! `refuse <number>`, `remove <name>`, `may <name>` and `may-not <name>` for the right to sign off, `join localhost:<port>`, `yes`, `no` or `leave`. `MILLRYTE_LINK_PORT` is the port to listen on.
 //!
 //! `open <tool>` there is a click on a tool, with `--open` or with `MILLRYTE_TEST_LINKS=<folder>`. With the second, what the app would open goes to the
 //! file `opened` in that folder, a line each. The links do not come from macOS then, which gives them only to a signed job: whoever
@@ -223,6 +223,13 @@ fn click_link(tools: &Supervisor, click: &str) {
         ("remove", _) => {
             let all = s.macs.iter().filter(|m| m.name == about);
             all.for_each(|m| l.remove(&m.id));
+            Ok(())
+        }
+        ("may" | "may-not", _) => {
+            let all = s.macs.iter().filter(|m| m.name == about);
+            all.for_each(|m| {
+                l.set_sign_off(&m.id, m.approval, what == "may");
+            });
             Ok(())
         }
         ("join", _) => l.join(about),

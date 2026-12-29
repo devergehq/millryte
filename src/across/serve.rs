@@ -463,7 +463,7 @@ impl<A: Approved + Sync> Records<A> {
         self.listeners().runs(&key, connection);
         let ready = ready.get();
         std::thread::scope(|s| {
-            let run = || self.runner.run(&call, ready);
+            let run = || self.runner.run(&call, ready, || check.caller_now(&call));
             let Ok(runs) = std::thread::Builder::new().spawn_scoped(s, run) else {
                 self.runner.give_up(&call);
                 self.listeners().calls.remove(&key);

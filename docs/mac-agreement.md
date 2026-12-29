@@ -411,7 +411,7 @@ says it, in one JSON object**, the same for all four tools:
 | `format` | 1 | |
 | `mac`, `mac_name` | The Mac that made the call | **The approved key** of the connection, never the call |
 | `here` | `true`: made on the Mac with the records itself | Millryte |
-| `sign_off` | Whether that Mac may sign off (D-2) | The approved list, read again for every call |
+| `sign_off` | Whether that Mac may sign off (D-2). For a command or an agent tool: at the moment just before it starts | The approved list, read again for every call, and again if it had to wait |
 | `project`, `workspace` | Of the Allele session: the two folder names after `.allele/sessions/` in the agent's folder | The call's `from` |
 | `session` | `ALLELE_SESSION_ID`, or else `CLAUDE_CODE_SESSION_ID` | The call's `from` |
 | `agent` | `FLOOR_AGENT` as `floor`, and `RULEBOOK_AGENT` as `rulebook`. Each tool reads its own, also when the rulebook hands the object on to the Floor | The call's `from` |
@@ -544,14 +544,16 @@ The joined Mac looks at its own copy of the list first, to save a trip and to gi
 - **Every request has a connection of its own** to the tool, with `Connection: close`. Millryte reads one answer from it and closes it.
 - **A `{…}` in the list stands for exactly one part of the path**, compared before anything is decoded. What stands after `?` is not compared, and is passed on.
 - **`unless:<field>`** makes a change a sign-off if its body has this field with anything but `false`. A body that is not one JSON object, or that has the field twice, is refused: the tool could read it in another way.
-- **A sign-off needs a Mac that may sign off** when its number is noted, and again directly before the first byte goes to the tool. That is one step with the look whether the Mac is still approved. Taken away in between, it is refused with `sign_off`, and an `ask` for it says `never`. The tool hears nothing of it.
+- **A sign-off needs a Mac that may sign off** when its number is noted, and again directly before the first byte goes to the tool. That is one step with the look whether the Mac is still approved. Taken away in between, it is refused with `sign_off`, and an `ask` for it says `never`. The tool hears nothing of it. In that same step, `Millryte-Caller` is made anew for every change, so a free message that had to wait carries the name and the right of this moment.
 - **The headers of an answer are held to the same two rules**, on the Mac with the records and again on the joined one, before the browser gets them. The same ones are thrown away, and an answer that breaks a rule is refused as a whole.
 - A tool is asked only while Millryte itself knows that it runs. At any other time its port could be another program's, and a request can hold a sign-in.
 
 **The object can only take rights away.** A tool must hold to this:
 
 - **`sign_off:true` gives nothing.** A page change still needs that page's own sign-in, and the rulebook its passphrase. No command and no agent
-  tool signs off, whatever the object says.
+  tool signs off, whatever the object says. To a command it is the right of the moment just before it starts, which can be some milliseconds old. Only a
+  change on a page is looked at in one step with its start. One command acts on it at all: `review-desk post`, which chooses by it whether a go-ahead gets the
+  weaker label, and never approves anything.
 - **`here:false` with `sign_off` false or missing refuses** every page change that is marked `sign-off`, with `403` and a text that says where
   the right is switched on. The tool refuses this too, not only Millryte. The page shows the same instead of its button.
 

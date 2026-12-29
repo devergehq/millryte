@@ -201,10 +201,16 @@ impl Runner {
     }
 
     /// Runs a call that was noted, and returns when its tool has ended. **What came of it is in the store**, for an agent tool already
-    /// before that, and also after a refusal: such a number is `never`. `came` is when its line arrived, by [`steady`].
-    pub fn run(&self, call: &Allowed, came: i64) -> Result<(), Refused> {
+    /// before that, and also after a refusal: such a number is `never`. `came` is when its line arrived, by [`steady`]. `caller` says who calls,
+    /// for the tool. It is asked when nothing is waited for any more.
+    pub fn run(
+        &self,
+        call: &Allowed,
+        came: i64,
+        caller: impl FnOnce() -> Result<String, Refused>,
+    ) -> Result<(), Refused> {
         let key = key(call);
-        let done = self.start(call, &key, came);
+        let done = self.start(call, &key, came, caller);
         if done.is_err() {
             self.give_up(call);
         }
@@ -243,12 +249,18 @@ impl Runner {
     }
 
     /// An error means that no tool has got the call.
-    fn start(&self, call: &Allowed, key: &Key, came: i64) -> Result<(), Refused> {
+    fn start(
+        &self,
+        call: &Allowed,
+        key: &Key,
+        came: i64,
+        caller: impl FnOnce() -> Result<String, Refused>,
+    ) -> Result<(), Refused> {
         let name = call.tool();
         let no_tool = || unavailable(format!("{name} is not in Millryte there"));
         let tool = self.tools.get(name).ok_or_else(no_tool)?;
         let (lock, swaps) = self.wait(call, key, came)?;
-        let env = self.env(tool, Some(call), swaps);
+        let env = self.env(tool, Some((call, &caller()?)), swaps);
         match call.what() {
             What::Command(words) => self.command(call, key, tool, words, &env, lock),
             What::AgentTool { name, arguments } => {
@@ -293,18 +305,24 @@ impl Runner {
         }
     }
 
-    fn env(&self, tool: &Tool, call: Option<&Allowed>, swaps: u64) -> Vec<(OsString, OsString)> {
+    /// `call`: with who calls, as JSON.
+    fn env(
+        &self,
+        tool: &Tool,
+        call: Option<(&Allowed, &str)>,
+        swaps: u64,
+    ) -> Vec<(OsString, OsString)> {
         let path = crate::env::known_path()
             .or_else(|| std::env::var("PATH").ok())
             .unwrap_or_default();
         let mut extra = tool.env.clone();
         extra.insert(lock::FD.into(), LOCK.to_string());
         extra.insert("MILLRYTE_SWAPS".into(), swaps.to_string());
-        if let Some(call) = call {
-            extra.insert("MILLRYTE_CALLER".into(), call.caller().into());
+        if let Some((_, caller)) = call {
+            extra.insert("MILLRYTE_CALLER".into(), caller.into());
         }
         let mut all = crate::env::for_tool(std::env::vars_os(), &path, &extra);
-        if let Some(folder) = call.and_then(Allowed::folder) {
+        if let Some(folder) = call.and_then(|(call, _)| call.folder()) {
             // It works in a folder that has nothing of the user's. By this one it finds its store, and `gh` and `git` their settings and
             // sign-ins. launchd does not promise it.
             all.retain(|(k, _)| k != "HOME" && k != "PWD");
@@ -1000,6 +1018,11 @@ pub(super) mod tests {
         test
     }
 
+    /// Nothing has changed since it was noted.
+    fn run(r: &Runner, call: &Allowed, came: i64) -> Result<(), Refused> {
+        r.run(call, came, || Ok(call.caller().into()))
+    }
+
     fn number(n: u32) -> String {
         format!("{n:032x}")
     }
@@ -1180,8 +1203,8 @@ pub(super) mod tests {
             let waits = note(&r, 1, inbox(true)).unwrap();
             let writes = note(&r, 2, say("echo $$ > writes; i=0; while [ ! -e go ] && [ $i -lt 2000 ]; do i=$((i+1)); sleep 0.02; done; echo x > wrote")).unwrap();
             std::thread::scope(|s| {
-                s.spawn(|| r.run(&waits, steady()));
-                s.spawn(|| r.run(&writes, steady()));
+                s.spawn(|| run(&r, &waits, steady()));
+                s.spawn(|| run(&r, &writes, steady()));
             });
         }
         // It ends between two steps of a start.
@@ -1191,7 +1214,7 @@ pub(super) mod tests {
         let pid = spawn::start_paused(&Program {
             path: &tool.program,
             args: &["say", "--", "echo x > began"],
-            env: &r.env(tool, Some(&call), swaps),
+            env: &r.env(tool, Some((&call, call.caller())), swaps),
             dir: None,
             fds: &[(lock.as_fd(), LOCK)],
         })
@@ -1256,7 +1279,7 @@ pub(super) mod tests {
         );
         p.r.calls.unwanted(LAPTOP, &number(1)).unwrap();
         let next = p.note(4, inbox(false)).unwrap();
-        p.r.run(&next, steady()).unwrap();
+        run(&p.r, &next, steady()).unwrap();
         assert_eq!(p.out(4), "the oven is on\n");
         assert_eq!(p.read("message"), "a later one\n");
         drop(next);
@@ -1310,7 +1333,7 @@ pub(super) mod tests {
         );
         let at = a.folder().unwrap().to_owned();
         assert_eq!(std::fs::read_dir(&at).unwrap().count(), 0);
-        p.r.run(&a, steady()).unwrap();
+        run(&p.r, &a, steady()).unwrap();
         let home = crate::env::home();
         let want = [&at, &home, p.dir.path()].map(|p| p.to_str().unwrap().to_string());
         assert_eq!(p.out(1).lines().collect::<Vec<_>>(), want);
@@ -1324,7 +1347,7 @@ pub(super) mod tests {
         );
         let a = p.tool(2);
         let at = a.folder().unwrap();
-        p.r.run(&a, steady()).unwrap();
+        run(&p.r, &a, steady()).unwrap();
         let want = format!("{} {}", at.display(), home.display());
         assert!(p.out(2).contains(&want), "{}", p.out(2));
 
@@ -1333,7 +1356,7 @@ pub(super) mod tests {
         for name in ["HOME", "PWD"] {
             tool.env.insert(name.into(), "/nowhere".into());
         }
-        let env = p.r.env(&tool, Some(&a), 0);
+        let env = p.r.env(&tool, Some((&a, a.caller())), 0);
         for (name, want) in [("HOME", &*home), ("PWD", at)] {
             let all: Vec<_> = env.iter().filter(|(k, _)| k == name).collect();
             assert_eq!(all, [&(name.into(), want.into())]);
@@ -1392,7 +1415,7 @@ pub(super) mod tests {
         let call = p.tool(1);
         std::thread::scope(|s| {
             let held = p.r.calls.hold();
-            s.spawn(|| p.r.run(&call, steady()));
+            s.spawn(|| run(&p.r, &call, steady()));
             // It is started next, and cannot be noted.
             p.until(|p| !p.lock_is_free());
             std::thread::sleep(Duration::from_secs(1));
@@ -1522,7 +1545,7 @@ pub(super) mod tests {
     #[test]
     fn a_full_store_takes_only_what_it_knows() {
         let p = Place::new();
-        p.r.run(&p.say(1, "echo a"), steady()).unwrap();
+        run(&p.r, &p.say(1, "echo a"), steady()).unwrap();
         p.r.calls.keep_at_most(1);
         for call in [say("echo b"), inbox(true)] {
             let no = p.note(2, call).unwrap_err();
@@ -1543,7 +1566,7 @@ pub(super) mod tests {
         let pid = spawn::start_paused(&Program {
             path: &tool.program,
             args: &["inbox"],
-            env: &p.r.env(tool, Some(&c), 0),
+            env: &p.r.env(tool, Some((&c, c.caller())), 0),
             dir: None,
             fds: &[],
         })
@@ -1563,7 +1586,7 @@ pub(super) mod tests {
         let c = p.say(1, "echo x > began");
         // It is over in the store.
         p.r.calls.given_up(&c);
-        let no = p.r.run(&c, steady()).unwrap_err();
+        let no = run(&p.r, &c, steady()).unwrap_err();
         assert_eq!((no.code, p.starts()), (Code::Unavailable, 0));
         p.until(Place::lock_is_free);
     }
@@ -1575,7 +1598,7 @@ pub(super) mod tests {
         let c = p.say(1, "echo a");
         let why = Refused::new(Code::Moving, "The records are being moved");
         std::thread::scope(|s| {
-            let runs = s.spawn(|| p.r.run(&c, steady()));
+            let runs = s.spawn(|| run(&p.r, &c, steady()));
             std::thread::sleep(Duration::from_millis(100));
             let start = Instant::now();
             assert!(p.r.close(why.clone(), "moved", LONG));
@@ -1587,7 +1610,7 @@ pub(super) mod tests {
     #[test]
     fn a_number_that_has_run_gets_its_answer_while_the_app_closes() {
         let p = Place::new();
-        p.r.run(&p.say(1, "echo a"), steady()).unwrap();
+        run(&p.r, &p.say(1, "echo a"), steady()).unwrap();
         p.r.close(updating(), "", Duration::ZERO);
         let again = p.note(1, say("echo a")).unwrap_err();
         assert!(matches!(again, No::Known(_, Became::Ended(e)) if e.exit == 0));
@@ -1602,7 +1625,7 @@ pub(super) mod tests {
         let p = Place::new();
         p.write("call", &format!(r#"echo '{{"id":"{}","result":{{}}}}'; trap '' TERM; while kill -0 $PPID; do sleep 0.1; done"#, number(1)));
         let start = Instant::now();
-        p.r.run(&p.tool(1), steady()).unwrap();
+        run(&p.r, &p.tool(1), steady()).unwrap();
         assert!(start.elapsed() < Duration::from_secs(30));
         assert!(matches!(p.became(1), Became::Ended(_)));
         // What it had started itself ends a moment later.
@@ -1623,7 +1646,7 @@ pub(super) mod tests {
         let calls: Vec<_> = (1..=20).map(|n| p.inbox(n)).collect();
         std::thread::scope(|s| {
             for c in &calls {
-                s.spawn(|| p.r.run(c, steady()));
+                s.spawn(|| run(&p.r, c, steady()));
             }
             p.until(|p| p.read("waits").lines().count() == 20);
             let each = (open() - before).div_ceil(20);
@@ -1639,7 +1662,7 @@ pub(super) mod tests {
     fn a_command_gives_what_it_says_and_how_it_ends() {
         let p = Place::new();
         let c = p.say(1, r"printf 'a\0b\377'; echo why >&2; exit 7");
-        p.r.run(&c, steady()).unwrap();
+        run(&p.r, &c, steady()).unwrap();
         let ended = Ended {
             exit: 7,
             sizes: (4, 4),
@@ -1647,7 +1670,7 @@ pub(super) mod tests {
         };
         assert_eq!(p.became(1), Became::Ended(ended));
         assert_eq!(p.r.calls.said(LAPTOP, &number(1)), b"a\0b\xffwhy\n");
-        p.r.run(&p.say(2, "kill -9 $$"), steady()).unwrap();
+        run(&p.r, &p.say(2, "kill -9 $$"), steady()).unwrap();
         assert!(matches!(p.became(2), Became::Ended(e) if e.exit == 137));
         assert_eq!(p.starts(), 2);
         p.until(Place::lock_is_free);
@@ -1661,7 +1684,7 @@ pub(super) mod tests {
                     while [ -e held ] && kill -0 $PPID; do sleep 0.02; done; read x || echo no input";
         let c = p.say(1, show);
         std::thread::scope(|s| {
-            s.spawn(|| p.r.run(&c, steady()).unwrap());
+            s.spawn(|| run(&p.r, &c, steady()).unwrap());
             p.until(|p| !p.read("held").is_empty());
             assert!(!p.lock_is_free());
             std::fs::remove_file(p.dir.path().join("held")).unwrap();
@@ -1682,9 +1705,9 @@ pub(super) mod tests {
         let c = p.say(1, "echo a");
         let late = p.say(2, "echo a");
         std::thread::scope(|s| {
-            let runs = s.spawn(|| p.r.run(&c, steady()));
+            let runs = s.spawn(|| run(&p.r, &c, steady()));
             // Its line came 20 seconds ago.
-            let no = p.r.run(&late, steady() - 20_000).unwrap_err();
+            let no = run(&p.r, &late, steady() - 20_000).unwrap_err();
             assert_eq!(no.code, Code::Updating);
             std::thread::sleep(Duration::from_millis(300));
             assert!(!runs.is_finished());
@@ -1706,7 +1729,7 @@ pub(super) mod tests {
         };
         let c = p.say(3, "echo a");
         assert_eq!(
-            p.r.run(&c, steady() - 20_000).unwrap_err().code,
+            run(&p.r, &c, steady() - 20_000).unwrap_err().code,
             Code::Updating
         );
         drop(alone);
@@ -1720,7 +1743,7 @@ pub(super) mod tests {
         all.push(json!(["", "echo a"]));
         let call = json!({ "kind": "command", "command": "say", "args": all });
         let c = p.note(1, call).unwrap();
-        assert_eq!(p.r.run(&c, steady()).unwrap_err().code, Code::Unavailable);
+        assert_eq!(run(&p.r, &c, steady()).unwrap_err().code, Code::Unavailable);
         assert_eq!((p.became(1), p.starts()), (Became::Never, 0));
     }
 
@@ -1729,7 +1752,7 @@ pub(super) mod tests {
         let p = Place::new();
         let c = p.say(1, "echo a");
         std::fs::remove_file(p.dir.path().join("floor")).unwrap();
-        assert_eq!(p.r.run(&c, steady()).unwrap_err().code, Code::Unavailable);
+        assert_eq!(run(&p.r, &c, steady()).unwrap_err().code, Code::Unavailable);
         assert_eq!(p.became(1), Became::Never);
         p.until(Place::lock_is_free);
     }
@@ -1744,8 +1767,8 @@ pub(super) mod tests {
         );
         let (waits, other) = (p.inbox(1), p.say(2, "echo $$ > other; sleep 1; echo done"));
         std::thread::scope(|s| {
-            s.spawn(|| p.r.run(&waits, steady()).unwrap());
-            s.spawn(|| p.r.run(&other, steady()).unwrap());
+            s.spawn(|| run(&p.r, &waits, steady()).unwrap());
+            s.spawn(|| run(&p.r, &other, steady()).unwrap());
             p.until(|p| !p.read("pid").is_empty() && !p.read("other").is_empty());
             assert!(!p.r.stop(LAPTOP, &number(2), "gone"));
             assert!(!p.r.stop(TOWER, &number(1), "gone"), "another Mac's");
@@ -1763,7 +1786,7 @@ pub(super) mod tests {
         p.write("inbox", "sleep 60");
         let c = p.inbox(1);
         assert!(p.r.stop(LAPTOP, &number(1), "gone"));
-        p.r.run(&c, steady()).unwrap_err();
+        run(&p.r, &c, steady()).unwrap_err();
         assert_eq!((p.became(1), p.starts()), (Became::Never, 0));
     }
 
@@ -1774,8 +1797,8 @@ pub(super) mod tests {
         let (waits, other) = (p.inbox(1), p.say(2, "echo a > other; sleep 1; echo done"));
         let moving = || Refused::new(Code::Moving, "The records are being moved");
         std::thread::scope(|s| {
-            s.spawn(|| p.r.run(&waits, steady()).unwrap());
-            s.spawn(|| p.r.run(&other, steady()).unwrap());
+            s.spawn(|| run(&p.r, &waits, steady()).unwrap());
+            s.spawn(|| run(&p.r, &other, steady()).unwrap());
             p.until(|p| !p.read("pid").is_empty() && !p.read("other").is_empty());
             assert!(!p.r.close(moving(), "moved", Duration::from_millis(10)));
             assert!(p.r.close(moving(), "moved", LONG));
@@ -1803,7 +1826,7 @@ pub(super) mod tests {
                 r#"echo '{ask}'; read -r no; echo "$no" > no; echo '{{"id":"old","result":{{}}}}'; echo '{reply}'"#
             ),
         );
-        p.r.run(&p.tool(1), steady()).unwrap();
+        run(&p.r, &p.tool(1), steady()).unwrap();
         assert_eq!(p.out(1), reply);
         let asked: Value = serde_json::from_str(&p.read("asked")).unwrap();
         let params = json!({ "name": "floor_say", "arguments": { "body": "ein \"Brot\"" } });
@@ -1822,7 +1845,7 @@ pub(super) mod tests {
         let stop = |p: &Place, n| assert!(!p.r.stop(LAPTOP, &number(n), "gone"));
         let c = p.tool(1);
         std::thread::scope(|s| {
-            let runs = s.spawn(|| p.r.run(&c, steady()));
+            let runs = s.spawn(|| run(&p.r, &c, steady()));
             p.until(|p| !p.read("asked").is_empty());
             stop(&p, 1);
             std::thread::sleep(Duration::from_millis(500));
@@ -1838,7 +1861,7 @@ pub(super) mod tests {
         p.r.agent_waits = Duration::from_secs(1);
         let c = p.tool(2);
         std::thread::scope(|s| {
-            let runs = s.spawn(|| p.r.run(&c, steady()));
+            let runs = s.spawn(|| run(&p.r, &c, steady()));
             p.until(|p| !p.read("asked").is_empty());
             // It counts from the stop, and not from the start. The end of `run` does not show it: that waits for the server, too.
             std::thread::sleep(Duration::from_millis(1500));
@@ -1857,10 +1880,10 @@ pub(super) mod tests {
     fn a_server_that_ends_early_has_done_nothing_and_one_that_ends_late_perhaps() {
         let p = Place::new();
         p.write("call", "exit 0");
-        p.r.run(&p.tool(1), steady()).unwrap();
+        run(&p.r, &p.tool(1), steady()).unwrap();
         assert_eq!(p.became(1), Became::Unknown);
         p.write("mute", "");
-        let no = p.r.run(&p.tool(2), steady()).unwrap_err();
+        let no = run(&p.r, &p.tool(2), steady()).unwrap_err();
         assert_eq!((no.code, p.became(2)), (Code::Unavailable, Became::Never));
         assert_eq!(p.read("asked").lines().count(), 1);
     }
@@ -1876,7 +1899,7 @@ pub(super) mod tests {
                 "call",
                 &format!(r#"echo '{{"id":"{}",{reply}}}'"#, number(n)),
             );
-            p.r.run(&p.tool(n), steady()).unwrap();
+            run(&p.r, &p.tool(n), steady()).unwrap();
             assert!(
                 matches!(p.became(n), Became::Ended(e) if e.exit == 1),
                 "{n}"
@@ -1911,7 +1934,7 @@ pub(super) mod tests {
             1,
             "head -c 40000000 /dev/zero; head -c 40000000 /dev/zero >&2",
         );
-        p.r.run(&c, steady()).unwrap();
+        run(&p.r, &c, steady()).unwrap();
         let ended = Ended {
             exit: 0,
             sizes: (40_000_000, 40_000_000),
@@ -1930,7 +1953,7 @@ pub(super) mod tests {
         calls.push(p.say(5, "head -c 67000000 /dev/zero | tr '\\0' x; echo end"));
         std::thread::scope(|s| {
             for c in &calls {
-                s.spawn(|| p.r.run(c, steady()).unwrap());
+                s.spawn(|| run(&p.r, c, steady()).unwrap());
             }
         });
         let seq =
@@ -1956,8 +1979,8 @@ pub(super) mod tests {
             p.say(2, "head -c 200000 /dev/zero; echo x > spoke; until [ -e go ]; do kill -0 $PPID || exit; sleep 0.02; done; head -c 200000 /dev/zero; exit 3"),
         );
         std::thread::scope(|s| {
-            s.spawn(|| p.r.run(&waits, steady()).unwrap());
-            s.spawn(|| p.r.run(&large, steady()).unwrap());
+            s.spawn(|| run(&p.r, &waits, steady()).unwrap());
+            s.spawn(|| run(&p.r, &large, steady()).unwrap());
             p.until(|p| !p.read("waits").is_empty() && !p.read("spoke").is_empty());
             p.write("go", "");
             p.until(|p| p.became(2) != Became::Running);
@@ -1998,7 +2021,7 @@ pub(super) mod tests {
             long(r#"{"id":"late","result":{"text":""#, "d"),
         ];
         p.write("call", &call.concat());
-        p.r.run(&p.tool(1), steady()).unwrap();
+        run(&p.r, &p.tool(1), steady()).unwrap();
         let said = String::from_utf8(p.r.calls.said(LAPTOP, &number(1))).unwrap();
         let want = format!(
             r#"{{"id":"{}","result":{{"isError":true,"text":"{}"}}}}"#,
@@ -2016,7 +2039,7 @@ pub(super) mod tests {
     fn a_program_that_is_left_behind_adds_nothing_to_the_answer() {
         let p = Place::new();
         let c = p.say(1, "echo a; (until [ -e go ]; do kill -0 $PPID || exit; sleep 0.05; done; for i in 1 2 3 4 5 6; do head -c 100000 /dev/zero; echo x >> later; done) 3>&- & exit 0");
-        p.r.run(&c, steady()).unwrap();
+        run(&p.r, &c, steady()).unwrap();
         p.write("go", "");
         // It is read on, or it would stand still.
         p.until(|p| p.read("later").lines().count() > 5);
@@ -2057,7 +2080,7 @@ pub(super) mod tests {
         // It has the pipe, and not the lock, as a tool must see to.
         let c = p.say(1, "echo a; sleep 25 3>&- & exit 0");
         let start = Instant::now();
-        p.r.run(&c, steady()).unwrap();
+        run(&p.r, &c, steady()).unwrap();
         assert!(start.elapsed() < Duration::from_secs(20));
         assert_eq!(p.out(1), "a\n");
         p.until(Place::lock_is_free);
