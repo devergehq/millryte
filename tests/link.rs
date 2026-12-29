@@ -2454,5 +2454,8 @@ fn a_mac_that_has_given_its_records_away_goes_on_asking_also_when_it_was_removed
     std::fs::write(keep::file(hub.dir.path()), list).unwrap();
     hub.restart();
     mac.state(LinkState::Connected);
-    assert!(!book()["records"]["removed"].as_bool().unwrap_or(false));
+    // "Connected" is shown while this is still being written.
+    becomes("it still counts as removed", || {
+        !book()["records"]["removed"].as_bool().unwrap_or(false)
+    });
 }
