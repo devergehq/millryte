@@ -469,6 +469,7 @@ fn an_app_that_is_killed_inside_the_files_of_a_call_leaves_nothing_and_runs_noth
 /// The link of a Mac whose app has ended, with its key: a joined Mac that checks nothing.
 fn in_its_place(mac: &Mac) -> Link {
     let link = Link::start(With {
+        moving: None,
         own: None,
         home: mac.at(".millryte"),
         real: false,

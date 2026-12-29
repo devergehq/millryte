@@ -16,6 +16,7 @@
 //! | `joined.rs` | The Mac that joins, and stays joined |
 //! | `streams.rs` | Calls: a stream for each, on both Macs |
 //! | `back.rs` | Questions of the Mac with the records about the sessions of a joined one |
+//! | `carry.rs` | The lines by which two Macs move the records, and the copy |
 //! | `words.rs` | Every text about it |
 //!
 //! **A Mac in normal mode opens nothing.** Without `mac.json` there is not even a thread for it. This Mac listens only while the user
@@ -41,6 +42,7 @@ pub mod words;
 use crate::across::link::{Answers, Calls};
 use crate::across::wired::Wired;
 use crate::config::Config;
+use crate::move_lines::Steps;
 use crate::old_records::Old;
 use crate::own::{self, Own};
 use crate::role;
@@ -48,7 +50,7 @@ use crate::supervisor::Supervisor;
 use crate::update::healthy::Time;
 use crate::update::Patience;
 use keep::{Book, Found, Mac, Role};
-use moves::{Kind, Moves};
+use moves::{Kind, Moves, Peer};
 use net::{Endpoint, Id, Key, Lets};
 use places::Places;
 use quinn::Connection;
@@ -59,7 +61,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 use std::time::Duration;
-pub use streams::Handle;
+pub use streams::{carry, Handle};
 use streams::{News, Way};
 use tokio::sync::{watch, Notify};
 
@@ -148,6 +150,8 @@ pub struct With {
     pub still: Still,
     /// This Mac's own records, which are set aside while it has joined another one. Without it there are none.
     pub own: Option<Box<dyn Own>>,
+    /// What moves the records to another Mac. Without it nothing about that is said or heard, and each stream goes where it always went.
+    pub moving: Option<carry::Moving>,
 }
 
 pub type Still = Box<dyn Fn(&mut (dyn FnMut() + Send)) -> Result<(), String> + Send + Sync>;
@@ -360,8 +364,18 @@ struct Ask {
 /// An approved Mac that is connected.
 struct Open {
     conn: Connection,
+    /// Which Millryte it has, from its hello.
+    millryte: String,
     fits: Option<Update>,
     said_hello: bool,
+}
+
+/// A Mac that has to hear how a move ended, and that nothing else connects to this one. See `Moves::to_tell`.
+struct Tell {
+    to: Peer,
+    stop: Arc<Notify>,
+    /// While it is connected, with the version of Millryte there.
+    conn: Option<(Connection, String)>,
 }
 
 // There is one of it.
@@ -396,6 +410,12 @@ struct State {
     link: LinkState,
     /// The connection to the Mac with the records.
     up: Option<Connection>,
+    /// The version of Millryte there.
+    up_millryte: String,
+    /// The Mac with the records, which is about to give them to this one, and until when it may connect here.
+    awaited: Option<(String, Duration)>,
+    /// By the id of the Mac.
+    tells: BTreeMap<String, Tell>,
     /// What is so already and not on the disk yet: a Mac was removed, or may not sign off any more. At the next start it would be as before,
     /// so nothing else takes the place of these sentences until it is saved. Each with the id of its Mac.
     unsaved: Vec<(String, String)>,
@@ -497,7 +517,9 @@ impl State {
         match &self.mode {
             Mode::Known(b, _) => {
                 let asked = self.window.is_some() || !self.asking.is_empty();
-                b.role == Role::Records && asked || !self.let_in().is_empty()
+                b.role == Role::Records && asked
+                    || !self.let_in().is_empty()
+                    || self.awaited.is_some()
             }
             _ => false,
         }
@@ -519,9 +541,16 @@ impl State {
     fn lets(&self, id: &str) -> Lets {
         match &self.mode {
             _ if self.let_in().iter().any(|m| m.id == id) => Lets::In,
+            // Only for what it may say about a move: see `State::only_moves`.
+            Mode::Known(b, _) if self.awaits(id) || self.moves.may_say(b, id).is_some() => Lets::In,
             Mode::Known(b, _) if b.role == Role::Records => Lets::NotApproved,
             _ => Lets::NotNow,
         }
+    }
+
+    fn awaits(&self, id: &str) -> bool {
+        let is = |(mac, until): &(String, Duration)| mac == id && now() < *until;
+        self.awaited.as_ref().is_some_and(is)
     }
 
     /// Whether that Mac may use the records here. Not the same as `lets`: while they move, nobody may.
@@ -738,6 +767,12 @@ struct Inner {
     connections: AtomicU64,
     /// Streams that are being answered.
     served: Arc<Places<String>>,
+    /// See `With::moving`. There before anything listens or connects.
+    steps: OnceLock<Arc<dyn Steps>>,
+    /// Lines about a move that are being answered.
+    move_lines: Arc<Places<String>>,
+    /// Held while this Mac fetches a copy.
+    fetching: Mutex<()>,
     /// Their answers, until they have arrived.
     sending: Arc<AtomicUsize>,
 }
@@ -778,6 +813,7 @@ impl Link {
             }),
             calls: Some(calls),
             own: Some(own),
+            moving: None,
         })
     }
 
@@ -817,6 +853,9 @@ impl Link {
                 lettings: 0,
                 joins: 0,
                 up: None,
+                up_millryte: String::new(),
+                awaited: None,
+                tells: BTreeMap::new(),
                 unsaved: vec![],
                 unsure: false,
                 hears: watch::Sender::new(false),
@@ -850,8 +889,15 @@ impl Link {
             news: Mutex::new(None),
             connections: AtomicU64::new(1),
             served: Places::new(streams::SERVED, streams::OF_ONE),
+            steps: OnceLock::new(),
+            move_lines: Places::new(carry::OF_ALL_MOVES, carry::OF_ONE_MOVE),
+            fetching: Mutex::default(),
             sending: Arc::default(),
         }));
+        if let Some(m) = &link.0.with.moving {
+            // Without the lock on the state: they may look at it.
+            let _ = link.0.steps.set((m.steps)(&link.handle()));
+        }
         {
             let mut s = link.0.lock();
             link.0.called(&mut s);
@@ -925,6 +971,9 @@ impl Link {
             s.stop_greeting.take(),
             s.stop_link.take(),
         ];
+        std::mem::take(&mut s.tells)
+            .values()
+            .for_each(|t| t.stop.notify_one());
         stops.iter().flatten().for_each(|stop| stop.notify_one());
         // For a join that ends with this: see `goodbye`. Not if this is called again, when nobody knows it any more.
         if let Some(to) = s.joined_to().map(str::to_owned) {
@@ -1244,6 +1293,30 @@ impl Inner {
             }
             _ => {}
         }
+        let to_tell = match &s.mode {
+            Mode::Known(b, _) if self.can_move() && !self.quits.load(SeqCst) => s.moves.to_tell(b),
+            _ => vec![],
+        };
+        s.tells.retain(|_, t| {
+            let still = to_tell.iter().any(|(_, to)| *to == t.to);
+            if !still {
+                t.stop.notify_one();
+            }
+            still
+        });
+        for (_, to) in to_tell {
+            if s.tells.contains_key(&to.id) {
+                continue;
+            }
+            let (stop, id) = (Arc::new(Notify::new()), to.id.clone());
+            let tell = Tell {
+                to: to.clone(),
+                stop: stop.clone(),
+                conn: None,
+            };
+            s.tells.insert(id, tell);
+            self.spawn(joined::tell(self.clone(), to, stop));
+        }
     }
 
     fn spawn(self: &Arc<Self>, f: impl std::future::Future<Output = ()> + Send + 'static) {
@@ -1269,11 +1342,16 @@ impl Inner {
         });
     }
 
-    fn hello(&self, host: Option<String>) -> wire::Hello {
+    /// `only_moves`: the other Mac is there because of a move and for nothing else, so it does not hear which tools this one has.
+    fn hello(&self, host: Option<String>, only_moves: bool) -> wire::Hello {
+        let tools = match only_moves {
+            true => BTreeMap::new(),
+            false => (self.with.tools)(),
+        };
         wire::Hello {
             speaks: self.speaks(),
             millryte: crate::version(),
-            tools: (self.with.tools)(),
+            tools,
             host,
         }
     }
@@ -1327,6 +1405,7 @@ async fn each_second(link: std::sync::Weak<Inner>) {
             s.window = None;
         }
         s.asking.retain(|a| a.until > time.all);
+        s.awaited.take_if(|(_, until)| *until <= time.all);
         if s.unsure {
             let _ = s.keep(&i, |_| {});
         }
@@ -1351,6 +1430,7 @@ mod tests {
     fn nothing_but_take_role_changes_the_role() {
         let dir = tempfile::tempdir().unwrap();
         let link = Link::start(With {
+            moving: None,
             own: None,
             home: dir.path().into(),
             real: false,
@@ -1378,6 +1458,7 @@ mod tests {
     fn of_several_things_that_are_wrong_the_worst_is_said_first_and_what_lasts_stays() {
         let dir = tempfile::tempdir().unwrap();
         let link = Link::start(With {
+            moving: None,
             own: None,
             home: dir.path().into(),
             real: false,
@@ -1426,6 +1507,7 @@ mod tests {
     /// A link that lets a Mac join on this port, or why there is none.
     fn lets_join(home: &std::path::Path, port: u16) -> Result<Link, String> {
         let link = Link::start(With {
+            moving: None,
             own: None,
             home: home.into(),
             real: false,
@@ -1524,6 +1606,7 @@ mod tests {
         for has_key in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let link = Link::start(With {
+                moving: None,
                 own: None,
                 home: dir.path().into(),
                 real: false,
@@ -1562,6 +1645,7 @@ mod tests {
     fn what_is_on_the_disk_counts_and_not_the_error() {
         let dir = tempfile::tempdir().unwrap();
         let link = Link::start(With {
+            moving: None,
             own: None,
             home: dir.path().into(),
             real: false,
@@ -1595,6 +1679,7 @@ mod tests {
     /// The link of a Mac with the records that has let in these: their names, and whether they may sign off. Their ids come with it.
     fn with_macs(home: &std::path::Path, macs: &[(&str, bool)]) -> (Link, Vec<String>) {
         let link = Link::start(With {
+            moving: None,
             own: None,
             home: home.into(),
             real: false,
@@ -1723,6 +1808,7 @@ mod tests {
     fn an_older_list_on_the_disk_lets_nobody_in_again() {
         let dir = tempfile::tempdir().unwrap();
         let link = Link::start(With {
+            moving: None,
             own: None,
             home: dir.path().into(),
             real: false,
@@ -1772,6 +1858,7 @@ mod tests {
         let name = Arc::new(Mutex::new("Old"));
         let its = name.clone();
         let link = Link::start(With {
+            moving: None,
             own: None,
             home: dir.path().into(),
             real: false,
@@ -1800,6 +1887,7 @@ mod tests {
     fn only_a_mac_that_knows_its_list_says_not_approved() {
         let dir = tempfile::tempdir().unwrap();
         let link = Link::start(With {
+            moving: None,
             own: None,
             home: dir.path().into(),
             real: false,
@@ -1843,6 +1931,7 @@ mod tests {
     fn a_mac_on_its_own_is_not_even_asked_for_its_name() {
         let dir = tempfile::tempdir().unwrap();
         let link = Link::start(With {
+            moving: None,
             own: None,
             home: dir.path().into(),
             real: true,
@@ -1861,6 +1950,7 @@ mod tests {
 
     pub(super) fn quiet_link(home: &std::path::Path) -> Link {
         Link::start(With {
+            moving: None,
             own: None,
             home: home.into(),
             real: false,
@@ -1960,6 +2050,7 @@ mod tests {
         keep::save(home, &b).unwrap();
         let start = |home: &std::path::Path, port| {
             Link::start(With {
+                moving: None,
                 own: None,
                 home: home.into(),
                 real: false,
@@ -2115,6 +2206,7 @@ mod tests {
             }
             let tried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let link = Link::start(With {
+                moving: None,
                 own: Some(Box::new(HalfAside(tried.clone())) as _),
                 home: home.into(),
                 real: false,
@@ -2207,18 +2299,19 @@ mod tests {
     #[test]
     fn the_mac_that_gets_the_records_is_let_in_although_no_list_names_it() {
         let studio = "ab".repeat(32);
-        for (kinds, lets) in [
-            (&["gives"][..], Lets::In),
-            (&["gives", "given"], Lets::In),
-            (&["gives", "given", "done"], Lets::In),
-            (&["takes"], Lets::NotNow),
-            (&["joined"], Lets::NotNow),
+        // One that takes them connects to Old by itself. Old would be let in, and nobody listens for it.
+        for (kinds, lets, listens) in [
+            (&["gives"][..], Lets::In, true),
+            (&["gives", "given"], Lets::In, true),
+            (&["gives", "given", "done"], Lets::In, true),
+            (&["takes"], Lets::In, false),
+            (&["joined"], Lets::NotNow, false),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let link = moved(dir.path(), kinds);
             let s = link.0.lock();
             assert_eq!(s.lets(&studio), lets, "{kinds:?}");
-            assert_eq!(s.listens(), lets == Lets::In, "{kinds:?}");
+            assert_eq!(s.listens(), listens, "{kinds:?}");
             drop(s);
             link.shut_down();
         }

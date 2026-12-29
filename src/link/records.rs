@@ -576,7 +576,7 @@ async fn link(i: &Arc<Inner>, conn: Connection, stranger: Place<Ipv4Addr>) {
     let Some(id) = net::id(&conn).map(|id| hex(id.as_bytes())) else {
         return;
     };
-    {
+    let only_moves = {
         // Looked up and noted as one step, so a Mac that is removed now is either not let in, or closed by `remove`.
         let mut s = i.lock();
         match s.lets(&id) {
@@ -586,16 +586,19 @@ async fn link(i: &Arc<Inner>, conn: Connection, stranger: Place<Ipv4Addr>) {
         }
         let open = Open {
             conn: conn.clone(),
+            millryte: String::new(),
             fits: None,
             said_hello: false,
         };
         if let Some(old) = s.open.insert(id.clone(), open) {
             old.conn.close(code(why::REPLACED), b"");
         }
-    }
-    drop(stranger);
-    let said = timeout(i.with.pace.line, hello(i, &conn)).await;
-    let fit = match said {
+        s.only_moves(&id)
+    };
+    // One that is here only because of a move counts as a stranger until it goes.
+    let _stranger = only_moves.then_some(stranger);
+    let said = timeout(i.with.pace.line, hello(i, &id, &conn)).await;
+    let (fit, millryte) = match said {
         Ok(Ok(f)) => f,
         _ => {
             conn.close(code(why::WRONG), b"");
@@ -606,6 +609,7 @@ async fn link(i: &Arc<Inner>, conn: Connection, stranger: Place<Ipv4Addr>) {
     if let Some(o) = i.lock().open.get_mut(&id) {
         if o.conn.stable_id() == conn.stable_id() {
             o.said_hello = true;
+            o.millryte.clone_from(&millryte);
             o.fits = update;
         }
     }
@@ -614,8 +618,8 @@ async fn link(i: &Arc<Inner>, conn: Connection, stranger: Place<Ipv4Addr>) {
         let _ = timeout(i.with.pace.line, conn.closed()).await;
         return conn.close(code(why::VERSIONS), b"");
     }
-    if i.with.calls.is_some() {
-        streams::take(i, &id, &conn);
+    if i.with.calls.is_some() || i.can_move() {
+        streams::take(i, &id, &millryte, &conn);
     }
     conn.closed().await;
     if left(&conn) {
@@ -643,17 +647,20 @@ fn forget(i: &Inner, id: &str, conn: &Connection) {
     }
 }
 
-async fn hello(i: &Inner, conn: &Connection) -> Result<Fit, Cut> {
+/// Whether its version fits, and which Millryte it has.
+async fn hello(i: &Inner, id: &str, conn: &Connection) -> Result<(Fit, String), Cut> {
     let (mut to, from) = conn.accept_bi().await.map_err(|_| Cut)?;
     let Line::Hello(h) = Lines::new(from, wire::HELLO).next().await? else {
         return Err(Cut);
     };
     let fit = wire::fits(i.speaks(), h.speaks);
-    if matches!(fit, Fit::Fits(_)) && i.with.calls.is_some() {
+    if matches!(fit, Fit::Fits(_)) && (i.with.calls.is_some() || i.can_move()) {
         // Before the answer, or the first call of the other Mac could come too early for it.
         conn.set_max_concurrent_bi_streams((streams::OF_ONE as u32).into());
     }
-    wire::send(&mut to, &Line::Hello(i.hello(find::my_host()))).await?;
+    let only_moves = i.lock().only_moves(id);
+    let mine = i.hello(find::my_host(), only_moves);
+    wire::send(&mut to, &Line::Hello(mine)).await?;
     let _ = to.finish();
-    Ok(fit)
+    Ok((fit, h.millryte))
 }

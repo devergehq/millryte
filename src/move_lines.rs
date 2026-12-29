@@ -207,7 +207,7 @@ pub trait Steps: Send + Sync {
     fn begin(&self, again: Again);
 
     /// That Mac can be asked now. This can take minutes. The link calls it at the start, after each hello on both Macs, after a minute of silence,
-    /// at once after a `Next` or a `Todo` that ended well, and after `came`. After `Failed` it waits, longer each time, or for the next hello.
+    /// at once after a `Next` that ended well, and after `came`: not after each piece of a file that Old gives. After `Failed` it waits, longer each time, or for the next hello.
     /// **Never two at once for one Mac**: one that is wanted meanwhile comes afterwards.
     ///
     /// `open`, `still`, `given` and `how` are said in here. `other` is silent at once when the app ends or the connection does.
@@ -221,6 +221,10 @@ pub trait Steps: Send + Sync {
     /// `id` is the move. It can come late, or twice for the same copy, and **an old one changes nothing**: how the move stands is looked at again
     /// in here.
     fn came(&self, from: &str, id: &str, what: Came);
+
+    /// That Mac has said that this one is not on its list, on a connection where its key was checked. It says so again with each try, also while
+    /// no move is open. What follows from it, if anything, is decided in here.
+    fn not_approved(&self, mac: &str);
 
     /// The list of a copy that counts, for `Offer`, `Give` and `Compare` on Old, and on New for the tools that are missing. Only the steps know its
     /// SHA-256 after a start, from their line. It is asked for with each piece of a file, and can be 64 MB: it stays in memory.

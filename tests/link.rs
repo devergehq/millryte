@@ -222,6 +222,7 @@ fn with(
     desk: Option<Desk>,
 ) -> With {
     With {
+        moving: None,
         own: None,
         near,
         home: home.into(),
@@ -2077,6 +2078,7 @@ fn a_mac_that_is_still_on_the_list_joins_again_and_is_there_once() {
     // Its name is asked for between the last look at the clock and saving.
     let slow = Arc::new(AtomicBool::new(false));
     let link = Link::start(With {
+        moving: None,
         own: None,
         near: find::at_home,
         home: dir.path().into(),
