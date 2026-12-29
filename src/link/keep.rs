@@ -350,7 +350,7 @@ pub fn moves(home: &Path) -> Result<Moves> {
 
 fn moves_of(home: &Path, b: Option<&Book>) -> Result<Moves> {
     let line = b.map_or(Ok(None), Book::line).map_err(named(file(home)))?;
-    let marks = old_records::marks(home)?;
+    let marks = old_records::marks(home).map_err(named(old_records::all(home)))?;
     // Nothing has ever moved here. Then not even the key is looked at.
     if line.is_none() && marks.is_empty() && !moves::is_there(home)? {
         return Ok(Moves::default());
@@ -871,6 +871,15 @@ mod tests {
         assert!(gives_out_nothing(h).contains("moved"));
         marked(&"cd".repeat(32));
         this_mac(h).unwrap();
+        // A mark could be in a folder that cannot be read. The user hears which one it is.
+        let may = |mode| {
+            let to = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            std::fs::set_permissions(h.join("old-records"), to).unwrap()
+        };
+        may(0o000);
+        let why = gives_out_nothing(h);
+        may(0o700);
+        assert!(why.contains("old-records"), "{why}");
         // 3: `mac.json` names a line that it does not have.
         lines(h, &b, &["takes"]);
         names(&mut b, "records");

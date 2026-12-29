@@ -100,6 +100,16 @@ pub struct Named {
     pub id: String,
 }
 
+/// See `Moves::may_say`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Says {
+    /// Each line of a move. Which one counts, `move_lines::may` decides.
+    Lines,
+    /// Its records are here now, and the user has taken it off the list. It may ask `how` that move stands, and nothing else: without the answer
+    /// it would wait for good. See `At::NewWithoutOld`.
+    OnlyHow,
+}
+
 /// The lines of this Mac, oldest first.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Moves {
@@ -246,6 +256,21 @@ impl Moves {
             Kind::Done | Kind::Undone | Kind::GaveUp | Kind::Joined | Kind::Records => false,
         };
         open.then_some(&last.other)
+    }
+
+    /// What that Mac may say here because of a move, **beside what it may as an approved Mac or as the one that this Mac has joined**. It gives no
+    /// right to the records: that is `State::approved`.
+    pub fn may_say(&self, b: &Book, mac: &str) -> Option<Says> {
+        if self.open_with(b).is_some_and(|p| p.id == mac) {
+            return Some(Says::Lines);
+        }
+        // Also after other moves since: that Mac may have been away all the time.
+        let from = |l: &Line| l.kind == Kind::Takes && l.other.id == mac;
+        if !self.lines.iter().any(from) {
+            return None;
+        }
+        let approved = b.role == Role::Records && b.macs.iter().any(|m| m.id == mac);
+        Some(if approved { Says::Lines } else { Says::OnlyHow })
     }
 
     /// The Mac that this one gave its records to, if it has not had any since. Those in its archive are old.
@@ -406,6 +431,38 @@ mod tests {
             .unwrap()
             .macs()
             .is_empty());
+    }
+
+    #[test]
+    fn the_other_mac_of_a_move_may_speak_about_it_and_one_that_was_taken_off_may_only_ask() {
+        let says = |kinds: &[&str], role: &str, macs: Value, who: &str| {
+            let lines: Vec<_> = kinds.iter().map(|k| line("a", k, "1")).collect();
+            let moves = load(with(&lines).path(), &id("a"), None, &[]).unwrap();
+            let mut b = json!({ "format": 1, "role": role, "id": id("a"), "name": "This", "macs": macs,
+                "line": { "kind": kinds.last(), "move": "1" } });
+            if role == "joined" {
+                b["records"] = json!({ "id": id("b"), "name": "Tower", "host": "tower.example" });
+            }
+            moves.may_say(&serde_json::from_value(b).unwrap(), &id(who))
+        };
+        let old = json!([{ "id": id("b"), "name": "Tower" }]);
+        for kinds in [&["gives"][..], &["gives", "given"], &["takes"]] {
+            assert_eq!(says(kinds, "joined", json!([]), "b"), Some(Says::Lines));
+            assert_eq!(says(kinds, "joined", json!([]), "c"), None);
+        }
+        // Finished on New: Old is on its list, or was taken off it.
+        assert_eq!(says(&["takes"], "records", old, "b"), Some(Says::Lines));
+        let off = json!([]);
+        assert_eq!(
+            says(&["takes"], "records", off.clone(), "b"),
+            Some(Says::OnlyHow)
+        );
+        assert_eq!(says(&["takes"], "records", off, "c"), None);
+        // Finished on Old: it has joined New, and that is enough.
+        assert_eq!(
+            says(&["gives", "given", "done"], "joined", json!([]), "b"),
+            None
+        );
     }
 
     #[test]

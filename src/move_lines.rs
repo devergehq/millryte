@@ -8,7 +8,7 @@
 use crate::across::asks::{shown, LINE};
 use crate::across::check::{object, Code, Line as One, Refused};
 use crate::across::folder::is_name;
-use crate::fetching::{Fetch, Offer};
+use crate::fetching::{Fetch, List, Offer, Stop};
 use crate::link::find;
 use crate::link::keep::Mac;
 use crate::link::wire::unhex;
@@ -16,6 +16,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How many sentences go into one line, and how many characters of each. So a copy in which every file is wrong still fits.
@@ -143,6 +144,78 @@ pub trait Other {
     /// `None` is silence, whatever the reason, and also something that was not agreed. **A silence is never an answer.** Whoever hears an
     /// answer looks again how the move stands before acting on it: it can be old.
     fn ask(&self, line: &Line, limit: Duration) -> Option<Answer>;
+}
+
+// ---------------------------------------------------------------- the steps, and the link that carries them
+
+/// What the link does next for the steps of a move. `id` is the move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Next {
+    /// Until the link asks again.
+    Nothing,
+    /// Old: offer this copy.
+    Offer {
+        id: String,
+        copy: String,
+        trial: bool,
+    },
+    /// New: fetch this copy and check it. With `tools` only the folders of these: the others have moved to their places already, and what is
+    /// there now is no part of the copy any more.
+    Fetch {
+        id: String,
+        copy: String,
+        tools: Option<Vec<String>>,
+    },
+}
+
+/// What came of something that the link did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Came {
+    /// Old: New has said yes to the offer. **Its list may not be on its disk yet.** After a silence Old asks `how`, and offers the same copy
+    /// again if New says `unknown`.
+    Accepted { copy: String },
+    /// New: the list is on the disk, and whether it is the trial's.
+    Offered { copy: String, trial: bool },
+    /// Old: what New found is compared. Empty: nothing is wrong.
+    Compared { copy: String, wrong: Vec<String> },
+    /// New: Old has answered `checked`. `wrong` is what either of them found.
+    Checked { copy: String, wrong: Vec<String> },
+    /// Old: this copy is not whole any more.
+    NotWhole { copy: String },
+    /// Either: a `Next` did not end well. After `Wrong` and `Refused` the same would come again, so the steps decide what follows.
+    Failed { copy: String, why: Stop },
+}
+
+/// Has the link look at this Mac again now, and not only after a minute of silence. It returns at once.
+pub type Again = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The steps of a move, for the link. **The link holds no lock while it calls one of these, except the one that keeps `connected` from running
+/// twice for one Mac**: each can wait for the disk, and `connected` for the other Mac.
+///
+/// **They never hold the lock on the state of the link while they hash or ask**: a line can come in at any time, and `how` is answered meanwhile.
+pub trait Steps: Send + Sync {
+    /// Once, at the start, before anything else here. The steps call `again` when a move begins, after a change of the role, and once the tools
+    /// were tried.
+    fn begin(&self, again: Again);
+
+    /// That Mac can be asked now. This can take minutes. The link calls it at the start, after each hello on both Macs, after a minute of silence,
+    /// at once after a `Next` or a `Todo` that ended well, and after `came`. After `Failed` it waits, longer each time, or for the next hello.
+    /// **Never two at once for one Mac**: one that is wanted meanwhile comes afterwards.
+    ///
+    /// `open`, `still`, `given` and `how` are said in here. `other` is silent at once when the app ends or the connection does.
+    fn connected(&self, mac: &str, other: &dyn Other) -> Next;
+
+    /// A line has come in. `from` is the key that the connection has proved. `Todo::HashAnew` and `Todo::WriteTaking` are done in here and never
+    /// given back: their answer is a `Say`. Every other `Todo` is for the link.
+    fn heard(&self, from: &str, line: &Line) -> May;
+
+    /// `id` is the move. It can come late, or twice for the same copy, and **an old one changes nothing**: how the move stands is looked at again
+    /// in here.
+    fn came(&self, from: &str, id: &str, what: Came);
+
+    /// The list of a copy that counts, for `Offer`, `Give` and `Compare` on Old, and on New for the tools that are missing. Only the steps know its
+    /// SHA-256 after a start, from their line. It is asked for with each piece of a file, and can be 64 MB: it stays in memory.
+    fn list(&self, id: &str, copy: &str) -> Option<Arc<List>>;
 }
 
 // ---------------------------------------------------------------- writing them

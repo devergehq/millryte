@@ -1209,15 +1209,16 @@ sequenceDiagram
 | `macs` | `gives`, `given`, `takes` | The approved Macs. They do not stand in `mac.json`, because a joined Mac has none there |
 | `archive` | `gives`, `takes` | Old: the folder that the records go to. New: the folder with its own old records |
 
-**The line is written first, and `mac.json` follows.** `mac.json` names the last line in its field `line`, `{"kind","move"}`, so an older `moves.json` is noticed. An older `mac.json` needs no rule of its own.
+**The line is written first, and `mac.json` follows.** `mac.json` names the last line in its field `line`, `{"kind","move"}`, so an older `moves.json` is noticed. An older `mac.json` is noticed as well, because the last line decides what it has to say.
 
 **Where the two do not fit together, nobody knows who has the records, and the app gives out nothing**: it starts no tool, opens no page and has no link. That is so if
 
 1. `moves.json` cannot be read, or has a `format` or a `kind` that this version does not know,
 2. it is missing, but `mac.json` names a line or a folder of old records has a mark of this Mac,
-3. `mac.json` names a line that is not in it.
+3. `mac.json` names a line that is not in it,
+4. `mac.json` does not say what follows from the last line. The app can put that right by itself, and until it has, nothing is given out.
 
-- **The launcher reads only `mac.json`.** So in these three cases commands and agents on that Mac can go on reading and writing the stores, and the app does not say that everything has stopped. That never makes two Macs that answer: before `given` is written, Old's places hold no store any more, and New has the only records once they are in theirs.
+- **The launcher reads only `mac.json`.** So in these cases commands and agents on that Mac can go on reading and writing the stores, and the app does not say that everything has stopped. That never makes two Macs that answer: before `given` is written, Old's places hold no store any more, and New has the only records once they are in theirs.
 - **An update is installed all the same**, because the newer version can be the one that knows more. It copies, backs up and puts back no store then.
 - **A new key makes a Mac another one**: a home folder that was copied to another Mac, or a lost `mac.key`. The lines and marks of the old id give it nothing, and `line` leaves `mac.json` together with the old id. A key that is there and cannot be read is no missing one: nothing is given out and nothing is changed.
 - **On a joined Mac the lines of the old id still forbid.** Joining again, leaving and setting its own records aside are refused, unless the last line, `gave_up` passed over, is `done` or `joined`, or there is none and `mac.json` names no line that is missing. Its folders can be half moved. A copy in `incoming` does not forbid: `given` only ever comes to the old id, so this Mac can never take it.

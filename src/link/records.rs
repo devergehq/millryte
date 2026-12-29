@@ -625,9 +625,10 @@ async fn link(i: &Arc<Inner>, conn: Connection, stranger: Place<Ipv4Addr>) {
             .get(&id)
             .is_some_and(|o| o.conn.stable_id() == conn.stable_id());
         if still {
-            return Link(i.clone()).remove(&id);
+            Link(i.clone()).remove(&id);
         }
     }
+    // Also after `remove`: it does nothing while this Mac gives its records away, because its list is in the line then.
     forget(i, &id, &conn);
 }
 
