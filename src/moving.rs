@@ -6,7 +6,7 @@
 //! nothing of Millryte's lock. So each store is hashed, cloned and hashed again, and all three have to be equal. What is written after that
 //! is found by `written_since`.
 
-use crate::old_records::{beside, clone, remove, there, Place, PARTS};
+use crate::old_records::{self, beside, clone, remove, there, Place, PARTS};
 use crate::update::look::Quiet;
 use crate::update::release::sha256;
 use crate::update::store::{self, Problem};
@@ -36,7 +36,8 @@ pub struct Seen {
 pub struct Records {
     pub tool: String,
     pub title: String,
-    /// The version of the store. `None`: the tool has no store, because nobody has used it yet.
+    /// The version of the store. `None`: the tool has no store. **Whoever moves records compares that with `/health` of the running tool**:
+    /// one that counts rows there has a store, and this copy is not whole.
     pub version: Option<i64>,
     /// How many rows each table has.
     pub rows: BTreeMap<String, u64>,
@@ -55,10 +56,18 @@ pub struct Copied {
 
 // ---------------------------------------------------------------- the copy
 
-/// Copies the records of each tool to `<to>/<tool>`, a new folder. `quiet` is the proof that nobody had the stores open.
+/// Copies the records of each tool to `<to>/<tool>`, a new folder. `quiet` is the proof that nobody had the stores open. `home` is
+/// Millryte's folder. Records that were set aside are refused, and so is what is left of a store that is gone.
 ///
 /// If it fails, `to` is gone again. `step` hears of each step once it is done.
-pub fn copy(places: &[Place], to: &Path, quiet: &Quiet, step: Step) -> Result<Vec<Copied>> {
+pub fn copy(
+    home: &Path,
+    places: &[Place],
+    to: &Path,
+    quiet: &Quiet,
+    step: Step,
+) -> Result<Vec<Copied>> {
+    old_records::check(home, places)?;
     let cannot = |e: std::io::Error| format!("The copies could not be made: {e}");
     if there(to).map_err(cannot)?.is_some() {
         return Err(format!("There is something in {} already", to.display()));
@@ -91,6 +100,8 @@ fn one(p: &Place, to: &Path, work: &Path, step: Step) -> std::result::Result<Cop
         .store
         .to_str()
         .ok_or_else(|| other("a name that cannot be read"))?;
+    let more = also(&p.tool, &p.folder)?;
+    not_gone(&p.store(), &more)?;
     let (store, clone_of) = (cloned(&p.store(), work, &step)?, work.join(name));
     let (mut version, mut rows) = (None, BTreeMap::new());
     if store.contains_key(name) {
@@ -102,18 +113,16 @@ fn one(p: &Place, to: &Path, work: &Path, step: Step) -> std::result::Result<Cop
         store::copy(&clone_of, &to.join(name))?;
         step("copied");
     }
-    for (_, also) in BESIDE.iter().filter(|(t, _)| *t == p.tool) {
-        for file in inside(&p.folder, also)? {
-            let (from, to) = (p.folder.join(&file), to.join(&file));
-            store::folder(to.parent().unwrap_or(&to))?;
-            let before = sha256(&from)?;
-            clone(&from, &to)?;
-            step("a file cloned");
-            if sha256(&to)? != before || sha256(&from)? != before {
-                return Err(other(&format!("{file} has changed meanwhile")));
-            }
-            File::open(&to)?.sync_all()?;
+    for file in more {
+        let (from, to) = (p.folder.join(&file), to.join(&file));
+        store::folder(to.parent().unwrap_or(&to))?;
+        let before = sha256(&from)?;
+        clone(&from, &to)?;
+        step("a file cloned");
+        if sha256(&to)? != before || sha256(&from)? != before {
+            return Err(other(&format!("{file} has changed meanwhile")));
         }
+        File::open(&to)?.sync_all()?;
     }
     let files = seen(to)?;
     for folder in folders(to)? {
@@ -135,9 +144,39 @@ fn other(why: &str) -> Problem {
     Problem::Other(why.into())
 }
 
+/// The files of a tool's records that are not in its store, by their path from the store's folder.
+fn also(tool: &str, folder: &Path) -> std::result::Result<Vec<String>, Problem> {
+    let mut all = vec![];
+    for (_, name) in BESIDE.iter().filter(|(t, _)| *t == tool) {
+        all.extend(inside(folder, name)?);
+    }
+    Ok(all)
+}
+
+/// **A store that is not there may be one that nobody has used yet, or one that is gone.** With something of it left, it is gone, and a
+/// copy without it would look whole on both Macs.
+fn not_gone(store: &Path, more: &[String]) -> std::result::Result<(), Problem> {
+    if there(store)?.is_some() {
+        return Ok(());
+    }
+    let mut left = more.first().cloned();
+    for part in ["-wal", "-journal", "-shm"] {
+        let at = beside(store, part);
+        if there(&at)?.is_some() {
+            left = at.file_name().map(|n| n.to_string_lossy().into_owned());
+        }
+    }
+    match left {
+        None => Ok(()),
+        Some(left) => Err(other(&format!(
+            "the store is gone, and {left} is still there"
+        ))),
+    }
+}
+
 /// Clones a store with what SQLite has beside it into `work`, and gives the SHA-256 of each file. **In this order: hash, clone, hash.** The
 /// other way round, a row that is written in between would be in the hash and not in the copy, and nothing would ever differ.
-fn cloned(
+pub(crate) fn cloned(
     store: &Path,
     work: &Path,
     step: &dyn Fn(&str),
@@ -179,9 +218,25 @@ fn hashes(store: &Path) -> std::io::Result<BTreeMap<String, String>> {
     Ok(all)
 }
 
-/// Whether somebody has written to a store since it was copied. `store` may be in another folder by now.
-pub fn written_since(copied: &Copied, store: &Path) -> std::io::Result<bool> {
-    Ok(hashes(store)? != copied.store)
+/// Whether somebody has written to a tool's records since they were copied: to the store, or to the files beside it. All of them may be in
+/// another folder by now.
+pub fn written_since(copied: &Copied, store: &Path) -> std::result::Result<bool, Problem> {
+    let folder = store.parent().unwrap_or(store);
+    let mut now = BTreeMap::new();
+    for file in also(&copied.records.tool, folder)? {
+        now.insert(file.clone(), sha256(&folder.join(&file))?);
+    }
+    let name = store.file_name().unwrap_or_default().to_string_lossy();
+    let files = copied.records.files.iter().filter(|(f, _)| **f != name);
+    let then: BTreeMap<_, _> = files.map(|(f, s)| (f.clone(), s.sha256.clone())).collect();
+    Ok(now != then || hashes(store)? != copied.store)
+}
+
+/// The tools that came without a store, a sentence each. Not a fault, and the user has to see it before anything moves.
+pub fn without_records(all: &[Records]) -> Vec<String> {
+    let none = all.iter().filter(|r| r.version.is_none());
+    none.map(|r| format!("{} has no records yet", r.title))
+        .collect()
 }
 
 // ---------------------------------------------------------------- what is in a copy

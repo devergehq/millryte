@@ -106,7 +106,13 @@ impl World {
     }
 
     fn copy(&self, step: &(dyn Fn(&str) + Sync)) -> Result<Vec<Copied>, String> {
-        moving::copy(&self.places(), &self.at("copy"), &self.quiet(), step)
+        moving::copy(
+            &self.config.home,
+            &self.places(),
+            &self.at("copy"),
+            &self.quiet(),
+            step,
+        )
     }
 
     fn look(&self) -> Vec<Records> {
@@ -279,7 +285,7 @@ fn a_write_between_any_two_steps_is_copied_or_found() {
         };
         let quiet = w.quiet();
         let one = std::slice::from_ref(&place);
-        let all = moving::copy(one, &w.at("copy"), &quiet, &late).unwrap();
+        let all = moving::copy(&w.config.home, one, &w.at("copy"), &quiet, &late).unwrap();
         if wrote.load(SeqCst) == 0 {
             break;
         }
@@ -339,7 +345,63 @@ fn a_tool_that_nobody_has_used_has_no_store_and_that_is_the_same() {
     std::fs::remove_dir_all(w.at("rulebook")).unwrap();
     let made = made(&w.copy(&|_| {}).unwrap());
     assert!(made[3].version.is_none() && made[3].files.is_empty());
+    let named = ["rulebook has no records yet"];
+    assert_eq!(moving::without_records(&made), named);
+    assert_eq!(moving::without_records(&w.look()), named);
     assert_eq!(moving::differences(&made, &w.look()), [""; 0]);
+}
+
+/// Otherwise both Macs would find nothing, and nothing would differ.
+#[test]
+fn a_store_that_is_gone_is_not_taken_for_one_that_nobody_has_used() {
+    let w = World::new();
+    let gone = |t: &str| {
+        for part in ["", "-wal", "-journal", "-shm"] {
+            let _ = std::fs::remove_file(w.at(&format!("{t}/store.db{part}")));
+        }
+    };
+    for part in ["-wal", "-journal", "-shm"] {
+        gone("rulebook");
+        let left = w.at(&format!("rulebook/store.db{part}"));
+        std::fs::write(&left, "").unwrap();
+        let e = w.copy(&|_| {}).unwrap_err();
+        let says = format!("the store is gone, and store.db{part} is still there");
+        assert!(e.contains("rulebook") && e.contains(&says), "{e}");
+        assert!(!w.at("copy").exists());
+        std::fs::remove_file(left).unwrap();
+    }
+    // With nothing left of it, nobody can tell. The copy names it.
+    let made = made(&w.copy(&|_| {}).unwrap());
+    assert_eq!(moving::without_records(&made).len(), 1);
+    std::fs::remove_dir_all(w.at("copy")).unwrap();
+
+    // What stays behind when the records are set aside.
+    let note = w.at("rulebook/Where these records are.txt");
+    std::fs::write(&note, "In another folder").unwrap();
+    let e = w.copy(&|_| {}).unwrap_err();
+    assert!(e.contains("rulebook") && e.contains("set aside"), "{e}");
+    std::fs::remove_file(note).unwrap();
+
+    gone("floor");
+    let e = w.copy(&|_| {}).unwrap_err();
+    assert!(e.contains("lessons.json is still there"), "{e}");
+}
+
+#[test]
+fn a_file_beside_the_store_that_changes_after_the_copy_is_found() {
+    let w = World::new();
+    let all = w.copy(&|_| {}).unwrap();
+    let stores: Vec<_> = w.places().iter().map(Place::store).collect();
+    let written = || -> Vec<bool> {
+        let each = all.iter().zip(&stores);
+        each.map(|(c, s)| moving::written_since(c, s).unwrap())
+            .collect()
+    };
+    assert_eq!(written(), [false; 4]);
+    std::fs::write(w.at("floor/lessons.json"), "[2]").unwrap();
+    assert_eq!(written(), [false, false, true, false]);
+    std::fs::write(w.at("review-desk/evidence-files/run-1/b.png"), "b").unwrap();
+    assert_eq!(written(), [false, true, true, false]);
 }
 
 #[test]

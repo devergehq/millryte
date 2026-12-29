@@ -9,7 +9,6 @@
 
 use crate::config::{Config, ToolConfig};
 use crate::update::look::Quiet;
-use crate::update::release::sha256;
 use crate::update::store::{self, Problem};
 use crate::update::swap::exchange;
 use serde::{Deserialize, Serialize};
@@ -405,30 +404,19 @@ fn contents(
     at: &Path,
 ) -> std::result::Result<(BTreeMap<String, u64>, BTreeMap<String, String>), Problem> {
     let copies = copies(home);
-    let name = at.file_name().unwrap_or_default();
-    let mut files = BTreeMap::new();
-    remove(&copies)?;
-    store::folder(&copies)?;
-    let mut count = || {
-        for part in PARTS {
-            let from = beside(at, part);
-            if there(&from)?.is_none() {
-                continue;
-            }
-            let to = beside(&copies.join(name), part);
-            clone(&from, &to)?;
-            let named = from.file_name().unwrap_or_default().to_string_lossy();
-            // Of the clone, which is what is counted. What is written to the store from here on makes the two differ, and is found later.
-            files.insert(named.into_owned(), sha256(&to)?);
-        }
-        if there(at)?.is_none() {
-            return Ok(BTreeMap::new());
-        }
-        store::rows_of_copy(&copies.join(name))
+    let count = || -> std::result::Result<_, Problem> {
+        // The hashes are of what is counted. A write in between makes them differ from the store, and is found later.
+        let files = crate::moving::cloned(at, &copies, &|_| {})?;
+        let copy = copies.join(at.file_name().unwrap_or_default());
+        let rows = match there(&copy)? {
+            Some(_) => store::rows_of_copy(&copy)?,
+            None => BTreeMap::new(),
+        };
+        Ok((rows, files))
     };
-    let rows = count();
+    let done = count();
     let _ = remove(&copies);
-    Ok((rows?, files))
+    done
 }
 
 pub(crate) fn remove(folder: &Path) -> std::io::Result<()> {
