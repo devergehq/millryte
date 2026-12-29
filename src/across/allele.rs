@@ -44,6 +44,10 @@ const ABOUT: [&str; 9] = [
     "started_at",
 ];
 
+/// How many of the missing sessions one list asks about. For each answer Allele builds a list of all its sessions, also the archived ones,
+/// where it draws its windows.
+const AT_ONCE: usize = 5;
+
 /// How long an id may be.
 const ID: usize = 200;
 
@@ -52,7 +56,7 @@ const ID: usize = 200;
 pub struct Pace {
     /// For a list or a state. Review Desk waits 3 seconds for it, and the way over the link comes on top.
     pub look: Duration,
-    /// To say hello, before a notice.
+    /// To say hello and whether it knows the session, before a notice.
     pub hello: Duration,
     /// To say what became of a notice. It looks for 30 seconds itself. **Together with `hello` it is less than the 60 seconds that the other
     /// Mac waits**, so that this one says what is so and not the link.
@@ -167,7 +171,7 @@ impl Allele {
     /// gave no list, and says nothing about any session.
     pub fn list(&self) -> Result<Vec<Value>, Value> {
         let until = Instant::now() + self.pace.look;
-        let mut line = self.open("observe", until)?;
+        let mut line = self.open(&["observe"], until)?;
         let said = line.ask(&json!({ "op": "sessions_list" }), until);
         let mut said = said.map_err(|e| cannot_reach(format!("Allele there gave no list: {e}")))?;
         let Value::Array(all) = said["sessions"].take() else {
@@ -204,9 +208,10 @@ impl Allele {
             .collect();
         self.known.listed(there, &ended);
         let mut gone = vec![];
-        let mut asks = true;
+        let mut asks = AT_ONCE;
         for (id, about) in self.known.missing(&ids) {
-            if asks {
+            if asks > 0 {
+                asks -= 1;
                 self.known.asked(&id);
                 let ask = json!({ "op": "sessions_status", "session_id": id });
                 match line.ask(&ask, until) {
@@ -224,7 +229,7 @@ impl Allele {
                     }
                     Ok(_) => {}
                     // The list was given all the same. The others get their turn with the next one.
-                    Err(_) => asks = false,
+                    Err(_) => asks = 0,
                 }
             }
             list.push(suspended(&id, about));
@@ -237,24 +242,32 @@ impl Allele {
 
     pub fn status(&self, id: &str) -> Value {
         let until = Instant::now() + self.pace.look;
-        let ask = json!({ "op": "sessions_status", "session_id": id });
-        let said = match self.open("observe", until) {
-            Ok(mut line) => line.ask(&ask, until),
+        let said = match self.open(&["observe"], until) {
+            Ok(mut line) => self.state(&mut line, id, until),
             Err(no) => return no,
         };
         let said = match said {
             Ok(v) => v,
-            Err(e) => return cannot_reach(format!("Allele there gave no answer: {e}")),
+            Err(no) => return no,
         };
-        if has_ended(&said["session"]) {
-            self.known.listed(vec![], &[id.to_owned()]);
-        }
         match self.known.session(id) {
             Some(about) if code(&said) == "session_not_found" => {
                 json!({ "result": "status", "session": suspended(id, about) })
             }
             _ => said,
         }
+    }
+
+    /// What Allele itself says of a session.
+    fn state(&self, line: &mut Line, id: &str, until: Instant) -> Result<Value, Value> {
+        let ask = json!({ "op": "sessions_status", "session_id": id });
+        let said = line
+            .ask(&ask, until)
+            .map_err(|e| cannot_reach(format!("Allele there gave no answer: {e}")))?;
+        if has_ended(&said["session"]) {
+            self.known.listed(vec![], &[id.to_owned()]);
+        }
+        Ok(said)
     }
 
     /// Whether the user typed a text. `ask` is the request as it came.
@@ -265,7 +278,7 @@ impl Allele {
         // Which Mac is Millryte's own word, and Allele does not know it.
         ask.remove("mac");
         let said = self
-            .open("observe", until)
+            .open(&["observe"], until)
             .map(|mut line| line.ask(&Value::Object(ask), until));
         match said {
             Ok(Ok(v)) => v,
@@ -322,10 +335,19 @@ impl Allele {
             }
             Err(e) => return no_store(&e),
         }
-        let mut line = match self.open("prompt", Instant::now() + self.pace.hello) {
+        let until = Instant::now() + self.pace.hello;
+        let mut line = match self.open(&["observe", "prompt"], until) {
             Ok(line) => line,
             Err(no) => return no,
         };
+        // Allele with no workspace open answers a notice with `internal`, and that would count as one that may have been typed. Asked for the
+        // state, it says that it does not know the session.
+        match self.state(&mut line, session, until) {
+            Ok(v) if v["session"]["session_id"] == session => {}
+            Ok(v) if code(&v) == "session_not_found" => return self.not_typed(session, v),
+            Ok(_) => return cannot_reach("Allele there did not say how the session is"),
+            Err(no) => return no,
+        }
         // Whoever asked may have given up meanwhile, and asks again with the same id.
         if gone() {
             return not_known();
@@ -371,7 +393,7 @@ impl Allele {
         said
     }
 
-    fn open(&self, may: &str, until: Instant) -> Result<Line, Value> {
+    fn open(&self, may: &[&str], until: Instant) -> Result<Line, Value> {
         let Some(at) = &self.at else {
             return Err(cannot_reach("This Millryte does not ask Allele"));
         };
@@ -384,7 +406,7 @@ impl Allele {
             rest: vec![],
         };
         let hello = json!({
-            "op": "hello", "contract": "allele.ext/1", "capabilities": [may],
+            "op": "hello", "contract": "allele.ext/1", "capabilities": may,
             "client": { "id": "millryte", "version": crate::version() },
         });
         let said = line
@@ -397,12 +419,17 @@ impl Allele {
         if code(&said) == "internal" {
             return Err(cannot_reach("Allele there is not ready yet"));
         }
-        if said["result"] != "hello" || !has("granted", may) {
+        if code(&said) == "unsupported_contract" {
+            return Err(cannot_reach(
+                "Allele there is too new for this Millryte. Update Millryte on that Mac",
+            ));
+        }
+        if said["result"] != "hello" || !may.iter().all(|m| has("granted", m)) {
             return Err(cannot_reach(
                 "Allele there is too old for Millryte. Update it on that Mac",
             ));
         }
-        if may == "prompt" && !has("prompt_guards", "unsent_text") {
+        if may.contains(&"prompt") && !has("prompt_guards", "unsent_text") {
             return Err(cannot_reach(
                 "Allele there is too old: it would send a notice together with what is typed and not sent. Update it on that Mac",
             ));

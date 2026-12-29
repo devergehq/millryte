@@ -4,7 +4,7 @@
 //! **The id of a notice is on the disk before Allele is asked.** So after a crash the store says at most too much: that a notice may have
 //! been typed although it was not, but never the other way round.
 
-use super::calls::{steady, unix};
+use super::calls::steady;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,9 +16,12 @@ use std::time::Duration;
 const VERSION: i64 = 1;
 const HOUR: i64 = 60 * 60 * 1000;
 /// How long an id is kept, and a session that is not listed any more.
+///
+/// **Only time that passes while this app runs counts**, and not what the clock of the Mac says. If that is wrong once, at a start, every id
+/// would be too old, and a notice whose answer was lost would be typed again.
 pub(super) const KEPT: i64 = 30 * 24 * HOUR;
 
-/// Milliseconds since 1970, from a clock that nobody can set while the app runs.
+/// Milliseconds, from any beginning.
 type Clock = Box<dyn Fn() -> i64 + Send + Sync>;
 
 /// What is known of a notice.
@@ -34,6 +37,7 @@ pub enum Before {
 
 pub struct Notices {
     all: Mutex<Inner>,
+    /// How long this app has run with this store, over all its starts.
     clock: Clock,
 }
 
@@ -51,6 +55,8 @@ struct Session {
 struct Inner {
     db: Connection,
     sessions: BTreeMap<String, Session>,
+    /// What `clock` said, as it is on the disk.
+    ran: i64,
     /// Sessions that have ended and are still on the disk.
     over: BTreeSet<String>,
     /// What could not be written down of a notice: its answer, or that nothing was typed.
@@ -68,8 +74,7 @@ pub(super) fn file(home: &Path) -> PathBuf {
 impl Notices {
     /// An error means that no notice can be given to Allele. The store is never replaced by an empty one, which would know of none that was.
     pub fn open(home: &Path) -> Result<Notices, String> {
-        let ahead = unix() - steady();
-        Notices::with(home, Box::new(move || steady() + ahead))
+        Notices::with(home, Box::new(steady))
     }
 
     pub(super) fn with(home: &Path, clock: Clock) -> Result<Notices, String> {
@@ -83,11 +88,14 @@ impl Notices {
             .open(&at)
             .and_then(|f| f.set_permissions(std::fs::Permissions::from_mode(0o600)))
             .map_err(|e| bad(&e))?;
-        let now = clock();
-        let (db, sessions) = open(&at).map_err(|e| bad(&e))?;
+        let (db, sessions, ran) = open(&at).map_err(|e| bad(&e))?;
+        let start = clock();
+        let clock: Clock = Box::new(move || ran + clock() - start);
+        let now = ran;
         let all = Inner {
             db,
             sessions,
+            ran,
             over: BTreeSet::new(),
             owed: BTreeMap::new(),
             turn: 0,
@@ -179,7 +187,7 @@ impl Notices {
         for id in ended {
             s.ends(id);
         }
-        s.save();
+        s.save(now);
     }
 
     /// What is remembered of a session that Allele does not know now.
@@ -219,6 +227,18 @@ impl Notices {
     }
 }
 
+#[cfg(test)]
+impl Notices {
+    /// As on a full disk: SQLite refuses every write.
+    pub(super) fn full(&self, on: bool) {
+        self.sql(&format!("PRAGMA query_only = {on}"));
+    }
+
+    pub(super) fn sql(&self, what: &str) {
+        self.lock().db.execute_batch(what).unwrap();
+    }
+}
+
 impl Inner {
     fn clean(&self, now: i64) -> rusqlite::Result<()> {
         self.db
@@ -233,7 +253,7 @@ impl Inner {
     }
 
     /// Writes only what has changed. When a session was listed changes every few seconds, and counts in days, so once an hour is enough.
-    fn save(&mut self) {
+    fn save(&mut self, now: i64) {
         let due = |x: &Session| x.saved.is_none_or(|at| x.listed - at >= HOUR);
         let new: Vec<String> = self
             .sessions
@@ -241,11 +261,13 @@ impl Inner {
             .filter(|(_, x)| due(x))
             .map(|(id, _)| id.clone())
             .collect();
-        if new.is_empty() && self.over.is_empty() {
+        // Also when nothing is listed, or the time of a Mac whose workspaces are all closed would stand still over its starts.
+        if new.is_empty() && self.over.is_empty() && now - self.ran < HOUR {
             return;
         }
-        match self.write(&new) {
+        match self.write(&new, now) {
             Ok(()) => {
+                self.ran = now;
                 for id in &new {
                     if let Some(x) = self.sessions.get_mut(id) {
                         x.saved = Some(x.listed);
@@ -263,8 +285,9 @@ impl Inner {
         }
     }
 
-    fn write(&mut self, new: &[String]) -> rusqlite::Result<()> {
+    fn write(&mut self, new: &[String], now: i64) -> rusqlite::Result<()> {
         let t = self.db.transaction()?;
+        t.execute("UPDATE ran SET ms = ?1", [now])?;
         for id in new {
             let x = &self.sessions[id];
             t.execute(
@@ -279,7 +302,7 @@ impl Inner {
     }
 }
 
-type Opened = (Connection, BTreeMap<String, Session>);
+type Opened = (Connection, BTreeMap<String, Session>, i64);
 
 fn open(at: &Path) -> Result<Opened, Box<dyn std::error::Error>> {
     let mut db = Connection::open(at)?;
@@ -301,6 +324,8 @@ fn open(at: &Path) -> Result<Opened, Box<dyn std::error::Error>> {
                 listed INTEGER NOT NULL,        -- when Allele listed it last, to the hour
                 about TEXT NOT NULL             -- its entry, without what changes all the time
              );
+             CREATE TABLE ran (ms INTEGER NOT NULL);     -- how long Millryte has run with this store. `at` and `listed` are times of it
+             INSERT INTO ran VALUES (0);
              PRAGMA user_version = 1;",
         )?,
         VERSION => {}
@@ -312,6 +337,12 @@ fn open(at: &Path) -> Result<Opened, Box<dyn std::error::Error>> {
             Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
         })?
         .collect::<rusqlite::Result<Vec<(String, i64, String)>>>()?;
+    // A notice writes its own time and not this one, so it can be ahead.
+    let ran = t.query_row(
+        "SELECT max(ms, (SELECT ifnull(max(at), 0) FROM notices)) FROM ran",
+        [],
+        |r| r.get(0),
+    )?;
     t.commit()?;
     let session = |(id, listed, about): (String, i64, String)| {
         let one = Session {
@@ -323,7 +354,7 @@ fn open(at: &Path) -> Result<Opened, Box<dyn std::error::Error>> {
         };
         (id, one)
     };
-    Ok((db, sessions.into_iter().map(session).collect()))
+    Ok((db, sessions.into_iter().map(session).collect(), ran))
 }
 
 #[cfg(test)]
@@ -359,11 +390,35 @@ mod tests {
             assert_eq!(n.before("floor:2"), Ok(Before::Unanswered));
             assert_eq!(n.before("floor:3"), Ok(Before::New));
         }
-        now.fetch_add(KEPT - 1, SeqCst);
+        let runs = |ms: i64| {
+            let n = at(dir.path(), &now);
+            now.fetch_add(ms, SeqCst);
+            n.listed(vec![], &[]);
+        };
+        runs(KEPT - HOUR);
         let n = at(dir.path(), &now);
         assert_eq!(n.before("floor:1"), Ok(Before::Answered(yes)));
-        now.fetch_add(1, SeqCst);
+        runs(HOUR);
         assert_eq!(at(dir.path(), &now).before("floor:1"), Ok(Before::New));
+    }
+
+    /// The Mac was off meanwhile, or its clock is wrong.
+    #[test]
+    fn a_clock_that_says_something_else_at_a_start_costs_neither_an_id_nor_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = clock();
+        let n = at(dir.path(), &now);
+        n.note("floor:1").unwrap();
+        n.listed(vec![("a".into(), json!({"project": "p"}))], &[]);
+        drop(n);
+        for ms in [100 * KEPT, -200 * KEPT] {
+            now.fetch_add(ms, SeqCst);
+            let n = at(dir.path(), &now);
+            n.listed(vec![], &[]);
+            assert_eq!(n.before("floor:1"), Ok(Before::Unanswered), "{ms}");
+            assert_eq!(n.missing(&BTreeSet::new()).len(), 1, "{ms}");
+            assert!(n.session("a").is_some(), "{ms}");
+        }
     }
 
     #[test]
@@ -378,7 +433,6 @@ mod tests {
         assert_eq!(n.before("floor:2"), Ok(Before::Unanswered));
     }
 
-    /// As on a full disk: SQLite refuses every write.
     #[test]
     fn what_cannot_be_written_down_is_right_until_the_app_ends() {
         let dir = tempfile::tempdir().unwrap();
@@ -387,11 +441,7 @@ mod tests {
         let yes = json!({"result": "prompted"});
         n.note("floor:1").unwrap();
         n.note("floor:2").unwrap();
-        let full = |on: &str| {
-            let sql = format!("PRAGMA query_only = {on}");
-            n.lock().db.execute_batch(&sql).unwrap();
-        };
-        full("ON");
+        n.full(true);
         n.became("floor:1", Some(&yes));
         n.became("floor:2", None);
         assert!(n.note("floor:3").is_err());
@@ -401,7 +451,7 @@ mod tests {
         let again = at(dir.path(), &now);
         assert_eq!(again.before("floor:1"), Ok(Before::Unanswered));
         assert_eq!(again.before("floor:2"), Ok(Before::Unanswered));
-        full("OFF");
+        n.full(false);
         n.note("floor:2").unwrap();
         assert_eq!(n.before("floor:2"), Ok(Before::Unanswered));
     }
@@ -422,8 +472,9 @@ mod tests {
         }
         // `a` is listed all the time, and that has to be on the disk as well.
         for _ in 0..30 {
+            let n = at(dir.path(), &now);
             now.fetch_add(24 * HOUR, SeqCst);
-            at(dir.path(), &now).listed(vec![one("a")], &[]);
+            n.listed(vec![one("a")], &[]);
         }
         let n = at(dir.path(), &now);
         assert_eq!(n.session("c"), None);
@@ -444,11 +495,12 @@ mod tests {
         now.fetch_add(HOUR - 1, SeqCst);
         n.listed(one("x"), &[]);
         assert_eq!(changes(), before);
-        n.listed(one("y"), &[]);
-        assert_eq!(changes(), before + 1);
-        now.fetch_add(HOUR, SeqCst);
+        // The session, and how long the app has run.
         n.listed(one("y"), &[]);
         assert_eq!(changes(), before + 2);
+        now.fetch_add(HOUR, SeqCst);
+        n.listed(one("y"), &[]);
+        assert_eq!(changes(), before + 4);
     }
 
     #[test]
@@ -458,6 +510,45 @@ mod tests {
         assert!(Notices::open(dir.path()).is_err());
         let still = std::fs::read(file(dir.path())).unwrap();
         assert!(still.starts_with(b"no store at all"));
+    }
+
+    #[test]
+    fn a_store_of_a_newer_version_is_refused_and_stays_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = at(dir.path(), &clock());
+        n.note("floor:1").unwrap();
+        n.sql("PRAGMA user_version = 2");
+        drop(n);
+        let why = Notices::open(dir.path()).err().unwrap();
+        assert!(why.contains("another version of Millryte (2)"), "{why}");
+        let db = Connection::open(file(dir.path())).unwrap();
+        let one = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(one("PRAGMA user_version"), 2);
+        assert_eq!(one("SELECT count(*) FROM notices"), 1);
+    }
+
+    #[test]
+    fn what_is_written_down_is_on_the_disk_and_not_in_the_memory_of_the_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = at(dir.path(), &clock());
+        let s = n.lock();
+        let is = |what: &str| {
+            let sql = format!("PRAGMA {what}");
+            s.db.query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        assert_eq!((is("synchronous"), is("fullfsync")), (2, 1));
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_read_is_not_taken_for_a_new_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = at(dir.path(), &clock());
+        n.note("floor:1").unwrap();
+        n.sql("UPDATE notices SET answer = '{'");
+        assert_eq!(n.before("floor:1"), Ok(Before::Unanswered));
+        // No text at all.
+        n.sql("UPDATE notices SET answer = x'00'");
+        assert!(n.before("floor:1").is_err());
     }
 
     #[test]

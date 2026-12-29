@@ -197,10 +197,21 @@ fn is(all: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Allele with the workspaces open: it knows every session, and `then` says what comes of a notice.
+pub fn knows(mut then: impl FnMut(&Value) -> Does + Send) -> impl FnMut(&Value) -> Does + Send {
+    move |v| match v["op"] == "sessions_status" {
+        true => {
+            let id = v["session_id"].as_str().unwrap();
+            Says(json!({ "result": "status", "session": entry(id, "idle") }))
+        }
+        false => then(v),
+    }
+}
+
 #[test]
 fn a_notice_that_was_typed_is_never_typed_again() {
     let p = Place::new();
-    let stand = Stand::new(&p.sock(), |_| Says(prompted()));
+    let stand = Stand::new(&p.sock(), knows(|_| Says(prompted())));
     let a = p.allele(SOON);
     assert_eq!(give(&a, "floor:1"), prompted());
     let heard = stand.heard("sessions_prompt");
@@ -208,7 +219,7 @@ fn a_notice_that_was_typed_is_never_typed_again() {
     assert_eq!(heard[0]["session_id"], "s1");
     assert_eq!(heard[0]["prompt"], "[From the Floor] hello");
     // Whatever the session is called or does by now, and also when Allele is gone.
-    stand.now(|_| Says(no("session_busy")));
+    stand.now(knows(|_| Says(no("session_busy"))));
     assert_eq!(give(&a, "floor:1"), prompted());
     let other = a.prompt("floor:1", "s1-longer", "hello", &mut || false);
     assert_eq!(other, prompted());
@@ -220,10 +231,10 @@ fn a_notice_that_was_typed_is_never_typed_again() {
 
 fn may_be_tried_again_after(code: &'static str) {
     let p = Place::new();
-    let stand = Stand::new(&p.sock(), move |_| Says(no(code)));
+    let stand = Stand::new(&p.sock(), knows(move |_| Says(no(code))));
     let a = p.allele(SOON);
     assert_eq!(give(&a, "floor:1"), no(code), "it is passed on as it is");
-    stand.now(|_| Says(prompted()));
+    stand.now(knows(|_| Says(prompted())));
     // Also after a restart: the store has to say that nothing was typed.
     drop(a);
     assert_eq!(give(&p.allele(SOON), "floor:1"), prompted());
@@ -263,11 +274,11 @@ fn whatever_else_allele_says_the_notice_may_have_been_typed() {
     ];
     for (n, does) in what.into_iter().enumerate() {
         let p = Place::new();
-        let stand = Stand::new(&p.sock(), move |_| does());
+        let stand = Stand::new(&p.sock(), knows(move |_| does()));
         let a = p.allele(SOON);
         let first = give(&a, "floor:1");
         assert_eq!(code(&first), "prompt_delivery_unconfirmed", "{n}: {first}");
-        stand.now(|_| Says(prompted()));
+        stand.now(knows(|_| Says(prompted())));
         assert_eq!(give(&a, "floor:1"), first, "{n}");
         assert_eq!(stand.heard("sessions_prompt").len(), 1, "{n}");
     }
@@ -277,7 +288,7 @@ fn whatever_else_allele_says_the_notice_may_have_been_typed() {
 #[test]
 fn a_notice_that_was_with_allele_when_millryte_ended_is_not_typed_again() {
     let p = Place::new();
-    let stand = Stand::new(&p.sock(), |_| Says(prompted()));
+    let stand = Stand::new(&p.sock(), knows(|_| Says(prompted())));
     Notices::open(p.0.path()).unwrap().note("floor:1").unwrap();
     let a = p.allele(SOON);
     assert_eq!(code(&give(&a, "floor:1")), "prompt_delivery_unconfirmed");
@@ -306,13 +317,16 @@ fn the_same_notice_twice_at_once_is_typed_once_and_both_hear_what_came_of_it() {
         let p = Place::new();
         let go = Arc::new(AtomicBool::new(false));
         let (now, says) = (go.clone(), answer.clone());
-        let stand = Stand::new(&p.sock(), move |_| {
-            let t = Instant::now();
-            while !now.load(SeqCst) && t.elapsed() < Duration::from_secs(10) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Says(says.clone())
-        });
+        let stand = Stand::new(
+            &p.sock(),
+            knows(move |_| {
+                let t = Instant::now();
+                while !now.load(SeqCst) && t.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Says(says.clone())
+            }),
+        );
         let a = p.allele(SOON);
         let heard = both(&stand, &a, || go.store(true, SeqCst));
         assert_eq!(heard, [answer.clone(), answer]);
@@ -325,7 +339,7 @@ fn the_second_ends_with_the_first_also_when_allele_never_answers() {
     // The other Mac waits 60 seconds.
     assert!(PACE.hello + PACE.notice < Duration::from_secs(58));
     let p = Place::new();
-    let stand = Stand::new(&p.sock(), |_| Hangs);
+    let stand = Stand::new(&p.sock(), knows(|_| Hangs));
     let a = p.allele(Pace {
         notice: Duration::from_secs(2),
         ..SOON
@@ -341,8 +355,9 @@ fn the_second_ends_with_the_first_also_when_allele_never_answers() {
 #[test]
 fn an_allele_that_cannot_take_notices_gets_none() {
     let hellos = [
-        json!({ "result": "hello", "granted": ["prompt"], "prompt_guards": [] }),
-        json!({ "result": "hello", "granted": ["prompt"] }),
+        json!({ "result": "hello", "granted": ["observe", "prompt"], "prompt_guards": [] }),
+        json!({ "result": "hello", "granted": ["observe", "prompt"] }),
+        json!({ "result": "hello", "granted": ["prompt"], "prompt_guards": ["unsent_text"] }),
         json!({ "result": "hello", "granted": ["observe"], "prompt_guards": ["unsent_text"] }),
         no("bad_request"),
         no("unsupported_contract"),
@@ -351,16 +366,17 @@ fn an_allele_that_cannot_take_notices_gets_none() {
     for h in hellos {
         let p = Place::new();
         let says = h.clone();
+        let mut then = knows(|_| Says(prompted()));
         let stand = Stand::whole(&p.sock(), move |v| match v["op"] == "hello" {
             true => Says(says.clone()),
-            false => Says(prompted()),
+            false => then(v),
         });
         let a = p.allele(SOON);
         assert_eq!(code(&give(&a, "floor:1")), "cannot_reach", "{h}");
         assert_eq!(stand.heard("sessions_prompt").len(), 0, "{h}");
         drop(stand);
         // Once it is updated, or ready, the same notice gets there.
-        let _stand = Stand::new(&p.sock(), |_| Says(prompted()));
+        let _stand = Stand::new(&p.sock(), knows(|_| Says(prompted())));
         assert_eq!(give(&a, "floor:1"), prompted(), "{h}");
     }
 }
@@ -392,7 +408,7 @@ fn without_allele_a_notice_waits_and_no_session_counts_as_ended() {
     drop(half);
     let none = Allele::new(None, Notices::open(p.0.path()).unwrap(), SOON);
     assert_eq!(code(&give(&none, "floor:1")), "cannot_reach");
-    let _stand = Stand::new(&p.sock(), |_| Says(prompted()));
+    let _stand = Stand::new(&p.sock(), knows(|_| Says(prompted())));
     assert_eq!(give(&a, "floor:1"), prompted());
 }
 
@@ -413,10 +429,9 @@ fn an_answer_that_is_no_list_says_nothing_about_the_sessions() {
 #[test]
 fn a_notice_that_could_not_be_sent_may_be_tried_again() {
     let p = Place::new();
-    let stand = Stand::whole(&p.sock(), |_| {
-        Cuts(
-            "{\"result\":\"hello\",\"granted\":[\"prompt\"],\"prompt_guards\":[\"unsent_text\"]}\n",
-        )
+    // It says how the session is, and that is its last word.
+    let stand = Stand::new(&p.sock(), |_| {
+        Cuts("{\"result\":\"status\",\"session\":{\"session_id\":\"s1\",\"state\":\"idle\"}}\n")
     });
     let a = p.allele(SOON);
     let mut ended = || {
@@ -425,14 +440,14 @@ fn a_notice_that_could_not_be_sent_may_be_tried_again() {
     };
     let v = a.prompt("floor:1", "s1", "hello", &mut ended);
     assert_eq!(code(&v), "cannot_reach", "{v}");
-    stand.now(|_| Says(prompted()));
+    stand.now(knows(|_| Says(prompted())));
     assert_eq!(give(&a, "floor:1"), prompted());
 }
 
 #[test]
 fn nothing_is_typed_for_one_who_has_given_up() {
     let p = Place::new();
-    let stand = Stand::new(&p.sock(), |_| Says(prompted()));
+    let stand = Stand::new(&p.sock(), knows(|_| Says(prompted())));
     let a = p.allele(SOON);
     let v = a.prompt("floor:1", "s1", "hello", &mut || true);
     assert_eq!(code(&v), "not_known");
@@ -443,13 +458,104 @@ fn nothing_is_typed_for_one_who_has_given_up() {
 #[test]
 fn an_id_is_up_to_200_plain_characters() {
     let p = Place::new();
-    let stand = Stand::new(&p.sock(), |_| Says(prompted()));
+    let stand = Stand::new(&p.sock(), knows(|_| Says(prompted())));
     let a = p.allele(SOON);
     for bad in ["", "a b", "a\nb", "é", &"x".repeat(201)] {
         assert_eq!(code(&give(&a, bad)), "bad_request", "{bad:?}");
     }
     assert_eq!(stand.heard("sessions_prompt").len(), 0);
     assert_eq!(give(&a, &"x".repeat(200)), prompted());
+}
+
+/// Allele with no workspace open. It says hello all the same.
+fn no_window(v: &Value) -> Does {
+    Says(match v["op"].as_str().unwrap() {
+        "sessions_list" => sessions(&[]),
+        "sessions_status" => no("session_not_found"),
+        _ => no("internal"),
+    })
+}
+
+#[test]
+fn a_notice_while_allele_has_no_window_open_is_typed_once_there_is_one() {
+    let p = Place::new();
+    let stand = Stand::new(&p.sock(), lists(vec![entry("s1", "idle")], vec![]));
+    let a = p.allele(SOON);
+    a.list().unwrap();
+    stand.now(no_window);
+    assert_eq!(code(&give(&a, "floor:1")), "session_not_live");
+    // Nobody ever listed this one.
+    let v = a.prompt("floor:2", "s9", "hello", &mut || false);
+    assert_eq!(code(&v), "session_not_found");
+    assert_eq!(stand.heard("sessions_prompt").len(), 0);
+    stand.now(knows(|_| Says(prompted())));
+    // Also after a restart: nothing was written down.
+    drop(a);
+    let a = p.allele(SOON);
+    assert_eq!(give(&a, "floor:1"), prompted());
+    assert_eq!(give(&a, "floor:2"), prompted());
+}
+
+#[test]
+fn a_notice_is_not_typed_when_allele_does_not_say_how_the_session_is() {
+    let what: [fn() -> Does; 5] = [
+        || Says(no("internal")),
+        || Says(json!({ "result": "status" })),
+        || Says(json!({ "result": "status", "session": entry("s2", "idle") })),
+        || Cuts(""),
+        || Cuts("[1]\n"),
+    ];
+    for (n, does) in what.into_iter().enumerate() {
+        let p = Place::new();
+        let stand = Stand::new(&p.sock(), move |v| match v["op"] == "sessions_status" {
+            true => does(),
+            false => Says(prompted()),
+        });
+        let a = p.allele(SOON);
+        assert_eq!(code(&give(&a, "floor:1")), "cannot_reach", "{n}");
+        assert_eq!(stand.heard("sessions_prompt").len(), 0, "{n}");
+        stand.now(knows(|_| Says(prompted())));
+        assert_eq!(give(&a, "floor:1"), prompted(), "{n}");
+    }
+}
+
+#[test]
+fn nothing_is_typed_while_its_id_cannot_be_written_down() {
+    let p = Place::new();
+    let stand = Stand::new(&p.sock(), knows(|_| Says(prompted())));
+    let a = p.allele(SOON);
+    a.known.full(true);
+    assert_eq!(code(&give(&a, "floor:1")), "cannot_reach");
+    assert_eq!(stand.heard("sessions_prompt").len(), 0);
+    a.known.full(false);
+    assert_eq!(give(&a, "floor:1"), prompted());
+}
+
+/// The store can be written, and what it has of this notice cannot be read.
+#[test]
+fn nothing_is_typed_while_the_store_does_not_say_whether_it_was() {
+    let p = Place::new();
+    let stand = Stand::new(&p.sock(), knows(|_| Says(prompted())));
+    let a = p.allele(SOON);
+    a.known.note("floor:1").unwrap();
+    a.known.sql("UPDATE notices SET answer = x'00'");
+    assert_eq!(code(&give(&a, "floor:1")), "cannot_reach");
+    assert_eq!(stand.heard("sessions_prompt").len(), 0);
+    assert_eq!(give(&a, "floor:2"), prompted());
+}
+
+#[test]
+fn an_allele_that_is_too_old_and_one_that_is_too_new_are_told_apart() {
+    let all = [
+        ("bad_request", "Allele there is too old"),
+        ("unsupported_contract", "Update Millryte on that Mac"),
+    ];
+    for (says, want) in all {
+        let p = Place::new();
+        let _stand = Stand::whole(&p.sock(), move |_| Says(no(says)));
+        let v = give(&p.allele(SOON), "floor:1");
+        assert!(v["message"].as_str().unwrap().contains(want), "{v}");
+    }
 }
 
 /// Lists `all`, and knows these besides, as Allele knows the archived ones.
@@ -667,4 +773,37 @@ fn a_link_in_the_place_of_the_socket_is_not_followed() {
     std::os::unix::fs::symlink(&users, p.sock()).unwrap();
     assert_eq!(p.allele(SOON).list().unwrap_err()["code"], "cannot_reach");
     assert_eq!(stand.heard("hello").len(), before);
+}
+
+#[test]
+fn a_session_that_comes_back_right_after_the_list_is_given_as_it_is() {
+    let p = Place::new();
+    let s1 = entry("s1", "idle");
+    let stand = Stand::new(&p.sock(), lists(vec![s1.clone()], vec![]));
+    let a = p.allele(SOON);
+    a.list().unwrap();
+    stand.now(lists(vec![], vec![s1.clone()]));
+    assert_eq!(a.list(), Ok(vec![s1]));
+}
+
+#[test]
+fn a_list_asks_about_a_few_of_the_missing_sessions_and_each_gets_its_turn() {
+    let p = Place::new();
+    let ids: Vec<String> = (0..12).map(|n| format!("s{n:02}")).collect();
+    let all = ids.iter().map(|id| entry(id, "idle")).collect();
+    let stand = Stand::new(&p.sock(), lists(all, vec![]));
+    let a = p.allele(SOON);
+    a.list().unwrap();
+    stand.now(lists(vec![], vec![]));
+    let asked = || {
+        let all = stand.heard("sessions_status").into_iter();
+        all.map(|v| v["session_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    for n in 1..=2 {
+        assert_eq!(a.list().unwrap().len(), 12);
+        assert_eq!(asked().len(), n * AT_ONCE);
+    }
+    a.list().unwrap();
+    assert_eq!(asked()[..12], ids);
 }

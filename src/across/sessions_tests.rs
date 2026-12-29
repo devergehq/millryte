@@ -1,6 +1,8 @@
 //! Two or three Macs in folders of their own, each with a stand-in for Allele, and a socket in place of the link.
 
-use super::super::allele::tests::{entry, lists, no, prompted, Hangs, Place, Says, Stand, SOON};
+use super::super::allele::tests::{
+    entry, knows, lists, no, prompted, Hangs, Place, Says, Stand, SOON,
+};
 use super::*;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -226,9 +228,9 @@ fn a_mac_that_gives_no_list_is_not_reached_and_costs_the_others_nothing() {
 fn a_notice_goes_to_the_allele_of_its_mac_and_is_typed_there_once() {
     let h = hub();
     let (_place, stand) = laptop(&h);
-    stand.now(|_| Says(prompted()));
+    stand.now(knows(|_| Says(prompted())));
     assert_eq!(h.gives("laptop", "floor:1"), prompted());
-    stand.now(|_| Says(no("session_busy")));
+    stand.now(knows(|_| Says(no("session_busy"))));
     assert_eq!(h.gives("laptop", "floor:1"), prompted());
     let heard = stand.heard("sessions_prompt");
     assert_eq!(heard.len(), 1);
@@ -240,7 +242,7 @@ fn a_notice_goes_to_the_allele_of_its_mac_and_is_typed_there_once() {
     // Its own answer, unchanged.
     assert_eq!(h.gives("laptop", "floor:2"), no("session_busy"));
     // For a session of this Mac.
-    h.allele.now(|_| Says(prompted()));
+    h.allele.now(knows(|_| Says(prompted())));
     assert_eq!(h.gives("hub", "floor:3"), prompted());
     assert_eq!(h.allele.heard("sessions_prompt").len(), 1);
 }
@@ -250,7 +252,7 @@ fn a_notice_goes_to_the_allele_of_its_mac_and_is_typed_there_once() {
 fn a_notice_that_another_mac_with_the_records_has_sent_is_known() {
     let (old, new) = (hub(), hub());
     let (place, stand) = laptop(&old);
-    stand.now(|_| Says(prompted()));
+    stand.now(knows(|_| Says(prompted())));
     assert_eq!(old.gives("laptop", "floor:1"), prompted());
     let same = Arc::new(place.allele(SOON));
     new.macs.set("laptop", Reached::Here(same), false);
@@ -288,7 +290,7 @@ fn a_notice_without_an_answer_ends_in_time_and_is_asked_about_again() {
     };
     Arc::get_mut(&mut h.sessions).unwrap().pace = quick;
     let (_place, stand) = laptop(&h);
-    stand.now(|_| Hangs);
+    stand.now(knows(|_| Hangs));
     let t = Instant::now();
     assert_eq!(code(&h.gives("laptop", "floor:1")), "not_known");
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
@@ -300,8 +302,8 @@ fn a_notice_without_an_answer_ends_in_time_and_is_asked_about_again() {
 fn a_notice_in_the_agreed_form_never_gets_bad_request() {
     let h = hub();
     let (_place, stand) = laptop(&h);
-    stand.now(|_| Says(prompted()));
-    h.allele.now(|_| Says(prompted()));
+    stand.now(knows(|_| Says(prompted())));
+    h.allele.now(knows(|_| Says(prompted())));
     // As the two tools make them, the longest id, and the longest text in the characters that take most room on the way.
     let ids = [
         "floor:1684:9f2c1a7b:00f1e2d3c4b5a697".to_owned(),
