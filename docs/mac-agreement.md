@@ -552,8 +552,9 @@ The joined Mac looks at its own copy of the list first, to save a trip and to gi
 
 - **`sign_off:true` gives nothing.** A page change still needs that page's own sign-in, and the rulebook its passphrase. No command and no agent
   tool signs off, whatever the object says. To a command it is the right of the moment just before it starts, which can be some milliseconds old. Only a
-  change on a page is looked at in one step with its start. One command acts on it at all: `review-desk post`, which chooses by it whether a go-ahead gets the
-  weaker label, and never approves anything.
+  change on a page is looked at in one step with its start. Only posting a review acts on it at all, by `review-desk post` or by the tool `review_post`.
+  Without the right, a review of the user's own pull request does not go out without an approval. And the command chooses by it whether a go-ahead gets
+  the weaker label. Neither ever approves anything.
 - **`here:false` with `sign_off` false or missing refuses** every page change that is marked `sign-off`, with `403` and a text that says where
   the right is switched on. The tool refuses this too, not only Millryte. The page shows the same instead of its button.
 
