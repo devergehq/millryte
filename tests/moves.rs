@@ -391,6 +391,8 @@ struct Two {
     new: Mac,
     /// What happens to both between the first stop and the start after it.
     between: fn(&Mac, &Mac),
+    /// Somebody writes a row on Old once the copy is made, so the records do not move.
+    wrong: bool,
     _dir: tempfile::TempDir,
     _budget: budget::Budget,
 }
@@ -443,6 +445,7 @@ impl Two {
             old: old_mac,
             new: new_mac,
             between: |_, _| {},
+            wrong: false,
             _dir: dir,
             _budget: budget,
         }
@@ -458,10 +461,25 @@ impl Two {
         self.new.starts(false);
         self.old.starts(true);
         let end = Instant::now() + LONG;
+        let mut writes = self.wrong;
         let moved = loop {
             // Twice, because nobody can look at both at once. Old gives them out no more once New does.
             let looks = [&self.old, &self.new, &self.old].map(Mac::gives_out);
             assert_ne!(looks, [true; 3], "both\n{}", self.log());
+            let copied = || {
+                let all = std::fs::read_dir(self.old.home().join("outgoing"));
+                all.into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|e| e.path().join("list.json").exists())
+            };
+            if writes && copied() {
+                writes = false;
+                let floor = self.old.places().into_iter().find(|p| p.tool == "floor");
+                let c = Connection::open(floor.unwrap().store()).unwrap();
+                c.execute("INSERT INTO notes VALUES ('written meanwhile')", [])
+                    .unwrap();
+            }
             let between = self.between;
             self.old.goes_on(|old| between(old, &self.new));
             self.new.goes_on(|new| between(&self.old, new));
@@ -476,7 +494,7 @@ impl Two {
                     break true;
                 }
             }
-            let begun = self.old.killed > 0 || last(&self.old) == "undone";
+            let begun = self.old.killed > 0 && !self.wrong || last(&self.old) == "undone";
             let promised = std::fs::read_to_string(keep::file(self.new.home()));
             let promised = promised.unwrap().contains("promised");
             let back = last(&self.old) != "given" && self.old.gives_out() && clean;
@@ -632,6 +650,11 @@ fn lose(at: &Path) {
 /// Old has nothing but the archive then, and New nothing but its promise.
 #[test]
 fn a_copy_that_is_lost_on_both_macs_is_made_again_from_the_archive() {
+    // Only damaged on Old.
+    with(&["given"], &[], true, |old, new| {
+        std::fs::remove_file(copy(old, "outgoing").join("floor/store.db")).unwrap();
+        lose(&copy(new, "incoming"));
+    });
     with(&["given"], &[], true, |old, new| {
         lose(&copy(old, "outgoing"));
         lose(&copy(new, "incoming"));
@@ -647,6 +670,89 @@ fn folders_that_are_lost_after_new_has_taken_the_records_are_fetched_again() {
         lose(&copy(new, "incoming").join("review-desk"));
         lose(&copy(old, "outgoing"));
     });
+}
+
+/// What is on the disk at the moment of a stop, and not only what the next start makes of it.
+#[test]
+fn what_has_to_be_written_first_is_there_at_the_stop() {
+    // Before its yes, New has written down that it is bound.
+    with(&[], &["promised"], true, |_, new| {
+        let text = std::fs::read_to_string(keep::file(new.home())).unwrap();
+        assert!(text.contains("promised"), "{text}");
+    });
+    // Before `undone`, what calls have said is out of the archive. It goes back because somebody has written.
+    let mut two = Two::new();
+    two.old.kills = vec!["undone"];
+    two.wrong = true;
+    two.between = |old, _| {
+        assert_eq!(old.kinds(), ["gives", "undone"]);
+        let mut all = vec![];
+        files(&old.home().join("old-records"), &mut all);
+        let said = |f: &PathBuf| {
+            let text = std::fs::read(f).unwrap();
+            text.windows(SAID.len()).any(|w| w == SAID.as_bytes())
+        };
+        assert!(!all.iter().any(said), "{all:?}");
+    };
+    assert!(!two.move_them());
+}
+
+/// Whether macOS lets anybody delete or change this file.
+fn locks(at: &Path, locked: bool) {
+    let how = if locked { "uchg" } else { "nouchg" };
+    let done = Command::new("/usr/bin/chflags").arg(how).arg(at).status();
+    assert!(done.unwrap().success());
+}
+
+/// Old's copy of `calls.db` in its archive.
+fn in_the_archive(old: &Mac) -> PathBuf {
+    let mut all = vec![];
+    files(&old.home().join("old-records"), &mut all);
+    let said = |f: &PathBuf| {
+        let text = std::fs::read(f).unwrap();
+        text.windows(SAID.len()).any(|w| w == SAID.as_bytes())
+    };
+    all.retain(said);
+    assert_eq!(all.len(), 1, "{all:?}");
+    all.remove(0)
+}
+
+#[test]
+fn what_cannot_be_deleted_keeps_nobody_from_the_records() {
+    let mut two = Two::new();
+    two.old.kills = vec!["joined"];
+    two.between = |old, _| locks(&in_the_archive(old), true);
+    assert!(!two.move_them());
+    assert_eq!(two.old.kinds(), ["gives", "undone"]);
+    assert_eq!(two.old.rows("floor"), Some(of("Old", "floor")));
+    let stays = in_the_archive(&two.old);
+    locks(&stays, false);
+    two.old.starts(false);
+    let end = Instant::now() + LONG;
+    while stays.exists() {
+        assert!(Instant::now() < end, "it stays\n{}", two.log());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    two.old.stops();
+    two.all_is_there(false);
+}
+
+/// A program without the lock writes while New checks the copy.
+#[test]
+fn records_that_change_after_the_copy_stay_where_they_are() {
+    let mut two = Two::new();
+    two.wrong = true;
+    assert!(!two.move_them());
+    assert!(
+        two.old.log().contains("written to the records"),
+        "{}",
+        two.log()
+    );
+    let mut want = of("Old", "floor");
+    want.push("written meanwhile".into());
+    want.sort();
+    assert_eq!(two.old.rows("floor"), Some(want));
+    assert_eq!(two.new.rows("floor"), None);
 }
 
 /// Its store is there, so it looks as if it had come.

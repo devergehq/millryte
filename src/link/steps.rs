@@ -1382,6 +1382,42 @@ mod tests {
         }
     }
 
+    /// Holds this home folder, and nothing else.
+    struct Holds(PathBuf);
+
+    impl Hands for Holds {
+        fn places(&self) -> Result<Vec<Place>, String> {
+            NoHands.places()
+        }
+        fn says(&self) -> Result<Vec<(String, Says)>, String> {
+            NoHands.says()
+        }
+        fn held(&self, f: &mut dyn FnMut(&Alone) -> Result<(), String>) -> Result<(), String> {
+            let lock = crate::update::lock::Lock::open(&self.0).unwrap();
+            f(&lock.try_alone().ok().unwrap())
+        }
+        fn quiet<'a>(&self, lock: &'a Alone, all: &[PathBuf]) -> Result<Quiet<'a>, String> {
+            NoHands.quiet(lock, all)
+        }
+        fn tried(&self, _: Option<&Sent>) -> Option<Vec<Tried>> {
+            None
+        }
+    }
+
+    /// It has looked, and before the line is written the copy is gone.
+    #[test]
+    fn new_says_that_it_takes_them_only_once_the_line_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = coming(dir.path());
+        let m = Mover::new(&link.handle(), Box::new(Holds(dir.path().into())));
+        m.sure.store(true, SeqCst);
+        let id = "d".repeat(32);
+        let may = m.takes(&link.0, &studio(), &id, &given());
+        assert!(matches!(may, May::No(r) if r.code == Code::Unavailable));
+        assert_eq!(last_kind(&link), None);
+        link.shut_down();
+    }
+
     #[test]
     fn a_mac_that_is_not_sure_of_its_files_says_neither_yes_nor_no() {
         for kinds in [&["gave_up"][..], &["takes"]] {

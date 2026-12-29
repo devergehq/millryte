@@ -321,9 +321,8 @@ impl Mover {
                 let quiet = hands.quiet(lock, &old::stores(&places, &archive))?;
                 old::put_back(&places, &archive, &quiet)?;
                 crate::kill_here("move", "back", || {});
-                // What calls have said goes before the line, or nobody would look for it any more. With only the mark or the list left, the
-                // records are of use all the same, and the next start tries again.
-                old::forget_answers(&archive).map_err(|e| e.to_string())?;
+                // What calls have said goes before the line, so that a stop leaves none of it. **A file that cannot be deleted keeps nobody
+                // from the records**: they come back all the same, and it is tried again, also by the next start.
                 if let Err(e) = old::unmark(&archive) {
                     crate::tell!("millryte: what a move needed stays in the archive: {e}");
                 }
