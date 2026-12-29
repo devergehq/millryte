@@ -1176,11 +1176,11 @@ sequenceDiagram
 | `"taking":{"mac","id","from":{"id","name","host"},"macs":[…]}` | New, still `joined` | It has heard that the records are its own, and goes on by itself from here, also without Old |
 | `"finished":{"mac","ids":[…]}` | New | Each move that it has finished, written in the same step as the role `records`. It stays for good |
 | `"gave_up":{"mac","ids":[…]}` | New | Each move that it will never take, because it has left. It stays for good, too |
-| `"before":{"mac","ids":[…]}` | Each Mac but Old | The Macs that had the records before, for [the numbers of calls](#the-numbers-of-calls-after-a-move) |
-| `"taking_back":{"mac","id"}` | Old, or a Mac that stepped down, still `joined` | It has begun to take the records back, and each start goes on with it |
-| `"taken_back":{"mac","id","from":{"id","name","host"}}` | Old, with the role `records` | It took the records back without New |
+| `"before":{"mac","ids":[…]}` | Each Mac that a move has reached | The other Macs that had the records before, for [the numbers of calls](#the-numbers-of-calls-after-a-move) |
+| `"taking_back":{"mac","id"}` | A Mac that is `joined` or `stopped` | It has begun to take the records back, or to go on alone, and each start goes on with it |
+| `"taken_back":{"mac","moves":[{"id","other":{"id","name","host"},"gone"}]}` | A Mac with the role `records` | It took the records back, or went on alone, without the other Mac. **It stays for good**, and this Mac goes on looking for the other one until that is settled. `gone` is the user's word that the other one never comes back |
 | `"stopping":{"mac","id"}` | Both, still with the role that they had | [Two Macs have records](#two-macs-have-records), and this one waits until nobody has a store open |
-| `"role":"stopped"`, with `"two":{"mac","id","other":{"id","name","host"},"decides","macs":[…],"keep","alone","counted"}` | Both | Nothing is given out until the user has chosen. `decides` is the Mac that decides, `macs` the approved Macs, and `keep` the choice, or `null`. `alone` says that this Mac went on without the other one, and `two` then stays with the role `records`. `counted` is the name of the file with the numbers |
+| `"role":"stopped"`, with `"two":{"mac","id","other":{"id","name","host"},"decides","macs":[…],"keep","counted"}` | Both | Nothing is given out until the user has chosen. `decides` is the Mac that decides, `macs` the approved Macs, and `keep` the choice, or `null`. `counted` is the name of the file with the numbers |
 | `"stepped_down":{"mac","id"}` | One of them, with the role `joined` | The user chose the other one |
 
 - **`mac` is the `id` of the Mac that the field belongs to, and it counts only there.** So a copy of the file on another Mac starts nothing. `id` names the move: 32 random hexadecimal characters, and never used again.
@@ -1245,9 +1245,9 @@ A move has one kind of exchange. Each line but `where` names the move by its `id
 - **From step 1 on every call is refused with `moving`**, from Third, from New, and from step 3 on also those of Old's own agents. After `done` Old passes its own on to New, as any joined Mac.
 - **What an app does as soon as it reads `joined`** looks at `move` and `taking` first: a Mac whose move is not over sets no folder aside, deletes no answer, and does not take new records for a fault.
 - **On New, leaving and joining another Mac are refused** from the `offer` of the copy that decides until step 9: "The records are being moved to this Mac. Wait until that is done." **Before `taking` there is one way out**, for an Old that is broken: once it could not be reached for ten minutes,
-  the user can leave after a question. New first writes the move into `gave_up`. If Old has given the records away already and hears `{"given":false}`, it takes them back at once and without a question, because New can never take them. After `taking` there is no way out: the records are New's.
-  - **If Old hears nothing from New**, because New has left, is off, or refuses Old because it is not on its list, that is no "never". Then Old has the way with a question, ["Use the Copy on This Mac…"](#leaving-and-taking-the-records-back), after the same ten minutes. It never waits for New for good.
-  - **The copy stays on New, where it is.** The question before leaving names the place, and the menu goes on naming it: "A copy of Tower's records is in …. Keep it until Tower works with its records again." New has no connection to Old any more and cannot know when that is. So it never deletes the copy by itself, and the user can.
+  the user can leave after a question. New first writes the move into `gave_up`, then it leaves. **`taking`, `gave_up` and each word about the move are written and said under one lock**, so only one of the two can ever be there, also if `given` arrives while the question is open. If Old comes back in just that moment and hears `{"given":false}`, it takes the records back at once and without a question, because New can never take them. After `taking` there is no way out: the records are New's.
+  - **Once New has left, nothing connects the two, and Old hears nothing.** That is no "never", and neither is a New that is off or refuses Old. Then Old has the way with a question, ["Use the Copy on This Mac…"](#leaving-and-taking-the-records-back), after the same ten minutes. It never waits for New for good.
+  - **The copy stays on New, where it is.** The question before leaving names the place, and the menu goes on naming it: "A copy of Tower's records is in …. Keep it until Tower works with its records again." New has no connection to Old any more and cannot know when that is. So it does not delete the copy by itself, and the user can. If the user joins New to Old again, New asks `how`, and deletes it on `over` or `taken_back`.
 - **If the disk of New is full after step 6**, it waits, tries again and says so. The records are its own, and nothing is lost.
 
 ### How a move stands
@@ -1267,7 +1267,8 @@ To `how` there is one word. Old gives it under the same lock that step 6 needs, 
 | `done`, with a result for each tool and the ids of the Macs that have come | The move is in `finished`, and New has the role `records`. For good, also after each restart | Lets go. It shows which Macs have not followed | Two Macs have records |
 | `moved`, with the `id`, `name` and `host` of a fourth Mac | The move is in `finished`, and the records have moved on from New | Follows, as [Third does](#the-others-follow) | Stops as for two Macs with records. [See there](#if-the-records-have-moved-on) |
 | `gave_up` | It is written | Takes the records back | The move is settled |
-| `unknown` | None of these: New is `joined`, and has no copy or an unfinished one | Says `given` again, and New fetches the copy anew | The move is settled |
+| `waiting`, with `copy` | New has the whole, checked copy, and nothing else about this move | Says `given` again | The move is settled |
+| `unknown` | None of these: New has no copy, or an unfinished one | Says `given` again, and New fetches the copy anew | The move is settled |
 
 **New deletes a copy only on `over` or `taken_back`, and only as long as it has not written `taking`.** New asks when it starts, and at each new connection. It also asks if the link did not break and it has heard nothing for a minute.
 
@@ -1292,8 +1293,10 @@ If Third was off until Old was gone, the user joins it to New, with the number, 
 - **On Old there is no "Leave" after a move.** Its folder of old records is stale. What counts is the mark in that folder, not `mac.json`: it holds also after Old has joined another Mac, or when `mac.json` is lost. No text of Millryte tells how to put that folder back.
 - **While New can be reached, the way back is a move**, from New to Old. It is allowed with a tool that does not start.
 - **If New is broken or lost**, Old offers "Use the Copy on This Mac…", once New could not be reached for ten minutes. The question says since when, that a Mac that sleeps is not broken, that what was written on New since then is not in this copy, and that both Macs stop if New comes back, until the user has chosen one.
-- **Taking back goes in this order:** Old writes `taking_back`. From then on `how` hears `taken_back`, and `given` is never said again. Then it takes out the mark, puts its folders back, and writes `records` with `taken_back`. After a stop anywhere in between, the next start goes on. Then it looks for New.
-- **While `taken_back` or `two` is not settled, no new move starts**, on neither of the two Macs once it knows. It is settled when the other Mac has said so, or when one of them has stepped down. If the other one is broken for good, the user can say so in a question of its own, and then the note goes.
+- **Taking back goes in this order:** Old writes `taking_back`. From then on `how` hears `taken_back`, and `given` is never said again. Then it takes out the mark, puts its folders back, and writes `records` with the move in `taken_back`. After a stop anywhere in between, the next start goes on. Then it looks for New.
+- **While that is not settled, no new move starts**, on neither of the two Macs once it knows. It is settled when the other Mac has said that it does not have the records, or when one of them has stepped down.
+- **If the other Mac is broken for good, the user can say so** in a question of its own. That allows new moves, and nothing else: the note stays, this Mac goes on looking, and the question says that both Macs stop if the other one comes back after all.
+- **A move that was settled can open again.** A Mac that stepped down can go on alone later. When it says `two` about a move that stands in `finished` or `taken_back` here, this Mac stops as well, and the user chooses again.
 - The list of approved Macs always comes from the Mac that has the records. If Old takes them back, a Mac that was removed on New meanwhile is on Old's list again, and the text says to look at it.
 
 ### Two Macs have records
@@ -1302,10 +1305,11 @@ This can happen only after Old took the records back and New is not gone after a
 
 **Both stop, each by itself, in this order:**
 
-1. It writes `stopping`. Then it refuses new calls and ends the running ones, stops its tools and takes the update lock alone, as for [a change of role](#what-each-mac-knows-about-itself).
-2. **It looks who has a store open, until nobody has.** An agent process or an old program can. The menu names it and its session and asks to close it, because Millryte ends no session. If the app is closed meanwhile, it begins here again at the next start, before any tool starts.
-3. Only now, still under that lock, it counts: for each tool the number of rows, the time of the last change, and the SHA-256 of the store. That goes to a file. Whoever had a store open can have written until then, so no number is shown before.
-4. It writes the role `stopped`. From here on nothing is read or written there, also while the app is not running. Third hears `moving`.
+1. If it is still in the middle of [step 8 or 9](#the-steps), it finishes both first, and starts no tool.
+2. It writes `stopping`. Then it refuses new calls and ends the running ones, stops its tools and takes the update lock alone, as for [a change of role](#what-each-mac-knows-about-itself).
+3. **It looks who has a store open, until nobody has.** An agent process or an old program can. The menu names it and its session and asks to close it, because Millryte ends no session. If the app is closed meanwhile, it begins here again at the next start, before any tool starts.
+4. Only now, still under that lock, it counts: for each tool the number of rows, the time of the last change, and the SHA-256 of the store. That goes to a file. Whoever had a store open can have written until then, so no number is shown before.
+5. It writes the role `stopped`. From here on nothing is read or written there, also while the app is not running. Third hears `moving`.
 
 They tell each other how far they are, at each connection and every ten seconds until both have stopped. The answer has the same form:
 
@@ -1320,9 +1324,10 @@ Until both have stopped, it says instead what is waited for, and on which Mac.
 
 - **Old decides, wherever the click was.** A click on New goes to Old as `{"move":{"id","pick":{"keep":"<id of a Mac>"}}}`. The first one that Old has written into `keep` counts, and the answer to each later one names that. If New cannot reach Old, it says so, and nothing is chosen.
 - **The Mac that steps down does all of it first, and only then does the other go on:**
-  1. It compares the SHA-256 of its stores with those that it counted. If one differs, a program that knows nothing of `mac.json` has written there: the choice is taken back, both count again, and the user is asked again.
+  1. It writes `keep`, New too, once it has heard `picked`. So each start knows that it was stepping down, and goes on with it.
   2. It sets its records aside, whole, **with the same mark in `about.json`** as in step 5 of a move. So "Leave" can never bring them back unnoticed.
-  3. It writes `joined` with `stepped_down`, and says so.
+  3. **Now it compares** the SHA-256 of the stores with those that it counted, as in step 4 of a move. If one differs, a program that knows nothing of `mac.json` has written there. Then it takes out the mark, puts the folders back and empties `keep`, both count again, and the user is asked again.
+  4. It writes `joined` with `stepped_down`, and says so.
 
 | The user keeps | In this order |
 |---|---|
@@ -1339,8 +1344,9 @@ Until both have stopped, it says instead what is waited for, and on which Mac.
 
 - **There is no earlier moment that is safe.** That New has said it stopped is not enough, because its user may have let it go on alone since, by the next point.
 - **If the other Mac never comes back**, the one that is there can go on alone, **also one that has stepped down**. Otherwise nobody would have the records for good. It is offered only once the other one could not be reached for ten minutes, with a question of its own: "Tower may still have newer records. What is written on the two Macs from now on is never put together. If Tower comes back, you have to choose
-  again, and the records of the other Mac are then only in a folder. Use the records on this Mac?" The Mac then writes `records` with `two` and `"alone":true`. One that stepped down writes `taking_back` first, and goes on as [above](#leaving-and-taking-the-records-back).
-- **A Mac that went on alone never steps down for a choice from before**, because it can have new records since. It answers `picked` with `{"picked":{"went_on":true}}`. If the other one has stepped down and is still so, there is only one with records, and nothing is left to choose. Otherwise both begin again with stopping, and `keep` is empty.
+  again, and the records of the other Mac are then only in a folder. Use the records on this Mac?"
+- **Going on alone always takes the way of [taking back](#leaving-and-taking-the-records-back)**, from `stopped` too, and whatever a step down that was cut off has left: `taking_back` first, then the mark out and each folder that was set aside back in its place, and only then `records`, with the move in `taken_back`. So the Mac finds its own records, and never a placeholder.
+- **A Mac that went on alone never steps down for a choice from before**, because it can have new records since. It is one that hears `picked` and has the role `records`, and it answers with `{"picked":{"went_on":true}}`. If the other one has stepped down and is still so, there is only one with records, and nothing is left to choose. Otherwise both begin again with stopping, and `keep` is empty.
 - **A choice that was written down stays**, over every restart, until it is carried out or both begin again. Old says `picked` at each connection, and a Mac that hears it again gives the same answer again.
 - A Third that had followed to New joins Old again with the number, if the user keeps Old: New is not the Mac with the records any more, and says so.
 
@@ -1349,8 +1355,8 @@ Until both have stopped, it says instead what is waited for, and on which Mac.
 New does not know that Old took the records back, and can have given its own to a fourth Mac meanwhile. Then it says `moved`, and Old stops as above. Old has no connection to the fourth Mac, so nothing is chosen between the two. The menu on Old names that Mac and offers two things: to join it, with the number, which sets Old's records aside with the mark, or to go on alone, with the question above.
 
 *Test.* Kill either app at every write, and cut the link before and after each line, in every combination. After both have started again, exactly one Mac has the records, with all rows, and at no moment did two, but for taking them back. The same with the sync in step 6 failing after the file was renamed, and with the older file back at the next start: New was never told.
-For two Macs with records: opposite clicks at once, a click while the other one is away, one that comes back after the other went on alone, and one that never comes back. With `stopped` and the app closed, no command, agent tool or older agent process opens a store, on either Mac, if its tool looks at `mac.json`. An old agent process that holds a store is named, and what it writes meanwhile is in the numbers. A program that writes after `stopped` is found when the choice is carried out.
-Restart New after step 9, before and after Old has heard `done`, with new rows on New: they stay. And by itself, without `finished`: a Mac with the role `records`, and one with `stopped`, refuses an `offer` and a `given`. Kill a Mac at each step of taking back and of stepping down, then click "Leave": never two. Leave New before `taking`, with Old broken before and after step 6: the copy is still there, and its place is named. Then start Old again, with `given` on its disk: once New answers `{"given":false}`, and Old has its records back without a question; and once New has left and cannot be reached, or refuses Old, and Old has them back after the question. A call that ran on New is asked for on Old after taking back: `unknown`.
+For two Macs with records: opposite clicks at once, a click while the other one is away, one that comes back after the other went on alone, and one that never comes back. With `stopped` and the app closed, no command, agent tool or older agent process opens a store, on either Mac, if its tool looks at `mac.json`. An old agent process that holds a store is named, and what it writes meanwhile is in the numbers. A program that writes after `stopped`, also while the folders are being set aside, is found when the choice is carried out. **Kill a Mac at each step of stepping down, then let it go on alone: it has all its own rows, and no placeholder.** Say that the other Mac is gone, let it come back: both stop. Let a Mac that stepped down go on alone, and the other one come back: both stop. New hears of two Macs in the middle of step 8: all four folders are its own before it counts.
+Restart New after step 9, before and after Old has heard `done`, with new rows on New: they stay. And by itself, without `finished`: a Mac with the role `records`, and one with `stopped`, refuses an `offer` and a `given`. Kill a Mac at each step of taking back and of stepping down, then click "Leave": never two. Leave New before `taking`, with Old broken before and after step 6: the copy is still there, and its place is named. Then start Old again, with `given` on its disk: once while New is leaving, and Old hears `{"given":false}` and has its records back without a question; and once after New has left, and Old has them back after the question. Let `given` arrive while the question on New is open: `taking` or `gave_up` is written, never both. A call that ran on New is asked for on Old after taking back: `unknown`.
 
 ## Chosen, not measured
 
