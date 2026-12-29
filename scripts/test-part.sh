@@ -10,6 +10,8 @@ cd "$(dirname "$0")/.."
 
 # What a part takes: files, or tests of a file as <file>:<test>. The rest of such a file is in "rest", too.
 PARTS="update helper rest"
+# The programs that have no test. Any other one that runs none has lost its tests, and nobody would notice.
+EMPTY=" src/bin/millryte src/bin/helper "
 takes() {
   case "$1" in
     update) echo program:killed_at_every_step_it_ends_whole update ;;
@@ -27,19 +29,19 @@ if [[ "${1:-}" == --check ]]; then
 fi
 [[ $# == 1 ]] && MINE="$(takes "$1")" || { sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 64; }
 
+# A build or a test that hangs must not take the whole job with it: GitHub ends that after 20 minutes, and then nobody may hear which it was.
+# The longest program needs about 4 minutes there, and the longest part 12.
+ONE=600 TOGETHER=1020
+left() { local L=$((TOGETHER - SECONDS)); ((L < ONE)) || L=$ONE; ((L > 0)) || L=1; echo "$L"; }
+
 mkdir -p target
-cargo test --locked --no-run 2>&1 | tee target/part-build.txt
+scripts/within.pl "$(left)" cargo test --locked --no-run 2>&1 | tee target/part-build.txt
 # "<name> <program>": tests/update.rs is "update", and src/bin/helper.rs is "src/bin/helper".
 ALL="$(sed -n 's/^ *Executable \(unittests \)\{0,1\}\([^ ]*\)\.rs (\(.*\))$/\2 \3/p' target/part-build.txt | sed 's|^tests/||')"
 [[ -n "$ALL" ]] || { echo "It names no test programs."; exit 1; }
 # A line that does not fit the pattern above would leave its tests out, and nobody would notice.
 [[ "$(grep -c '^ *Executable' target/part-build.txt)" == "$(wc -l <<< "$ALL" | tr -d ' ')" ]] || {
   echo "Not every test program of cargo's list is understood:"; grep '^ *Executable' target/part-build.txt; exit 1; }
-
-# A test that hangs must not take the whole job with it: GitHub ends that after 20 minutes, and then nobody may hear which test it was. The
-# longest program needs about 4 minutes there, and the longest part 12.
-ONE=600 TOGETHER=1020
-left() { local L=$((TOGETHER - SECONDS)); ((L < ONE)) || L=$ONE; ((L > 0)) || L=1; echo "$L"; }
 
 FAILED=""
 run() { # <name> <program> [<arguments>]
@@ -49,7 +51,12 @@ run() { # <name> <program> [<arguments>]
   # Not through a pipe: a program that a test leaves behind would keep it open, and this would wait for that one.
   scripts/within.pl "$LIMIT" "$2" "${@:3}" < /dev/null > "$OUT" 2>&1 || CODE=$?
   cat "$OUT"
-  [[ $CODE != 0 ]] || return 0
+  if [[ $CODE == 0 ]]; then
+    # The second is how tests/settings.rs says it, which is not Rust's own kind of test.
+    [[ "$EMPTY" == *" $1 "* ]] || grep -qE '^running [1-9][0-9]* tests?$|^test [^ ]+ \.\.\. ok$' "$OUT" || {
+      echo "== $1 ran no test. If it has none, name it in EMPTY, at the top of $0."; FAILED+=" $1"; }
+    return 0
+  fi
   FAILED+=" $1"
   [[ $CODE == 124 ]] || return 0
   echo "== $1 was ended after $LIMIT seconds. These tests had not ended, or not begun:"

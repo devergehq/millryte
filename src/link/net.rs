@@ -260,6 +260,11 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    #[cfg(test)]
+    pub fn port(&self) -> u16 {
+        self.ep.local_addr().unwrap().port()
+    }
+
     /// In a runtime. `lets`: whom it lets in, with which protocols. `None` takes no connection at all.
     pub fn new(
         key: Key,
@@ -451,10 +456,7 @@ mod tests {
         client: &Endpoint,
         id: Id,
     ) -> (Option<Connection>, Result<Connection, Not>) {
-        let at = [SocketAddr::from((
-            Ipv4Addr::LOCALHOST,
-            server.ep.local_addr().unwrap().port(),
-        ))];
+        let at = [SocketAddr::from((Ipv4Addr::LOCALHOST, server.port()))];
         let take = async {
             let c = tokio::time::timeout(Duration::from_secs(2), server.accept()).await;
             c.ok()??.accept().ok()?.await.ok()
@@ -577,7 +579,7 @@ mod tests {
         tls.alpn_protocols = vec![b"p".to_vec()];
         tls.enable_early_data = true;
         let to = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, server.ep.local_addr().unwrap().port()));
+        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, server.port()));
         for n in 0..3 {
             let c = client
                 .ep
