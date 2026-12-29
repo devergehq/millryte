@@ -2,6 +2,9 @@
 //!
 //! **Without `notices.db` there is neither.** It says what was typed already, and without it a notice could be typed twice. It is never
 //! deleted or replaced here. It is tried again, and the tools keep their notices meanwhile. If that lasts, the user is told.
+//!
+//! **One that stops working after it was opened** stops only the notices to the sessions of this Mac. So `sessions.sock` stays. The first
+//! notice that fails begins the same tries, and the user is told in the same way.
 
 use super::allele::{self, Allele};
 use super::link::Tells;
@@ -99,7 +102,12 @@ impl Waker {
     }
 
     /// What `mac.json` says now is so afterwards, or an error says what is in the way.
-    fn follow(&self, now: &mut Now, others: &Arc<dyn Others>) -> Result<(), (Wrong, All)> {
+    fn follow(
+        self: &Arc<Self>,
+        now: &mut Now,
+        others: &Arc<dyn Others>,
+        shows: &Shows,
+    ) -> Result<(), (Wrong, All)> {
         if now.ends {
             return Ok(());
         }
@@ -114,18 +122,36 @@ impl Waker {
                 now.serving = None;
                 // From an app that was killed while it had the records. A tool uses it whenever it exists.
                 let _ = std::fs::remove_file(sessions::file(&self.home));
-                if is.is_some() {
-                    self.allele().map_err(|e| (Wrong("notices.db", e), false))?;
+                if is.is_none() {
+                    return Ok(());
                 }
             }
         }
-        Ok(())
+        let bad = |e| (Wrong("notices.db", e), false);
+        let allele = self.allele().map_err(bad)?;
+        self.hears(&allele, others, shows);
+        allele.known.works().map_err(bad)
     }
 
-    /// The role has changed, or the app starts. It can wait for the disk.
+    /// From now on it looks by itself when the store stops working.
+    fn hears(self: &Arc<Self>, allele: &Allele, others: &Arc<dyn Others>, shows: &Shows) {
+        let (me, others, shows) = (Arc::downgrade(self), others.clone(), shows.clone());
+        allele.known.on_failure(move || {
+            let (me, others, shows) = (me.clone(), others.clone(), shows.clone());
+            let looks = move || {
+                if let Some(me) = me.upgrade() {
+                    me.look(others, shows)
+                }
+            };
+            // The notice that has failed does not wait for it.
+            std::thread::Builder::new().spawn(looks).is_ok()
+        });
+    }
+
+    /// The role has changed, the app starts, or the store has stopped working. It can wait for the disk.
     pub fn look(self: &Arc<Self>, others: Arc<dyn Others>, shows: Shows) {
         let mut now = self.now.lock().unwrap();
-        let Err((Wrong(file, why), _)) = self.follow(&mut now, &others) else {
+        let Err((Wrong(file, why), _)) = self.follow(&mut now, &others, &shows) else {
             return;
         };
         if std::mem::replace(&mut now.tries, true) {
@@ -140,7 +166,7 @@ impl Waker {
                 wait = (wait * 2).min(pace.most);
                 let Some(me) = me.upgrade() else { return };
                 let mut now = me.now.lock().unwrap();
-                match me.follow(&mut now, &others) {
+                match me.follow(&mut now, &others, &shows) {
                     Ok(()) => {
                         now.tries = false;
                         if !now.ends {
@@ -290,6 +316,7 @@ mod tests {
         let store = h.at().join("notices.db");
         let bad = "no store at all ".repeat(512);
         std::fs::write(&store, &bad).unwrap();
+        let began = Instant::now();
         h.look();
         // A second look begins no second thread.
         h.look();
@@ -297,6 +324,9 @@ mod tests {
         h.until("the user is not told", || {
             !h.shown.lock().unwrap().is_empty()
         });
+        // A short trouble is not worth a word.
+        assert!(began.elapsed() >= h.waker.pace.tells, "at once");
+        assert_eq!(PACE.tells, Duration::from_secs(60));
         let said = h.shown.lock().unwrap()[0].clone().unwrap();
         assert!(said.contains("notices.db"), "{said}");
         assert_eq!(std::fs::read_to_string(&store).unwrap(), bad);
@@ -311,6 +341,42 @@ mod tests {
             1
         );
         assert!(h.waker.tells().is_ok());
+    }
+
+    /// As on a full disk. The other Macs have a store of their own, so their agents are still told.
+    #[test]
+    fn a_store_that_stops_working_is_said_until_it_works_again() {
+        let h = Home::new();
+        h.has_records();
+        h.look();
+        let a = h.waker.allele().unwrap();
+        // It can happen more than once.
+        for n in 1..=2 {
+            a.known.full(true);
+            let began = Instant::now();
+            assert!(a.known.note("floor:1").is_err());
+            h.until("the user is not told", || {
+                h.shown.lock().unwrap().last().is_some_and(Option::is_some)
+            });
+            assert!(began.elapsed() >= h.waker.pace.tells, "at once");
+            let said = h.shown.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(said, Some(words::not_told("notices.db", false)));
+            assert!(h.is_there(), "the other Macs need it");
+            a.known.full(false);
+            // Also if no notice comes any more.
+            h.until("the sentence stays", || {
+                h.shown.lock().unwrap().last() == Some(&None)
+            });
+            let ends = h
+                .shown
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.is_none())
+                .count();
+            assert_eq!(ends, n);
+        }
+        assert_eq!(a.known.note("floor:1"), Ok(()));
     }
 
     /// Its own sessions only. The Mac with the records still tells all others.

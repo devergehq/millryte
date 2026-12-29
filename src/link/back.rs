@@ -118,7 +118,8 @@ mod tests {
     use super::super::tests::{connected, Both};
     use super::*;
     use crate::across::link::{Calls, Tells};
-    use std::sync::atomic::AtomicBool;
+    use std::net::{Ipv4Addr, UdpSocket};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     /// Answers each question with the question.
     struct Echo;
@@ -143,7 +144,61 @@ mod tests {
         }
     }
 
+    /// Has begun so many answers, and ends none before the test says so.
+    #[derive(Clone, Default)]
+    struct Holds {
+        begun: Arc<AtomicUsize>,
+        over: Arc<AtomicBool>,
+    }
+
+    impl Holds {
+        fn has_begun(&self, n: usize) {
+            until("they are not answered", || self.begun.load(SeqCst) == n);
+        }
+    }
+
+    /// Also if the test fails.
+    struct Over(Holds);
+
+    impl Drop for Over {
+        fn drop(&mut self) {
+            self.0.over.store(true, SeqCst);
+        }
+    }
+
+    impl Calls for Holds {
+        fn answers(&self, _: &Handle) -> Result<Arc<dyn Answers>, String> {
+            Err("not here".into())
+        }
+        fn role_changed(&self, _: &Handle) {}
+        fn before_joining(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn ending(&self) {}
+        fn sessions(&self) -> Result<Tells, String> {
+            let me = self.clone();
+            Ok(Arc::new(move |_stream| {
+                me.begun.fetch_add(1, SeqCst);
+                while !me.over.load(SeqCst) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }))
+        }
+    }
+
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !f() {
+            assert!(Instant::now() < end, "{what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn link(home: &std::path::Path) -> Link {
+        with(home, Box::new(Echo))
+    }
+
+    fn with(home: &std::path::Path, calls: Box<dyn Calls>) -> Link {
         Link::start(With {
             own: None,
             home: home.into(),
@@ -153,7 +208,7 @@ mod tests {
             near: |_| false,
             name: Box::new(|| "Mac".into()),
             tools: Box::new(Default::default),
-            calls: Some(Box::new(Echo)),
+            calls: Some(calls),
             still: Box::new(|write| {
                 write();
                 Ok(())
@@ -316,5 +371,58 @@ mod tests {
             assert!(!ended.load(SeqCst));
             t.c.here.close(wire::code(why::DONE), b"");
         });
+    }
+
+    /// Allele can take most of a minute, and this Mac connects again meanwhile.
+    #[test]
+    fn the_port_is_free_after_a_break_although_questions_still_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let over = Over(Holds::default());
+        let link = with(dir.path(), Box::new(over.0.clone()));
+        let c = connected();
+        answer(&link.0, "studio", &c.there);
+        // More than one, for each of them has to be let go of.
+        let asked = [(); 3].map(|()| {
+            let asks = async {
+                let (mut to, from) = c.here.open_bi().await.unwrap();
+                to.write_all(b"{}\n").await.unwrap();
+                (to, from)
+            };
+            c.within(asks)
+        });
+        over.0.has_begun(3);
+        c.here.close(wire::code(why::LEFT), b"");
+        let port = c.port;
+        c.within(c._ends[0].close());
+        // Nothing but the answers can have the port now.
+        drop((asked, c));
+        until("the port is still taken", || {
+            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
+        });
+        assert_eq!(link.0.sending.load(SeqCst), 3, "an answer has ended");
+    }
+
+    /// `quinn` still gives out what came before the end. A notice from there would be typed, and nobody would hear of it.
+    #[test]
+    fn a_question_from_before_the_end_is_not_answered_after_it() {
+        for ended in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let over = Over(Holds::default());
+            let link = with(dir.path(), Box::new(over.0.clone()));
+            let c = connected();
+            let (mut to, _from) = c.within(c.here.open_bi()).unwrap();
+            c.within(to.write_all(b"{}\n")).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            if ended {
+                c.there.close(wire::code(why::REMOVED), b"");
+            }
+            answer(&link.0, "studio", &c.there);
+            if ended {
+                thread::sleep(Duration::from_millis(500));
+                assert_eq!(over.0.begun.load(SeqCst), 0);
+            } else {
+                over.0.has_begun(1);
+            }
+        }
     }
 }

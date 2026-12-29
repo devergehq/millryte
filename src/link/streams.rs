@@ -636,8 +636,8 @@ mod tests {
         pub(super) there: Connection,
         pub(super) here: Connection,
         /// The one of the Mac with the records.
-        port: u16,
-        _ends: [Endpoint; 2],
+        pub(super) port: u16,
+        pub(super) _ends: [Endpoint; 2],
     }
 
     impl Both {
