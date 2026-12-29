@@ -27,7 +27,7 @@ mod joined;
 pub mod keep;
 pub mod net;
 mod number;
-mod places;
+pub(crate) mod places;
 mod records;
 pub mod speaks;
 mod streams;

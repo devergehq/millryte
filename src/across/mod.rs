@@ -19,6 +19,7 @@
 //! | `pass.rs` | On a joined Mac, passes on what its agents say at `calls.sock`, part 1 |
 //! | `front.rs` | On a joined Mac, answers the browser at the tools' usual addresses, part 1 |
 //! | `sign_in.rs` | What a sign-in from the menu of a joined Mac is, and that Mac's question for it, part 1 |
+//! | `sessions.rs` | The sessions of all Macs: `sessions.sock` for the tools, and the answer of a joined Mac, part 9 |
 //! | `side.rs` | What the app holds of it, and what a change of the role does to it |
 //! | `wired.rs` | Puts that and the link together, for the app |
 //! | `reply.rs` | What a line of a tool's MCP server is, read while it comes in |
@@ -44,6 +45,7 @@ mod reply;
 pub mod request;
 pub mod run;
 pub mod serve;
+pub mod sessions;
 pub mod side;
 pub mod sign_in;
 pub mod socket;

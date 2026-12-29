@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 /// What the stand-in does with a line.
-enum Does {
+pub enum Does {
     Says(Value),
     /// Says this as it is, and ends the connection.
     Cuts(&'static str),
@@ -15,7 +15,7 @@ enum Does {
     Hangs,
 }
 
-use Does::{Cuts, Hangs, Says};
+pub use Does::{Cuts, Hangs, Says};
 
 type Script = Box<dyn FnMut(&Value) -> Does + Send>;
 
@@ -26,19 +26,19 @@ struct Inside {
     ended: AtomicUsize,
 }
 
-struct Stand {
+pub struct Stand {
     at: PathBuf,
     i: Arc<Inside>,
     takes: Option<std::thread::JoinHandle<()>>,
 }
 
-fn hello() -> Value {
+pub fn hello() -> Value {
     json!({ "result": "hello", "granted": ["observe", "prompt"], "prompt_guards": ["unsent_text"] })
 }
 
 impl Stand {
     /// Says hello as Allele does, and the rest is up to `script`.
-    fn new(at: &Path, mut script: impl FnMut(&Value) -> Does + Send + 'static) -> Stand {
+    pub fn new(at: &Path, mut script: impl FnMut(&Value) -> Does + Send + 'static) -> Stand {
         Stand::whole(at, move |v| match v["op"] == "hello" {
             true => Says(hello()),
             false => script(v),
@@ -74,19 +74,19 @@ impl Stand {
         }
     }
 
-    fn now(&self, mut script: impl FnMut(&Value) -> Does + Send + 'static) {
+    pub fn now(&self, mut script: impl FnMut(&Value) -> Does + Send + 'static) {
         *self.i.script.lock().unwrap() = Box::new(move |v| match v["op"] == "hello" {
             true => Says(hello()),
             false => script(v),
         });
     }
 
-    fn heard(&self, op: &str) -> Vec<Value> {
+    pub fn heard(&self, op: &str) -> Vec<Value> {
         let all = self.i.heard.lock().unwrap();
         all.iter().filter(|v| v["op"] == op).cloned().collect()
     }
 
-    fn until(&self, what: &str, f: impl Fn() -> bool) {
+    pub fn until(&self, what: &str, f: impl Fn() -> bool) {
         let t = Instant::now();
         while !f() {
             assert!(t.elapsed() < Duration::from_secs(20), "{what}");
@@ -136,22 +136,22 @@ fn serve(s: &UnixStream, i: &Inside) {
     }
 }
 
-const SOON: Pace = Pace {
+pub const SOON: Pace = Pace {
     look: Duration::from_millis(1500),
     hello: Duration::from_millis(1500),
     notice: Duration::from_secs(20),
 };
 
-struct Place(tempfile::TempDir);
+pub struct Place(pub tempfile::TempDir);
 
 impl Place {
-    fn new() -> Place {
+    pub fn new() -> Place {
         Place(tempfile::tempdir().unwrap())
     }
-    fn sock(&self) -> PathBuf {
+    pub fn sock(&self) -> PathBuf {
         self.0.path().join("a.sock")
     }
-    fn allele(&self, pace: Pace) -> Allele {
+    pub fn allele(&self, pace: Pace) -> Allele {
         let known = Notices::open(self.0.path()).unwrap();
         Allele::new(Some(self.sock()), known, pace)
     }
@@ -161,15 +161,15 @@ fn give(a: &Allele, notice: &str) -> Value {
     a.prompt(notice, "s1", "[From the Floor] hello", &mut || false)
 }
 
-fn prompted() -> Value {
+pub fn prompted() -> Value {
     json!({ "result": "prompted", "session": { "session_id": "s1", "now_state": "running" } })
 }
 
-fn no(code: &str) -> Value {
+pub fn no(code: &str) -> Value {
     error(code, "as planned")
 }
 
-fn entry(id: &str, state: &str) -> Value {
+pub fn entry(id: &str, state: &str) -> Value {
     let input = match state {
         "suspended" | "archived" | "done" => "no_process",
         _ => "deliverable_now",
@@ -454,7 +454,7 @@ fn an_id_is_up_to_200_plain_characters() {
 }
 
 /// Lists `all`, and knows these besides, as Allele knows the archived ones.
-fn lists(all: Vec<Value>, besides: Vec<Value>) -> impl FnMut(&Value) -> Does + Send {
+pub fn lists(all: Vec<Value>, besides: Vec<Value>) -> impl FnMut(&Value) -> Does + Send {
     move |v| {
         let known = || all.iter().chain(&besides);
         let one = |id: &Value| known().find(|e| e["session_id"] == *id).cloned();

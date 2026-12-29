@@ -494,4 +494,4 @@ fn again(e: &std::io::Error) -> bool {
 
 #[cfg(test)]
 #[path = "allele_tests.rs"]
-mod tests;
+pub(super) mod tests;
