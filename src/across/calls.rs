@@ -158,7 +158,7 @@ pub(super) fn steady() -> i64 {
     t.tv_sec * SECOND + t.tv_nsec / 1_000_000
 }
 
-pub(super) fn unix() -> i64 {
+fn unix() -> i64 {
     let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     since.map_or(0, |d| d.as_millis() as i64)
 }
