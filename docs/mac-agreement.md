@@ -1064,7 +1064,7 @@ new start of the app. While no Mac has it during a move, a tool keeps its notice
 **These four and nothing else** pass from one Mac to the other. Nothing here starts, interrupts or discards a session. On the way over, the line is:
 
 ```json
-{"sessions":{"op":"sessions_prompt","session_id":"9f2c1a7b-0000-4000-8000-000000000002","notice":"floor:1684:9f2c1a7b","prompt":"[From the Floor, ...] ..."}}
+{"sessions":{"op":"sessions_prompt","session_id":"9f2c1a7b-0000-4000-8000-000000000002","notice":"floor:1684:9f2c1a7b:5d0e93b7a1c4f268","prompt":"[From the Floor, ...] ..."}}
 ```
 
 and the answer is Allele's own, unchanged, or an error of the same form with one of four new codes: `cannot_reach`, `not_known` and `not_approved`, below, and `permission_denied` for `prompts_verify`. A tool that does not know a code tries again later.
@@ -1085,7 +1085,7 @@ and the answer is Allele's own, unchanged, or an error of the same form with one
 - **A notice waits in the tool's own store**, on the Mac with the records, until the answer says delivered or ended (D-15). There it survives every restart. Millryte
   keeps no queue. **So a move of the records takes the waiting notices along** with the stores (DEV-2006), and the new Mac sends them. Their ids stay the same, and each Mac keeps its own list
   of the ids that it delivered, so none is typed twice because of a move. So after two days away a session gets one notice with what is new then, and not fifty old ones.
-- **`notice` is what makes it once.** The Mac with the session notes it in `~/.millryte/notices.db`, on the disk, before it asks Allele, and Allele's answer after. If an
+- **`notice` is what makes it once.** Every tool puts random digits into each new id, because a store that was put back can give out a number again. The Mac with the session notes it in `~/.millryte/notices.db`, on the disk, before it asks Allele, and Allele's answer after. If an
   id comes again that was delivered, it gives the same answer and types nothing. If it was noted and has no answer, because Millryte ended in between, that is
   `prompt_delivery_unconfirmed`. Ids are kept for 30 days. **Those are days in which Millryte ran there**, and not what the clock of the Mac says: a clock that is wrong
   once would otherwise forget them all.
