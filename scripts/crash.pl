@@ -1,13 +1,20 @@
 #!/usr/bin/perl
 # What macOS says of a program that has just crashed: scripts/crash.pl <program> <began, in seconds since 1970>
 # Only the reason and the functions of the thread that crashed. The rest of a report names the computer, and GitHub's logs are public.
-use strict; use warnings; use JSON::PP; use File::Basename;
+use strict; use warnings; use JSON::PP; use File::Basename; use Sys::Hostname;
 my ($program, $began) = @ARGV;
 my $name = basename($program);
 my $folder = "$ENV{HOME}/Library/Logs/DiagnosticReports";
 my $until = time + ($ENV{CRASH_WAIT} // 30);
 my %seen;
-sub plain { my $t = shift // ""; $t =~ s{/\S*/}{.../}g; $t =~ s/[^\x20-\x7e]/?/g; substr $t, 0, 200 }
+my @names = grep { length > 2 } $ENV{HOME}, (getpwuid $<)[0, 6], (split /\./, hostname)[0];
+sub plain {
+  my $t = shift // "";
+  # First whole, because a name can have a space or end the text. Not inside a word: on GitHub the user is `runner`, and we have a `Runner`.
+  $t =~ s{(?<!\w)\Q$_\E(?!\w)}{...}gi for @names;
+  $t =~ s{/Users/[^/]*}{...}g; $t =~ s{/\S*/}{.../}g; $t =~ s/[^\x20-\x7e]/?/g;
+  substr $t, 0, 200;
+}
 # macOS writes it some seconds late. One that it wrote for a process of the program's own can come first, so that one is not the end.
 while (1) {
   # Long names are cut in the file's name, so it is not looked for by that.

@@ -3,6 +3,7 @@
 //! change without anyone noticing.
 
 mod budget;
+mod quit;
 
 use budget::Budget;
 use millryte::config::Config;
@@ -733,7 +734,7 @@ fn the_app_notices_a_command_that_was_replaced() {
             )
             .env("SHELL", "/usr/bin/false")
             .env("HOME", m.0.path())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(m.at("app.log")).unwrap())
             .spawn()
             .unwrap();
         let end = Instant::now() + MS(15_000);
@@ -743,8 +744,9 @@ fn the_app_notices_a_command_that_was_replaced() {
         // The look itself takes a moment.
         std::thread::sleep(MS(300));
         let o = status();
-        unsafe { libc::kill(app.id() as i32, libc::SIGTERM) };
-        app.wait().unwrap();
+        quit::quits(&mut app, |_| {
+            std::fs::read_to_string(m.at("app.log")).unwrap_or_default()
+        });
         assert!(o.status.success(), "the app did not answer");
         out(&o)
     };
@@ -813,8 +815,7 @@ fn a_second_app_with_the_same_folder_changes_nothing() {
         .unwrap();
     let said = String::from_utf8_lossy(&second.stderr).into_owned();
     let now = std::fs::read_link(&link);
-    unsafe { libc::kill(first.id() as i32, libc::SIGTERM) };
-    first.wait().unwrap();
+    quit::quits(&mut first, quit::piped);
     assert!(
         !second.status.success() && said.contains("already running"),
         "{said}"

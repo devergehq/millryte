@@ -3,6 +3,7 @@
 //! The apps connect over `localhost`, and nothing is announced. Each has a folder, a key and ports of its own.
 
 mod budget;
+mod quit;
 
 use budget::Budget;
 use millryte::across::link::Road;
@@ -17,7 +18,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -130,6 +131,12 @@ impl Mac {
             let joined = s["link"]["joined"].is_object();
             s["tools"][0]["state"] == if joined { "elsewhere" } else { "running" }
         });
+    }
+
+    fn asks_to_end(&self, app: &mut Child) -> Result<ExitStatus, String> {
+        quit::ask(app, |_| {
+            std::fs::read_to_string(self.at("app.log")).unwrap_or_default()
+        })
     }
 
     /// Only ever the one that this test has started.
@@ -279,13 +286,8 @@ impl Mac {
 /// Also after a check that failed.
 impl Drop for Mac {
     fn drop(&mut self) {
-        if let Some(mut app) = self.app.take() {
-            // It ends its tool first. If it has ended by itself, its number may be somebody else's by now.
-            if matches!(app.try_wait(), Ok(None)) {
-                unsafe { libc::kill(app.id() as i32, libc::SIGTERM) };
-            }
-            let _ = app.wait();
-        }
+        // It ends its tool first.
+        let asked = self.app.take().map(|mut app| self.asks_to_end(&mut app));
         // What stands in the place of its records can only be read, and could not be deleted.
         for d in ["data", "desk"] {
             let _ = std::fs::set_permissions(self.at(d), PermissionsExt::from_mode(0o700));
@@ -293,6 +295,9 @@ impl Drop for Mac {
         let end = Instant::now() + Duration::from_secs(15);
         while !self.left().is_empty() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Some(asked) = asked {
+            quit::fails(asked);
         }
         // A second failure on the way out would end the whole program, and nothing after it would be cleaned up.
         if !std::thread::panicking() {
@@ -1009,8 +1014,7 @@ fn a_call_that_still_runs_when_the_other_app_ends_has_its_answer() {
     }
     let start = Instant::now();
     let mut app = hub.app.take().unwrap();
-    unsafe { libc::kill(app.id() as i32, libc::SIGTERM) };
-    app.wait().unwrap();
+    quit::fails(hub.asks_to_end(&mut app));
     assert!(
         start.elapsed() < Duration::from_secs(13),
         "{:?}",
@@ -1064,10 +1068,8 @@ fn an_app_that_is_killed_while_it_joins_has_all_answers_or_none() {
     let hub = Mac::new();
     for step in ["closed", "written", "removed"] {
         let mut mac = Mac::new();
-        mac.app
-            .as_mut()
-            .map(|a| unsafe { libc::kill(a.id() as i32, libc::SIGTERM) });
-        mac.app.take().unwrap().wait().unwrap();
+        let mut app = mac.app.take().unwrap();
+        quit::fails(mac.asks_to_end(&mut app));
         mac.starts_its_app(Some(step));
         guest.joins(&mac);
         assert_eq!(guest.say("echo Kuchen").1, "Kuchen\n");
