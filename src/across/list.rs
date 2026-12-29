@@ -736,8 +736,9 @@ mod tests {
         assert_eq!(l.pages.iter().filter(|p| !p.sign_off).count(), 14);
     }
 
-    /// What a command hears about the right can be some milliseconds old when its tool begins. So none may need it: only a change on a page
-    /// is looked at in one step with its start.
+    /// What a command hears about the right can be some milliseconds old when its tool begins. So none may sign off by it: only a change on
+    /// a page is looked at in one step with its start. `review-desk post` and `review_post` act on it, and it gives them no approval: without
+    /// the right, they post only what the user has approved.
     #[test]
     fn no_command_and_no_agent_tool_signs_off() {
         assert!(Lists::read("sign-off review-desk post", "").is_err());
@@ -748,8 +749,16 @@ mod tests {
             "approve", "choose", "confirm", "decide", "defer", "dismiss", "promote", "release",
             "restore", "retire", "setup", "unlock",
         ];
+        // This one gives back only what the same Mac took: Review Desk refuses it for a review that another Mac has. The user's own release
+        // is a change on a page, and needs the right.
+        const GIVES_BACK: (&str, &str) = ("review-desk", "review release");
         let l = Lists::built_in();
-        let commands = l.commands.iter().flat_map(|c| c.words.split(' '));
+        assert!(l.command(GIVES_BACK.0, GIVES_BACK.1).is_some());
+        let commands = l
+            .commands
+            .iter()
+            .filter(|c| (c.tool, c.words.as_str()) != GIVES_BACK)
+            .flat_map(|c| c.words.split(' '));
         let tools = l.agent_tools.keys().flat_map(|n| n.split('_'));
         for word in commands.chain(tools) {
             assert!(!DECIDE.contains(&word), "{word}: does it need the right?");
