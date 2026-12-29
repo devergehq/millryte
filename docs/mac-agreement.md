@@ -1081,7 +1081,26 @@ and the answer is Allele's own, unchanged, or an error of the same form with one
   of the ids that it delivered, so none is typed twice because of a move. So after two days away a session gets one notice with what is new then, and not fifty old ones.
 - **`notice` is what makes it once.** The Mac with the session notes it in `~/.millryte/notices.db`, on the disk, before it asks Allele, and Allele's answer after. If an
   id comes again that was delivered, it gives the same answer and types nothing. If it was noted and has no answer, because Millryte ended in between, that is
-  `prompt_delivery_unconfirmed`. Any other answer means that nothing was typed, and the same id may be tried again. Ids are kept for 30 days.
+  `prompt_delivery_unconfirmed`. Ids are kept for 30 days. **Those are days in which Millryte ran there**, and not what the clock of the Mac says: a clock that is wrong
+  once would otherwise forget them all.
+- **The id is looked up before anything else**, also before the state of the session, and it alone counts: not the `session_id`, and not which Mac sent it. Otherwise a
+  notice that was typed long ago could get the answer `session_busy`, and the tool would send it again under a new id.
+- **Only these answers of Allele mean that nothing was typed**, and the same id may be tried again: `bad_request`, `capability_not_granted`, `session_not_found`, `session_busy`,
+  `session_awaiting_person` and `session_not_live`. Allele gives them before it types. **After any other answer, and after none, it may have been typed**, and Millryte
+  answers `prompt_delivery_unconfirmed`. That is also so for `internal`, which Allele says when the session goes away after the text was in it.
+- **Before the id is noted, Millryte asks Allele for the state of the session**, on the same connection. With no workspace open Allele says hello, and answers every notice
+  with `internal`, although it typed nothing. Asked for the state, it says `session_not_found`. Then nothing is noted, nothing is typed, and the same id may be tried again.
+  If the last workspace closes between the two, the notice counts as one that may have been typed.
+- **If an id comes again while Allele still has it**, the second one waits for the first and gets the same answer. Allele has 5 seconds to say hello and 45 for the notice, so
+  both end before the 60 seconds below are over. The state of the session is in the 5.
+- **A session whose workspace is closed in Allele has not ended**, but Allele neither lists it nor knows its id then. The same is so for all sessions while Allele has no
+  window open. So each Mac remembers in `notices.db` which sessions its Allele has listed, or named when it was asked for a state, and gives a session that is missing as `suspended`, in the list and as a state. A notice
+  for it gets `session_not_live`. It leaves the list as soon as Allele says `archived` or `done`, and counts as ended when it was not listed for 30 days in which
+  Millryte ran there. One list asks Allele about 5 of the missing ones at most, so with many of them it can take some lists until that is seen. A session that
+  was discarded, and of which Allele has no archive any more, is called suspended for those 30 days. A list is empty with `reached: true` only if nothing is remembered.
+- **One odd entry in Allele's list costs no session its notices.** Without a `project` it gets the one it had, or an empty one, and `input` is `unknown`, so nothing is sent to
+  it for now. Without a `session_id` it is left out, and its session counts as missing, as above.
+- `notices.db` belongs to its Mac. It is not moved, copied or set aside with the records.
 - **While an answer is `not_known`, the tool sends that session nothing else**, and keeps the text of that notice as it was. An id always has the same text.
 - An id is made by the tool, up to 200 plain characters, and begins with the tool's name. It names one notice to one session.
 - **A notice needs an Allele that looks for unsent text** (`unsent_text` in `prompt_guards`). The Millryte beside it checks that, and answers `cannot_reach` with a text that
@@ -1104,7 +1123,7 @@ kill during it, at most once.
 
 - The launcher looks for the file once, and otherwise does what it does today. It gives no tool a `MILLRYTE_CALLER`, and always removes one that it was given.
 - A tool looks for the file too, before it opens a store, and goes on when there is none.
-- The start line has no `mac`. No socket `sessions.sock`, no `calls.db`, no listener on the network.
+- The start line has no `mac`. No socket `sessions.sock`, no `calls.db`, no `notices.db`, no listener on the network.
 - Every output, exit code and row in a store is the same as before. A tool without Millryte behaves as today too.
 
 **The version of [the other agreement](tool-agreement.md#changing-this-agreement) stays 1.** A tool may ignore the new field in the start line. The variable and
@@ -1133,6 +1152,7 @@ These numbers are a first choice. Nobody has measured them between two real Macs
 | Until files that are on their way are given up | 30 seconds without a byte, 15 minutes for all | DEV-1996 |
 | Until what a page sends with a change is given up | 30 seconds without a byte, 2 minutes for all. 4 MB at 0.6 Mbit/s take about one | DEV-1998 |
 | The answer to a notice, and the first new try | 60 seconds, 5 seconds | DEV-1997 |
+| Allele on its own Mac: for a list or a state, for its hello and the state before a notice, for the notice | 1.5, 5 and 45 seconds | DEV-1997 |
 
 The 45 seconds for an agent tool are not among them. They come from [the MCP process](tool-agreement.md#the-mcp-process).
 

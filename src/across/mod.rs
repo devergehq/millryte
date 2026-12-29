@@ -4,6 +4,8 @@
 //! |---|---|
 //! | `list.rs` | Reads the fixed lists, part 7 |
 //! | `check.rs` | The one check on the Mac with the records, part 3 |
+//! | `allele.rs` | Asks the Allele of this Mac about its sessions, and gives it each notice once, part 9 |
+//! | `notices.rs` | Which notices that was given, and which sessions it has listed, part 9 |
 //! | `calls.rs` | The numbers of the calls, and what became of each, part 5 |
 //! | `folder.rs` | The folder of a call, with the files that came with it, part 6 |
 //! | `out.rs` | What an export has written there, for the way back, part 6 |
@@ -24,6 +26,7 @@
 //!
 //! The app starts it with its link, and on a Mac without `mac.json` nothing of it runs.
 
+pub mod allele;
 pub mod asks;
 pub mod calls;
 pub mod change;
@@ -33,6 +36,7 @@ pub mod front;
 pub mod left;
 pub mod link;
 pub mod list;
+pub mod notices;
 mod out;
 pub mod pages;
 pub mod pass;
