@@ -2,8 +2,8 @@
 
 mod budget;
 
-use millryte::config::Config;
-use millryte::moving::{self, Copied, Records};
+use millryte::config::{Config, ToolConfig};
+use millryte::moving::{self, Copied, Ready, Records, Sent};
 use millryte::old_records::{self as old, Place};
 use millryte::update::lock::{Alone, Lock};
 use millryte::update::look::{Looker, Quiet, LIMIT};
@@ -135,22 +135,46 @@ impl World {
         all
     }
 
+    /// The four tools, the Floor with these words.
+    fn tools(&self, words: &str) -> Vec<ToolConfig> {
+        let mut tools = self.config.tools.clone();
+        tools[2].env.insert("STAND_IN".into(), words.into());
+        tools
+    }
+
     fn says(&self, words: &str) -> Result<Vec<(String, Says)>, String> {
-        let mut tools = vec![];
-        for t in &self.config.tools {
-            let mut t = t.clone();
-            if t.name == "floor" {
-                t.env.insert("STAND_IN".into(), words.into());
-            }
-            let store = self.at("copy").join(&t.name).join("store.db");
-            tools.push((t, store));
-        }
-        let patience = Patience {
-            health_wait: Duration::from_secs(10),
-            wrong: Duration::from_secs(1),
-            ..Patience::default()
-        };
-        on_copies(&self.config.home, &tools, NEW, &patience)
+        let store = |t: &ToolConfig| self.at("copy").join(&t.name).join("store.db");
+        let tools = self
+            .tools(words)
+            .into_iter()
+            .map(|t| (t.clone(), store(&t)));
+        let there: Vec<_> = tools.filter(|(_, s)| s.exists()).collect();
+        on_copies(&self.config.home, &there, NEW, &patience())
+    }
+
+    /// Makes a copy, asks the tools about it, and brings it to where it arrives.
+    fn send(&self) -> Sent {
+        let records = made(&self.copy(&|_| {}).unwrap());
+        let says = self.says(&format!("rows-of={OLD}")).unwrap();
+        let mut c = std::process::Command::new("/bin/cp");
+        c.arg("-R").arg(self.at("copy")).arg(self.at("arrived"));
+        assert!(c.status().unwrap().success());
+        let id = "move-1".into();
+        Sent { id, records, says }
+    }
+
+    fn check(&self, sent: &Sent, words: &str) -> Result<Ready, Vec<String>> {
+        let (tools, at) = (self.tools(words), self.at("arrived"));
+        let home = &self.config.home;
+        moving::check_arrived(home, &tools, &self.places(), &at, sent, NEW, &patience())
+    }
+}
+
+fn patience() -> Patience {
+    Patience {
+        health_wait: Duration::from_secs(10),
+        wrong: Duration::from_secs(1),
+        ..Patience::default()
     }
 }
 
@@ -442,4 +466,151 @@ fn each_tool_says_the_same_on_the_copy() {
     // Whatever they did, they did it to a copy of the copy.
     assert_eq!(w.look(), arrived);
     assert!(!w.config.home.join("trial").exists());
+}
+
+#[test]
+fn a_copy_that_was_checked_is_ready_for_its_own_move_only() {
+    let w = World::new();
+    let before = w.everything();
+    let sent = w.send();
+    let at = w.at("arrived");
+    assert_eq!(moving::ready(&at, "move-1"), Ok(None));
+    let good = w.check(&sent, &format!("rows-of={OLD}")).unwrap();
+    assert_eq!((&good.records, &good.says), (&sent.records, &sent.says));
+    assert_eq!(moving::ready(&at, "move-1"), Ok(Some(good)));
+    assert_eq!(moving::ready(&at, "move-2"), Ok(None));
+    assert_eq!(moving::look(&w.places(), &at).unwrap(), sent.records);
+    // The tools never saw the stores in their usual places.
+    assert_eq!(w.everything(), before);
+
+    // Not to be read is not the same as not there.
+    for text in [
+        "",
+        "{\"format\":1",
+        "{\"format\":2,\"id\":\"move-1\",\"records\":[],\"says\":[]}",
+    ] {
+        std::fs::write(at.join("ready.json"), text).unwrap();
+        assert!(moving::ready(&at, "move-1").is_err(), "{text}");
+    }
+}
+
+#[test]
+fn whatever_is_wrong_a_copy_is_not_ready_afterwards() {
+    let w = World::new();
+    let sent = w.send();
+    let (at, good) = (w.at("arrived"), format!("rows-of={OLD}"));
+    let stores = || moving::look(&w.places(), &at).unwrap();
+    // As an earlier check has left it.
+    let earlier = || std::fs::write(at.join("ready.json"), "{}").unwrap();
+    let gone = || !at.join("ready.json").exists() && !at.join("ready.json.new").exists();
+    for words in [
+        "exit=78".to_string(),
+        "failing".into(),
+        format!("rows-of={}", NEW.0),
+        String::new(),
+        format!("{good},loses"),
+        format!("{good},writes"),
+        format!("{good},store=2"),
+        format!("{good},forgets"),
+    ] {
+        earlier();
+        let e = w.check(&sent, &words).unwrap_err();
+        assert!(e.len() == 1 && e[0].starts_with("floor"), "{words}: {e:?}");
+        assert!(gone(), "{words}");
+        assert_eq!(stores(), sent.records, "{words}");
+    }
+
+    let mut less = sent.clone();
+    less.says[1].1.counts.insert("notes".into(), 4);
+    earlier();
+    assert_eq!(w.check(&less, &good).unwrap_err().len(), 1);
+    assert!(gone());
+
+    let places = w.places();
+    let two = &w.tools(&good)[..2];
+    let e = moving::check_arrived(&w.config.home, two, &places, &at, &sent, NEW, &patience());
+    assert_eq!(e.unwrap_err().len(), 2);
+
+    earlier();
+    let picture = "review-desk/evidence-files/run-1/pictures/a.png";
+    std::fs::remove_file(at.join(picture)).unwrap();
+    let e = w.check(&sent, &good).unwrap_err();
+    assert!(e.len() == 1 && e[0].contains("a.png is missing"), "{e:?}");
+    assert!(gone());
+}
+
+/// Both copies have no store then, so they are the same. Only the tool itself can tell.
+#[test]
+fn a_tool_that_has_rows_and_no_store_in_the_copy_stops_the_move() {
+    let w = World::new();
+    std::fs::remove_dir_all(w.at("rulebook")).unwrap();
+    let mut sent = w.send();
+    let good = format!("rows-of={OLD}");
+    assert_eq!(sent.says.len(), 3);
+    w.check(&sent, &good).unwrap();
+    let mut says = sent.says[0].1.clone();
+    sent.says.push(("rulebook".into(), says.clone()));
+    let e = w.check(&sent, &good).unwrap_err();
+    assert_eq!(e, ["rulebook has records, and no store has arrived"]);
+    says.counts.clear();
+    sent.says[3].1 = says;
+    w.check(&sent, &good).unwrap();
+}
+
+#[test]
+fn stores_are_copied_for_the_trial_while_they_are_written_to() {
+    let w = World::new();
+    let open: Vec<Connection> = w
+        .places()
+        .iter()
+        .map(|p| {
+            let c = Connection::open(p.store()).unwrap();
+            let rows = c.query_row("SELECT count(*) FROM notes", [], |r| r.get::<_, i64>(0));
+            assert!(rows.unwrap() > 0);
+            c
+        })
+        .collect();
+    let (stop, wrote) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let floor = w.at("floor/store.db");
+    let all = std::thread::scope(|s| {
+        s.spawn(|| {
+            let c = Connection::open(&floor).unwrap();
+            c.busy_timeout(Duration::from_secs(10)).unwrap();
+            while stop.load(SeqCst) == 0 {
+                write(&c, "at work");
+                wrote.fetch_add(1, SeqCst);
+            }
+        });
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while wrote.load(SeqCst) == 0 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let all = moving::copy_while_used(&w.config.home, &w.places(), &w.at("copy"));
+        stop.store(1, SeqCst);
+        all
+    })
+    .unwrap();
+    drop(open);
+    let rows: Vec<u64> = all.iter().map(|r| r.rows["notes"]).collect();
+    assert_eq!((rows[0], rows[1], rows[3]), (3, 5, 6));
+    let most = 5 + wrote.load(SeqCst) as u64;
+    assert!(rows[2] > 5 && rows[2] <= most, "{rows:?}, at most {most}");
+    let picture = "evidence-files/run-1/pictures/a.png";
+    assert!(all[1].files.contains_key(picture) && all[2].files.contains_key("lessons.json"));
+    assert_eq!(w.look(), all);
+    assert!(!w.at("copy.counting").exists());
+}
+
+/// Its row may be in the copy already, so the file has to come along.
+#[test]
+fn a_file_that_comes_while_its_store_is_copied_is_in_the_copy() {
+    let w = World::new();
+    let new = w.at("review-desk/evidence-files/run-1/b.png");
+    let step = |s: &str| {
+        if s == "review-desk counted" {
+            std::fs::write(&new, "another").unwrap();
+        }
+    };
+    let all = made(&w.copy(&step).unwrap());
+    assert!(all[1].files.contains_key("evidence-files/run-1/b.png"));
 }
