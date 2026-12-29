@@ -258,6 +258,49 @@ pub trait Hands: Send + Sync {
     fn tried(&self, sent: Option<&Sent>) -> Option<Vec<Tried>>;
 }
 
+/// Where the records are, for the menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Whereabouts {
+    /// On this Mac.
+    Here,
+    /// On the Mac with this name.
+    There(String),
+    /// Between the two, or on the way back: nobody uses them now.
+    Moving,
+    /// The files do not say it.
+    Unknown,
+}
+
+impl Link {
+    /// Where the records are. **By the last line of `moves.json`, and not by `mac.json`**, which can still say `joined` after `undone` when it could
+    /// not be written: the records are on this Mac then.
+    pub fn whereabouts(&self) -> Whereabouts {
+        let s = self.0.lock();
+        let Mode::Known(b, _) = &s.mode else {
+            return Whereabouts::Unknown;
+        };
+        if s.steps.unsure.is_some() {
+            return Whereabouts::Unknown;
+        }
+        let to = || match (b.role, &b.records) {
+            (Role::Records, _) => Whereabouts::Here,
+            (_, Some(r)) => Whereabouts::There(r.name.clone()),
+            _ => Whereabouts::Unknown,
+        };
+        match s.moves.last() {
+            Some(l) => match l.kind {
+                Kind::Undone | Kind::Records => Whereabouts::Here,
+                Kind::Gives | Kind::Given => Whereabouts::Moving,
+                Kind::Takes if s.moves.is_open(b) => Whereabouts::Moving,
+                Kind::Takes => Whereabouts::Here,
+                Kind::Done | Kind::Joined => Whereabouts::There(l.other.name.clone()),
+                Kind::GaveUp => to(),
+            },
+            None => to(),
+        }
+    }
+}
+
 /// The steps of a move on this Mac, whichever of the two it is.
 pub struct Mover {
     link: Handle,
@@ -277,7 +320,7 @@ pub struct Mover {
 const RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 const ASKS: Duration = Duration::from_secs(30);
 /// New listens, and Old tries to reach it. macOS can be asking the user meanwhile.
-const OPENS: Duration = Duration::from_secs(120);
+pub(super) const OPENS: Duration = Duration::from_secs(120);
 /// New has asked for nothing for so long: the same copy is offered again if it does not know it.
 const QUIET: Duration = Duration::from_secs(60);
 
@@ -536,6 +579,10 @@ impl Mover {
                         s.steps.host = Some(host);
                         s.phase(id, Phase::Copying);
                     }
+                    // Not yet: it has just started, or macOS is asking its user. It is asked again until the time is over.
+                    Some(Answer::Refused { code, text }) if code == "unavailable" => {
+                        s.steps.why = Some(text);
+                    }
                     Some(Answer::Refused { text, .. }) => s.phase(id, Phase::Ends(text)),
                     _ => {}
                 }
@@ -674,11 +721,17 @@ impl Mover {
         };
         match self.how(&c.id, other) {
             Some(Word::Over) => {
-                let mut s = i.lock();
-                s.steps.comes = None;
-                s.steps.checked = false;
-                // Old goes back only without `given`, so nothing holds this Mac any more.
-                let _ = s.keep(i, |b| b.no_promise());
+                {
+                    let mut s = i.lock();
+                    s.steps.checked = false;
+                    // Old goes back only without `given`, so nothing holds this Mac any more. If it cannot be written, Old is asked again.
+                    if s.keep(i, |b| b.no_promise()).is_err() {
+                        return Next::Nothing;
+                    }
+                    s.steps.comes = None;
+                }
+                // What calls have said on Old is in it.
+                self.forget_copies(i, &c.id);
                 return Next::Nothing;
             }
             Some(Word::Given(g)) if bound || checked => {

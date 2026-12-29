@@ -330,6 +330,15 @@ impl Mover {
         }
     }
 
+    /// All copies of a move that Old has taken back.
+    pub(super) fn forget_copies(&self, i: &Inner, id: &str) {
+        for c in offered_here(&i.with.home) {
+            if c.id == id {
+                self.forget_copy(i, &c.copy);
+            }
+        }
+    }
+
     pub(super) fn came_to(&self, i: &Arc<Inner>, done: Result<(), String>) {
         let mut s = i.lock();
         let takes = s.moves.last().filter(|l| l.kind == Kind::Takes).cloned();

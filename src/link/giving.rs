@@ -106,6 +106,7 @@ impl Mover {
             phase: Phase::Opening,
         });
         s.steps.host = None;
+        s.steps.why = None;
         (s.steps.offered, s.steps.offers, s.steps.ended) = (None, 0, false);
         s.steps.heard = super::now();
         s.stop_letting();
@@ -139,7 +140,11 @@ impl Mover {
     fn give(&self, i: &Arc<Inner>, id: &str, to: &str) -> Result<(), String> {
         let hands = &*self.hands;
         self.again(to);
-        self.wait(i, id, None, &|p| *p == Phase::Copying)?;
+        let until = Some(Instant::now() + super::steps::OPENS);
+        let opened = self.wait(i, id, until, &|p| *p == Phase::Copying);
+        // What New has said last, if it never said yes.
+        let said = i.lock().steps.why.take();
+        opened.map_err(|why| said.unwrap_or(why))?;
         // From the running tools. During the hold there is none, and what they say then would be nobody's.
         let says = hands.says()?;
         if let Some(calls) = &i.with.calls {
