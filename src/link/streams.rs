@@ -623,6 +623,21 @@ mod tests {
         _ends: [Endpoint; 2],
     }
 
+    impl Both {
+        /// A wait that goes on for ever would take the whole run with it, and nobody would hear which test it was.
+        #[track_caller]
+        fn within<T>(&self, f: impl Future<Output = T>) -> T {
+            let limit = Duration::from_secs(30);
+            match self
+                .rt
+                .block_on(async { tokio::time::timeout(limit, f).await })
+            {
+                Ok(t) => t,
+                Err(_) => panic!("this does not end"),
+            }
+        }
+    }
+
     /// A connection between two Macs, and nothing that looks after it.
     fn connected() -> Both {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -689,8 +704,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let (link, notes) = link(dir.path());
             let c = connected();
-            let (mut to, _from) = c.rt.block_on(c.here.open_bi()).unwrap();
-            c.rt.block_on(to.write_all(b"{}\n")).unwrap();
+            let (mut to, _from) = c.within(c.here.open_bi()).unwrap();
+            c.within(to.write_all(b"{}\n")).unwrap();
             thread::sleep(Duration::from_millis(300));
             if ended {
                 c.there.close(wire::code(why::REMOVED), b"");
@@ -726,10 +741,7 @@ mod tests {
                 to.write_all(b"{}\n").await.unwrap();
                 (to, from)
             };
-            let limit = Duration::from_secs(5);
-            let call =
-                c.rt.block_on(async { tokio::time::timeout(limit, opens).await });
-            call.expect("no more calls are let in")
+            c.within(opens)
         });
         let until = |what: &str, f: &dyn Fn() -> bool| {
             let end = Instant::now() + Duration::from_secs(5);
@@ -743,7 +755,7 @@ mod tests {
         broke(&notes);
         // Nothing but the calls can have the port now.
         let port = c.port;
-        c.rt.block_on(c._ends[0].close());
+        c.within(c._ends[0].close());
         drop((calls, c));
         until("the port is still taken", &|| {
             UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok()
@@ -760,12 +772,12 @@ mod tests {
     fn what_came_before_the_end_is_read_after_the_stream_was_let_go_of() {
         for whole in [true, false] {
             let c = connected();
-            let (mut to, _from) = c.rt.block_on(c.here.open_bi()).unwrap();
-            c.rt.block_on(to.write_all(b"a line\nand more")).unwrap();
+            let (mut to, _from) = c.within(c.here.open_bi()).unwrap();
+            c.within(to.write_all(b"a line\nand more")).unwrap();
             if whole {
                 to.finish().unwrap();
             }
-            let mut stream = Quic::new(c.rt.block_on(c.there.accept_bi()).unwrap());
+            let mut stream = Quic::new(c.within(c.there.accept_bi()).unwrap());
             let mut first = [0; 7];
             stream.read_exact(&mut first).unwrap();
             assert!(!stream.gone());
@@ -804,8 +816,8 @@ mod tests {
             };
             *notes.then.lock().unwrap() = Some((when, Arc::new(changes)));
             let c = connected();
-            let (mut to, _from) = c.rt.block_on(c.here.open_bi()).unwrap();
-            c.rt.block_on(to.write_all(b"{}\n")).unwrap();
+            let (mut to, _from) = c.within(c.here.open_bi()).unwrap();
+            c.within(to.write_all(b"{}\n")).unwrap();
             take(&link.0, "laptop", &c.there);
             assert_eq!(broke(&notes), ["answers", "connected", "broke"], "{when}");
             assert!(c.there.close_reason().is_some());
@@ -827,7 +839,7 @@ mod tests {
             let before = c.there.stats().udp_rx.bytes;
             let mut all = vec![];
             for _ in 0..streams {
-                let (mut to, from) = c.rt.block_on(c.here.open_bi()).unwrap();
+                let (mut to, from) = c.within(c.here.open_bi()).unwrap();
                 // It waits as soon as no more is taken.
                 let _ = wait(Some(Duration::from_millis(2)), to.write_all(&some));
                 all.push((to, from));
@@ -891,7 +903,7 @@ mod tests {
         assert!(link.handle().joined());
         let (role, _) = keep::role(dir.path()).unwrap().unwrap();
         assert_eq!(role, Role::Joined);
-        c.rt.block_on(c.there.closed());
+        c.within(c.there.closed());
         assert_eq!(net::closed(&c.there), Some(why::DONE));
         link.shut_down();
     }
@@ -906,7 +918,7 @@ mod tests {
         let done = joined(&link.0, (0, by), &c.here, records, Key::generate());
         let late = NotJoined::NotSaved(words::NOT_READY.into());
         assert_eq!(done, Err(late));
-        c.rt.block_on(c.there.closed());
+        c.within(c.there.closed());
         assert_eq!(net::closed(&c.there), Some(why::LEFT));
         // With records of its own it is told what has taken the time.
         let key = Key::generate();
@@ -926,6 +938,11 @@ mod tests {
         let asks = thread::spawn(move || i.answers().is_ok());
         thread::sleep(Duration::from_millis(200));
         assert!(wait(Some(Duration::from_millis(100)), link.0.before_joining()).is_none());
+        let end = Instant::now() + Duration::from_secs(30);
+        while !asks.is_finished() {
+            assert!(Instant::now() < end, "it still asks");
+            thread::sleep(Duration::from_millis(5));
+        }
         assert!(asks.join().unwrap());
         thread::sleep(Duration::from_millis(300));
         assert_eq!(*notes.heard.lock().unwrap(), ["answers"]);
@@ -940,7 +957,7 @@ mod tests {
         let slow = || thread::sleep(Duration::from_millis(500));
         *notes.then.lock().unwrap() = Some(("before_joining", Arc::new(slow)));
         assert!(wait(Some(Duration::from_millis(100)), link.0.before_joining()).is_none());
-        let ready = wait(None, link.0.before_joining()).unwrap();
+        let ready = wait(Some(Duration::from_secs(30)), link.0.before_joining()).unwrap();
         ready.unwrap().expect("nobody was asked").joined();
         thread::sleep(Duration::from_millis(300));
         let all = ["answers", "before_joining", "role", "before_joining"];
@@ -956,7 +973,7 @@ mod tests {
         *notes.then.lock().unwrap() = Some(("role", Arc::new(slow)));
         link.0.news(News::Role);
         thread::sleep(Duration::from_millis(200));
-        let ready = wait(None, link.0.before_joining()).unwrap();
+        let ready = wait(Some(Duration::from_secs(30)), link.0.before_joining()).unwrap();
         ready.unwrap().expect("nobody was asked").joined();
         assert_eq!(*notes.heard.lock().unwrap(), ["role", "before_joining"]);
     }
@@ -983,8 +1000,8 @@ mod tests {
         let ends = move || i.ended.store(true, SeqCst);
         *notes.then.lock().unwrap() = Some(("connected", Arc::new(ends)));
         let c = connected();
-        let (mut to, _from) = c.rt.block_on(c.here.open_bi()).unwrap();
-        c.rt.block_on(to.write_all(b"{}\n")).unwrap();
+        let (mut to, _from) = c.within(c.here.open_bi()).unwrap();
+        c.within(to.write_all(b"{}\n")).unwrap();
         take(&link.0, "laptop", &c.there);
         assert_eq!(broke(&notes), ["answers", "connected", "broke"]);
         // It holds the link, which holds it.
@@ -1067,7 +1084,7 @@ mod tests {
             joined_to_studio(&link, dir.path(), &c);
             assert!(link.handle().open().is_ok());
             c.there.close(wire::code(said), b"");
-            c.rt.block_on(c.here.closed());
+            c.within(c.here.closed());
             let r = link.handle().open().err().unwrap();
             assert_eq!(r.code, code, "{}", r.text);
             assert!(r.text.contains("Studio"), "{}", r.text);
