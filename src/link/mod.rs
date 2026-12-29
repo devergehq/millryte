@@ -1462,26 +1462,35 @@ mod tests {
     fn only_a_save_without_an_error_ends_the_warning_about_another_mac() {
         let dir = tempfile::tempdir().unwrap();
         let (link, ids) = with_macs(dir.path(), &[("Laptop", true), ("Tower", false)]);
+        // Held all the time: the app saves again every second.
+        let mut s = link.0.lock();
         let full = dir.path().join("mac.json.new");
         std::fs::create_dir(&full).unwrap();
-        assert!(link.set_sign_off(&ids[0], 0, false));
+        s.save_or_warn(&link.0, &ids[0], "a test", "Laptop's".into());
         std::fs::remove_dir(&full).unwrap();
+        let on = |b: &mut Book| b.macs[1].sign_off = true;
         keep::fails::NEXT.set(true);
-        assert!(link.set_sign_off(&ids[1], 0, true));
+        s.keep_or_find(&link.0, on).unwrap();
         assert!(!keep::fails::NEXT.get(), "nothing failed");
-        assert_eq!(on_disk(dir.path()), [false, true]);
-        let now = link.status().unwrap();
-        let says = now.wrong.unwrap_or_default();
-        assert!(
-            says.starts_with("Laptop may not sign off any more"),
-            "{says}"
-        );
-        assert!(now.stays);
-        let mut s = link.0.lock();
-        assert!(s.unsure, "nobody saves again");
+        s.no_warning(&ids[1]);
+        assert_eq!(on_disk(dir.path()), [true, true]);
+        assert_eq!(s.wrong().as_deref(), Some("Laptop's"));
         s.keep(&link.0, |_| {}).unwrap();
-        assert!(!s.unsure && s.wrong().is_none());
+        assert_eq!((s.wrong(), s.unsure), (None, false));
+
+        // Nothing had failed before.
+        keep::fails::NEXT.set(true);
+        s.keep_or_find(&link.0, |b| b.macs[1].sign_off = false)
+            .unwrap();
+        assert!(s.unsure, "nobody saves again");
         drop(s);
+        // What looks every second begins with the first task of the link.
+        link.0.spawn(async {});
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while link.0.lock().unsure {
+            assert!(std::time::Instant::now() < until, "it is not saved again");
+            std::thread::sleep(Duration::from_millis(50));
+        }
         link.shut_down();
     }
 
