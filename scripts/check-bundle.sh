@@ -65,7 +65,7 @@ SAYS="$("$DIR/test/Millryte.app/Contents/MacOS/Millryte" --draw-windows "$DIR/pi
 that "and its windows find the icon in the bundle" grep -q "^icon: yes$" <<<"$SAYS"
 # The hooks for tests can shorten the updater's limits and replace launchctl.
 hooks() { LC_ALL=C grep -aq "$1" "$DIR/out/Millryte.app/Contents/MacOS/Millryte"; }
-that "a debug build has the hooks for tests, so the next check can fail" eval 'hooks MILLRYTE_TEST_FAST && hooks test-github && hooks test-click'
+that "a debug build has the hooks for tests, so the next check can fail" eval 'hooks MILLRYTE_TEST_FAST && hooks test-github && hooks test-click && hooks "the click in"'
 that "the app for tests can be brought a sign-in link by hand, under this name" grep -q '"MILLRYTE_TEST_LINKS"' "$ROOT/src/bin/headless.rs"
 that "and this one cannot" eval '! hooks MILLRYTE_TEST_LINKS'
 updates() { test "$("$DIR/out/Millryte.app/Contents/MacOS/Millryte" --updates-itself)" = "$1"; }
@@ -74,7 +74,7 @@ that "UPDATES=1 is refused: only --release makes one that updates itself" eval '
 that "programs from a folder are never signed as a release" eval '! SIGN_ID="Developer ID Application" bundle && grep -q "is not signed as one" "$DIR/said"'
 that "a release build of one's own is made" eval 'PROFILE=release bundle'
 that "and does not update itself, whatever the environment says" eval 'MILLRYTE_UPDATES=1 PROFILE=release bundle && updates false'
-that "and has no hooks for tests" eval '! hooks MILLRYTE_TEST && ! hooks test-github && ! hooks test-click'
+that "and has no hooks for tests" eval '! hooks MILLRYTE_TEST && ! hooks test-github && ! hooks test-click && ! hooks "the click in"'
 
 printf '#!/bin/sh\necho floor 98.7.6\n' > "$DIR/tools/floor"; chmod +x "$DIR/tools/floor"
 that "a bundle with another version of a tool is made" bundle
