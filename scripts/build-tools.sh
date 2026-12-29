@@ -6,7 +6,8 @@
 # The list is resources/tools.json. The work folder is new and empty, and whoever made it removes it. scripts/bundle-mac.sh
 # --release does both.
 #
-# It stops if a commit is not on the main branch of its repository, a program says another version, a dashboard is missing or a
+# It stops if a commit is not on the main branch of its repository, a tool's pages can change something else than
+# resources/mac-commands.txt lists, a program says another version, a dashboard is missing or a
 # version of Rust, Node or pnpm is not on this Mac. It installs none of them. Beside the programs it writes built-from.json, and into
 # the folder `inside` what they are made of, for scripts/notices.pl.
 set -euo pipefail
@@ -60,6 +61,7 @@ for ((i = 0; i < N; i++)); do
   on_main "$SRC" "$FROM" "$COMMIT"
   # Without the settings of whoever runs this: they can change files on the way.
   GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git -C "$SRC" checkout -q --detach "$COMMIT"
+  "$(dirname "$0")/check-pages.sh" "$NAME" "$SRC" || fail "$NAME: its pages and the list for other Macs do not fit"
 
   WEB=""
   if NODE="$(get web.node)" && PNPM="$(get web.pnpm)"; then

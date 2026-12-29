@@ -443,9 +443,17 @@ impl Allowed {
         let (at, which) = self.out.as_ref()?;
         Some((at, which))
     }
-    /// For `MILLRYTE_CALLER`, part 2.
+    /// As it was when the call was checked. Reading a page does not wait, so it goes with this one. **A change and a command get the one of
+    /// [`Check::still`] or [`Check::caller_now`]**: they can have waited.
     pub fn caller(&self) -> &str {
         &self.caller
+    }
+    /// With the name and the right of now.
+    fn caller_by(&self, approved: &Mac) -> String {
+        let mut all: Value = serde_json::from_str(&self.caller).expect("it was made here");
+        all["mac_name"] = json!(approved.name);
+        all["sign_off"] = json!(approved.sign_off);
+        all.to_string()
     }
 }
 
@@ -739,19 +747,29 @@ impl<A: Approved> Check<'_, A> {
         may.unwrap_or_else(|| Err(not_approved()))
     }
 
-    /// One step with the start of a change that was noted: it can have waited for an update, and its Mac or the right can be gone by now.
-    pub fn still<T>(
+    /// One step with the start of a change on a page that was noted: it can have waited for an update, and its Mac or the right can be gone
+    /// by now. What it gives is for the tool in place of [`Allowed::caller`]: the name and the right are those of this moment.
+    pub fn still(
         &self,
         call: &Allowed,
-        starts: impl FnOnce() -> Result<T, Refused>,
-    ) -> Result<T, Refused> {
+        starts: impl FnOnce() -> Result<(), Refused>,
+    ) -> Result<String, Refused> {
         let started = self.macs.while_approved(&call.mac, |approved| {
             if matches!(call.what, What::Page(_, _, true)) {
                 may_sign_off(approved)?;
             }
-            starts()
+            starts()?;
+            Ok(call.caller_by(approved))
         });
         started.unwrap_or_else(|| Err(not_approved()))
+    }
+
+    /// For `MILLRYTE_CALLER`, part 2: directly before the tool of a command is started, and not one step with that. No command signs off, and
+    /// a click in the menu must not wait for a program to start.
+    pub fn caller_now(&self, call: &Allowed) -> Result<String, Refused> {
+        let caller = |approved: &Mac| call.caller_by(approved);
+        let caller = self.macs.while_approved(&call.mac, caller);
+        caller.ok_or_else(not_approved)
     }
 
     /// The same change once its body is here, and its number is noted with the look. `note` as in [`Check::call`].

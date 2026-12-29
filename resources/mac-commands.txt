@@ -162,6 +162,7 @@ sign-off  review-desk DELETE /api/v1/reviews/{id}
 sign-off  review-desk POST /api/v1/reviews/{id}/dismiss
 sign-off  review-desk POST /api/v1/reviews/{id}/fold
 sign-off  review-desk POST /api/v1/reviews/{id}/restore
+sign-off  review-desk POST /api/v1/reviews/{id}/release
 sign-off  review-desk POST /api/v1/reviews/{id}/brief/confirm
 sign-off  review-desk POST /api/v1/reviews/{id}/messages/{seq}/suggestions/{suggestion}/dismiss
 sign-off  review-desk POST /api/v1/reviews/{id}/findings
