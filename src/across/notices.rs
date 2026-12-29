@@ -10,7 +10,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 const VERSION: i64 = 1;
@@ -23,6 +24,9 @@ pub(super) const KEPT: i64 = 30 * 24 * HOUR;
 
 /// Milliseconds, from any beginning.
 type Clock = Box<dyn Fn() -> i64 + Send + Sync>;
+
+/// Begins to look after a store that has stopped working. `false`: it could not, and is asked again.
+type Fails = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// What is known of a notice.
 #[derive(Debug, PartialEq)]
@@ -39,6 +43,9 @@ pub struct Notices {
     all: Mutex<Inner>,
     /// How long this app has run with this store, over all its starts.
     clock: Clock,
+    /// A notice could not be looked up or written down, and since then the store was not seen to work.
+    fails: AtomicBool,
+    told: OnceLock<Fails>,
 }
 
 /// A session that Allele has listed.
@@ -107,6 +114,8 @@ impl Notices {
         Ok(Notices {
             all: Mutex::new(all),
             clock,
+            fails: AtomicBool::new(false),
+            told: OnceLock::new(),
         })
     }
 
@@ -114,7 +123,60 @@ impl Notices {
         self.all.lock().unwrap()
     }
 
+    /// Who hears, once each time, that no notice can be given any more. Only the first one counts.
+    pub(super) fn on_failure(&self, told: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.told.set(Box::new(told));
+    }
+
+    /// Not with the lock held: whoever hears it looks at the store.
+    fn heeds<T>(&self, done: Result<T, String>) -> Result<T, String> {
+        if done.is_err() && !self.fails.swap(true, SeqCst) {
+            // With nobody there to hear it, it stays, and `works` finds it.
+            if self.told.get().is_some_and(|told| !told()) {
+                self.fails.store(false, SeqCst);
+            }
+        }
+        done
+    }
+
+    /// Whether notices can be given to Allele. After a failure it tries what each of them needs, and before one it asks nothing.
+    pub(super) fn works(&self) -> Result<(), String> {
+        // First, so that a failure from now on is heard again.
+        if !self.fails.swap(false, SeqCst) {
+            return Ok(());
+        }
+        let tried = self.tries().map_err(|e| e.to_string());
+        if tried.is_err() {
+            self.fails.store(true, SeqCst);
+        }
+        tried
+    }
+
+    fn tries(&self) -> rusqlite::Result<()> {
+        // No notice has a space in its id. Both in one step, so it is never left there, and it is really written all the same.
+        const TRY: &str = "a try";
+        let mut s = self.lock();
+        let t = s.db.transaction()?;
+        t.query_row(
+            "SELECT count(answer) FROM notices WHERE id = ?1",
+            [TRY],
+            |_| Ok(()),
+        )?;
+        t.execute("INSERT INTO notices (id, at) VALUES (?1, 0)", [TRY])?;
+        t.execute("DELETE FROM notices WHERE id = ?1", [TRY])?;
+        t.commit()
+    }
+
+    /// Nobody could begin to look after it, so the next failure is told again.
+    pub(super) fn unheeded(&self) {
+        self.fails.store(false, SeqCst);
+    }
+
     pub fn before(&self, id: &str) -> Result<Before, String> {
+        self.heeds(self.look_up(id))
+    }
+
+    fn look_up(&self, id: &str) -> Result<Before, String> {
         let s = self.lock();
         if let Some(owed) = s.owed.get(id) {
             return Ok(owed.clone().map_or(Before::New, Before::Answered));
@@ -136,6 +198,10 @@ impl Notices {
 
     /// Before Allele is asked. After an error it must not be.
     pub fn note(&self, id: &str) -> Result<(), String> {
+        self.heeds(self.write_down(id))
+    }
+
+    fn write_down(&self, id: &str) -> Result<(), String> {
         let now = (self.clock)();
         let mut s = self.lock();
         if now - s.cleaned >= 24 * HOUR && s.clean(now).is_ok() {
@@ -471,6 +537,39 @@ mod tests {
         n.full(false);
         n.note("floor:2").unwrap();
         assert_eq!(n.before("floor:2"), Ok(Before::Unanswered));
+    }
+
+    #[test]
+    fn a_failure_is_told_once_until_the_store_was_seen_to_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = at(dir.path(), &clock());
+        let told = Arc::new(AtomicI64::new(0));
+        let hears = told.clone();
+        // The first time nobody can look after it.
+        n.on_failure(move || hears.fetch_add(1, SeqCst) > 0);
+        assert_eq!(n.works(), Ok(()));
+        n.full(true);
+        for want in [1, 2, 2] {
+            assert!(n.note("floor:1").is_err());
+            assert_eq!(told.load(SeqCst), want);
+        }
+        assert!(n.works().is_err() && n.works().is_err());
+        n.full(false);
+        assert_eq!(n.works(), Ok(()));
+        n.sql("ALTER TABLE notices RENAME TO away");
+        assert!(n.before("floor:1").is_err() && n.works().is_err());
+        assert_eq!(told.load(SeqCst), 3);
+        n.sql("ALTER TABLE away RENAME TO notices");
+        assert_eq!(n.works(), Ok(()));
+        n.full(true);
+        assert!(n.note("floor:1").is_err());
+        n.unheeded();
+        assert!(n.note("floor:1").is_err());
+        assert_eq!(told.load(SeqCst), 5);
+        n.full(false);
+        assert_eq!(n.works(), Ok(()));
+        // The try leaves nothing behind.
+        n.sql("CREATE TABLE one (n INTEGER CHECK (n = 0)); INSERT INTO one SELECT count(*) FROM notices");
     }
 
     #[test]

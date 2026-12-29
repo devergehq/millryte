@@ -468,3 +468,63 @@ fn a_refusal_that_comes_before_the_question_is_heard() {
         json!(["cannot_reach", "It is ending there. Nothing was done."])
     );
 }
+
+/// Its tool, or the Mac with the records, asks again with the same id. Typed now, nobody would hear of it.
+#[test]
+fn nothing_is_typed_for_one_who_has_left_neither_here_nor_on_a_joined_mac() {
+    let h = hub();
+    let (place, stand) = laptop(&h);
+    for (mac, stand) in [("hub", &h.allele), ("laptop", &stand)] {
+        let ask = json!({ "op": "sessions_prompt", "mac": mac, "session_id": "s1", "notice": "floor:1",
+            "prompt": "[From the Floor] hello" });
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let line = match mac {
+            "hub" => ask,
+            _ => json!({ "sessions": ask }),
+        };
+        (&ours).write_all(format!("{line}\n").as_bytes()).unwrap();
+        // It leaves while Allele says how the session is.
+        let mut ours = Some(ours);
+        let mut says = knows(|_| Says(prompted()));
+        stand.now(move |v| {
+            if v["op"] == "sessions_status" {
+                drop(ours.take());
+            }
+            says(v)
+        });
+        match mac {
+            "hub" => {
+                let _ = one(&theirs, &h.sessions);
+            }
+            _ => answer(&place.allele(SOON), Box::new(Socket(theirs))),
+        }
+        assert_eq!(stand.heard("sessions_status").len(), 1, "{mac}");
+        assert_eq!(stand.heard("sessions_prompt").len(), 0, "{mac}");
+        assert_eq!(h.gives(mac, "floor:1"), prompted(), "{mac}");
+    }
+}
+
+/// A notice takes its time, and nobody waits that long for a state.
+#[test]
+fn a_notice_has_longer_than_a_state_and_longer_than_allele_there() {
+    use super::super::allele::PACE as ALLELE;
+    assert_eq!(PACE.look, Duration::from_secs(2));
+    assert_eq!(PACE.notice, Duration::from_secs(60));
+    // So that the Mac with the session says what is so, and not the link.
+    assert!(PACE.notice > ALLELE.hello + ALLELE.notice);
+    assert!(PACE.look > ALLELE.look);
+    let mut h = hub();
+    let look = Duration::from_millis(300);
+    Arc::get_mut(&mut h.sessions).unwrap().pace = Pace { look, ..QUICK };
+    let (_place, stand) = laptop(&h);
+    stand.now(knows(move |_| {
+        std::thread::sleep(3 * look);
+        Says(prompted())
+    }));
+    assert_eq!(h.gives("laptop", "floor:1"), prompted());
+    h.macs.set("laptop", Reached::Silent, false);
+    let t = Instant::now();
+    let state = json!({ "op": "sessions_status", "mac": "laptop", "session_id": "s1" });
+    assert_eq!(code(&h.asks(state)), "cannot_reach");
+    assert!(t.elapsed() < QUICK.notice / 2, "{:?}", t.elapsed());
+}

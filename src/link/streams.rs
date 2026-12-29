@@ -714,14 +714,14 @@ mod tests {
         pub(super) there: Connection,
         pub(super) here: Connection,
         /// The one of the Mac with the records.
-        port: u16,
-        _ends: [Endpoint; 2],
+        pub(super) port: u16,
+        pub(super) _ends: [Endpoint; 2],
     }
 
     impl Both {
         /// A wait that goes on for ever would take the whole run with it, and nobody would hear which test it was.
         #[track_caller]
-        fn within<T>(&self, f: impl Future<Output = T>) -> T {
+        pub(super) fn within<T>(&self, f: impl Future<Output = T>) -> T {
             let limit = Duration::from_secs(30);
             match self
                 .rt

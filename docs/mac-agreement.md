@@ -1117,6 +1117,9 @@ and the answer is Allele's own, unchanged, or an error of the same form with one
   `sessions.sock` then, so the notices to all Macs stop, also those to its own sessions. On a joined Mac only its own do. The tools keep the notices. Millryte tries again
   after 1 second, then after twice as long each time, up to 30. After a minute the menu and `millryte status` say so until it works again. **It never deletes or replaces
   the file by itself.**
+- **If `notices.db` stops working after it was opened**, on a full disk for example, only the notices to the sessions of that Mac stop. On the Mac with the records
+  `sessions.sock` stays, because the other Macs have a store of their own. From the first notice that fails Millryte tries the store in the same steps, and says so in the same
+  way, also if no further notice comes.
 - **A damaged `notices.db` is set aside by the user only**, with Millryte quit: `notices.db`, `notices.db-wal` and `notices.db-shm` go into another folder and are kept
   there. The next start makes an empty one. Only for a file that the log calls malformed or not a database: a full disk, missing rights and a file of a newer version go away without it. **The price:** a notice whose
   answer was lost just before can be typed a second time, and a session whose workspace is closed at that moment counts as ended until Allele names it again.
