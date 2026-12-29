@@ -130,10 +130,36 @@ ready() {
   for t in "${TOOLS[@]}"; do that "$t can reach nothing outside of it" kept_in "$t"; done
 }
 
-# The commits are on shared branches and not on the main ones, so scripts/build-tools.sh does not take them. No dashboards: this trial
-# shows no page.
+# A tool asks one app for a sign-in and believes only that one, and both are built into it: its service, and who has to have signed it. In
+# this trial that is the trial's app, still signed by Deverge. So a tool of the trial differs from its commit in these two lines.
+asks_this_one() { # <tool> <its folder>
+  local file; file="$(git -C "$2" ls-files -- '*src/link.rs')"
+  [[ -n "$file" && "$file" != *$'\n'* ]] || fail "$1 does not have one link.rs"
+  OLD="$REAL" NEW="$ID" /usr/bin/perl -0777 -i -pe '
+    $service = s/"\Q$ENV{OLD}\E\.links"/"$ENV{NEW}.links"/g; $app = s/identifier \\"\Q$ENV{OLD}\E\\"/identifier \\"$ENV{NEW}\\"/g;
+    END { $? = $service == 1 && $app == 1 ? 0 : 1 }' "$2/$file" || fail "$1 does not name Millryte's service and its app once each in $file"
+  [[ "$(git -C "$2" diff --no-ext-diff --numstat)" == $'2\t2\t'"$file" ]] || fail "$1 differs from its commit in more than two lines"
+}
+# What keeps the tool in names the real service as well, to forbid it. Nothing else in the program may.
+asks_no_other() { # <program> <what keeps it in>
+  OLD="$REAL" NEW="$ID" /usr/bin/perl -e 'sub of { local $/; open my $f, "<:raw", $_[0] or exit 1; <$f> } $tool = of($ARGV[0]); $wall = of($ARGV[1]);
+    sub how_often { my ($in, $what) = @_; my $n = () = $in =~ /\Q$what\E/g; $n }
+    $real = "$ENV{OLD}.links"; $its = how_often($wall, $real);
+    exit($its > 0 && how_often($tool, $real) == $its && how_often($tool, "identifier \"$ENV{OLD}\"") == 0
+      && how_often($tool, "$ENV{NEW}.links") > 0 && how_often($tool, "identifier \"$ENV{NEW}\"") > 0 ? 0 : 1)' "$1" "$2"
+}
+
+# The Node and the pnpm that the list of a release has for the pages of this tool. Nothing if it has none.
+web_of() { # <tool> <node or pnpm>
+  local i
+  for i in 0 1 2 3; do
+    [[ "$(field "$ROOT/resources/tools.json" "tools.$i.name")" != "$1" ]] || field "$ROOT/resources/tools.json" "tools.$i.web.$2"
+  done
+}
+
+# The commits are on shared branches and not on the main ones, so scripts/build-tools.sh does not take them.
 real_tools() { # <where to put them> <what keeps them in>
-  local i t rust src
+  local i t rust src node made
   WORK="$(new_folder)" || return 1
   trap 'rm -rf -- "${WORK:?}"' EXIT
   no_settings_above "$WORK"
@@ -144,10 +170,17 @@ real_tools() { # <where to put them> <what keeps them in>
     mkdir -p "$src" && git init -q --template= "$src" \
       && GIT_TERMINAL_PROMPT=0 git -C "$src" fetch -q --no-tags "https://github.com/devergehq/$t.git" "${BRANCHES[i]}" \
       && git -C "$src" merge-base --is-ancestor "${COMMITS[i]}" FETCH_HEAD && git -C "$src" checkout -q --detach "${COMMITS[i]}" \
-      && "$ROOT/scripts/check-pages.sh" "$t" "$src" \
-      && (cd "$src" && clean "$WORK" "$rust" CARGO_BUILD_JOBS=4 cargo rustc -q --release --locked -p "${PACKAGES[i]}" --bin "$t" \
-        --target-dir "$WORK/target/$t" -- -C link-arg="$2") \
-      && cp "$WORK/target/$t/release/$t" "$1/$t" || return 1
+      && "$ROOT/scripts/check-pages.sh" "$t" "$src" || return 1
+    asks_this_one "$t" "$src"
+    node="$(web_of "$t" node)"
+    if [[ -n "$node" ]]; then dashboard "$WORK" "$rust" "$t" "$src" "$node" "$(web_of "$t" pnpm)" "$WORK/$t.packages"
+    elif [[ -d "$src/web" ]]; then fail "$t has a dashboard, and resources/tools.json does not say so"; fi
+    made="$WORK/target/$t/release/$t"
+    (cd "$src" && clean "$WORK" "$rust" CARGO_BUILD_JOBS=4 cargo rustc -q --release --locked -p "${PACKAGES[i]}" --bin "$t" \
+      --target-dir "$WORK/target/$t" -- -C link-arg="$2") || return 1
+    [[ -z "$node" ]] || dashboard_in "$made" "$src/web/.output/public" || fail "$t: its dashboard is not in the program"
+    asks_no_other "$made" "$2" || fail "$t would ask another app than this trial's for a sign-in"
+    cp "$made" "$1/$t" || return 1
   done
 }
 
