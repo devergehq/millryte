@@ -14,16 +14,17 @@ use crate::across::link::Stream;
 use crate::link::wire::unhex;
 use crate::moving::{self, Seen, Sent, CALLS};
 use crate::old_records::{clone, remove, there};
+use crate::place::rename_to_new;
 use crate::update::release::{sha256, sha256_of};
 use crate::update::store;
 use objc2_foundation::NSString;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Display;
-use std::fs::{File, OpenOptions};
+use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -38,6 +39,11 @@ const STILL: Duration = Duration::from_secs(30);
 /// The folder in a copy for files that are not whole yet, each named by its SHA-256. No tool has this name, so whoever looks at the records
 /// in the copy never sees one.
 const PARTS: &str = ".parts";
+/// In there, for a moment: each name of the list with nothing in it.
+const NAMES: &str = "names";
+/// The longest part of a name, in UTF-16, as APFS counts, and the longest path in bytes. Both tried on macOS 26.
+const PART: usize = 255;
+const PATH: usize = 1023;
 
 /// Why it did not go on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,9 +52,13 @@ pub enum Stop {
     Cut(String),
     /// This Mac could not write or read, as with a full disk. What was written stays, and the next `run` goes on there.
     Disk(String),
-    /// The other Mac said no, or said something that was not agreed.
+    /// Somebody else holds this copy, see `hold`. For a moment, or as long as another one fetches it.
+    Busy,
+    /// **The same would come again, so nobody tries it again by itself.** The other Mac said no or something that was not agreed, the link
+    /// does not lead there any more, or this Mac cannot have such a list.
     Refused { code: String, text: String },
-    /// This file is not the one in the list, also after it was fetched a second time, from its first byte on. It is deleted.
+    /// This file is not the one in the list, also after it was fetched a second time, from its first byte on. It is deleted. The name is
+    /// cleaned for showing.
     Wrong(String),
 }
 
@@ -63,9 +73,24 @@ fn disk(e: impl Display) -> Stop {
 }
 
 fn not_agreed() -> Stop {
+    malformed("The other Mac said something that was not agreed")
+}
+
+fn malformed(why: impl Into<String>) -> Stop {
     Stop::Refused {
         code: "malformed".into(),
-        text: "The other Mac said something that was not agreed".into(),
+        text: why.into(),
+    }
+}
+
+/// The link gives no stream. Only `Unavailable` can be over by itself: the other Mac sleeps, or too much is on its way.
+fn no_stream(no: Refused) -> Stop {
+    match no.code {
+        Code::Unavailable => cut(no.text),
+        code => Stop::Refused {
+            code: json!(code).as_str().unwrap_or_default().into(),
+            text: no.text,
+        },
     }
 }
 
@@ -121,6 +146,9 @@ impl List {
                 if !can_be_a_name(name) {
                     return Err(bad(name, "has a name that cannot be used"));
                 }
+                if name.split('/').any(|p| p.encode_utf16().count() > PART) {
+                    return Err(bad(name, "has a name that is too long for macOS"));
+                }
                 let twice = || bad(name, "has the name of another one for macOS");
                 for (end, _) in name.match_indices('/') {
                     let folder = Some(&name[..end]);
@@ -159,7 +187,8 @@ impl List {
     }
 }
 
-/// Two names that are one for macOS's disks are the same here: those that differ only in capitals, or in how an accent is written.
+/// Two names that differ only in capitals, or in how an accent is written, are the same here. For names in ASCII that is all that macOS's
+/// disks do. **They know more**, such as `\u{df}` and `ss`: that New asks its disk, see `different`.
 fn for_macos(name: &str) -> String {
     let low = name.to_lowercase();
     if low.is_ascii() {
@@ -229,7 +258,11 @@ pub fn take_offer(
     tools: &[&str],
     stream: &mut BufReader<Box<dyn Stream>>,
 ) -> std::result::Result<List, Refused> {
-    let taken = read_list(id, offer, tools, stream);
+    // Also for the answer.
+    let limited = stream.get_mut().limit(Some(STILL));
+    let taken = limited
+        .map_err(|_| not_arrived())
+        .and_then(|()| read_list(id, offer, tools, stream));
     let to = stream.get_mut();
     // If this does not arrive, Old offers it again.
     let _ = match &taken {
@@ -238,6 +271,10 @@ pub fn take_offer(
     }
     .and_then(|()| to.finish());
     taken
+}
+
+fn not_arrived() -> Refused {
+    Refused::new(Code::Unavailable, "The list of the files did not arrive")
 }
 
 fn read_list(
@@ -254,8 +291,7 @@ fn read_list(
     let mut text = vec![];
     let read = from.take(offer.bytes).read_to_end(&mut text);
     if read.is_err() || text.len() as u64 != offer.bytes {
-        let why = "The list of the files did not arrive";
-        return Err(Refused::new(Code::Unavailable, why));
+        return Err(not_arrived());
     }
     if sha256_of(&*text).ok().as_ref() != Some(&offer.sha256) {
         return Err(bad("The list of the files is not the one that was offered"));
@@ -288,6 +324,7 @@ fn give_piece(
     to: &mut dyn Stream,
     piece: u64,
 ) -> std::io::Result<()> {
+    to.limit(Some(STILL))?;
     let open = || {
         let asked = list.files.get(ask.file);
         let asked = asked.filter(|(_, f)| ask.copy == list.sent.copy && ask.from < f.bytes);
@@ -328,6 +365,69 @@ type Step<'a> = &'a dyn Fn(&str) -> std::io::Result<()>;
 /// Gives a new stream to Old, or says why there is none now.
 type Open<'a> = &'a mut dyn FnMut() -> std::result::Result<Box<dyn Stream>, Refused>;
 
+/// The lock on one copy, on New. It is on the folder of the copy, which stays as long as the copy does, and ends with this or with the app.
+pub struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // Closing it is not enough: a program that another thread starts just now has it open, too, for a moment.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Takes the lock on the copy in `at`, or says at once that somebody has it. **While it is held, nobody else fetches into this copy or
+/// takes its `ready.json` away.** So whoever takes over the records holds it from the look at `ready.json` until that is on the disk.
+/// `moving::check_arrived` does not take it: whoever calls that holds it, too.
+pub fn hold(at: &Path) -> Result<Held> {
+    let folder = open_plain(OpenOptions::new().read(true), at).map_err(disk)?;
+    lock(folder, at)
+}
+
+/// `folder` was opened at `at`.
+fn lock(folder: File, at: &Path) -> Result<Held> {
+    folder.try_lock().map_err(|e| match e {
+        TryLockError::WouldBlock => Stop::Busy,
+        TryLockError::Error(e) => disk(e),
+    })?;
+    let held = Held(folder);
+    // It can have been deleted between the two, and made anew.
+    let mine = held.0.metadata().map_err(disk)?;
+    match there(at).map_err(disk)? {
+        Some(m) if (m.dev(), m.ino()) == (mine.dev(), mine.ino()) => Ok(held),
+        _ => Err(Stop::Busy),
+    }
+}
+
+/// Asks the disk whether each name of the list is one of its own there: makes them all in `at`, empty, and deletes them again.
+fn different(list: &List, at: &Path) -> Result<()> {
+    // From an app that was killed.
+    remove(at).map_err(disk)?;
+    // `List::new` has compared these as the disk does.
+    if list.files.iter().all(|(name, _)| name.is_ascii()) {
+        return Ok(());
+    }
+    store::folder(at).map_err(disk)?;
+    let mut folders = HashSet::new();
+    for (name, _) in &list.files {
+        let new = |made: std::io::Result<()>| match made {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(one_for_macos(name)),
+            made => made.map_err(disk),
+        };
+        for (end, _) in name.match_indices('/') {
+            if folders.insert(&name[..end]) {
+                new(DirBuilder::new().create(at.join(&name[..end])))?;
+            }
+        }
+        new(File::create_new(at.join(name)).map(drop))?;
+    }
+    remove(at).map_err(disk)
+}
+
+fn one_for_macos(name: &str) -> Stop {
+    let name = shown(name);
+    malformed(format!("{name} has the name of another file for this Mac"))
+}
+
 /// New's side of one copy, while it arrives. **Only one at a time for each copy**: after a break, the one before could still be writing.
 pub struct Fetching<'a> {
     list: &'a List,
@@ -335,17 +435,11 @@ pub struct Fetching<'a> {
     earlier: &'a [PathBuf],
     /// The files before this one are in their places.
     next: usize,
+    /// Those files, by their numbers on the disk.
+    placed: HashSet<u64>,
     piece: u64,
     step: Step<'a>,
-    /// Locked. The lock ends with this, or with the app.
-    alone: File,
-}
-
-impl Drop for Fetching<'_> {
-    fn drop(&mut self) {
-        // Closing it is not enough: a program that another thread starts just now has it open, too, for a moment.
-        let _ = self.alone.unlock();
-    }
+    _held: Held,
 }
 
 /// Whether this is a plain file with this content.
@@ -373,7 +467,7 @@ impl<'a> Fetching<'a> {
     /// `home` is Millryte's folder. `earlier` are the folders of earlier copies of the same move: a file that one of them has in the same
     /// place with the same SHA-256 is not fetched again.
     ///
-    /// From here on the copy does not count as checked.
+    /// From here on the copy does not count as checked. It is held until this ends, see `hold`.
     pub fn begin(home: &Path, list: &'a List, earlier: &'a [PathBuf]) -> Result<Fetching<'a>> {
         Fetching::with(home, list, earlier, PIECE, &|_| Ok(()))
     }
@@ -397,10 +491,17 @@ impl<'a> Fetching<'a> {
                 match there(&on_the_way).map_err(disk)? {
                     None => break,
                     Some(m) if m.is_symlink() => {
-                        return Err(disk(format!("{} is a link", on_the_way.display())))
+                        let link = shown(&on_the_way.to_string_lossy());
+                        return Err(disk(format!("{link} is a link")));
                     }
                     _ => {}
                 }
+            }
+            // The longest that is ever made of it, for a moment, in `different`.
+            let longest = at.join(PARTS).join(NAMES).join(name);
+            if longest.as_os_str().len() > PATH {
+                let name = shown(name);
+                return Err(malformed(format!("The path of {name} is too long here")));
             }
         }
         let mut missing = 0;
@@ -410,17 +511,15 @@ impl<'a> Fetching<'a> {
         if missing > 0 {
             store::room(home, missing).map_err(disk)?;
         }
+        store::folder(&at).map_err(disk)?;
+        step("folder").map_err(disk)?;
+        let held = hold(&at)?;
         moving::not_ready(&at).map_err(disk)?;
         step("not ready").map_err(disk)?;
         let parts = at.join(PARTS);
-        for folder in [&at, &parts] {
-            store::folder(folder).map_err(disk)?;
-        }
-        step("folder").map_err(disk)?;
-        let alone = File::open(&parts).map_err(disk)?;
-        alone
-            .try_lock()
-            .map_err(|e| disk(format!("This copy is being fetched already: {e}")))?;
+        store::folder(&parts).map_err(disk)?;
+        different(list, &parts.join(NAMES))?;
+        step("names").map_err(disk)?;
         // Also for a tool without records: whoever looks at the copy opens the folder of each.
         for r in list.sent.records.iter().chain([&list.sent.calls]) {
             store::folder(&at.join(&r.tool)).map_err(disk)?;
@@ -430,17 +529,20 @@ impl<'a> Fetching<'a> {
             at,
             earlier,
             next: 0,
+            placed: HashSet::new(),
             piece,
             step,
-            alone,
+            _held: held,
         })
     }
 
     /// Fetches what is missing. **After an error it can be called again and goes on**, at the byte that it has: with this, or with a new one
     /// after a restart. If it ends well, each file is there with its SHA-256.
     pub fn run(&mut self, open: Open) -> Result<()> {
-        while let Some((name, seen)) = self.list.files.get(self.next) {
-            self.one(name, seen, open)?;
+        let list = self.list;
+        while let Some((name, seen)) = list.files.get(self.next) {
+            let placed = self.one(name, seen, open)?;
+            self.placed.insert(placed);
             self.next += 1;
         }
         remove(&self.at.join(PARTS)).map_err(disk)?;
@@ -451,11 +553,19 @@ impl<'a> Fetching<'a> {
         (self.step)(step).map_err(disk)
     }
 
-    fn one(&self, name: &str, seen: &Seen, open: Open) -> Result<()> {
+    /// Gives the number that the file has on the disk.
+    fn one(&self, name: &str, seen: &Seen, open: Open) -> Result<u64> {
         let to = self.at.join(name);
         let part = self.at.join(PARTS).join(&seen.sha256);
-        if is(&to, seen).map_err(disk)? {
-            return Ok(());
+        if let Some(m) = there(&to).map_err(disk)? {
+            // Whatever the disk has said to the names before.
+            if self.placed.contains(&m.ino()) {
+                return Err(one_for_macos(name));
+            }
+            if is(&to, seen).map_err(disk)? {
+                return Ok(m.ino());
+            }
+            std::fs::remove_file(&to).map_err(disk)?;
         }
         if there(&part).map_err(disk)?.is_none() {
             for from in self.earlier.iter().map(|e| e.join(name)) {
@@ -468,12 +578,13 @@ impl<'a> Fetching<'a> {
         }
         // After a power cut, a part can have its length and not its content. So a wrong one gets a second try, from the first byte on.
         if !self.whole(&part, seen, open)? && !self.whole(&part, seen, open)? {
-            return Err(Stop::Wrong(name.into()));
+            return Err(Stop::Wrong(shown(name)));
         }
         self.did("compared")?;
         store::folder(to.parent().unwrap_or(&self.at)).map_err(disk)?;
-        std::fs::rename(&part, &to).map_err(disk)?;
-        self.did("in its place")
+        rename_to_new(&part, &to).map_err(disk)?;
+        self.did("in its place")?;
+        Ok(std::fs::symlink_metadata(&to).map_err(disk)?.ino())
     }
 
     /// Fetches what is missing in `part`. If it is not the right file then, it is deleted.
@@ -498,7 +609,7 @@ impl<'a> Fetching<'a> {
 
     /// One exchange: at most `most` bytes from the byte `from` on, to the end of `file`. Gives how many came.
     fn piece_of(&self, (from, most): (u64, u64), file: &mut File, open: Open) -> Result<u64> {
-        let mut stream = open().map_err(|no| cut(no.text))?;
+        let mut stream = open().map_err(no_stream)?;
         stream.limit(Some(STILL)).map_err(cut)?;
         let ask = Fetch {
             copy: self.list.sent.copy.clone(),
@@ -544,16 +655,33 @@ pub(crate) mod stand_in {
     const READ: usize = 37;
 
     /// One end of a stream without another one: what can be read from it, and what was written.
-    pub struct End(pub Cursor<Vec<u8>>, pub Arc<Mutex<Vec<u8>>>);
+    /// Who reads or writes has to have set a limit before.
+    pub struct End {
+        hears: Cursor<Vec<u8>>,
+        pub said: Arc<Mutex<Vec<u8>>>,
+        limited: bool,
+    }
+
+    impl End {
+        pub fn new(hears: &[u8]) -> End {
+            End {
+                hears: Cursor::new(hears.into()),
+                said: Arc::default(),
+                limited: false,
+            }
+        }
+    }
 
     impl Read for End {
         fn read(&mut self, to: &mut [u8]) -> Result<usize> {
-            self.0.read(to)
+            assert!(self.limited, "it could wait for good");
+            self.hears.read(to)
         }
     }
     impl Write for End {
         fn write(&mut self, some: &[u8]) -> Result<usize> {
-            self.1.lock().unwrap().write(some)
+            assert!(self.limited, "it could wait for good");
+            self.said.lock().unwrap().write(some)
         }
         fn flush(&mut self) -> Result<()> {
             Ok(())
@@ -563,7 +691,8 @@ pub(crate) mod stand_in {
         fn finish(&mut self) -> Result<()> {
             Ok(())
         }
-        fn limit(&mut self, _: Option<Duration>) -> Result<()> {
+        fn limit(&mut self, limit: Option<Duration>) -> Result<()> {
+            self.limited = limit.is_some();
             Ok(())
         }
         fn gone(&mut self) -> bool {
@@ -693,7 +822,6 @@ mod tests {
     use crate::across::link::Socket;
     use crate::moving::Records;
     use std::cell::{Cell, RefCell};
-    use std::io::Cursor;
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
@@ -772,10 +900,6 @@ mod tests {
         all
     }
 
-    fn end(says: &[u8]) -> End {
-        End(Cursor::new(says.into()), Arc::default())
-    }
-
     type Changes = fn(&Fetch, Vec<u8>) -> Vec<u8>;
 
     struct Old {
@@ -818,9 +942,9 @@ mod tests {
             let line: Value = serde_json::from_slice(said).ok()?;
             assert_eq!(line["move"]["id"], *self.list.sent.id);
             let ask: Fetch = serde_json::from_value(line["move"]["fetch"].clone()).unwrap();
-            let mut to = end(b"");
+            let mut to = End::new(b"");
             give_piece(&self.list, &self.at, &ask, &mut to, SMALL).unwrap();
-            let hears = (self.changes)(&ask, to.1.lock().unwrap().clone());
+            let hears = (self.changes)(&ask, to.said.lock().unwrap().clone());
             self.asked.lock().unwrap().push(ask);
             Some(hears)
         }
@@ -877,8 +1001,8 @@ mod tests {
     // ------------------------------------------------------------ the list
 
     fn taken(id: &str, offer: &Offer, text: &[u8]) -> (std::result::Result<List, Refused>, Value) {
-        let stream = end(text);
-        let said = stream.1.clone();
+        let stream = End::new(text);
+        let said = stream.said.clone();
         let stream: Box<dyn Stream> = Box::new(stream);
         let list = take_offer(id, offer, &TOOLS, &mut BufReader::new(stream));
         let said = serde_json::from_slice(&said.lock().unwrap()).unwrap();
@@ -989,6 +1113,30 @@ mod tests {
         refused(&with(&["a/b", "A"]), "a folder and a file");
         let long = "x/".repeat(16) + "x";
         refused(&with(&[&long]), "too many folders");
+        // As long as this disk takes it, and no longer. One counts in UTF-16, and not in bytes.
+        let dir = tempfile::tempdir().unwrap();
+        for (one, most) in [
+            ("a", 255),
+            ("\u{e9}", 255),
+            ("\u{6f22}", 255),
+            ("\u{1f600}", 127),
+        ] {
+            for (n, fits) in [(most, true), (most + 1, false)] {
+                let name = one.repeat(n);
+                assert_eq!(
+                    File::create(dir.path().join(&name)).is_ok(),
+                    fits,
+                    "{one} {n}"
+                );
+                assert_eq!(List::new(with(&[&name]), &TOOLS).is_ok(), fits, "{one} {n}");
+                let folder = format!("{name}/x");
+                assert_eq!(
+                    List::new(with(&[&folder]), &TOOLS).is_ok(),
+                    fits,
+                    "{one} {n}"
+                );
+            }
+        }
 
         type Change = fn(&mut Sent);
         let changes: [(&str, Change); 11] = [
@@ -1042,9 +1190,9 @@ mod tests {
     #[test]
     fn old_hears_what_new_says_to_its_offer() {
         let list = List::new(sent(2, &records()), &TOOLS).unwrap();
-        let mut stream = end(b"{\"offer\":true}\n");
+        let mut stream = End::new(b"{\"offer\":true}\n");
         assert_eq!(offer(&list, true, &mut stream), Ok(()));
-        let said = stream.1.lock().unwrap().clone();
+        let said = stream.said.lock().unwrap().clone();
         let line = said.iter().position(|b| *b == b'\n').unwrap();
         let (line, text) = said.split_at(line + 1);
         let line: Value = serde_json::from_slice(line).unwrap();
@@ -1053,7 +1201,7 @@ mod tests {
         assert!(said.trial);
         assert_eq!(taken(&list.sent.id, &said, text).0, Ok(list.clone()));
 
-        let hears = |says: &[u8]| offer(&list, true, &mut end(says)).unwrap_err();
+        let hears = |says: &[u8]| offer(&list, true, &mut End::new(says)).unwrap_err();
         for n in 0..14 {
             assert!(
                 matches!(hears(&b"{\"offer\":true}\n"[..n]), Stop::Cut(_)),
@@ -1128,7 +1276,7 @@ mod tests {
         assert!(matches!(f.run(&mut open), Err(Stop::Cut(_))));
         // Another one, while this one could still be writing.
         let second = Fetching::with(&home, &old.list, &[], SMALL, FINE);
-        assert!(matches!(second.err(), Some(Stop::Disk(_))));
+        assert_eq!(second.err(), Some(Stop::Busy));
         let mut none = || Err(Refused::new(Code::Unavailable, "No link"));
         assert!(matches!(f.run(&mut none), Err(Stop::Cut(_))));
         old.link.0.lock().unwrap().left = None;
@@ -1138,11 +1286,190 @@ mod tests {
         // As when a program was just started: it has the locked folder open for a moment longer.
         drop(f);
         let f = Fetching::with(&home, &old.list, &[], SMALL, FINE).unwrap();
-        let program = f.alone.try_clone().unwrap();
+        let program = f._held.0.try_clone().unwrap();
         drop(f);
         let f = Fetching::with(&home, &old.list, &[], SMALL, FINE);
         assert!(f.is_ok());
         drop(program);
+    }
+
+    /// A `Fetching` for a list with these files more, in the folder of the first tool.
+    fn with_names(dir: &Path, more: &[&str]) -> (PathBuf, Arc<Old>) {
+        let home = dir.join("home");
+        let _ = std::fs::remove_dir_all(dir.join("old"));
+        let _ = std::fs::remove_dir_all(home.join("incoming"));
+        std::fs::create_dir_all(&home).unwrap();
+        let mut old = Old::at(dir, 2, &records());
+        for (n, name) in more.iter().enumerate() {
+            let (bytes, sha256) = (1, format!("{n:064x}"));
+            old.list
+                .files
+                .push((format!("floor/{name}"), Seen { bytes, sha256 }));
+        }
+        (home, Arc::new(old))
+    }
+
+    #[test]
+    fn the_disk_says_which_names_are_one_before_anything_is_fetched() {
+        let dir = tempfile::tempdir().unwrap();
+        for (a, b) in [
+            ("stra\u{df}e", "strasse"),
+            ("\u{17f}tore", "store"),
+            ("\u{3b1}\u{3c2}", "\u{3b1}\u{3c3}"),
+            ("\u{b5}", "\u{3bc}"),
+            ("\u{fb01}", "fi"),
+            ("\u{1e9e}", "ss"),
+            ("x\u{345}", "x\u{3b9}"),
+        ] {
+            let folder = |n: &str| format!("{n}/x");
+            for [a, b] in [
+                [a.to_owned(), b.to_owned()],
+                [b.to_owned(), a.to_owned()],
+                [folder(a), folder(b)],
+                [folder(a), b.to_owned()],
+                [a.to_owned(), folder(b)],
+            ] {
+                let (home, old) = with_names(dir.path(), &[&a, &b]);
+                let e = fetch(&old, &home, &[], FINE).unwrap_err();
+                assert!(e == one_for_macos(&format!("floor/{b}")), "{e:?}");
+                assert_eq!(old.asked(), [], "{a}");
+                nothing_looks_whole(&old.list.folder(&home));
+            }
+        }
+        // The letter without a dot is one of its own. What an app that was killed has left is in nobody's way.
+        let (home, old) = with_names(dir.path(), &["\u{131}", "i", "\u{131}s/x", "is/x"]);
+        for _ in 0..2 {
+            let f = Fetching::with(&home, &old.list, &[], SMALL, FINE);
+            assert!(f.is_ok(), "{:?}", f.err());
+            let parts = old.list.folder(&home).join(PARTS);
+            assert!(!parts.join(NAMES).exists());
+            std::fs::create_dir_all(parts.join(NAMES).join("floor/i")).unwrap();
+        }
+    }
+
+    #[test]
+    fn two_files_never_end_as_one() {
+        // As if neither the list nor the disk had said it.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let all = [("floor/a", bytes(9, 1)), ("floor/b", bytes(9, 2))];
+        let mut old = Old::at(dir.path(), 2, &all.map(|(n, b)| (n.into(), b)).into());
+        old.list.files[1].0 = "floor/A".into();
+        let old = Arc::new(old);
+        // The second time, both are there from before.
+        for _ in 0..2 {
+            let e = fetch(&old, &home, &[], FINE).unwrap_err();
+            assert_eq!(e, one_for_macos("floor/A"));
+        }
+        // And nothing that somebody else has put there is replaced.
+        let (_dir, home, old) = world();
+        let to = old.list.folder(&home).join("floor/store.db");
+        let step = |name: &str| {
+            if name == "compared" {
+                std::fs::write(&to, "x")?;
+            }
+            Ok(())
+        };
+        assert!(matches!(fetch(&old, &home, &[], &step), Err(Stop::Disk(_))));
+        assert_eq!(std::fs::read(&to).unwrap(), b"x");
+    }
+
+    #[test]
+    fn a_path_that_is_too_long_here_is_refused_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        // Links on the way to it count, too.
+        let dir = dir.path().canonicalize().unwrap();
+        let name = vec!["n".repeat(250); 4].join("/");
+        let (home, old) = with_names(&dir, &[&name]);
+        let e = fetch(&old, &home, &[], FINE).unwrap_err();
+        assert!(matches!(&e, Stop::Refused { text, .. } if text.ends_with("too long here")));
+        assert!(!home.join("incoming").exists());
+        // The longest that is let through can be made, also where the disk is asked about it.
+        let before = old.list.folder(&home).join(PARTS).join(NAMES);
+        let left = PATH - before.as_os_str().len() - "/floor//\u{fc}".len();
+        let mut name = vec!["n".repeat(100); left / 101].join("/");
+        name += &"n".repeat(left - name.len());
+        for (more, fits) in [("", true), ("n", false)] {
+            let (home, old) = with_names(&dir, &[&format!("{name}{more}/\u{fc}")]);
+            let f = Fetching::with(&home, &old.list, &[], SMALL, FINE);
+            assert_eq!(f.is_ok(), fits, "{:?}", f.err());
+        }
+    }
+
+    #[test]
+    fn whoever_holds_a_copy_keeps_the_others_out_and_its_ready_there() {
+        let (_dir, home, old) = world();
+        let at = old.list.folder(&home);
+        assert!(matches!(hold(&at).err(), Some(Stop::Disk(_))));
+        let mut f = Fetching::with(&home, &old.list, &[], SMALL, FINE).unwrap();
+        f.run(&mut to(&old)).unwrap();
+        // Also after a good end, until it is dropped.
+        assert_eq!(hold(&at).err(), Some(Stop::Busy));
+        drop(f);
+        let ready = at.join("ready.json");
+        std::fs::write(&ready, "{}").unwrap();
+        let held = hold(&at).unwrap();
+        assert_eq!(fetch(&old, &home, &[], FINE), Err(Stop::Busy));
+        assert!(ready.exists());
+        whole_but(&at, "ready.json");
+        // One that opened the folder before it was deleted holds nothing, also if there is a new one.
+        let open = || File::open(&at).unwrap();
+        let before = [open(), open()];
+        std::fs::remove_dir_all(&at).unwrap();
+        drop(held);
+        let [one, two] = before;
+        assert_eq!(lock(one, &at).err(), Some(Stop::Busy));
+        std::fs::create_dir(&at).unwrap();
+        assert_eq!(lock(two, &at).err(), Some(Stop::Busy));
+        let held = hold(&at).unwrap();
+        // Deleted and made anew: the old lock is on nothing, and the new folder can be held.
+        std::fs::remove_dir_all(&at).unwrap();
+        fetch(&old, &home, &[], FINE).unwrap();
+        drop(held);
+        whole(&at);
+    }
+
+    /// `whole`, with one file more.
+    fn whole_but(at: &Path, more: &str) {
+        let mut has = tree(at);
+        assert!(has.remove(more).is_some());
+        assert_eq!(has, records());
+    }
+
+    #[test]
+    fn a_link_that_leads_nowhere_any_more_is_not_a_cut() {
+        let (_dir, home, old) = world();
+        let mut f = Fetching::with(&home, &old.list, &[], SMALL, FINE).unwrap();
+        for (code, says) in [
+            (Code::NotApproved, "not_approved"),
+            (Code::OtherMac, "other_mac"),
+            (Code::Versions, "versions"),
+        ] {
+            let mut none = || Err(Refused::new(code, "No"));
+            let text = "No. Nothing was done.".into();
+            let code = says.into();
+            assert_eq!(f.run(&mut none), Err(Stop::Refused { code, text }));
+        }
+        let mut none = || Err(Refused::new(Code::Unavailable, "No"));
+        assert!(matches!(f.run(&mut none), Err(Stop::Cut(_))));
+    }
+
+    #[test]
+    fn a_name_is_said_as_it_can_be_shown() {
+        let (dir, home, _) = world();
+        let mut all = records();
+        all.insert("floor/a\u{202e}gnp.b".into(), bytes(9, 1));
+        let mut old = Old::at(dir.path(), 3, &all);
+        old.changes = |ask, mut says| {
+            if ask.file == 0 {
+                *says.last_mut().unwrap() ^= 1;
+            }
+            says
+        };
+        assert_eq!(old.list.files[0].0, "floor/a\u{202e}gnp.b");
+        let e = fetch(&Arc::new(old), &home, &[], FINE).unwrap_err();
+        assert_eq!(e, Stop::Wrong("floor/agnp.b".into()));
     }
 
     #[test]
@@ -1240,9 +1567,9 @@ mod tests {
         let (dir, _home, old) = world();
         let copy = || old.list.sent.copy.clone();
         let says = |ask: Fetch| {
-            let mut to = end(b"");
+            let mut to = End::new(b"");
             give_piece(&old.list, &old.at, &ask, &mut to, SMALL).unwrap();
-            let said = to.1.lock().unwrap();
+            let said = to.said.lock().unwrap();
             String::from_utf8_lossy(&said).into_owned()
         };
         let good = Fetch {
@@ -1304,7 +1631,10 @@ mod tests {
         let ready = at.join("ready.json");
         std::fs::write(&ready, "{}").unwrap();
         // Not even the folder for the parts is there then.
-        let step = |_: &str| -> std::io::Result<()> {
+        let step = |name: &str| -> std::io::Result<()> {
+            if name == "folder" {
+                return Ok(());
+            }
             assert_eq!(std::fs::read_dir(&at).unwrap().count(), 0);
             Err(ErrorKind::StorageFull.into())
         };
@@ -1383,8 +1713,9 @@ mod tests {
         }
         let names = names.into_inner();
         for step in [
-            "not ready",
             "folder",
+            "not ready",
+            "names",
             "looked at earlier copies",
             "part open",
             "some written",
