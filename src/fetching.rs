@@ -20,6 +20,7 @@ use crate::update::store;
 use objc2_foundation::NSString;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Display;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -80,6 +81,13 @@ fn malformed(why: impl Into<String>) -> Stop {
     Stop::Refused {
         code: "malformed".into(),
         text: why.into(),
+    }
+}
+
+fn too_large() -> Stop {
+    Stop::Refused {
+        code: "too_large".into(),
+        text: "The list of the files is too large".into(),
     }
 }
 
@@ -177,6 +185,54 @@ impl List {
         Ok(List { sent, text, files })
     }
 
+    /// Old reads its own list from its disk again, after a restart. **It cannot be made anew**: it has what the running tools said. `sha256`
+    /// is what was written down when the move was decided. If the file is not exactly that one, there is no list, for good.
+    pub fn read(at: &Path, (id, copy): (&str, &str), sha256: &str, tools: &[&str]) -> Result<List> {
+        let mut text = vec![];
+        open_plain(OpenOptions::new().read(true), at)
+            .and_then(|f| f.take(PIECE + 1).read_to_end(&mut text))
+            .map_err(disk)?;
+        if text.len() as u64 > PIECE {
+            return Err(too_large());
+        }
+        List::from_text(text, (id, copy), sha256, tools).map_err(malformed)
+    }
+
+    /// The one place that reads a list, from the link or from the disk.
+    fn from_text(
+        text: Vec<u8>,
+        (id, copy): (&str, &str),
+        sha256: &str,
+        tools: &[&str],
+    ) -> std::result::Result<List, String> {
+        let bad = |why: &str| Err(format!("The list of the files {why}"));
+        if sha256_of(&*text).ok().as_deref() != Some(sha256) {
+            return bad("is not the one that was offered");
+        }
+        let Ok(sent) = serde_json::from_slice::<Sent>(&text) else {
+            return bad("cannot be read");
+        };
+        if sent.id != id || sent.copy != copy {
+            return bad("is that of another copy");
+        }
+        let list = List::new(sent, tools)?;
+        // Otherwise `ready.json` would name another SHA-256 than Old does, and something in the list would have been left out here.
+        if list.text != text {
+            return bad("is not written as agreed");
+        }
+        Ok(list)
+    }
+
+    /// As it goes over the link, and as Old writes it to its disk for `read`.
+    pub fn text(&self) -> &[u8] {
+        &self.text
+    }
+
+    /// Of `text`.
+    pub fn sha256(&self) -> std::io::Result<String> {
+        sha256_of(&*self.text)
+    }
+
     pub fn sent(&self) -> &Sent {
         &self.sent
     }
@@ -220,9 +276,11 @@ fn heard(from: &mut impl BufRead, kind: &str) -> Result<Value> {
     let mut said: Value = serde_json::from_slice(&line).map_err(|_| not_agreed())?;
     if let Some(no) = said.get("refused") {
         let word = |w: &str| shown(no[w].as_str().unwrap_or_default());
-        return Err(Stop::Refused {
-            code: word("code"),
-            text: word("text"),
+        let (code, text) = (word("code"), word("text"));
+        // As from the link: this one can be over by itself.
+        return Err(match code == "unavailable" {
+            true => cut(text),
+            false => Stop::Refused { code, text },
         });
     }
     said.get_mut(kind).map(Value::take).ok_or_else(not_agreed)
@@ -234,10 +292,10 @@ pub fn offer(list: &List, trial: bool, stream: &mut dyn Stream) -> Result<()> {
         copy: list.sent.copy.clone(),
         trial,
         bytes: list.text.len() as u64,
-        sha256: sha256_of(&*list.text).map_err(disk)?,
+        sha256: list.sha256().map_err(disk)?,
     };
     if offer.bytes > PIECE {
-        return Err(disk("The list of the files is too large to send"));
+        return Err(too_large());
     }
     stream.limit(Some(STILL)).map_err(cut)?;
     // New may say no before it has read all of it, and then this fails. What it said counts.
@@ -293,51 +351,60 @@ fn read_list(
     if read.is_err() || text.len() as u64 != offer.bytes {
         return Err(not_arrived());
     }
-    if sha256_of(&*text).ok().as_ref() != Some(&offer.sha256) {
-        return Err(bad("The list of the files is not the one that was offered"));
-    }
-    let not_a_list = |_| bad("The list of the files cannot be read");
-    let sent: Sent = serde_json::from_slice(&text).map_err(not_a_list)?;
-    if sent.id != id || sent.copy != offer.copy {
-        return Err(bad("The list of the files is that of another copy"));
-    }
-    let list = List::new(sent, tools).map_err(|why| bad(&why))?;
-    // Otherwise `ready.json` would name another SHA-256 than Old does, and something in the list would have been left out here.
-    if list.text != text {
-        return Err(bad("The list of the files is not written as agreed"));
-    }
-    Ok(list)
+    List::from_text(text, (id, &offer.copy), &offer.sha256, tools).map_err(|why| bad(&why))
 }
 
 // ---------------------------------------------------------------- Old gives a file
 
 /// Old answers a `fetch` from the copy in `at`. **New names a number and never a path.** An error means that New did not get all of it, and
-/// it will ask again.
-pub fn give(list: &List, at: &Path, ask: &Fetch, stream: &mut dyn Stream) -> std::io::Result<()> {
-    give_piece(list, at, ask, stream, PIECE)
+/// it will ask again. `false`: the copy is gone or has changed. Then New hears `no_copy`, which is for good, or `unavailable` if Old makes the
+/// same copy `again`.
+pub fn give(
+    list: &List,
+    at: &Path,
+    ask: &Fetch,
+    again: bool,
+    stream: &mut dyn Stream,
+) -> std::io::Result<bool> {
+    give_piece(list, at, (ask, again), stream, PIECE)
 }
 
 fn give_piece(
     list: &List,
     at: &Path,
-    ask: &Fetch,
+    (ask, again): (&Fetch, bool),
     to: &mut dyn Stream,
     piece: u64,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     to.limit(Some(STILL))?;
+    let whole = Cell::new(true);
+    let not_whole = || {
+        whole.set(false);
+        match again {
+            true => Code::Unavailable,
+            false => Code::NoCopy,
+        }
+    };
     let open = || {
         let asked = list.files.get(ask.file);
         let asked = asked.filter(|(_, f)| ask.copy == list.sent.copy && ask.from < f.bytes);
         let why = "There is nothing like that in this copy";
         let (name, seen) = asked.ok_or_else(|| Refused::new(Code::Malformed, why))?;
-        let gone = |why| Refused::new(Code::Unavailable, format!("The copy of {name} {why}"));
-        let mut file = open_plain(OpenOptions::new().read(true), &at.join(name))
-            .map_err(|e| gone(format!("cannot be read there: {e}")))?;
-        if file.metadata().ok().map(|m| m.len()) != Some(seen.bytes) {
-            return Err(gone("has changed there".into()));
+        let no = |code, why| Refused::new(code, format!("The copy of {} {why}", shown(name)));
+        let not_read = |e: std::io::Error| {
+            // Gone, or no plain file any more. Anything else, such as too many open files, can be over by itself.
+            let code = match e.raw_os_error() {
+                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => not_whole(),
+                _ => Code::Unavailable,
+            };
+            no(code, format!("cannot be read there: {e}"))
+        };
+        let mut file =
+            open_plain(OpenOptions::new().read(true), &at.join(name)).map_err(not_read)?;
+        if file.metadata().map_err(not_read)?.len() != seen.bytes {
+            return Err(no(not_whole(), "has changed there".into()));
         }
-        file.seek(SeekFrom::Start(ask.from))
-            .map_err(|e| gone(format!("cannot be read there: {e}")))?;
+        file.seek(SeekFrom::Start(ask.from)).map_err(not_read)?;
         Ok((file, piece.min(seen.bytes - ask.from)))
     };
     match open() {
@@ -349,7 +416,8 @@ fn give_piece(
             }
         }
     }
-    to.finish()
+    to.finish()?;
+    Ok(whole.get())
 }
 
 /// Never through a link.
@@ -821,8 +889,9 @@ mod tests {
     use super::*;
     use crate::across::link::Socket;
     use crate::moving::Records;
-    use std::cell::{Cell, RefCell};
-    use std::os::unix::fs::symlink;
+    use std::cell::RefCell;
+    use std::fs::Permissions;
+    use std::os::unix::fs::{symlink, PermissionsExt};
     use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
     use std::sync::{Arc, Mutex};
@@ -943,7 +1012,7 @@ mod tests {
             assert_eq!(line["move"]["id"], *self.list.sent.id);
             let ask: Fetch = serde_json::from_value(line["move"]["fetch"].clone()).unwrap();
             let mut to = End::new(b"");
-            give_piece(&self.list, &self.at, &ask, &mut to, SMALL).unwrap();
+            give_piece(&self.list, &self.at, (&ask, false), &mut to, SMALL).unwrap();
             let hears = (self.changes)(&ask, to.said.lock().unwrap().clone());
             self.asked.lock().unwrap().push(ask);
             Some(hears)
@@ -1211,6 +1280,17 @@ mod tests {
         for wrong in ["{\"offer\":false}\n", "{}\n", "x\n", &" ".repeat(LINE + 1)] {
             assert_eq!(hears(wrong.as_bytes()), not_agreed());
         }
+        // It can be offered again.
+        let no = b"{\"refused\":{\"code\":\"unavailable\",\"text\":\"Too many\"}}\n";
+        assert_eq!(hears(no), cut("Too many"));
+        // This one never can, and nothing is said.
+        let long = List {
+            text: vec![b' '; PIECE as usize + 1],
+            ..list.clone()
+        };
+        let mut stream = End::new(b"{\"offer\":true}\n");
+        assert_eq!(offer(&long, true, &mut stream), Err(too_large()));
+        assert!(stream.said.lock().unwrap().is_empty());
         let no = "{\"refused\":{\"code\":\"moving\",\"text\":\"No\\u001b.\"}}\n";
         let (code, text) = ("moving".into(), "No.".into());
         assert_eq!(hears(no.as_bytes()), Stop::Refused { code, text });
@@ -1557,7 +1637,7 @@ mod tests {
         let Err(Stop::Refused { code, text }) = fetch(&old, &home, &[], FINE) else {
             panic!("not refused")
         };
-        assert_eq!(code, "unavailable");
+        assert_eq!(code, "no_copy");
         assert!(text.contains("floor/store.db"), "{text}");
         nothing_looks_whole(&old.list.folder(&home));
     }
@@ -1566,9 +1646,11 @@ mod tests {
     fn old_gives_only_what_is_in_the_list() {
         let (dir, _home, old) = world();
         let copy = || old.list.sent.copy.clone();
+        let (again, whole) = (Cell::new(false), Cell::new(true));
         let says = |ask: Fetch| {
             let mut to = End::new(b"");
-            give_piece(&old.list, &old.at, &ask, &mut to, SMALL).unwrap();
+            let gave = give_piece(&old.list, &old.at, (&ask, again.get()), &mut to, SMALL);
+            whole.set(gave.unwrap());
             let said = to.said.lock().unwrap();
             String::from_utf8_lossy(&said).into_owned()
         };
@@ -1598,10 +1680,37 @@ mod tests {
         ] {
             assert!(says(bad).contains("malformed"));
         }
+        // Not whole any more: that is for good.
         let store = old.at.join("floor/store.db");
-        std::fs::rename(&store, dir.path().join("elsewhere")).unwrap();
-        symlink(dir.path().join("elsewhere"), &store).unwrap();
-        assert!(says(good).contains("unavailable"));
+        let elsewhere = dir.path().join("elsewhere");
+        let no_copy = |why: &str| {
+            let said = says(good.clone());
+            assert!(said.contains("\"no_copy\"") && said.contains(why), "{said}");
+            assert!(!whole.get());
+            // After `given`, Old makes the same one again.
+            again.set(true);
+            let said = says(good.clone());
+            assert!(
+                said.contains("\"unavailable\"") && said.contains(why),
+                "{said}"
+            );
+            assert!(!whole.get());
+            again.set(false);
+        };
+        std::fs::rename(&store, &elsewhere).unwrap();
+        no_copy("cannot be read there");
+        symlink(&elsewhere, &store).unwrap();
+        no_copy("cannot be read there");
+        std::fs::remove_file(&store).unwrap();
+        std::fs::write(&store, "short").unwrap();
+        no_copy("has changed there");
+        // This can be over by itself.
+        std::fs::set_permissions(&store, Permissions::from_mode(0o000)).unwrap();
+        assert!(says(good.clone()).contains("\"unavailable\"") && whole.get());
+        std::fs::set_permissions(&store, Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_dir_all(old.at.join("floor")).unwrap();
+        std::fs::write(old.at.join("floor"), "").unwrap();
+        no_copy("cannot be read there");
     }
 
     #[test]
@@ -1640,6 +1749,62 @@ mod tests {
         };
         assert!(matches!(fetch(&old, &home, &[], &step), Err(Stop::Disk(_))));
         assert!(!ready.exists());
+    }
+
+    #[test]
+    fn old_reads_its_own_list_from_the_disk_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (list, at) = (
+            List::new(sent(2, &records()), &TOOLS).unwrap(),
+            dir.path().join("list.json"),
+        );
+        let sum = list.sha256().unwrap();
+        let (id, copy) = (&*list.sent.id, &*list.sent.copy);
+        let read = || List::read(&at, (id, copy), &sum, &TOOLS);
+        // Not there: that is no other list, and no word of the other Mac.
+        assert!(matches!(read(), Err(Stop::Disk(_))));
+        std::fs::write(&at, list.text()).unwrap();
+        assert_eq!(read(), Ok(list.clone()));
+
+        let no = |got: Result<List>, why: &str| match got {
+            Err(Stop::Refused { text, .. }) => assert!(text.ends_with(why), "{text}"),
+            other => panic!("{why}: {other:?}"),
+        };
+        let other = number(9);
+        let another = "is that of another copy";
+        no(List::read(&at, (&other, copy), &sum, &TOOLS), another);
+        no(List::read(&at, (id, &other), &sum, &TOOLS), another);
+        let fewer = List::read(&at, (id, copy), &sum, &TOOLS[1..]);
+        no(fewer, "does not have each tool once");
+        // Cut off, longer, and one changed byte.
+        let text = list.text();
+        let mut changed = text.to_vec();
+        *changed.last_mut().unwrap() ^= 1;
+        for bad in [
+            &text[..text.len() - 1],
+            &[text, b" "].concat(),
+            &changed,
+            b"",
+        ] {
+            std::fs::write(&at, bad).unwrap();
+            no(read(), "is not the one that was offered");
+        }
+        // The right sum, and written in another way.
+        let spaced = [text, b" "].concat();
+        std::fs::write(&at, &spaced).unwrap();
+        let sum = sha256_of(&*spaced).unwrap();
+        no(
+            List::read(&at, (id, copy), &sum, &TOOLS),
+            "is not written as agreed",
+        );
+        // More than ever goes over the link.
+        File::create(&at).unwrap().set_len(PIECE + 1).unwrap();
+        no(read(), "is too large");
+        std::fs::remove_file(&at).unwrap();
+        let real = dir.path().join("real");
+        std::fs::write(&real, text).unwrap();
+        symlink(real, &at).unwrap();
+        assert!(matches!(read(), Err(Stop::Disk(_))));
     }
 
     #[test]
@@ -1845,7 +2010,7 @@ mod tests {
                     let mut from: BufReader<Box<dyn Stream>> =
                         BufReader::new(Box::new(Socket(theirs)));
                     let ask = serde_json::from_value(line(&mut from)["fetch"].clone()).unwrap();
-                    give(&old.list, &old.at, &ask, &mut **from.get_mut()).unwrap();
+                    give(&old.list, &old.at, &ask, false, &mut **from.get_mut()).unwrap();
                 });
                 Ok(Box::new(Socket(ours)))
             };
