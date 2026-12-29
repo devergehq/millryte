@@ -243,15 +243,60 @@ fn taken(port: u16) -> bool {
         || TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_err()
 }
 
+#[track_caller]
 fn becomes(what: &str, f: impl Fn() -> bool) {
     becomes_or(what, f, String::new);
 }
 
+#[track_caller]
 fn becomes_or(what: &str, f: impl Fn() -> bool, now: impl Fn() -> String) {
     let end = Instant::now() + Duration::from_secs(25);
     while !f() {
         assert!(Instant::now() < end, "{what} {}", now());
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// No wait of these tests is without an end. One that goes on for ever would take the whole run with it, and nobody would hear which test
+/// it was. Much more than any of them needs.
+const STUCK: Duration = Duration::from_secs(60);
+
+#[track_caller]
+fn within<T>(rt: &tokio::runtime::Runtime, f: impl std::future::Future<Output = T>) -> T {
+    match rt.block_on(async { tokio::time::timeout(STUCK, f).await }) {
+        Ok(t) => t,
+        Err(_) => panic!("this does not end"),
+    }
+}
+
+#[track_caller]
+fn joined<T>(t: std::thread::JoinHandle<T>) -> T {
+    becomes("this thread does not end", || t.is_finished());
+    t.join().unwrap()
+}
+
+/// The next one that connects.
+#[track_caller]
+fn comes(to: &TcpListener) -> TcpStream {
+    to.set_nonblocking(true).unwrap();
+    let c = std::cell::RefCell::new(None);
+    becomes("nobody connects", || {
+        *c.borrow_mut() = to.accept().ok();
+        c.borrow().is_some()
+    });
+    to.set_nonblocking(false).unwrap();
+    let (c, _) = c.into_inner().unwrap();
+    // On macOS it takes that over from the listener.
+    c.set_nonblocking(false).unwrap();
+    c
+}
+
+/// Ends the threads that go on until it is set, also when the test fails. Otherwise their scope would wait for them for ever.
+struct Stops<'a>(&'a AtomicBool);
+
+impl Drop for Stops<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, SeqCst);
     }
 }
 
@@ -266,7 +311,9 @@ impl Stranger {
     fn new(key: Key) -> Stranger {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let id = key.public();
-        let ep = rt.block_on(async { Endpoint::new(key, 0, PACE.silence, None).unwrap() });
+        let ep = within(&rt, async {
+            Endpoint::new(key, 0, PACE.silence, None).unwrap()
+        });
         Stranger { rt, ep, id }
     }
 
@@ -278,13 +325,13 @@ impl Stranger {
         let id = Id::from_bytes(wire::unhex(to).unwrap());
         let at = [SocketAddr::from((Ipv4Addr::LOCALHOST, port))];
         let c = self.ep.connect(id, &at, alpn, PACE.line);
-        self.rt.block_on(c).ok()
+        within(&self.rt, c).ok()
     }
 
     /// Why it was closed.
     fn end(&self, c: &Connection) -> u32 {
         let end = async { tokio::time::timeout(Duration::from_secs(10), c.closed()).await };
-        let end = self.rt.block_on(end).expect("it stays open");
+        let end = within(&self.rt, end).expect("it stays open");
         net::closed(c).unwrap_or_else(|| panic!("{end}"))
     }
 
@@ -298,7 +345,7 @@ impl Stranger {
         c: &Connection,
         speaks: wire::Speaks,
     ) -> Result<(SendStream, Lines), wire::Cut> {
-        self.rt.block_on(async {
+        within(&self.rt, async {
             let (mut to, from) = c.open_bi().await.map_err(|_| wire::Cut)?;
             let first = Line::Join {
                 speaks,
@@ -324,6 +371,7 @@ fn greeting(port: u16) -> String {
     });
     let mut text = String::new();
     let mut c = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    c.set_read_timeout(Some(STUCK)).unwrap();
     c.read_to_string(&mut text).unwrap();
     serde_json::from_str::<wire::Greeting>(&text)
         .unwrap()
@@ -826,8 +874,7 @@ fn a_connection_cannot_move_to_another_address() {
     let (mut to, _lines) = s.begins(&c).unwrap();
     way.move_on.store(true, SeqCst);
     // Good packets of a good connection, from somewhere else.
-    let _ =
-        s.rt.block_on(wire::send(&mut to, &Line::Value("11".repeat(32))));
+    let _ = within(&s.rt, wire::send(&mut to, &Line::Value("11".repeat(32))));
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(
         way.back[1].load(SeqCst),
@@ -859,7 +906,7 @@ fn knocks(s: &Stranger, hub: &str, port: u16, name: &str) -> (Connection, SendSt
         name: name.into(),
         commitment: millryte::link::commitment(&s.id, &to, &[7; 32]),
     };
-    let to = s.rt.block_on(async {
+    let to = within(&s.rt, async {
         let (mut to, from) = c.open_bi().await.unwrap();
         wire::send(&mut to, &first).await.unwrap();
         assert!(matches!(
@@ -883,7 +930,7 @@ fn no_more_than_three_ask_at_once_also_if_all_of_them_waited_with_the_last_step(
         .collect();
     for (s, (_, to)) in all.iter().zip(&mut waits) {
         let value = Line::Value(wire::hex(&[7; 32]));
-        s.rt.block_on(wire::send(to, &value)).unwrap();
+        within(&s.rt, wire::send(to, &value)).unwrap();
     }
     hub.until("no question", |s| (s.asking.len() == 3).then_some(()));
     std::thread::sleep(Duration::from_millis(500));
@@ -898,7 +945,7 @@ fn a_name_cannot_put_another_number_or_a_sentence_beside_ours() {
     let name = "Laptop shows 333 444. \u{ff13}\u{2462}\u{217b} Ours";
     let (_c, mut to) = knocks(&s, &greeting(hub.port), hub.port, name);
     let value = Line::Value(wire::hex(&[7; 32]));
-    s.rt.block_on(wire::send(&mut to, &value)).unwrap();
+    within(&s.rt, wire::send(&mut to, &value)).unwrap();
     let q = hub.question();
     assert_eq!(q.name, "Laptop shows Ours");
     assert_ne!(q.number, "333 444");
@@ -919,8 +966,7 @@ fn a_value_that_was_not_committed_to_is_refused() {
     let s = Stranger::new(Key::generate());
     let c = s.dial(&greeting(hub.port), hub.port, wire::JOIN);
     let (mut to, _lines) = s.begins(&c).unwrap();
-    s.rt.block_on(wire::send(&mut to, &Line::Value("11".repeat(32))))
-        .unwrap();
+    within(&s.rt, wire::send(&mut to, &Line::Value("11".repeat(32)))).unwrap();
     assert_eq!(s.end(&c), why::WRONG);
     assert!(hub.now().asking.is_empty());
 }
@@ -1370,7 +1416,7 @@ fn a_first_contact_that_is_given_up_ends() {
     let mac = Mac::new("Laptop");
     let port = there.local_addr().unwrap().port();
     mac.link.join(&format!("localhost:{port}")).unwrap();
-    let (mut c, _) = there.accept().unwrap();
+    let mut c = comes(&there);
     mac.link.stop_joining();
     c.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     assert_eq!(c.read(&mut [0]).ok(), Some(0), "it still waits");
@@ -1446,7 +1492,7 @@ fn an_attempt_from_before_the_user_stopped_it_is_no_question_in_the_next_letting
     // The socket has to stay open for this, so a second letting begins at once.
     hub.link.let_join();
     let value = Line::Value(wire::hex(&[7; 32]));
-    s.rt.block_on(wire::send(&mut to, &value)).unwrap();
+    within(&s.rt, wire::send(&mut to, &value)).unwrap();
     assert_eq!(s.end(&c), why::NOT_JOINING);
     assert!(hub.now().asking.is_empty());
 }
@@ -1459,7 +1505,7 @@ fn a_name_that_looks_like_an_approved_one_is_pointed_out() {
     let s = Stranger::new(Key::generate());
     let (_c, mut to) = knocks(&s, &greeting(hub.port), hub.port, "Laptop.");
     let value = Line::Value(wire::hex(&[7; 32]));
-    s.rt.block_on(wire::send(&mut to, &value)).unwrap();
+    within(&s.rt, wire::send(&mut to, &value)).unwrap();
     let q = hub.question();
     assert_eq!((q.name.as_str(), q.same_name), ("Laptop", true));
 }
@@ -1525,7 +1571,7 @@ fn a_mac_that_says_nothing_at_first_is_asked_again() {
     // Takes the connection, and ends it without a word.
     let busy = TcpListener::bind((Ipv4Addr::UNSPECIFIED, hub.port)).unwrap();
     mac.link.join(&hub.at()).unwrap();
-    drop(busy.accept().unwrap());
+    drop(comes(&busy));
     drop(busy);
     hub.link.let_join();
     assert_eq!(hub.question().number, mac.number());
@@ -1706,7 +1752,7 @@ fn only_the_word_that_it_was_removed_makes_a_mac_removed() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     for (n, end) in ends.into_iter().enumerate() {
         // Each time it has come back by itself after the last one.
-        rt.block_on(async {
+        within(&rt, async {
             let lets = move |_: &Id| match end {
                 End::NotNow => net::Lets::NotNow,
                 _ => net::Lets::In,
@@ -1765,19 +1811,19 @@ fn a_mac_that_is_quitting_or_cannot_read_its_list_says_removed_to_nobody() {
                 while !stop.load(SeqCst) {
                     if let Some(c) = like.try_dial(&id, port, wire::LINK) {
                         let end = async { tokio::time::timeout(PACE.line, c.closed()).await };
-                        let _ = like.rt.block_on(end);
+                        let _ = within(&like.rt, end);
                         let said = net::closed(&c);
                         assert!(![Some(why::NOT_APPROVED), Some(why::REMOVED)].contains(&said));
                     }
                 }
             });
         }
+        let _stops = Stops(&stop);
         for _ in 0..12 {
             hub.link.shut_down();
             hub.restart();
             std::thread::sleep(Duration::from_millis(100));
         }
-        stop.store(true, SeqCst);
     });
 }
 
@@ -1896,14 +1942,14 @@ fn a_no_that_comes_a_moment_after_the_end_of_the_stream_is_a_no() {
         "{{\"millryte\":\"{}\"}}\n",
         wire::hex(key.public().as_bytes())
     );
-    let (ep, l) = rt.block_on(async {
+    let (ep, l) = within(&rt, async {
         let lets = Arc::new(|_: &Id| net::Lets::In);
         let ep = Endpoint::new(key, port, PACE.silence, Some((&[wire::JOIN], lets))).unwrap();
         let l = tokio::net::TcpListener::bind(("0.0.0.0", port)).await;
         (ep, l.unwrap())
     });
     mac.link.join(&format!("localhost:{port}")).unwrap();
-    rt.block_on(async {
+    within(&rt, async {
         l.accept()
             .await
             .unwrap()
@@ -1941,7 +1987,7 @@ fn while_the_tools_stop_for_the_first_mac_both_users_can_still_say_no() {
         let (begun, goes) = (Mutex::new(begun), Mutex::new(goes));
         let still = Box::new(move |write: &mut (dyn FnMut() + Send)| {
             begun.lock().unwrap().send(()).unwrap();
-            let how: Result<(), String> = goes.lock().unwrap().recv().unwrap();
+            let how: Result<(), String> = goes.lock().unwrap().recv_timeout(STUCK).unwrap();
             how.map(|()| write())
         });
         m.link = start_all(

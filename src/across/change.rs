@@ -249,6 +249,19 @@ mod tests {
     const DONE: &str =
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
 
+    /// Not at the first look: a program that another test starts at this moment has a copy of the open file for an instant.
+    fn gets(mut lock: Lock) -> bool {
+        let end = Instant::now() + Duration::from_secs(5);
+        while let Err(l) = lock.try_alone() {
+            if Instant::now() > end {
+                return false;
+            }
+            lock = l;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
     /// Whether it may sign off, and whether it was removed.
     struct Laptop(AtomicBool, AtomicBool);
 
@@ -619,7 +632,7 @@ mod tests {
         let known = json!({ "number": number_of(1), "state": "ended", "status": 200 });
         assert_eq!(p.asks(1), known);
         assert!(made.try_recv().is_err());
-        assert!(lock.try_alone().is_ok());
+        assert!(gets(lock));
     }
 
     /// Of those that run, one Mac may have 50.
@@ -972,7 +985,7 @@ mod tests {
         made.recv_timeout(LONG).unwrap();
         // And an update does not wait for it.
         let lock = Lock::open(&p.records.runner.home).unwrap();
-        assert!(lock.try_alone().is_ok());
+        assert!(gets(lock));
         assert_eq!(p.say(&close(1), CLOSE).0, known);
         drop(go);
         assert!(made.try_recv().is_err());

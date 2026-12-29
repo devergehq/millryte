@@ -101,6 +101,16 @@ fn free(home: &Path) -> bool {
     Lock::open(home).unwrap().try_alone().is_ok()
 }
 
+/// A program that another test starts at this moment has a copy of the open file for an instant.
+#[track_caller]
+fn becomes_free(home: &Path) {
+    let end = Instant::now() + S(5);
+    while !free(home) {
+        assert!(Instant::now() < end, "the lock is held");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn the_lock_goes_over_and_stays_when_the_app_is_gone() {
     // Also with a lock that is open for reading only, as in a sandbox that may not write there.
@@ -126,11 +136,7 @@ fn the_lock_goes_over_and_stays_when_the_app_is_gone() {
         assert!(!free(w.home()), "read only: {read_only}");
         // And the helper: then it is free.
         w.jobs.remove(ME).unwrap();
-        let end = Instant::now() + S(5);
-        while !free(w.home()) {
-            assert!(Instant::now() < end);
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        becomes_free(w.home());
     }
 }
 
@@ -144,7 +150,7 @@ fn without_a_store_that_changes_there_is_no_lock() {
         std::fs::read_to_string(w.home().join("got")).unwrap(),
         "none"
     );
-    assert!(free(w.home()));
+    becomes_free(w.home());
 }
 
 #[test]
