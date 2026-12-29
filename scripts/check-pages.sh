@@ -10,7 +10,8 @@ OURS="$(cd "$(dirname "$0")/.." && pwd)/resources/mac-commands.txt" THEIRS="$2/d
 [[ -f "$THEIRS" ]] || { echo "$1: docs/page-changes.txt is missing in this commit" >&2; exit 1; }
 awk -v tool="$1" '
   function same(line) { gsub(/\{[^{}\/]*\}/, "{}", line); return line }
-  FNR == NR { if (($1 == "free" || $1 == "sign-off") && $2 == tool) ours[same($3 " " $4)] = $3 " " $4; next }
+  # By its name, and not by counting lines: if our list were empty, the file of the tool would be taken for it.
+  FILENAME == ARGV[1] { if (($1 == "free" || $1 == "sign-off") && $2 == tool) ours[same($3 " " $4)] = $3 " " $4; next }
   $0 != "" { theirs[same($0)] = 1; if (!(same($0) in ours)) { bad = 1; print tool ": " $0 " is not in resources/mac-commands.txt" } }
   END {
     for (one in ours) if (!(one in theirs)) { bad = 1; print tool ": resources/mac-commands.txt has " ours[one] ", and the tool does not" }

@@ -142,6 +142,8 @@ that "and a tool that does not say what its pages change" stops "rulebook: docs/
 change drafting-desk docs/page-changes.txt "sed -i '' -e 's/{slug}/{name}/'"
 list > "$DIR/list.json"
 that "but not another name for a part of a path" build "$DIR/list.json"; undo
+mkdir -p "$DIR/none/scripts" "$DIR/none/resources"; cp "$ROOT/scripts/check-pages.sh" "$DIR/none/scripts/"; : > "$DIR/none/resources/mac-commands.txt"
+that "with nothing on our list, every change of a page stops it" eval '! "$DIR/none/scripts/check-pages.sh" floor "$R/floor" 2> "$DIR/said" && grep -qF "floor: POST /reopen is not in resources/mac-commands.txt" "$DIR/said"'
 change floor Cargo.lock "sed -i '' -e 's/3.0.0/2.9.9/'"
 that "and so does one of cargo" stops "floor cannot be built"; undo
 change drafting-desk web/package.json "sed -i '' -e 's/\"private\"/\"pnpm\": { \"onlyBuiltDependencies\": [\"nosy\"] }, \"private\"/'"
