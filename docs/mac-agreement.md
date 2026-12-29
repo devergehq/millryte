@@ -870,7 +870,7 @@ read  floor who --project=
 write review-desk evidence put --review= --file=<- --artifact= --dir=<@--file:evidence[].file,evidence[].thumb
 ```
 
-Review Desk gets two more with taking a review. They go into the file together with the version of Review Desk that has them. Repeating either changes nothing, so both can be called again after a call whose end is not known:
+Two are for taking a review. Neither needs the right to sign off, because taking is no approval. Repeating either changes nothing, so both can be called again after a call whose end is not known:
 
 ```text
 write review-desk review take --review= --repo= --pr= --head= --title= --ticket= --ledger= --session=
@@ -894,7 +894,7 @@ write review-desk review release --review=
 | `drafting-desk --db` | It names a store by its path |
 | `drafting-desk linear refresh` without `--file`, with `--out` and `--workspace` | It makes a folder on the other Mac and prints commands with that Mac's paths. From a joined Mac: `linear show --area` names the tickets. Get them, and record them with `linear refresh --file` |
 
-**What runs with the other Mac's means.** `review-desk post` and `harvest` use `gh` and `git` there, with the login of that Mac. The rulebook starts the
+**What runs with the other Mac's means.** `review-desk post`, the agent tool `review_post` and `harvest` use `gh` and `git` there, with the login of that Mac. The rulebook starts the
 Floor there, and Review Desk the rulebook. `floor freeze`, `thaw`, `notices`, `close` and `reopen` are for the user or on the user's word. They are
 allowed as on the Mac with the records, they hold for all Macs, and they decide nothing that D-2 calls signing off.
 
@@ -904,8 +904,12 @@ allowed as on the Mac with the records, they hold for all Macs, and they decide 
 
 ### Agent tools
 
-`agent-tools.txt` has 44 tools: 19 of the Floor, 9 of the rulebook, 8 of Drafting Desk and 8 of Review Desk. That list was made so that none of
+`agent-tools.txt` has 45 tools: 19 of the Floor, 9 of the rulebook, 8 of Drafting Desk and 9 of Review Desk. That list was made so that none of
 them signs off, answers for the user or changes what the user decided. **They are allowed from a joined Mac.**
+
+`review_post` goes over as a call of that tool, not as the command `review-desk post`, and it has no argument for a go-ahead line. For a Mac without the right
+to sign off, Review Desk posts only what the user has approved, also on the user's own pull request.
+
 A path would be one on the wrong Mac, so no path is sent. The list marks an argument that is one, and the check goes by the mark:
 
 | Mark | What it is | From a joined Mac |

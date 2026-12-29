@@ -581,9 +581,9 @@ mod tests {
     #[test]
     fn the_lists_of_this_app_can_be_read() {
         let l = Lists::built_in();
-        assert_eq!(l.commands.len(), 126);
+        assert_eq!(l.commands.len(), 128);
         assert_eq!(l.pages.len(), 48);
-        assert_eq!(l.agent_tools.len(), 44);
+        assert_eq!(l.agent_tools.len(), 45);
         let refresh = l.command("drafting-desk", "linear refresh").unwrap();
         let needed = Takes::File {
             stdin: false,
