@@ -1265,6 +1265,10 @@ A move has one kind of exchange. Each line but `where` names the move by its `id
 | `{"move":{"where":{}}}` | Third, Old | Where are the records? It names no move, because Third knows none | `{"moved":{"id","name","host"}}`, or `{"here":true}` from a Mac with the role `records`, or refused with `moving` |
 | `{"move":{"id","two":{…}}}`, `pick`, `picked` | See [below](#two-macs-have-records) | | |
 
+- **Whether a stream is about a move is decided by how its first line begins**, before `moving` is said, on both Macs. A Mac looks at the first 64 bytes at most, and for 30 seconds at most. Any other stream goes on whole to where it always goes.
+- **During `open` Old makes sure that it can reach New.** Within the two minutes Old connects to that host, checks New's key, and closes the connection again. It tries until one connection gets through, because the user may still have to answer macOS. If none does, the move does not begin, nothing has been held, and the menu says which Mac could not be reached and that macOS may have asked.
+- **`checked` brings at most 64 MB**, as any exchange. More is refused with `too_large`. With an empty `wrong` and `bytes` 0 it is refused with `malformed`, because then nothing was checked.
+- **One Mac may have 16 lines about a move at once here**, and all Macs together 64. The next one is refused with `unavailable`.
 - **Each line counts only from the Mac that it can come from in this move**, by the key of its connection. Any other is refused with `not_allowed`, and hears nothing about the move. A Mac that is not approved gets no connection, as always.
 - **A Mac with the role `records` or `stopped` never takes an `offer` or a `given`**, and a joined one takes them only from the Mac that it has joined. So no old copy can come over records that are in use.
 - **`no_copy` means: this Mac does not have this copy whole.** It is a refusal, and never the same as `{"given":false}`.
@@ -1279,15 +1283,17 @@ A move has one kind of exchange. Each line but `where` names the move by its `id
 - **While New's own old records are not all set aside**, it refuses the `offer` of the copy that decides, `still` and `given` with `unavailable`.
 - **The answer to `how` is one word with an object**, `{"how":{"<word>":{…}}}`. It is empty for `open`, `over`, `taken_back`, `taking`, `gave_up` and `unknown`. The others are `{"waiting":{"copy"}}`, `{"given":{"copy","macs":[{"id","name","sign_off"}],"done"}}`, `{"done":{"tools":[{"tool","wrong"}],"macs":["<id>"]}}` and `{"moved":{"id","name","host"}}`. `wrong` is `null` for a tool that runs as it should.
 - **One Mac that is not approved gets a connection all the same:** the one that New took these records from, if the user on New has taken it off the list. It may ask `how` about this one move, and nothing else on that connection. For all else it is an unknown Mac, with the same limits on how often it may ask. It hears `done` with both lists empty. Otherwise it would wait for good.
+- **New connects to such an Old by itself, and also to one whose move it gave up**, at the host that its own line names. Otherwise nothing would connect the two: New may not listen at all. Each may ask `how` there, and nothing else. The hello of that connection names no tools. It is not made to the Mac that New has joined, because the usual connection is there.
 - **`fetch` gives out only the files of the list, by number, only to New, and only while the move is open or given.** Neither Mac sends a path that the other one opens. The names in the list follow [the rules for a `name`](#6-files), and New refuses the whole list over one that does not.
 - **A file larger than 64 MB is fetched in pieces**, so [the limit for one exchange](#1-a-call-and-its-answer) stays. After a break New goes on at the byte it has. It keeps a file only if its SHA-256 is the one in the list. If nothing arrives for 30 seconds, it asks again.
-- Old and New must have the same version of Millryte, and so the same tools. Third can be older: it answers and asks what it knows, and gets `moving` until it is updated. **So `link` stays 1.**
+- Old and New must have the same version of Millryte, and so the same tools. **That is looked at only for `open`**, on both Macs, and refused with `versions`. Any later line counts whatever the versions are: otherwise nobody would get the records after an update in the middle of a move. Third can be older: it answers and asks what it knows, and gets `moving` until it is updated. **So `link` stays 1.**
 
 ### A copy and its check
 
 **The list has everything that moves:** for each tool the store, the files beside it, the rows of each table, and what the running tool says in `/health`, and `calls.db` in the same way. Each file has its size and its SHA-256.
 
 - **Every copy has a `copy` of its own**, 32 random hexadecimal characters. The trial's and the one that decides are two, also if nothing differs.
+- **What was offered stands beside the copy**: `list.json`, the list as it was sent, and `offer.json` with `id`, `copy`, `trial` and `sha256`, written last. Both are on the disk before New counts the copy as offered. If `offer.json` is missing or damaged, the copy counts as the trial's. That is never a reason to delete it. If it cannot be read just then, nobody knows.
 - New writes it to `~/.millryte/incoming/<copy>/`. Before it writes anything there, it takes away the `ready.json` that is there. A file that an earlier copy of the same move has with the same SHA-256 is not fetched again.
 - **New finds its own numbers**, and never repeats Old's: it hashes, counts, checks each store with SQLite, and runs each tool in safe mode on a second copy. Only if nothing differs, and all is on the disk, does it write `ready.json`, with the `copy` and the SHA-256 of the list.
 - **A tool that has no store in the copy has to say that it has none.** No answer, a version, or any row there stops the move. `calls.db` has to be there in every case: without it a call could run twice.
@@ -1320,8 +1326,8 @@ A move has one kind of exchange. Each line but `where` names the move by its `id
 - **While a move is open, neither Mac leaves or joins another one**, and the user is told: "The records are being moved to or from this Mac. Wait until that is done." On Old that is from the line `gives` until `done`. Otherwise `given` would never be said again, and nobody would have the records. On New it is from the `offer` of the copy that decides until step 9. **That holds on New after a restart too**: a whole copy in `incoming` that is not the trial's, without the line `gave_up`, counts as an open move.
 - **Before `takes` there is one way out**, for an Old that is broken: once it could not be reached for ten minutes,
   the user can leave after a question. New first writes the line `gave_up`, then it leaves. **`takes`, `gave_up` and each word about the move are written and said under one lock**, so only one of the two can ever be there, also if `given` arrives while the question is open. If Old comes back in just that moment and hears `{"given":false}`, it takes the records back at once and without a question, because New can never take them. After `takes` there is no way out: the records are New's.
-  - **Once New has left, nothing connects the two, and Old hears nothing.** That is no "never", and neither is a New that is off or refuses Old. Then Old has the way with a question, ["Use the Copy on This Mac…"](#leaving-and-taking-the-records-back), after the same ten minutes. It never waits for New for good.
-  - **The copy stays on New, where it is.** The question before leaving names the place, and the menu goes on naming it: "A copy of Tower's records is in …. Keep it until Tower works with its records again." New has no connection to Old any more and cannot know when that is. So it does not delete the copy by itself, and the user can. If the user joins New to Old again, New asks `how`, and deletes it on `over` or `taken_back`.
+  - **Once New has left, Old hears of it only if New can reach it**, see [above](#what-the-two-macs-say-to-each-other). A silence is no "never", and neither is a New that is off or refuses Old. Then Old has the way with a question, ["Use the Copy on This Mac…"](#leaving-and-taking-the-records-back), after the same ten minutes. It never waits for New for good.
+  - **The copy stays on New, where it is.** The question before leaving names the place, and the menu goes on naming it: "A copy of Tower's records is in …. Keep it until Tower works with its records again." New cannot know when that is. So it does not delete the copy by itself, and the user can. If the user joins New to Old again, New asks `how`, and deletes it on `over` or `taken_back`.
 - **If the disk of New is full after step 6**, it waits, tries again and says so. The records are its own, and nothing is lost.
 
 ### How a move stands
@@ -1450,6 +1456,7 @@ These numbers are a first choice. Nobody has measured them between two real Macs
 | Running calls before a move | 5 minutes | DEV-2006 |
 | Until New has said that it still has the copy | 60 seconds | DEV-2006 |
 | How long New listens for Old before a move | 2 minutes | DEV-2006 |
+| Lines about a move at once, of one Mac and of all together | 16 and 64 | DEV-2006 |
 | Until Old may take the records back, or a stopped Mac may go on alone | 10 minutes without the other one | DEV-2006 |
 | The line of an exchange | 1 MB | DEV-1995 |
 | Streams of one Mac at once, and of all together | 512, and 1,536. The next one is refused as `unavailable` | DEV-1995 |

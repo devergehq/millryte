@@ -1185,13 +1185,16 @@ mod tests {
         );
         assert!(taken(new.port));
         // Whoever else comes is refused, with a key that nobody knows and with one of another Mac.
-        let s = new.link.0.lock();
-        assert_eq!(s.lets(&old.id), crate::link::Lets::In);
-        assert_ne!(s.lets(&"cd".repeat(32)), crate::link::Lets::In);
-        let until = s.awaited.as_ref().unwrap().1;
+        // Nothing is asserted with the lock held: the end of the test needs it.
+        let (its, others, until) = {
+            let s = new.link.0.lock();
+            let until = s.awaited.as_ref().unwrap().1;
+            (s.lets(&old.id), s.lets(&"cd".repeat(32)), until)
+        };
+        assert_eq!(its, crate::link::Lets::In);
+        assert_ne!(others, crate::link::Lets::In);
         let left = until.saturating_sub(crate::link::now());
         assert!(left <= AWAITS && left > AWAITS - SOON, "{left:?}");
-        drop(s);
         // Until the time is over.
         new.link.0.lock().awaited.as_mut().unwrap().1 = Duration::ZERO;
         becomes("it still listens", || !taken(new.port));
@@ -1482,8 +1485,7 @@ mod tests {
             }
             new.line(kind, &old, &[]);
             let new = new.starts(true);
-            let s = new.link.0.lock();
-            let to: Vec<_> = s.tells.keys().cloned().collect();
+            let to: Vec<_> = new.link.0.lock().tells.keys().cloned().collect();
             let want = Vec::from_iter(tells.then(|| old.book.id.clone()));
             assert_eq!(to, want, "{kind}, on the list: {on_list}, joined: {joined}");
         }
@@ -1567,9 +1569,8 @@ mod tests {
             Some(Answer::How(_))
         ));
         assert_eq!(old.no(&new, still()), "not_allowed");
-        let s = old.link.0.lock();
-        let conn = s.up.clone().expect("Old has not connected");
-        drop(s);
+        let conn = old.link.0.lock().up.clone();
+        let conn = conn.expect("Old has not connected");
         let mut s = Quic::new(wait(Some(SOON), conn.open_bi()).unwrap().unwrap());
         s.write_all(b"{\"call\":{}}\n").unwrap();
         s.finish().unwrap();
