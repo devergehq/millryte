@@ -186,7 +186,11 @@ one MIT MIT-LICENSE.txt "$MIT"; that "a text is found under another name" eval '
 one MIT NOTICE "Something to know"; that "a notice is shown, and is not the licence" eval '
   fine && grep -q "Something to know" "$NOTES/Licences.html" && grep -q "^Copyright (c) the authors of one$" "$NOTES/Licences.html"'
 one MIT THIRD_PARTY_NOTICES "From somebody else"; that "also one about others" eval 'fine && grep -q "From somebody else" "$NOTES/Licences.html"'
-for L in "MIT AND (ISC" "MIT AND" "()" "MIT OR" "MIT MIT" "MIT WITH x" "(MIT"; do one "$L" LICENSE "$MIT"; that "\"$L\" is not taken for a licence" says "decided on yet: $L"; done
+for L in "MIT AND (ISC" "MIT AND" "()" "MIT OR" "MIT MIT" "MIT WITH x" "MIT WITH" "WITH MIT" "MIT WITH OR MIT" "MIT WITH OR OR MIT" "MIT OR ISC WITH" "(MIT"; do one "$L" LICENSE "$MIT"; that "\"$L\" is not taken for a licence" says "decided on yet: $L"; done
+one "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT" LICENSE "$MIT"; that "a licence with an exception is passed over for another choice" eval 'fine && row MIT'
+for L in "Apache-2.0 WITH LLVM-exception" "MIT AND Apache-2.0 WITH LLVM-exception" "Apache-2.0 WITH LLVM-exception AND MIT" "(MIT OR GPL-3.0-only WITH x) AND Apache-2.0 WITH y" "Nobody-1.0" "Nobody-1.0 OR Apache-2.0 WITH LLVM-exception"; do
+  one "$L" LICENSE "$MIT $(cat "$ROOT/LICENSE")"; that "\"$L\" leaves no choice that fits" says "decided on yet: $L"
+done
 one "MIT AND (ISC OR GPL-3.0-only)" LICENSE "$MIT for any purpose with or without fee is hereby granted"; that "but one with brackets is read" eval 'fine && row "MIT and ISC"'
 # What is packed into a package.
 one MIT LICENSE "$MIT" '{ "name": "langium", "version": "4.4.0" }'; that "a library packed into another is on the page, with its text" eval '
