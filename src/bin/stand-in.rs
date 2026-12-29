@@ -26,6 +26,7 @@
 //! | `real` | Says in `/health` that it is not in safe mode |
 //! | `rows-of=<id>` | Says in `/health` that rows without a Mac belong to this one, if the start line names a Mac |
 //! | `writes` | Adds a row to its store at each start, also in safe mode |
+//! | `spoils=<path>` | Writes to this file at each start, which is not its own |
 //!
 //! `STAND_IN_APP` is the identifier of the app that may have its sign-in link. Without it, it sends none. A real tool
 //! has the app's name built in, and never takes it from its environment. For the link there are more words:
@@ -235,6 +236,9 @@ fn main() {
     let knows = number("store=").unwrap_or(1) as i64;
     let loses = words.iter().any(|w| w == "loses");
     let writes = words.iter().any(|w| w == "writes");
+    if let Some(at) = words.iter().find_map(|w| w.strip_prefix("spoils=")) {
+        std::fs::write(at, "spoilt").expect("a file to spoil");
+    }
     let again = db
         .as_ref()
         .is_some_and(|d| std::path::Path::new(d).exists());
@@ -481,6 +485,16 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
                 wait,
                 "updating, try again in a moment\n".into(),
             );
+        }
+        // For tests/across.rs: a decision as on Review Desk, noted by the number of its call. It asks for no sign-in.
+        if let Some(place) = std::env::var_os("PLACE").filter(|_| path.starts_with("/api/v1/")) {
+            let from = m.header("millryte-caller").unwrap_or_default();
+            let from: Value = serde_json::from_str(from).unwrap_or_default();
+            let line = format!("{}\n", from["call"].as_str().unwrap_or("none"));
+            let at = std::path::Path::new(&place).join("decided");
+            let f = std::fs::File::options().append(true).create(true).open(at);
+            f.and_then(|mut f| f.write_all(line.as_bytes())).unwrap();
+            return ("204 No Content", String::new(), String::new());
         }
         if path == "/sign-in" && method == "POST" {
             let v: Value = serde_json::from_slice(&m.body).unwrap_or_default();

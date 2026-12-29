@@ -2,8 +2,8 @@
 
 mod budget;
 
-use millryte::config::Config;
-use millryte::moving::{self, Copied, Records};
+use millryte::config::{Config, ToolConfig};
+use millryte::moving::{self, Copied, Ready, Records, Sent};
 use millryte::old_records::{self as old, Place};
 use millryte::update::lock::{Alone, Lock};
 use millryte::update::look::{Looker, Quiet, LIMIT};
@@ -54,6 +54,7 @@ impl World {
         let file = dir.path().join("table.json");
         std::fs::write(&file, table.to_string()).unwrap();
         let config = Config::load(&file).unwrap();
+        fill(&home.join("calls.db"), 7);
         let lock = Lock::open(&home).unwrap().try_alone().unwrap();
 
         std::fs::write(dir.path().join("floor/lessons.json"), "[1]").unwrap();
@@ -135,22 +136,52 @@ impl World {
         all
     }
 
+    /// The four tools, the Floor with these words.
+    fn tools(&self, words: &str) -> Vec<ToolConfig> {
+        let mut tools = self.config.tools.clone();
+        tools[2].env.insert("STAND_IN".into(), words.into());
+        tools
+    }
+
     fn says(&self, words: &str) -> Result<Vec<(String, Says)>, String> {
-        let mut tools = vec![];
-        for t in &self.config.tools {
-            let mut t = t.clone();
-            if t.name == "floor" {
-                t.env.insert("STAND_IN".into(), words.into());
-            }
-            let store = self.at("copy").join(&t.name).join("store.db");
-            tools.push((t, store));
+        let store = |t: &ToolConfig| self.at("copy").join(&t.name).join("store.db");
+        let tools = self
+            .tools(words)
+            .into_iter()
+            .map(|t| (t.clone(), store(&t)));
+        let there: Vec<_> = tools.filter(|(_, s)| s.exists()).collect();
+        on_copies(&self.config.home, &there, NEW, &patience())
+    }
+
+    /// Makes a copy, asks the tools about it, and brings it to where it arrives.
+    fn send(&self) -> Sent {
+        let records = made(&self.copy(&|_| {}).unwrap());
+        let calls = moving::copy_calls(&self.config.home, &self.at("copy")).unwrap();
+        let says = self.says(&format!("rows-of={OLD}")).unwrap();
+        let mut c = std::process::Command::new("/bin/cp");
+        c.arg("-R").arg(self.at("copy")).arg(self.at("arrived"));
+        assert!(c.status().unwrap().success());
+        Sent {
+            id: "move-1".into(),
+            copy: "copy-1".into(),
+            records,
+            calls,
+            says,
         }
-        let patience = Patience {
-            health_wait: Duration::from_secs(10),
-            wrong: Duration::from_secs(1),
-            ..Patience::default()
-        };
-        on_copies(&self.config.home, &tools, NEW, &patience)
+    }
+
+    fn check(&self, sent: &Sent, words: &str) -> Result<Ready, Vec<String>> {
+        let (tools, at) = (self.tools(words), self.at("arrived"));
+        let home = &self.config.home;
+        moving::check_arrived(home, &tools, &self.places(), &at, sent, NEW, &patience())
+    }
+}
+
+fn patience() -> Patience {
+    Patience {
+        health_wait: Duration::from_secs(10),
+        wrong: Duration::from_secs(1),
+        ..Patience::default()
     }
 }
 
@@ -442,4 +473,243 @@ fn each_tool_says_the_same_on_the_copy() {
     // Whatever they did, they did it to a copy of the copy.
     assert_eq!(w.look(), arrived);
     assert!(!w.config.home.join("trial").exists());
+}
+
+#[test]
+fn a_copy_that_was_checked_is_ready_and_no_other_one() {
+    let w = World::new();
+    let before = w.everything();
+    let sent = w.send();
+    let at = w.at("arrived");
+    assert_eq!(moving::ready(&at, &sent), Ok(None));
+    let good = w.check(&sent, &format!("rows-of={OLD}")).unwrap();
+    assert_eq!((&good.records, &good.says), (&sent.records, &sent.says));
+    assert_eq!((&good.calls, good.calls.rows["notes"]), (&sent.calls, 7));
+    assert_eq!(moving::ready(&at, &sent), Ok(Some(good)));
+    assert_eq!(moving::look(&w.places(), &at).unwrap(), sent.records);
+    // The tools never saw the stores in their usual places.
+    assert_eq!(w.everything(), before);
+
+    // Another move, another copy of the same move, and the same name for a copy with something else in it.
+    let mut others = [sent.clone(), sent.clone(), sent.clone()];
+    others[0].id = "move-2".into();
+    others[1].copy = "copy-2".into();
+    others[2].records[0].rows.insert("notes".into(), 4);
+    for other in &others {
+        assert_eq!(moving::ready(&at, other), Ok(None));
+    }
+
+    // Not to be read is not the same as not there.
+    let whole = std::fs::read_to_string(at.join("ready.json")).unwrap();
+    let newer = whole.replacen("\"format\": 1", "\"format\": 2", 1);
+    assert_ne!(newer, whole);
+    for text in ["", "{\"format\":1", &newer] {
+        std::fs::write(at.join("ready.json"), text).unwrap();
+        assert!(moving::ready(&at, &sent).is_err(), "{text}");
+    }
+    moving::not_ready(&at).unwrap();
+    assert_eq!(moving::ready(&at, &sent), Ok(None));
+    moving::not_ready(&at).unwrap();
+}
+
+#[test]
+fn whatever_is_wrong_a_copy_is_not_ready_afterwards() {
+    let w = World::new();
+    let sent = w.send();
+    let (at, good) = (w.at("arrived"), format!("rows-of={OLD}"));
+    let stores = || moving::look(&w.places(), &at).unwrap();
+    // As an earlier check has left it.
+    let earlier = || std::fs::write(at.join("ready.json"), "{}").unwrap();
+    let gone = || !at.join("ready.json").exists() && !at.join("ready.json.new").exists();
+    for words in [
+        "exit=78".to_string(),
+        "failing".into(),
+        format!("rows-of={}", NEW.0),
+        String::new(),
+        format!("{good},loses"),
+        format!("{good},writes"),
+        format!("{good},store=2"),
+        format!("{good},forgets"),
+    ] {
+        earlier();
+        let e = w.check(&sent, &words).unwrap_err();
+        assert!(e.len() == 1 && e[0].starts_with("floor"), "{words}: {e:?}");
+        assert!(gone(), "{words}");
+        assert_eq!(stores(), sent.records, "{words}");
+    }
+
+    let mut less = sent.clone();
+    less.says[1].1.counts.insert("notes".into(), 4);
+    earlier();
+    assert_eq!(w.check(&less, &good).unwrap_err().len(), 1);
+    assert!(gone());
+
+    let places = w.places();
+    let two = &w.tools(&good)[..2];
+    let e = moving::check_arrived(&w.config.home, two, &places, &at, &sent, NEW, &patience());
+    assert_eq!(e.unwrap_err().len(), 2);
+
+    earlier();
+    let picture = "review-desk/evidence-files/run-1/pictures/a.png";
+    std::fs::remove_file(at.join(picture)).unwrap();
+    let e = w.check(&sent, &good).unwrap_err();
+    assert!(e.len() == 1 && e[0].contains("a.png is missing"), "{e:?}");
+    assert!(gone());
+}
+
+/// Both copies have no store then, so they are the same. Only the tool itself can tell.
+#[test]
+fn a_tool_without_a_store_in_the_copy_has_to_say_that_it_has_none() {
+    let w = World::new();
+    std::fs::remove_dir_all(w.at("rulebook")).unwrap();
+    let mut sent = w.send();
+    let good = format!("rows-of={OLD}");
+    assert_eq!(sent.says.len(), 3);
+    let e = w.check(&sent, &good).unwrap_err();
+    assert_eq!(e, ["Nobody has asked rulebook whether it has records"]);
+
+    let rows = sent.says[0].1.clone();
+    let (mut no_rows, mut no_version) = (rows.clone(), rows.clone());
+    no_rows.counts.clear();
+    no_version.version = 0;
+    sent.says.push(("rulebook".into(), rows));
+    for says in [None, Some(no_rows), Some(no_version)] {
+        if let Some(says) = says {
+            sent.says[3].1 = says;
+        }
+        let e = w.check(&sent, &good).unwrap_err();
+        assert_eq!(e, ["rulebook has records, and no store has arrived"]);
+        assert_eq!(moving::ready(&w.at("arrived"), &sent), Ok(None));
+    }
+    sent.says[3].1 = Says::default();
+    w.check(&sent, &good).unwrap();
+}
+
+/// Without them a call could run twice.
+#[test]
+fn the_answers_to_calls_are_checked_like_a_store() {
+    let w = World::new();
+    let (sent, good) = (w.send(), format!("rows-of={OLD}"));
+    let (home, at) = (&w.config.home, w.at("arrived"));
+    let calls = at.join("calls/calls.db");
+    let whole = std::fs::read(&calls).unwrap();
+    // The size and the pages stay as they are, and only the SHA-256 tells.
+    let mut one_byte = whole.clone();
+    let row = one_byte.windows(5).position(|b| b == b"row 3").unwrap();
+    one_byte[row] = b'R';
+    std::fs::write(&calls, one_byte).unwrap();
+    let e = w.check(&sent, &good).unwrap_err();
+    assert!(e.len() == 1 && e[0].contains("calls.db"), "{e:?}");
+
+    for damaged in [&b"this is no store"[..], b""] {
+        std::fs::write(&calls, damaged).unwrap();
+        w.check(&sent, &good).unwrap_err();
+    }
+    std::fs::remove_file(&calls).unwrap();
+    w.check(&sent, &good).unwrap_err();
+    // Nor if the other Mac says that it has none.
+    let mut none = sent.clone();
+    (none.calls.version, none.calls.rows, none.calls.files) = Default::default();
+    let e = w.check(&none, &good).unwrap_err();
+    assert_eq!(e, ["The answers to calls have not arrived"]);
+    assert_eq!(moving::ready(&at, &none), Ok(None));
+    std::fs::write(&calls, whole).unwrap();
+    w.check(&sent, &good).unwrap();
+
+    // The app has it open, with rows that are only in SQLite's log.
+    let open = Connection::open(home.join("calls.db")).unwrap();
+    open.execute_batch("PRAGMA wal_autocheckpoint=0;").unwrap();
+    write(&open, "in the log");
+    let to = w.at("second");
+    std::fs::create_dir(&to).unwrap();
+    assert_eq!(moving::copy_calls(home, &to).unwrap().rows["notes"], 8);
+    assert!(moving::copy_calls(home, &to).is_err());
+    drop(open);
+    std::fs::remove_file(home.join("calls.db")).unwrap();
+    std::fs::remove_dir_all(to.join("calls")).unwrap();
+    assert!(moving::copy_calls(home, &to).is_err());
+    assert!(!to.join("calls").exists());
+}
+
+#[test]
+fn a_copy_that_changes_while_it_is_checked_is_not_ready() {
+    let w = World::new();
+    let (sent, at) = (w.send(), w.at("arrived"));
+    let picture = at.join("review-desk/evidence-files/run-1/pictures/a.png");
+    let words = format!("rows-of={OLD},spoils={}", picture.display());
+    let e = w.check(&sent, &words).unwrap_err();
+    assert_eq!(e, ["The copy has changed while it was checked"]);
+    assert_eq!(moving::ready(&at, &sent), Ok(None));
+}
+
+#[test]
+fn a_check_that_cannot_be_written_down_is_none() {
+    let w = World::new();
+    let (sent, at) = (w.send(), w.at("arrived"));
+    // Nothing can be written where a folder is.
+    std::fs::create_dir(at.join("ready.json.new")).unwrap();
+    let e = w.check(&sent, &format!("rows-of={OLD}")).unwrap_err();
+    assert!(
+        e.len() == 1 && e[0].starts_with("The check could not be written down"),
+        "{e:?}"
+    );
+    assert_eq!(moving::ready(&at, &sent), Ok(None));
+}
+
+#[test]
+fn stores_are_copied_for_the_trial_while_they_are_written_to() {
+    let w = World::new();
+    let open: Vec<Connection> = w
+        .places()
+        .iter()
+        .map(|p| {
+            let c = Connection::open(p.store()).unwrap();
+            let rows = c.query_row("SELECT count(*) FROM notes", [], |r| r.get::<_, i64>(0));
+            assert!(rows.unwrap() > 0);
+            c
+        })
+        .collect();
+    let (stop, wrote) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let floor = w.at("floor/store.db");
+    let all = std::thread::scope(|s| {
+        s.spawn(|| {
+            let c = Connection::open(&floor).unwrap();
+            c.busy_timeout(Duration::from_secs(10)).unwrap();
+            while stop.load(SeqCst) == 0 {
+                write(&c, "at work");
+                wrote.fetch_add(1, SeqCst);
+            }
+        });
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while wrote.load(SeqCst) == 0 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let all = moving::copy_while_used(&w.config.home, &w.places(), &w.at("copy"));
+        stop.store(1, SeqCst);
+        all
+    })
+    .unwrap();
+    drop(open);
+    let rows: Vec<u64> = all.iter().map(|r| r.rows["notes"]).collect();
+    assert_eq!((rows[0], rows[1], rows[3]), (3, 5, 6));
+    let most = 5 + wrote.load(SeqCst) as u64;
+    assert!(rows[2] > 5 && rows[2] <= most, "{rows:?}, at most {most}");
+    let picture = "evidence-files/run-1/pictures/a.png";
+    assert!(all[1].files.contains_key(picture) && all[2].files.contains_key("lessons.json"));
+    assert_eq!(w.look(), all);
+    assert!(!w.at("copy.counting").exists());
+}
+
+/// Its row may be in the copy already, so the file has to come along.
+#[test]
+fn a_file_that_comes_while_its_store_is_copied_is_in_the_copy() {
+    let w = World::new();
+    let new = w.at("review-desk/evidence-files/run-1/b.png");
+    let step = |s: &str| {
+        if s == "review-desk counted" {
+            std::fs::write(&new, "another").unwrap();
+        }
+    };
+    let all = made(&w.copy(&step).unwrap());
+    assert!(all[1].files.contains_key("evidence-files/run-1/b.png"));
 }

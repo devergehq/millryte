@@ -185,8 +185,8 @@ impl<A: Approved + Sync> Records<A> {
             return Err(Refused::new(Code::Malformed, "This is no change on a page"));
         };
         let (tool, at) = self.pages.connect(call.tool())?;
-        let head = asked.head(&at.host, call.caller(), Some(body.bytes().len()));
-        self.check().still(call, begins)?;
+        let caller = self.check().still(call, begins)?;
+        let head = asked.head(&at.host, &caller, Some(body.bytes().len()));
         // From here on it may have been done, whatever goes wrong.
         step("started");
         let until = Instant::now() + self.pages.answers;
@@ -820,6 +820,52 @@ mod tests {
         });
         assert_eq!(p.asks(1)["state"], "never");
         assert!(made.try_recv().is_err(), "the tool has heard something");
+    }
+
+    /// A message is free, and it is no approval. The tool keeps with it whether its Mac may sign off.
+    #[test]
+    fn a_message_that_waits_has_the_right_of_the_moment_when_it_begins() {
+        let (port, made) = answers(DONE);
+        let p = Place::new(port);
+        p.records.macs.0.store(true, SeqCst);
+        let lock = Lock::open(&p.records.runner.home).unwrap();
+        let alone = lock.try_alone().unwrap();
+        let waits = p.open();
+        std::thread::scope(|s| {
+            let message = change(1, "drafting-desk", "/api/sessions/a/messages", "{}");
+            let answer = s.spawn(move || answer_on(waits, &message, "{}"));
+            p.until_noted(1);
+            p.records.macs.0.store(false, SeqCst);
+            drop(alone);
+            assert_eq!(answer.join().unwrap().1, "hello");
+        });
+        let head = made.recv_timeout(LONG).unwrap().0;
+        assert!(head.contains("\"sign_off\":false"), "{head}");
+        assert!(!head.contains("\"sign_off\":true"), "{head}");
+    }
+
+    /// The same for a command: it was noted before the right went, and starts after that.
+    #[test]
+    fn a_command_that_waits_has_the_right_of_the_moment_when_it_starts() {
+        let p = Place::new(0);
+        p.records.macs.0.store(true, SeqCst);
+        let lock = Lock::open(&p.records.runner.home).unwrap();
+        let alone = lock.try_alone().unwrap();
+        let waits = p.open();
+        std::thread::scope(|s| {
+            let says = command(1, "echo $MILLRYTE_CALLER");
+            let answer = s.spawn(move || answer_on(waits, &says, ""));
+            p.until_noted(1);
+            p.records.macs.0.store(false, SeqCst);
+            drop(alone);
+            let (line, out) = answer.join().unwrap();
+            let caller: Value =
+                serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {line} {out}"));
+            assert_eq!(caller["sign_off"], false);
+            // And nothing else has changed.
+            let named = (&caller["session"], &caller["call"], &caller["mac"]);
+            assert_eq!(named, (&json!("a"), &json!(number_of(1)), &json!(LAPTOP)));
+        });
     }
 
     /// At each of the three looks: with its line, once its body is here, and when it begins.

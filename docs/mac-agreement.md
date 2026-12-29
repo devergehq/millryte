@@ -385,7 +385,7 @@ Mac's app puts it behind its own address and opens it. It never shows it, logs i
 - `"fragment":null` says that there is nothing to sign in with: the rulebook has a passphrase, or that Mac may not sign off. For the
   second, **the rulebook is not asked**, because a new set-up link ends the one before. The plain page opens, and nothing is wrong.
 - Anything else, and no answer within 10 seconds of the click: the plain page opens, and the menu says that it was opened without signing
-  in. It is never asked again by itself. A sign-in that got lost ends in its tool after a minute.
+  in. If this Mac has left the other one meanwhile, or joined another, the menu says nothing: the page is not that Mac's any more. It is never asked again by itself. A sign-in that got lost ends in its tool after a minute.
 - Whether that Mac is still approved, and for `setup` may still sign off, is looked at before the tool is asked and again directly before
   the answer goes out.
 - **A second click joins the first while that one's question is open**: one question, and one page. Two could arrive in the other order. A click after
@@ -411,7 +411,7 @@ says it, in one JSON object**, the same for all four tools:
 | `format` | 1 | |
 | `mac`, `mac_name` | The Mac that made the call | **The approved key** of the connection, never the call |
 | `here` | `true`: made on the Mac with the records itself | Millryte |
-| `sign_off` | Whether that Mac may sign off (D-2) | The approved list, read again for every call |
+| `sign_off` | Whether that Mac may sign off (D-2). For a command or an agent tool: at the moment just before it starts | The approved list, read again for every call, and again if it had to wait |
 | `project`, `workspace` | Of the Allele session: the two folder names after `.allele/sessions/` in the agent's folder | The call's `from` |
 | `session` | `ALLELE_SESSION_ID`, or else `CLAUDE_CODE_SESSION_ID` | The call's `from` |
 | `agent` | `FLOOR_AGENT` as `floor`, and `RULEBOOK_AGENT` as `rulebook`. Each tool reads its own, also when the rulebook hands the object on to the Floor | The call's `from` |
@@ -544,14 +544,16 @@ The joined Mac looks at its own copy of the list first, to save a trip and to gi
 - **Every request has a connection of its own** to the tool, with `Connection: close`. Millryte reads one answer from it and closes it.
 - **A `{…}` in the list stands for exactly one part of the path**, compared before anything is decoded. What stands after `?` is not compared, and is passed on.
 - **`unless:<field>`** makes a change a sign-off if its body has this field with anything but `false`. A body that is not one JSON object, or that has the field twice, is refused: the tool could read it in another way.
-- **A sign-off needs a Mac that may sign off** when its number is noted, and again directly before the first byte goes to the tool. That is one step with the look whether the Mac is still approved. Taken away in between, it is refused with `sign_off`, and an `ask` for it says `never`. The tool hears nothing of it.
+- **A sign-off needs a Mac that may sign off** when its number is noted, and again directly before the first byte goes to the tool. That is one step with the look whether the Mac is still approved. Taken away in between, it is refused with `sign_off`, and an `ask` for it says `never`. The tool hears nothing of it. In that same step, `Millryte-Caller` is made anew for every change, so a free message that had to wait carries the name and the right of this moment.
 - **The headers of an answer are held to the same two rules**, on the Mac with the records and again on the joined one, before the browser gets them. The same ones are thrown away, and an answer that breaks a rule is refused as a whole.
 - A tool is asked only while Millryte itself knows that it runs. At any other time its port could be another program's, and a request can hold a sign-in.
 
 **The object can only take rights away.** A tool must hold to this:
 
 - **`sign_off:true` gives nothing.** A page change still needs that page's own sign-in, and the rulebook its passphrase. No command and no agent
-  tool signs off, whatever the object says.
+  tool signs off, whatever the object says. To a command it is the right of the moment just before it starts, which can be some milliseconds old. Only a
+  change on a page is looked at in one step with its start. One command acts on it at all: `review-desk post`, which chooses by it whether a go-ahead gets the
+  weaker label, and never approves anything.
 - **`here:false` with `sign_off` false or missing refuses** every page change that is marked `sign-off`, with `403` and a text that says where
   the right is switched on. The tool refuses this too, not only Millryte. The page shows the same instead of its button.
 
@@ -943,7 +945,7 @@ free      floor POST /close
 sign-off  review-desk POST /api/v1/reviews/{id}/draft/approve
 ```
 
-With taking a review comes `sign-off review-desk POST /api/v1/reviews/{id}/release`, the user's own release.
+With taking a review came `sign-off review-desk POST /api/v1/reviews/{id}/release`, the user's own release.
 
 **A message is free, and it is no approval.** A tool stores the `mac` and the `sign_off` of that moment with each message from a page. If `sign_off` was false, it says so in both
 places: on the page, "from Laptop, no approval", and to the agent, `"mac_name":"Laptop","approval":false` beside the text. An agent must not take
@@ -951,6 +953,7 @@ such a message for a yes, whatever its words are.
 
 *Test.* One that compares the lists with the tools in the bundle, before each release: every command and argument in their `--help`, every agent
 tool, and every page route that is not `GET`. Something new in a tool fails it until it is put on a list or left off by name.
+For the page routes that is `scripts/check-pages.sh`: each tool writes its own down in `docs/page-changes.txt`, and no release is built if one of them and the list differ.
 
 ## 8. Commands that wait
 

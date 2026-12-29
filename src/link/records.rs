@@ -121,14 +121,53 @@ impl Link {
             o.conn.close(code(why::REMOVED), b"removed");
         }
         s.asking.retain(|a| a.id != id);
-        let new = b.clone();
-        if let Err(e) = i.on_disk(s, || keep::save(&i.with.home, &new)) {
-            crate::tell!("millryte: removing a Mac was not saved: {e}");
-            s.unsaved = true;
-            s.wrong = Some(words::removed_not_saved(&gone.name));
-        }
+        s.save_or_warn(
+            i,
+            id,
+            "removing a Mac",
+            words::removed_not_saved(&gone.name),
+        );
         i.news(streams::News::Removed(gone.id));
         i.settle(s);
+    }
+
+    /// The user lets an approved Mac sign off, or no longer. **Only a click in the menu leads here**: no command, no request and no page.
+    /// `approval` is that of the entry which was on the screen. False if it is not on the list any more, and then nothing has changed.
+    ///
+    /// Off counts at once, also if that cannot be saved: then the app goes on trying to, and says so. On counts only once it is saved.
+    /// As with `remove`, this falls between two changes on a page and never into the last look at one. One that the tool has already runs
+    /// to its end.
+    pub fn set_sign_off(&self, id: &str, approval: u64, may: bool) -> bool {
+        let i = &self.0;
+        let _noting = aside(|| i.noting.write().unwrap());
+        let mut s = i.lock();
+        let s = &mut *s;
+        if !s.approved(id) || s.approval(id) != approval {
+            return false;
+        }
+        s.put_away();
+        let name = s.book().and_then(|b| b.macs.iter().find(|m| m.id == id));
+        let name = name.map_or(String::new(), |m| m.name.clone());
+        // Every entry of it, should the file have it twice.
+        let set = |b: &mut keep::Book| {
+            let its = b.macs.iter_mut().filter(|m| m.id == id);
+            its.for_each(|m| m.sign_off = may);
+        };
+        if may {
+            match s.keep_or_find(i, set) {
+                Ok(()) => s.no_warning(id),
+                Err(e) => s.wrong = Some(words::may_not_yet(&name, &e.to_string())),
+            }
+        } else if let Mode::Known(b, _) = &mut s.mode {
+            set(b);
+            s.save_or_warn(
+                i,
+                id,
+                "that a Mac may not sign off",
+                words::may_not_unsaved(&name),
+            );
+        }
+        true
     }
 }
 
@@ -384,29 +423,18 @@ impl Inner {
             sign_off: false,
             more: serde_json::Map::new(),
         };
-        let mut new = None;
-        let saved = s.keep(self, |b| {
+        // Told no by mistake, this Mac would be let in at the next start.
+        let saved = s.keep_or_find(self, |b| {
             b.macs.retain(|m| m.id != mac.id);
             b.macs.push(mac);
-            new = Some(b.clone());
-        });
-        // An error can come after the file has changed. Then this Mac would be told no, and be let in at the next start. Only the very list
-        // that was to be written counts. An older one can have this Mac too, and others that were removed since. While the app ends there
-        // is no new one, and nothing begins again.
-        let saved = saved.or_else(|e| {
-            let there = new.filter(|new| keep::is_saved(&self.with.home, new));
-            match (&mut s.mode, there) {
-                (Mode::Known(b, _), Some(new)) => {
-                    **b = new;
-                    Ok(())
-                }
-                _ => Err(e),
-            }
         });
         // One click lets one Mac join. Those that are on the screen already stay there.
         s.window = None;
         match &saved {
-            Ok(()) => s.approved_by.push((ticket, a.id)),
+            Ok(()) => {
+                s.no_warning(&a.id);
+                s.approved_by.push((ticket, a.id));
+            }
             Err(e) => s.wrong = Some(words::not_begun(&e.to_string())),
         }
         if saved.is_ok() {
@@ -418,9 +446,7 @@ impl Inner {
 
     /// Whether the entry of this Mac is from this question, and not from a later one.
     fn is_by(&self, id: &str, ticket: u64) -> bool {
-        let s = self.lock();
-        let last = s.approved_by.iter().rev().find(|(_, mac)| mac == id);
-        last.is_some_and(|(t, _)| *t == ticket)
+        self.lock().approval(id) == ticket
     }
 
     fn drop_question(self: &Arc<Self>, ticket: u64) {

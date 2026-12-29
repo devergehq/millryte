@@ -79,6 +79,15 @@ pub fn removed_not_saved(name: &str) -> String {
     format!("{name} is cut off, but that could not be saved. Millryte keeps trying. Do not quit it before this message is gone.")
 }
 
+/// It was to be allowed to sign off.
+pub fn may_not_yet(name: &str, why: &str) -> String {
+    format!("{name} may still not sign off, because that could not be saved. The reason: {why}.")
+}
+
+pub fn may_not_unsaved(name: &str) -> String {
+    format!("{name} may not sign off any more, but that could not be saved. Millryte keeps trying. Do not quit it before this message is gone.")
+}
+
 pub fn port_taken(port: u16) -> String {
     format!("Other Macs cannot connect, because another program uses port {port}. Millryte keeps trying.")
 }

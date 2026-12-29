@@ -228,6 +228,10 @@ pub struct Approved {
     pub name: String,
     pub connected: bool,
     pub sign_off: bool,
+    /// Which approval it is on the list by: the ticket of that question, or 0 for one from before the app began. A click is for this one,
+    /// and not for the entry that the same Mac has after it has joined again.
+    #[serde(default)]
+    pub approval: u64,
     /// It connects, and its version does not fit: which Mac to update.
     pub versions: Option<Update>,
 }
@@ -383,8 +387,12 @@ struct State {
     link: LinkState,
     /// The connection to the Mac with the records.
     up: Option<Connection>,
-    /// A Mac was removed, and that is not on the disk yet.
-    unsaved: bool,
+    /// What is so already and not on the disk yet: a Mac was removed, or may not sign off any more. At the next start it would be as before,
+    /// so nothing else takes the place of these sentences until it is saved. Each with the id of its Mac.
+    unsaved: Vec<(String, String)>,
+    /// The last save has not said that all is well, so the app saves again every second. Read back, the file can say what it should, and the
+    /// one before can still return after a power cut.
+    unsure: bool,
     /// Its socket is open. The greeting waits for that, because it tells another Mac to come now.
     hears: watch::Sender<bool>,
     /// Ends what listens, or what keeps this Mac connected.
@@ -474,22 +482,21 @@ impl State {
 
     fn shown(&self) -> Option<LinkStatus> {
         let s = self;
-        if matches!(s.mode, Mode::Normal) && s.joining.is_none() && s.wrong.is_none() {
+        if matches!(s.mode, Mode::Normal) && s.joining.is_none() && s.wrong().is_none() {
             return None;
         }
         let wrong = match &s.mode {
             Mode::Broken(why) => Some(words::broken(why)),
-            _ => {
-                let lasts = s.port_wrong.clone().or(s.not_told.clone());
-                s.wrong.clone().or(lasts)
-            }
+            _ => s.wrong().or(s.port_wrong.clone()).or(s.not_told.clone()),
         };
         let broken = matches!(s.mode, Mode::Broken(_));
         let port_taken = s.port_wrong.is_some();
         let mut now_is = LinkStatus {
             listens: s.listens(),
             wrong,
-            stays: broken || s.unsaved || s.wrong.is_none() && (port_taken || s.not_told.is_some()),
+            stays: broken
+                || !s.unsaved.is_empty()
+                || s.wrong.is_none() && (port_taken || s.not_told.is_some()),
             broken,
             port_taken,
             joining: s.joining.clone(),
@@ -511,6 +518,7 @@ impl State {
                         name: m.name.clone(),
                         connected: open.is_some_and(|o| o.said_hello && o.fits.is_none()),
                         sign_off: m.sign_off,
+                        approval: s.approval(&m.id),
                         versions: open.and_then(|o| o.fits),
                     }
                 })
@@ -530,15 +538,76 @@ impl State {
         self.asking.iter_mut().find(|a| a.shown.ticket == ticket)
     }
 
-    /// Until it is saved, that a removed Mac could come back has to stay there.
+    /// The user has seen it. What is not saved stays: see `unsaved`.
     fn put_away(&mut self) {
-        if !self.unsaved {
-            self.wrong = None;
+        self.wrong = None;
+    }
+
+    /// What is not saved, and behind it the last thing that did not work.
+    fn wrong(&self) -> Option<String> {
+        let unsaved = self.unsaved.iter().map(|(_, warning)| warning);
+        let all: Vec<&str> = unsaved.chain(&self.wrong).map(|w| &**w).collect();
+        (!all.is_empty()).then(|| all.join(" "))
+    }
+
+    /// Writes down what is so already. If that does not work, the app tries again every second, and says `warning` until it has.
+    fn save_or_warn(&mut self, i: &Inner, id: &str, what: &str, warning: String) {
+        let Some(new) = self.book().cloned() else {
+            return;
+        };
+        match i.on_disk(self, || keep::save(&i.with.home, &new)) {
+            Ok(()) => self.all_saved(),
+            Err(e) => {
+                crate::tell!("millryte: {what} was not saved: {e}");
+                self.unsure = true;
+                let warning = (id.to_owned(), warning);
+                if !self.unsaved.contains(&warning) {
+                    self.unsaved.push(warning);
+                }
+            }
         }
+    }
+
+    fn all_saved(&mut self) {
+        self.unsaved.clear();
+        self.unsure = false;
+    }
+
+    /// This Mac is as the user wants it now, so what was said about it before is not true any more. The others' sentences stay.
+    fn no_warning(&mut self, id: &str) {
+        self.unsaved.retain(|(mac, _)| mac != id);
     }
 
     fn is_free(&self) -> bool {
         self.role() == Role::Records && !matches!(self.mode, Mode::Broken(_))
+    }
+
+    /// The ticket of the last question that this Mac was approved by, since the app began.
+    fn approval(&self, id: &str) -> u64 {
+        let last = self.approved_by.iter().rev().find(|(_, mac)| mac == id);
+        last.map_or(0, |(ticket, _)| *ticket)
+    }
+
+    /// Like `keep`, for what the user must not be told wrongly. An error can come after the file has changed, and then the next start
+    /// would do what nobody was told. Only the very list that was to be written counts. An older one can have the same Macs too, and
+    /// others that were removed since. While the app ends there is no new one, and nothing begins again.
+    fn keep_or_find(&mut self, i: &Inner, change: impl FnOnce(&mut Book)) -> std::io::Result<()> {
+        let mut new = None;
+        let saved = self.keep(i, |b| {
+            change(b);
+            new = Some(b.clone());
+        });
+        saved.or_else(|e| {
+            let there = new.filter(|new| keep::is_saved(&i.with.home, new));
+            match (&mut self.mode, there) {
+                (Mode::Known(b, _), Some(new)) => {
+                    **b = new;
+                    self.unsure = true;
+                    Ok(())
+                }
+                _ => Err(e),
+            }
+        })
     }
 
     /// Change what is kept. Nothing has changed if it cannot be saved.
@@ -555,6 +624,8 @@ impl State {
         if let Mode::Known(b, _) = &mut self.mode {
             *b = new;
         }
+        // The whole list is there now.
+        self.all_saved();
         Ok(())
     }
 }
@@ -583,7 +654,8 @@ struct Inner {
     state: Mutex<State>,
     /// Only while something is written to the disk.
     before: Mutex<Option<Before>>,
-    /// Held for reading while a call is noted, and for writing by whoever takes a Mac off the list. Always taken before `state`.
+    /// Held for reading while a call is noted, and for writing by a click that takes a Mac off the list or changes what it may do. A Mac that
+    /// joins again gets a new entry without it: both users have just agreed to that. Always taken before `state`.
     noting: RwLock<()>,
     /// Only once something needs the network.
     runtime: OnceLock<tokio::runtime::Runtime>,
@@ -674,7 +746,8 @@ impl Link {
                 lettings: 0,
                 joins: 0,
                 up: None,
-                unsaved: false,
+                unsaved: vec![],
+                unsure: false,
                 hears: watch::Sender::new(false),
                 stop_greeting: None,
                 open: BTreeMap::new(),
@@ -739,11 +812,11 @@ impl Link {
         self.0.look(State::is_free, |b| b.is_free)
     }
 
-    /// Runs `f` only if this Mac is still approved, and as one step with that: it cannot be removed before `f` has ended. `f` gets its
-    /// name and whether it may sign off. For the number of a call, which has to be noted in that step.
+    /// Runs `f` only if this Mac is still approved, and as one step with that: it cannot be removed, and its right to sign off cannot
+    /// change, before `f` has ended. `f` gets its name and whether it may sign off. For the number of a call, which has to be noted in that step.
     ///
     /// `f` can wait for the disk, so the link's lock is not held meanwhile: the menu and the other Macs go on. `noting` alone keeps the
-    /// step whole, because `remove` waits for it before it looks at the list. A Mac that joins another
+    /// step whole, because `remove` and `set_sign_off` wait for it before they look at the list. A Mac that joins another
     /// one drops its whole list, and has `Calls::before_joining` for that. Several `f` can run at once. That a number is noted only once
     /// is not up to this lock but to whoever notes it.
     ///
@@ -1117,9 +1190,8 @@ async fn each_second(link: std::sync::Weak<Inner>) {
             s.window = None;
         }
         s.asking.retain(|a| a.until > time.all);
-        if s.unsaved && s.keep(&i, |_| {}).is_ok() {
-            s.unsaved = false;
-            s.wrong = None;
+        if s.unsure {
+            let _ = s.keep(&i, |_| {});
         }
         i.settle(s);
     }
@@ -1343,6 +1415,132 @@ mod tests {
         link.shut_down();
     }
 
+    /// The link of a Mac with the records that has let in these: their names, and whether they may sign off. Their ids come with it.
+    fn with_macs(home: &std::path::Path, macs: &[(&str, bool)]) -> (Link, Vec<String>) {
+        let link = Link::start(With {
+            own: None,
+            home: home.into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(BTreeMap::new),
+            calls: None,
+            still: at_once(),
+        });
+        let (mut b, k) = keep::begin(home, "Mac").unwrap();
+        let mac = |(name, sign_off): &(&str, bool)| keep::Mac {
+            id: wire::hex(Key::generate().public().as_bytes()),
+            name: name.to_string(),
+            sign_off: *sign_off,
+            more: Default::default(),
+        };
+        b.macs = macs.iter().map(mac).collect();
+        let ids = b.macs.iter().map(|m| m.id.clone()).collect();
+        keep::save(home, &b).unwrap();
+        link.0.lock().mode = Mode::Known(Box::new(b), k);
+        (link, ids)
+    }
+
+    /// Who may sign off after the next start.
+    fn on_disk(home: &std::path::Path) -> Vec<bool> {
+        match keep::load(home, &|| "Mac".into()).unwrap() {
+            keep::Found::Good(b, _) => b.macs.iter().map(|m| m.sign_off).collect(),
+            _ => panic!("no list"),
+        }
+    }
+
+    /// The disk fails just after the file has changed. What the user is told is what the next start does.
+    #[test]
+    fn a_right_that_was_saved_all_the_same_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, ids) = with_macs(dir.path(), &[("Laptop", false)]);
+        for may in [true, false] {
+            keep::fails::NEXT.set(true);
+            assert!(link.set_sign_off(&ids[0], 0, may));
+            assert!(!keep::fails::NEXT.get(), "nothing failed");
+            let now = link.while_approved(&ids[0], |m| m.sign_off);
+            assert_eq!((now, on_disk(dir.path())), (Some(may), vec![may]));
+        }
+        link.shut_down();
+    }
+
+    /// The file has changed, and the disk has not said that it stays so. That is enough for the click, and not for what was not saved before.
+    #[test]
+    fn only_a_save_without_an_error_ends_the_warning_about_another_mac() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, ids) = with_macs(dir.path(), &[("Laptop", true), ("Tower", false)]);
+        // Held all the time: the app saves again every second.
+        let mut s = link.0.lock();
+        let full = dir.path().join("mac.json.new");
+        std::fs::create_dir(&full).unwrap();
+        s.save_or_warn(&link.0, &ids[0], "a test", "Laptop's".into());
+        std::fs::remove_dir(&full).unwrap();
+        let on = |b: &mut Book| b.macs[1].sign_off = true;
+        keep::fails::NEXT.set(true);
+        s.keep_or_find(&link.0, on).unwrap();
+        assert!(!keep::fails::NEXT.get(), "nothing failed");
+        s.no_warning(&ids[1]);
+        assert_eq!(on_disk(dir.path()), [true, true]);
+        assert_eq!(s.wrong().as_deref(), Some("Laptop's"));
+        s.keep(&link.0, |_| {}).unwrap();
+        assert_eq!((s.wrong(), s.unsure), (None, false));
+
+        // Nothing had failed before.
+        keep::fails::NEXT.set(true);
+        s.keep_or_find(&link.0, |b| b.macs[1].sign_off = false)
+            .unwrap();
+        assert!(s.unsure, "nobody saves again");
+        drop(s);
+        // What looks every second begins with the first task of the link.
+        link.0.spawn(async {});
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while link.0.lock().unsure {
+            assert!(std::time::Instant::now() < until, "it is not saved again");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        link.shut_down();
+    }
+
+    /// It left while this Mac could not be reached, so its entry was still here.
+    #[test]
+    fn a_mac_that_joins_again_does_not_keep_its_right() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, ids) = with_macs(dir.path(), &[("Laptop", true)]);
+        asks(&link, &ids[0]);
+        link.0.on_list(1).unwrap();
+        let now = link.while_approved(&ids[0], |m| m.sign_off);
+        assert_eq!((now, on_disk(dir.path())), (Some(false), vec![false]));
+        // A click that was for the entry before.
+        assert!(!link.set_sign_off(&ids[0], 0, true));
+        assert!(link.set_sign_off(&ids[0], 1, true));
+        link.shut_down();
+    }
+
+    #[test]
+    fn two_switches_at_once_both_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, ids) = with_macs(dir.path(), &[("Laptop", false), ("Tower", true)]);
+        std::thread::scope(|s| {
+            for (id, ends) in ids.iter().zip([true, false]) {
+                let link = &link;
+                s.spawn(move || {
+                    for n in 0..20 {
+                        assert!(link.set_sign_off(id, 0, (n % 2 == 1) == ends));
+                    }
+                });
+            }
+        });
+        let may = |id| link.while_approved(id, |m| m.sign_off).unwrap();
+        let now: Vec<_> = ids.iter().map(|id| may(id)).collect();
+        assert_eq!(
+            (now, on_disk(dir.path())),
+            (vec![true, false], vec![true, false])
+        );
+        link.shut_down();
+    }
+
     /// Only the very list that was to be written counts. An older one can have the same Mac on it.
     #[test]
     fn an_older_list_on_the_disk_lets_nobody_in_again() {
@@ -1381,7 +1579,7 @@ mod tests {
         asks(&link, &stays);
         assert_eq!(link.0.on_list(1), Err(wire::why::NOT_SAVED));
         assert_eq!(link.0.lock().lets(&gone), Lets::NotApproved);
-        assert!(link.0.lock().unsaved);
+        assert!(!link.0.lock().unsaved.is_empty());
 
         // The app ends. The file has this Mac, and nothing begins again.
         link.shut_down();

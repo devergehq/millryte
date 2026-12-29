@@ -468,6 +468,29 @@ mod tests {
         );
     }
 
+    /// Before an update, for one. What a tool has made by then goes nowhere.
+    #[test]
+    fn a_mac_that_stops_answering_while_the_tool_makes_one_gives_none() {
+        let (_dir, r) = runner();
+        let r = Arc::new(r);
+        let laptop = Laptop(Arc::new((AtomicBool::new(true), AtomicBool::new(true))));
+        let its = r.clone();
+        let site = Tools(Box::new(move |_, tool| {
+            its.give_answers(false);
+            Ok(Secret::of(tool, "sign-in=THE-SECRET"))
+        }));
+        let records = Records::new(r, laptop, TOWER.into()).showing(Some(Arc::new(site)));
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        ours.write_all(b"{\"sign_in\":{\"tool\":\"floor\"}}\n")
+            .unwrap();
+        ours.shutdown(std::net::Shutdown::Write).unwrap();
+        records.serve(LAPTOP, 1, Box::new(Socket(theirs)));
+        let mut said = String::new();
+        ours.read_to_string(&mut said).unwrap();
+        assert!(said.starts_with("{\"refused\":"), "{said}");
+        assert!(!said.contains("SECRET"), "{said}");
+    }
+
     #[test]
     fn nobody_waits_longer_than_the_click() {
         let start = Instant::now();
