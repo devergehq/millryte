@@ -512,7 +512,8 @@ mod tests {
         let (s, c) = pair(&server, &client, a.public()).await;
         assert!(s.is_none());
         let c = c.unwrap();
-        c.closed().await;
+        let end = tokio::time::timeout(2 * SILENCE, c.closed()).await;
+        end.expect("it stays open");
         assert_eq!(closed(&c), Some(wire::why::NOT_APPROVED));
     }
 
@@ -585,7 +586,9 @@ mod tests {
             let c = c.into_0rtt().err();
             let c = c.unwrap_or_else(|| panic!("the {n}. one has a ticket"));
             let take = async { server.accept().await.unwrap().accept().unwrap().await };
-            let (s, c) = tokio::join!(take, c);
+            let both = async { tokio::join!(take, c) };
+            let both = tokio::time::timeout(2 * SILENCE, both).await;
+            let (s, c) = both.expect("the two do not connect");
             let (s, _c) = (s.unwrap(), c.unwrap());
             assert!(id(&s).is_some());
             let checks = checks.load(std::sync::atomic::Ordering::SeqCst);

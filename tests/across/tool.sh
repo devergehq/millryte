@@ -13,4 +13,5 @@ cd "$PLACE" || exit 9
 echo x >> starts
 echo "$MILLRYTE_CALLER" > caller
 for last; do :; done
-eval "$last"
+# It can begin with the name of an option.
+eval -- "$last"
