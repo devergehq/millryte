@@ -274,7 +274,7 @@ fn whoever_answers_hears_of_a_mac_that_vanished_without_a_word() {
     mac.link.shut_down();
     let twin = Stranger::new(mac.key());
     let c = twin.dial(&hub.id(), hub.port, wire::LINK);
-    let streams = twin.rt.block_on(async {
+    let streams = within(&twin.rt, async {
         let (mut to, from) = c.open_bi().await.unwrap();
         let hello = wire::Hello {
             speaks: wire::SPEAKS,
@@ -334,7 +334,7 @@ fn a_read_waits_as_long_as_it_may_and_ends_with_the_connection() {
     std::thread::sleep(Duration::from_millis(100));
     let t = Instant::now();
     hub.link.remove(&mac.id());
-    assert!(hears.join().unwrap());
+    assert!(joined(hears));
     desk.until("listened true");
     assert!(t.elapsed() < Duration::from_secs(5));
     desk.go_on();
@@ -352,7 +352,7 @@ fn each_connection_has_a_number_of_its_own_and_its_end_is_said_once() {
     // One that takes the place of another, which is still there.
     let twin = Stranger::new(mac.key());
     let c = twin.dial(&hub.id(), hub.port, wire::LINK);
-    twin.rt.block_on(async {
+    within(&twin.rt, async {
         let (mut to, from) = c.open_bi().await.unwrap();
         let hello = wire::Hello {
             speaks: wire::SPEAKS,
@@ -548,7 +548,7 @@ fn an_answer_that_ends_with_the_app_still_arrives_whole() {
         slow.read_to_end(&mut all).map(|_| all.len())
     });
     hub.link.shut_down();
-    assert_eq!(reads.join().unwrap().unwrap(), 4 << 20);
+    assert_eq!(joined(reads).unwrap(), 4 << 20);
 }
 
 /// On the way it is lost once, and only somebody who is still there can send it again.
@@ -583,7 +583,7 @@ fn an_answer_that_is_lost_while_the_app_ends_is_sent_again() {
         waits.read_to_string(&mut all).map(|_| all)
     });
     hub.link.shut_down();
-    assert_eq!(reads.join().unwrap().unwrap(), "held\n");
+    assert_eq!(joined(reads).unwrap(), "held\n");
 }
 
 /// The calls get their time, and meanwhile nobody can open again what was closed for them.
@@ -616,7 +616,7 @@ fn while_the_app_ends_calls_are_answered_and_nothing_else_begins() {
     assert!(quits.iter().all(|q| !q.is_finished()));
     goes_on.send(()).unwrap();
     for q in quits {
-        q.join().unwrap();
+        joined(q);
     }
     assert_eq!(desk.count("ending"), 1);
 }
@@ -632,7 +632,7 @@ fn a_joined_mac_that_ends_does_not_leave() {
         says.send(link.leave()).unwrap();
     }));
     mac.link.shut_down();
-    assert!(said.recv().unwrap().is_err());
+    assert!(said.recv_timeout(STUCK).unwrap().is_err());
     assert_eq!(desk.count("role joined=false"), 0);
 }
 
@@ -748,12 +748,12 @@ fn the_menu_does_not_stand_still_while_a_call_is_written_down() {
             std::thread::sleep(Duration::from_secs(2));
         })
     });
-    begins.recv().unwrap();
+    begins.recv_timeout(STUCK).unwrap();
     let t = Instant::now();
     assert!(hub.now().macs[0].connected && !hub.link.handle().joined());
     hub.link.is_free();
     assert!(t.elapsed() < Duration::from_secs(1), "it has waited");
-    assert!(writes.join().unwrap().is_some());
+    assert!(joined(writes).is_some());
 }
 
 #[test]
@@ -772,7 +772,7 @@ fn a_mac_is_removed_only_after_a_call_that_is_being_written_down() {
                 done.store(true, SeqCst);
             })
         });
-        begins.recv().unwrap();
+        begins.recv_timeout(STUCK).unwrap();
         hub.link.remove(&id);
         assert!(done.load(SeqCst), "it has not waited");
     });
