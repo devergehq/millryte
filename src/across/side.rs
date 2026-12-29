@@ -20,7 +20,7 @@ use super::run::{Runner, Tool};
 use super::serve::Records;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Result as Io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -165,6 +165,18 @@ impl Side {
     /// Look again: the role has changed, or a change was given up, or the app starts on a joined Mac.
     pub fn role_changed(&self) {
         self.0.look();
+    }
+
+    /// See `link::Calls::take_in`. Into the one store that is open here, or that is opened for it: a second one would not know of the first's
+    /// calls. **Only while a move is open**: a Mac with its own records in use never takes in those of another one.
+    pub fn take_in(&self, from: &Path) -> Result<(), String> {
+        let _one = self.0.making.lock().unwrap();
+        match (self.0.role)() {
+            Ok(Is::Moving) => {}
+            Ok(_) => return Err("No records are being moved to this Mac".into()),
+            Err(e) => return Err(format!("mac.json cannot be read: {e}")),
+        }
+        self.0.runner()?.calls.take_in(from)
     }
 
     /// The app ends. Returns within `TO_END`, and at once if no call runs.
@@ -766,5 +778,52 @@ mod tests {
         mac.becomes(Is::Joined);
         app.role_changed();
         assert!(!mac.has_answers());
+    }
+
+    /// A copy of the `calls.db` of a Mac that has answered `cake`, as it comes with the records.
+    fn copy_of_cake(old: &Mac) -> PathBuf {
+        says(&old.app().answers(macs()).unwrap(), cake());
+        let copy = old.dir.path().join("copy.db");
+        crate::update::store::copy(&old.home().join("calls.db"), &copy).unwrap();
+        copy
+    }
+
+    #[test]
+    fn answers_that_move_here_are_taken_in_and_given_out_once_this_mac_has_the_records() {
+        let old = Mac::new(records());
+        let copy = copy_of_cake(&old);
+        let mac = Mac::new(Is::Moving);
+        // Killed after it, and once more in the next app, which has opened the store already the second time.
+        mac.app().take_in(&copy).unwrap();
+        let app = mac.app();
+        app.role_changed();
+        for _ in 0..2 {
+            app.take_in(&copy).unwrap();
+        }
+        assert!(app.answers(macs()).is_err());
+        app.role_changed();
+        assert!(mac.gives_cake(), "nothing is removed while they move");
+        mac.becomes(records());
+        app.role_changed();
+        let r = app.answers(macs()).unwrap();
+        assert_eq!(says(&r, ask()).1, "Kuchen\n");
+        // The same call once more.
+        says(&r, cake());
+        assert_eq!(mac.starts(), 0, "it has run on the other Mac");
+    }
+
+    #[test]
+    fn nothing_is_taken_in_without_a_move_or_while_the_app_ends() {
+        let old = Mac::new(records());
+        let copy = copy_of_cake(&old);
+        for is in [Is::Alone, records(), Is::Joined] {
+            let mac = Mac::new(is.clone());
+            assert!(mac.app().take_in(&copy).is_err(), "{is:?}");
+            assert!(!mac.home().join("calls.db").exists(), "{is:?}");
+        }
+        let mac = Mac::new(Is::Moving);
+        let app = mac.app();
+        app.ending();
+        assert!(app.take_in(&copy).unwrap_err().contains("ending"));
     }
 }

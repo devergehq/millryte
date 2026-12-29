@@ -9,6 +9,7 @@ use crate::link::speaks::Between;
 use crate::link::Handle;
 use std::io::{Read, Result, Write};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,6 +72,12 @@ pub trait Calls: Send + Sync {
     /// if nobody has asked for `answers` since the app began. The other Mac waits for this one, so it has seven seconds. After them this Mac does not join, whatever is said then,
     /// and `role_changed` follows once this has returned.
     fn before_joining(&self) -> std::result::Result<(), String>;
+    /// The records are moving to this Mac: the numbers and answers of the Mac that had them go into the ones here, from the copy `from` of its
+    /// `calls.db`. All or nothing, and it can be done again. **Only once this is no error may a folder with records come into its place**, so
+    /// whoever cannot do it has to say so. Never with a lock of the link held, nor the one of `mac.json`: this reads the role.
+    fn take_in(&self, _from: &Path) -> std::result::Result<(), String> {
+        Err("The answers to calls cannot be taken in".into())
+    }
     /// The app ends. **The connections are still there, and new streams are still served**: from here on every call has to be refused, and an
     /// `ask` still has its answer. It waits for this, for six seconds at most, and then for another one until the answers have arrived.
     /// Nothing else is asked for any more, but it can still run, and `removed` can still come. **Whoever hears this stays closed, whatever
