@@ -737,6 +737,17 @@ fn browser_with(
     more: &str,
     body: &str,
 ) -> (u16, String, String) {
+    answer(m, method, path, more, body).expect("an answer")
+}
+
+/// `None`: closed without a byte.
+fn answer(
+    m: &Mac,
+    method: &str,
+    path: &str,
+    more: &str,
+    body: &str,
+) -> Option<(u16, String, String)> {
     let mut c = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, m.tool)).unwrap();
     c.set_read_timeout(Some(LONG)).unwrap();
     let host = format!("floor.localhost:{}", m.tool);
@@ -752,9 +763,12 @@ fn browser_with(
     .unwrap();
     let mut all = String::new();
     c.read_to_string(&mut all).unwrap();
-    let (head, body) = all.split_once("\r\n\r\n").expect("an answer");
+    if all.is_empty() {
+        return None;
+    }
+    let (head, body) = all.split_once("\r\n\r\n").expect("a whole answer");
     let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-    (status, head.into(), body.into())
+    Some((status, head.into(), body.into()))
 }
 
 /// The other one is gone, in the middle of a change on a page, and this Mac joins again: another one.
@@ -762,12 +776,11 @@ fn browser_with(
 fn a_mac_that_joins_another_one_without_leaving_first_shows_the_pages_of_that_one() {
     let _budget = Budget::take(12);
     let (mut hub, new, mac) = (Mac::new(), Mac::new(), Mac::new());
-    let store = |m: &Mac| {
-        let (status, body) = browser(m, "GET", "/health", "");
-        let v: Value = serde_json::from_str(&body).unwrap_or_default();
-        (status == 200).then(|| v["store"]["path"].clone())
+    let store = |health: &str| {
+        let v: Value = serde_json::from_str(health).unwrap();
+        v["store"]["path"].clone()
     };
-    let own = |m: &Mac| Some(json!(m.at("data/store.db")));
+    let own = |m: &Mac| json!(m.at("data/store.db"));
     // Which cookies the tool got, and the one that it gave, as the browser sends it.
     let cookies = |sends: &str| {
         let sends = format!("Cookie: {sends}\r\n");
@@ -779,7 +792,9 @@ fn a_mac_that_joins_another_one_without_leaving_first_shows_the_pages_of_that_on
     };
     mac.joins(&hub);
     mac.until("not elsewhere", |s| s["tools"][0]["state"] == "elsewhere");
-    assert_eq!(store(&mac), own(&hub));
+    let (status, body) = browser(&mac, "GET", "/health", "");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(store(&body), own(&hub));
     let (got, old) = cookies("a=b");
     assert_eq!(got, "none");
     assert!(cookies(&old).0.starts_with("who="));
@@ -798,7 +813,24 @@ fn a_mac_that_joins_another_one_without_leaving_first_shows_the_pages_of_that_on
             s["link"]["joined"]["state"] != "connected"
         });
         mac.asks_to_join(&new);
-        mac.waits_for("not the pages of the new one", || store(&mac) == own(&new));
+        // What comes for the one before while it changes over is closed without a byte, so that nothing of it reaches the new one. Only here
+        // that counts as "not yet".
+        let (end, mut closed) = (Instant::now() + LONG, 0);
+        loop {
+            match answer(&mac, "GET", "/health", "", "") {
+                None => closed += 1,
+                Some((200, _, body)) => {
+                    assert_eq!(store(&body), own(&new), "{body}");
+                    break;
+                }
+                Some(_) => {}
+            }
+            assert!(
+                Instant::now() < end,
+                "not the pages of the new one, and closed {closed} times without an answer"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let (status, said) = change.join().unwrap();
         assert!(
             status == 502 && said.contains("It is not known whether this was done"),
