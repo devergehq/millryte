@@ -1333,7 +1333,7 @@ To `how` there is one word. Old gives it under the same lock that step 6 needs, 
 
 | New says | When | Old, after `given` | Old, after `taken_back` |
 |---|---|---|---|
-| `taking` | It is written, and the role is not | Asks again | [Two Macs have records](#two-macs-have-records) |
+| `taking` | The line `takes` is there, and the role is not written | Asks again | [Two Macs have records](#two-macs-have-records) |
 | `done`, with a result for each tool and the ids of the Macs that have come | A line `takes` is there, and New has the role `records`. For good, also after each restart | Lets go. It shows which Macs have not followed | Two Macs have records |
 | `moved`, with the `id`, `name` and `host` of a fourth Mac | A line `takes` is there, and the records have moved on from New | Follows, as [Third does](#the-others-follow) | Stops as for two Macs with records. [See there](#if-the-records-have-moved-on) |
 | `gave_up` | It is written | Takes the records back | The move is settled |
