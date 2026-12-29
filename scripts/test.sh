@@ -72,7 +72,8 @@ end_programs() {
       for (`/bin/ps -xEww -o pid=,ppid=,command=`) {
         my ($pid, $by, $text) = /^\s*(\d+)\s+(\d+)\s+(.*)/s or next;
         push @{$started{$by}}, $pid;
-        push @found, $pid if $text =~ /\Q$dir\E(?!\w)/;
+        # Not this ps: it has the folder in its environment, too, and there would always be one more.
+        push @found, $pid if $by != $$ && $text =~ /\Q$dir\E(?!\w)/;
       }
       my @end;
       while (defined(my $pid = shift @found)) {
@@ -172,7 +173,12 @@ sort -k1,1 target/test-programs | perl -e '
   exit $failed' && failed= || failed=yes
 
 for f in "$logs"/*.txt; do
-  grep -q '^test result: ok' "$f" || { echo; echo "== $(basename "$f" .txt)"; grep -vE '^test .*(ok|ignored.*)$' "$f" | tail -60; }
+  name=$(basename "$f" .txt)
+  # Also one that ended with 0.
+  why=$(scripts/has-run.sh "$name" "$f") && continue
+  failed=yes
+  if grep -q '^test result: FAILED' "$f"; then why="== $name"; fi
+  echo; echo "$why"; { grep -vE '^test .*(ok|ignored.*)$' "$f" || true; } | tail -60
 done
 total=$(cat "$logs"/*.txt | sed -n 's/^test result: .* \([0-9]*\) passed.*/\1/p' | awk '{s += $1} END {print s + 0}')
 echo

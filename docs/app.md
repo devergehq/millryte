@@ -569,6 +569,8 @@ scripts/check-launchd.sh
 update forces each step onto the disk, and a Mac does only a few hundred of those in a second. GitHub tests on a real disk.
 The tests and the check scripts put their temporary folders where `TMPDIR` says, and remove them at the end. What tests share stays in
 Cargo's `target`, and so does what they said in the last run of `scripts/test.sh`, in `target/test-logs`: one run at a time in a checkout.
+A test program that ends before its tests are over, or runs none, fails the run, also if it ends with 0: `scripts/has-run.sh` looks at what each
+one said, here and on GitHub.
 `scripts/show-update.sh` has its folder in the home folder until `end`, because macOS lets no app in `/tmp` send a notification.
 A real launchd job has a folder of its own, `~/millryte-test-job-file.<name>`, with all that it reads and writes, about 13 MB for
 `--test links`. It is not in `TMPDIR`, because launchd gives a job no access to an external drive, and a program that asks for it brings up a
