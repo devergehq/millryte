@@ -1274,7 +1274,7 @@ A move has one kind of exchange. Each line but `where` names the move by its `id
 - **While New is not free**, it refuses `open`, `offer`, `still` and `given` with `unavailable`: another move is open there, also one in which it gave its records away and has not heard `done`, or its user joins another Mac or leaves. **What New has already written about this move comes first**, also while it is not free: to `given` it says `{"given":true}` after the line `takes`, and `{"given":false}` after the line `gave_up`.
 - **A Mac that is in `macs` twice** counts once, and may sign off only if both entries say so. **What New refuses in the list of `given` it refuses each time, and then nobody gets the records.** So Old reads its own `given` as New will, before step 3, and the move does not go on if that line is too long, an id is none, or a Mac is there twice.
 - **While New's own old records are not all set aside**, it refuses the `offer` of the copy that decides, `still` and `given` with `unavailable`.
-- **The answer to `how` is one word with an object**, `{"how":{"<word>":{…}}}`. It is empty for `open`, `over`, `taken_back`, `taking`, `gave_up` and `unknown`. The others are `{"waiting":{"copy"}}`, `{"given":{"copy","macs":[{"id","name","sign_off"}]}}`, `{"done":{"tools":[{"tool","wrong"}],"macs":["<id>"]}}` and `{"moved":{"id","name","host"}}`. `wrong` is `null` for a tool that runs as it should.
+- **The answer to `how` is one word with an object**, `{"how":{"<word>":{…}}}`. It is empty for `open`, `over`, `taken_back`, `taking`, `gave_up` and `unknown`. The others are `{"waiting":{"copy"}}`, `{"given":{"copy","macs":[{"id","name","sign_off"}],"done"}}`, `{"done":{"tools":[{"tool","wrong"}],"macs":["<id>"]}}` and `{"moved":{"id","name","host"}}`. `wrong` is `null` for a tool that runs as it should.
 - **One Mac that is not approved gets a connection all the same:** the one that New took these records from, if the user on New has taken it off the list. It may ask `how` about this one move, and nothing else on that connection. For all else it is an unknown Mac, with the same limits on how often it may ask. It hears `done` with both lists empty. Otherwise it would wait for good.
 - **`fetch` gives out only the files of the list, by number, only to New, and only while the move is open or given.** Neither Mac sends a path that the other one opens. The names in the list follow [the rules for a `name`](#6-files), and New refuses the whole list over one that does not.
 - **A file larger than 64 MB is fetched in pieces**, so [the limit for one exchange](#1-a-call-and-its-answer) stays. After a break New goes on at the byte it has. It keeps a file only if its SHA-256 is the one in the list. If nothing arrives for 30 seconds, it asks again.
@@ -1329,7 +1329,7 @@ To `how` there is one word. Old gives it under the same lock that step 6 needs, 
 |---|---|---|
 | `open` | The move runs in this app and is not decided. Or `given` is not known to be on the disk yet | Keeps the copy and asks again |
 | `over` | Old has no such move any more | Deletes the copy |
-| `given`, with `copy` and `macs` | Step 6 is written | Writes `takes` |
+| `given`, with `copy` and `macs` | Step 6 is written. `given` has `"done":true` once Old has written the line `done`. If it is missing, Old has not | Writes `takes` |
 | `taken_back` | `taking_back` or `taken_back` is written | Deletes the copy, if it has not written `takes`. Otherwise [two Macs have records](#two-macs-have-records) |
 
 | New says | When | Old, after `given` | Old, after `taken_back` |

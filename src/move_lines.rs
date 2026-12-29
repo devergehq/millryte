@@ -77,6 +77,14 @@ pub struct Given {
 
 // ---------------------------------------------------------------- the answers
 
+/// What Old says to `how` once the records are New's. **Not the line `given`:** that one never has `done`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IsGiven {
+    pub given: Given,
+    /// Old has written its line `done`, so it knows that New has the records. **Missing is "not yet"**, and New asks again.
+    pub done: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
     Open {
@@ -109,7 +117,7 @@ pub enum Word {
     /// Old: there is no such move any more.
     Over,
     /// Old: the records are New's.
-    Given(Given),
+    Given(IsGiven),
     /// New: they are, and it is not finished yet.
     Taking,
     /// New: it has the records and has tried to start the tools.
@@ -287,7 +295,13 @@ impl Word {
         match self {
             Word::Open => json!({ "open": {} }),
             Word::Over => json!({ "over": {} }),
-            Word::Given(g) => json!({ "given": given(g) }),
+            Word::Given(g) => {
+                let mut with = given(&g.given);
+                if g.done {
+                    with["done"] = true.into();
+                }
+                json!({ "given": with })
+            }
             Word::Taking => json!({ "taking": {} }),
             Word::Done(d) => {
                 let one = |t: &Tried| json!({ "tool": t.tool, "wrong": t.wrong.as_deref().map(sentence) });
@@ -509,6 +523,15 @@ impl Word {
         struct Copy {
             copy: String,
         }
+        // `flatten` would read all of it into values first, see `Given::macs`.
+        #[derive(Deserialize)]
+        struct Is {
+            copy: String,
+            #[serde(deserialize_with = "macs")]
+            macs: Vec<Mac>,
+            #[serde(default)]
+            done: bool,
+        }
         /// What stands under the word.
         fn with<'de, T: Deserialize<'de>>(text: &'de [u8]) -> Option<T> {
             let One(_, Object(with)) = under::<One<Object<T>>>("how", text)?;
@@ -519,7 +542,11 @@ impl Word {
         match word.as_str() {
             "open" => empty(Word::Open),
             "over" => empty(Word::Over),
-            "given" => with(text).filter(good).map(Word::Given),
+            "given" => {
+                let Is { copy, macs, done } = with(text)?;
+                let given = Given { copy, macs };
+                good(&given).then_some(Word::Given(IsGiven { given, done }))
+            }
             "taking" => empty(Word::Taking),
             "done" => {
                 let mut done: Done = with(text)?;
@@ -771,7 +798,10 @@ pub fn may(line: &Line, from: &str, standing: &Standing) -> May {
         },
         What::How => how(match at {
             OldOpen { .. } | OldUnsure => Word::Open,
-            OldGiven(g) | OldDone(g) => Word::Given(g.clone()),
+            OldGiven(g) | OldDone(g) => Word::Given(IsGiven {
+                given: g.clone(),
+                done: matches!(at, OldDone(_)),
+            }),
             NewBusy { whole: Some(w) } | NewJoined { whole: Some(w), .. } => Word::Waiting {
                 copy: w.copy.clone(),
             },
@@ -1002,7 +1032,7 @@ mod tests {
                     Answer::How(Word::Done(d)) if d == Done::default() => "bare".into(),
                     Answer::How(word) => {
                         if let Word::Given(g) = &word {
-                            assert_eq!(*g, given_of("2"));
+                            assert_eq!(g.given, given_of("2"));
                         }
                         if let Word::Waiting { copy } = &word {
                             assert_eq!(*copy, n("2"));
@@ -1363,11 +1393,17 @@ mod tests {
 
     // ------------------------------------------------------------ the answers
 
+    fn is_given(done: bool) -> IsGiven {
+        let given = given_of("2");
+        IsGiven { given, done }
+    }
+
     fn every_word() -> Vec<Word> {
         let all = vec![
             Word::Open,
             Word::Over,
-            Word::Given(given_of("2")),
+            Word::Given(is_given(false)),
+            Word::Given(is_given(true)),
             Word::Taking,
             Word::Done(done()),
             Word::GaveUp,
@@ -1426,6 +1462,35 @@ mod tests {
     }
 
     #[test]
+    fn old_says_that_it_is_done_only_to_how_and_only_once_it_has_written_it() {
+        let said = |at| {
+            let other = key("c");
+            match may(&line(What::How), &key("c"), &Standing::Of { other, at }) {
+                May::Say(a) => a.text(),
+                no => panic!("{no:?}"),
+            }
+        };
+        let read = |text: &str| Answer::read(&What::How, text.as_bytes());
+        let is = |done| Some(Answer::How(Word::Given(is_given(done))));
+        // Not yet: the field is missing, and that is how it is read.
+        let not_yet = said(At::OldGiven(given_of("2")));
+        assert!(!not_yet.contains("done"), "{not_yet}");
+        assert_eq!(read(&not_yet), is(false));
+        let done = said(At::OldDone(given_of("2")));
+        assert!(done.contains(r#""done":true"#), "{done}");
+        assert_eq!(read(&done), is(true));
+        let no = done.replace(r#""done":true"#, r#""done":false"#);
+        assert_eq!(read(&no), is(false));
+
+        // The line `given` never has it, and there it means nothing.
+        let given = line(What::Given(given_of("2")));
+        assert!(!given.text().contains("done"));
+        let with = given.text().replace(r#""copy""#, r#""done":true,"copy""#);
+        assert!(with.contains("done"));
+        assert_eq!(Line::read(with.as_bytes()).unwrap(), given);
+    }
+
+    #[test]
     fn what_was_not_agreed_is_a_silence() {
         let [open, _, offer, still, given, fetch, checked, how] =
             <[What; 8]>::try_from(every_line("2")).unwrap();
@@ -1473,6 +1538,10 @@ mod tests {
             ),
             (
                 &how,
+                format!(r#"{{"how":{{"given":{{"copy":"{copy}","macs":[],"done":1}}}}}}"#),
+            ),
+            (
+                &how,
                 format!(r#"{{"how":{{"given":{{"copy":"{copy}","macs":[["{mac}","a",true]]}}}}}}"#),
             ),
             (
@@ -1481,7 +1550,7 @@ mod tests {
                     r#"{{"how":{{"given":{{"copy":"{copy}","macs":[{{"id":"x","name":"a"}}]}}}}}}"#
                 ),
             ),
-        ] as [(&What, String); 32]
+        ] as [(&What, String); 33]
         {
             assert_eq!(Answer::read(to, bad.as_bytes()), None, "{bad}");
         }
