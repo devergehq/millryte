@@ -1040,7 +1040,7 @@ pub(super) mod tests {
         }
 
         fn write(&self, name: &str, text: &str) {
-            std::fs::write(self.dir.path().join(name), text).unwrap();
+            write_whole(self.dir.path(), name, text);
         }
         fn read(&self, name: &str) -> String {
             std::fs::read_to_string(self.dir.path().join(name)).unwrap_or_default()
@@ -1104,6 +1104,13 @@ pub(super) mod tests {
                 std::fs::remove_file(at).unwrap();
             }
         }
+    }
+
+    /// A tool that waits for a file reads it as soon as it is there. So it is never there without its text.
+    fn write_whole(dir: &Path, name: &str, text: &str) {
+        let part = dir.join(format!("{name}.part"));
+        std::fs::write(&part, text).unwrap();
+        std::fs::rename(part, dir.join(name)).unwrap();
     }
 
     fn say(does: &str) -> Value {
@@ -1234,7 +1241,7 @@ pub(super) mod tests {
     #[test]
     fn what_a_killed_app_left_waiting_is_gone_before_anybody_is_answered() {
         let dir = tempfile::tempdir().unwrap();
-        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        let write = |name: &str, text: &str| write_whole(dir.path(), name, text);
         let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap_or_default();
         // It takes a message, whether anybody hears it or not. Without `--wait` it gives out again what a lost call took.
         write(
