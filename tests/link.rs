@@ -481,6 +481,17 @@ fn the_right_to_sign_off_is_for_one_mac_and_one_approval() {
     assert!(!hub.link.set_sign_off(&other.id(), first, true));
     assert!(!hub.link.set_sign_off(&"0".repeat(64), 0, true));
     assert_eq!(may(&hub, &other), Some(false));
+    // The other one, wherever it stands on the list.
+    let second = hub.now().macs;
+    let second = second.iter().find(|m| m.id == other.id()).unwrap().approval;
+    assert!(hub.link.set_sign_off(&other.id(), second, true));
+    assert!(hub.link.set_sign_off(&mac.id(), first, false));
+    assert_eq!(
+        (may(&hub, &mac), may(&hub, &other)),
+        (Some(false), Some(true))
+    );
+    assert!(hub.link.set_sign_off(&other.id(), second, false));
+    assert!(hub.link.set_sign_off(&mac.id(), first, true));
 
     hub.restart();
     assert_eq!(
