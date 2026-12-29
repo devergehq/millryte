@@ -10,6 +10,8 @@ cd "$(dirname "$0")/.."
 
 # What a part takes: files, or tests of a file as <file>:<test>. The rest of such a file is in "rest", too.
 PARTS="update helper rest"
+# The programs that have no test. Any other one that runs none has lost its tests, and nobody would notice.
+EMPTY=" src/bin/millryte src/bin/helper "
 takes() {
   case "$1" in
     update) echo program:killed_at_every_step_it_ends_whole update ;;
@@ -49,7 +51,12 @@ run() { # <name> <program> [<arguments>]
   # Not through a pipe: a program that a test leaves behind would keep it open, and this would wait for that one.
   scripts/within.pl "$LIMIT" "$2" "${@:3}" < /dev/null > "$OUT" 2>&1 || CODE=$?
   cat "$OUT"
-  [[ $CODE != 0 ]] || return 0
+  if [[ $CODE == 0 ]]; then
+    # The second is how tests/settings.rs says it, which is not Rust's own kind of test.
+    [[ "$EMPTY" == *" $1 "* ]] || grep -qE '^running [1-9][0-9]* tests?$|^test [^ ]+ \.\.\. ok$' "$OUT" || {
+      echo "== $1 ran no test. If it has none, name it in EMPTY, at the top of $0."; FAILED+=" $1"; }
+    return 0
+  fi
   FAILED+=" $1"
   [[ $CODE == 124 ]] || return 0
   echo "== $1 was ended after $LIMIT seconds. These tests had not ended, or not begun:"
