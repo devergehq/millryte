@@ -556,8 +556,9 @@ looks for scripts and tests that mount in another way.
 **On GitHub, the same tests are divided over three Macs** by `scripts/test-part.sh`, because most of their time is waiting. In each part one
 file runs after the other. A new file or test is in the part "rest" by itself. If that part gets too slow, name the file in another one, at
 the top of the script. A name that is gone stops the run. A test program that takes more than ten minutes is ended, and the log names the
-tests that had not ended by then. A fourth Mac checks the release scripts, and the lint runs on Linux. All our repositories share the few
-Macs that GitHub gives us, so a fifth would mostly wait. There is no cache: it would save about ten seconds in a build of 40.
+tests that had not ended by then. One that runs no test fails, unless the script names it as one that has none. A
+fourth Mac checks the release scripts, and the lint runs on Linux. All our repositories share the few Macs that GitHub gives us, so a fifth
+would mostly wait. There is no cache: it would save about ten seconds in a build of 40.
 
 While you work, `scripts/test.sh --changed` runs only what your changes can affect, and says what it left out.
 
@@ -792,4 +793,4 @@ The tests in `together::` are about `millryte mcp`, which a launcher up to 0.13.
 Putting the commands on PATH.
 
 Using the tools of another Mac, as [mac-agreement.md](mac-agreement.md) describes it. What passes calls on and answers them is in `src/across/`, and the
-link carries it. The Mac with the records gives out the tools' pages to read (`pages.rs`) and makes changes on them (`change.rs`), and a joined Mac shows them at the usual addresses (`front.rs`). A click in its menu opens them signed in (`sign_in.rs`). What is missing: notices.
+link carries it. The Mac with the records gives out the tools' pages to read (`pages.rs`) and makes changes on them (`change.rs`), and a joined Mac shows them at the usual addresses (`front.rs`). A click in its menu opens them signed in (`sign_in.rs`). What is missing: notices. The part on the Mac with the session is there (`allele.rs`, `notices.rs`), and nothing starts it yet.

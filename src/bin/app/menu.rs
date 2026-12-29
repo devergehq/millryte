@@ -2,7 +2,7 @@
 
 use crate::ask as window;
 use crate::icon;
-use crate::layout::{self, Action, Entry, Mark, Question};
+use crate::layout::{self, Action, Entry, Mark, Question, Step};
 use crate::macs::Click;
 use crate::notify;
 use crate::settings;
@@ -49,8 +49,10 @@ struct Inside {
     shown: RefCell<Vec<Entry>>,
     /// What the icon says now: its description and the word beside it.
     icon: RefCell<(String, &'static str)>,
-    /// An item's tag is a place in this list.
+    /// What a click on an item does. The item's tag is `first` and its place in this list.
     actions: RefCell<Vec<Action>>,
+    /// Higher for each new list, so that no tag is used twice: a click made for an older list finds nothing.
+    first: Cell<isize>,
     /// Tools to open once they run, and until when that is still wanted.
     waiting: RefCell<Vec<layout::Waiting>>,
 }
@@ -79,7 +81,8 @@ define_class!(
         #[unsafe(method(clicked:))]
         fn clicked(&self, sender: &NSMenuItem) {
             let i = self.ivars();
-            let a = i.actions.borrow().get(sender.tag() as usize).cloned();
+            let place = usize::try_from(sender.tag() - i.first.get()).ok();
+            let a = place.and_then(|n| i.actions.borrow().get(n).cloned());
             match a {
                 Some(Action::OpenWhenUp { tool, start }) => {
                     let until = Instant::now() + Duration::from_secs(60);
@@ -458,6 +461,7 @@ impl Menu {
             shown: RefCell::default(),
             icon: RefCell::default(),
             actions: RefCell::default(),
+            first: Cell::new(0),
             waiting: RefCell::default(),
         };
         let this = Self::alloc(mtm).set_ivars(inside);
@@ -516,39 +520,59 @@ impl Menu {
         let want = layout::menu(&now);
         if *i.shown.borrow() != want {
             let mut actions = Vec::new();
-            self.show(&i.menu, &want, &mut actions, mtm);
+            let used = i.actions.borrow().len() as isize;
+            i.first.set(i.first.get() + used);
+            self.show(&i.menu, &i.shown.borrow(), &want, &mut actions, mtm);
             i.actions.replace(actions);
             i.shown.replace(want);
         }
     }
 
-    /// Make a menu show these entries. Items are changed in place, so that an open menu stays open and still.
-    fn show(&self, m: &NSMenu, want: &[Entry], actions: &mut Vec<Action>, mtm: MainThreadMarker) {
-        for (n, e) in want.iter().enumerate() {
-            let n = n as isize;
-            let line = e.label.is_empty();
-            // Asking for an item that is not there ends the app.
-            let old = (n < m.numberOfItems()).then(|| m.itemAtIndex(n)).flatten();
-            let old = old.filter(|o| o.isSeparatorItem() == line);
-            let it = old.unwrap_or_else(|| {
-                let new = if line {
-                    NSMenuItem::separatorItem(mtm)
-                } else {
-                    NSMenuItem::new(mtm)
-                };
-                m.insertItem_atIndex(&new, n);
-                new
-            });
-            if line {
+    /// Make a menu that shows `old` show `want`. What stays is changed in place, so that an open menu stays open and still.
+    fn show(
+        &self,
+        m: &NSMenu,
+        old: &[Entry],
+        want: &[Entry],
+        actions: &mut Vec<Action>,
+        mtm: MainThreadMarker,
+    ) {
+        // Which old entry each item stands for.
+        let mut stand: Vec<Option<&Entry>> = old.iter().map(Some).collect();
+        for step in layout::steps(old, want) {
+            match step {
+                Step::Remove(n) => {
+                    if let Some(it) = m.itemAtIndex(n as isize) {
+                        let_go(&it);
+                    }
+                    m.removeItemAtIndex(n as isize);
+                    stand.remove(n);
+                }
+                Step::Insert(n) => {
+                    let new = if want[n].label.is_empty() {
+                        NSMenuItem::separatorItem(mtm)
+                    } else {
+                        NSMenuItem::new(mtm)
+                    };
+                    m.insertItem_atIndex(&new, n as isize);
+                    stand.insert(n, None);
+                }
+            }
+        }
+        for (n, (e, was)) in want.iter().zip(stand).enumerate() {
+            if e.label.is_empty() {
                 continue;
             }
+            let Some(it) = m.itemAtIndex(n as isize) else {
+                continue;
+            };
             words(&it, &e.label, &e.below);
             it.setImage(e.mark.and_then(symbol).as_deref());
             it.setKeyEquivalent(&NSString::from_str(e.key));
             it.setEnabled(e.action.is_some() || !e.children.is_empty());
             match &e.action {
                 Some(a) => unsafe {
-                    it.setTag(actions.len() as isize);
+                    it.setTag(self.ivars().first.get() + actions.len() as isize);
                     actions.push(a.clone());
                     let me: &AnyObject = self;
                     it.setTarget(Some(me));
@@ -557,6 +581,7 @@ impl Menu {
                 None => unsafe { it.setAction(None) },
             }
             if e.children.is_empty() {
+                let_go_below(&it);
                 it.setSubmenu(None);
             } else {
                 let sub = it.submenu().unwrap_or_else(|| {
@@ -565,11 +590,32 @@ impl Menu {
                     it.setSubmenu(Some(&s));
                     s
                 });
-                self.show(&sub, &e.children, actions, mtm);
+                let was = was.map_or(&[][..], |w| &w.children);
+                self.show(&sub, was, &e.children, actions, mtm);
             }
         }
-        while m.numberOfItems() > want.len() as isize {
-            m.removeItemAtIndex(want.len() as isize);
+    }
+}
+
+/// Before an item goes. A click that still arrives from it does nothing.
+fn let_go(it: &NSMenuItem) {
+    let_go_below(it);
+    // SAFETY: without an action, nothing is called.
+    unsafe { it.setAction(None) };
+}
+
+/// Before an item loses its submenu. If that may be open, it would stay on the screen, and nothing would change its old text any more.
+/// macOS then closes the whole menu.
+fn let_go_below(it: &NSMenuItem) {
+    let Some(sub) = it.submenu() else {
+        return;
+    };
+    if it.isHighlighted() {
+        sub.cancelTracking();
+    }
+    for n in 0..sub.numberOfItems() {
+        if let Some(i) = sub.itemAtIndex(n) {
+            let_go(&i);
         }
     }
 }

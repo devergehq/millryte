@@ -6,7 +6,8 @@ use super::look::{self, Looker};
 use super::store::{self, Problem};
 use super::{CalledOff, Patience, Step};
 use crate::config::{Config, ToolConfig};
-use crate::health::{self, Miss, Store};
+use crate::health::{self, Health, Miss, Store};
+use crate::old_records;
 use crate::ports::{self, Listeners};
 use crate::spawn::{self, Program};
 use crate::{env, AGREEMENT};
@@ -315,8 +316,12 @@ fn one(
             store::copy(real, &copy).map_err(|e| not_now(new, e))
         })
     };
-    let run =
-        |t: &ToolConfig, up: &str| start(t, &copy, at, &a.now.home, path, &a.patience, || step(up));
+    let run = |t: &ToolConfig, up: &str| {
+        let h = start(t, &copy, at, &a.now.home, path, &a.patience, None, || {
+            step(up)
+        })?;
+        Ok(h.store.unwrap_or_default())
+    };
     let later = |why: String| CalledOff::Later(format!("{}: {why}", new.title));
     let bad = |why: String| CalledOff::Bad {
         tool: new.name.clone(),
@@ -451,7 +456,90 @@ fn no_room(e: &std::io::Error) -> bool {
     e.raw_os_error().is_some_and(|n| short.contains(&n))
 }
 
-/// Run a tool on a copy until it has answered, stop it, and give what it said about the store.
+/// What a tool says of the records it has. Two Macs compare it when the records move from one to the other.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Says {
+    pub version: i64,
+    pub counts: std::collections::BTreeMap<String, i64>,
+    pub old_rows_mac: Option<String>,
+}
+
+impl Says {
+    pub fn of(h: &Health) -> Says {
+        let s = h.store.clone().unwrap_or_default();
+        Says {
+            version: s.version,
+            counts: s.counts,
+            old_rows_mac: h.old_rows_mac.clone(),
+        }
+    }
+}
+
+/// What each tool says when it runs on a copy of a store that has come from another Mac. Each of `tools` is one with its store, which is
+/// itself never opened. `mac` is this Mac's id and name.
+///
+/// This Mac may still be joined, and then a tool only runs in safe mode and on a path that is given to it.
+pub fn on_copies(
+    home: &Path,
+    tools: &[(ToolConfig, PathBuf)],
+    mac: (&str, &str),
+    patience: &Patience,
+) -> Result<Vec<(String, Says)>, String> {
+    // No update tries anything meanwhile: it uses the same folder.
+    let _pen = Pen::take(home, Owner::App).map_err(|e| e.to_string())?;
+    let all = folder(home);
+    let clean = || store::remove(&all, store::PATIENCE).map_err(|e| e.to_string());
+    clean()?;
+    let (tell, told) = channel();
+    env::user_path(move |p| {
+        let _ = tell.send(p);
+    });
+    let path = told.recv().unwrap_or_default();
+    let one = |t: &ToolConfig, store: &Path| -> Result<Says, String> {
+        let at = all.join(&t.name);
+        let copy = at.join("copy.db");
+        let make = || {
+            store::folder(&at)?;
+            old_records::clone(store, &copy)
+        };
+        journal::before_the_end(home, make).map_err(|e| format!("no copy was made: {e}"))?;
+        let sum = || super::release::sha256(&copy).map_err(|e| e.to_string());
+        let before = sum()?;
+        let h = start(t, &copy, &at, home, &path, patience, Some(mac), || {});
+        let h = h.map_err(|e| match e {
+            Not::Works(why) | Not::Tried(why) => why,
+        })?;
+        // Empty is what a tool that had to be killed leaves.
+        let log = std::fs::metadata(old_records::beside(&copy, "-wal")).map_or(0, |m| m.len());
+        if sum()? != before || log > 0 {
+            return Err("it changes a store that it should only read".into());
+        }
+        Ok(Says::of(&h))
+    };
+    let each: Vec<_> = std::thread::scope(|s| {
+        let one = &one;
+        let run = |(t, store): &'_ (ToolConfig, PathBuf)| {
+            let (t, store) = (t.clone(), store.clone());
+            s.spawn(move || match one(&t, &store) {
+                Ok(says) => Ok((t.name, says)),
+                Err(why) => Err(format!("{}: {why}", t.title)),
+            })
+        };
+        let all: Vec<_> = tools.iter().map(run).collect();
+        let end = |h: std::thread::ScopedJoinHandle<_>| {
+            h.join()
+                .unwrap_or_else(|_| Err("The check itself failed".into()))
+        };
+        all.into_iter().map(end).collect()
+    });
+    if let Err(e) = clean() {
+        crate::tell!("millryte: the copies of a check could not be deleted: {e}");
+    }
+    each.into_iter().collect()
+}
+
+/// Run a tool on a copy until it has answered, stop it, and give what it said.
+#[allow(clippy::too_many_arguments)]
 fn start(
     t: &ToolConfig,
     copy: &Path,
@@ -459,10 +547,11 @@ fn start(
     home: &Path,
     path: &str,
     p: &Patience,
+    mac: Option<(&str, &str)>,
     up: impl Fn(),
-) -> Result<Store, Not> {
+) -> Result<Health, Not> {
     let (on, port) = spare().map_err(|e| Not::Tried(format!("no free port: {e}")))?;
-    let r = with_port(t, copy, at, home, path, p, up, &on, port);
+    let r = with_port(t, copy, at, home, path, p, mac, up, &on, port);
     // What a tool says about itself can hold its address, or a link.
     r.map_err(|not| match not {
         Not::Works(why) if why.contains("://") || why.contains(&port.to_string()) => Not::Works(
@@ -480,10 +569,11 @@ fn with_port(
     home: &Path,
     path: &str,
     p: &Patience,
+    mac: Option<(&str, &str)>,
     up: impl Fn(),
     on: &Listeners,
     port: u16,
-) -> Result<Store, Not> {
+) -> Result<Health, Not> {
     let works = |why: &str| Not::Works(why.into());
     if !t.program.is_file() {
         return Err(works("its program is missing"));
@@ -527,10 +617,13 @@ fn with_port(
     })?;
     started(home, pid);
     drop(read);
-    let line = serde_json::json!({
+    let mut line = serde_json::json!({
         "agreement": AGREEMENT, "ports": [3, 4], "address": t.address(),
         "hostname": null, "changes": false, "end_sign_ins": false,
     });
+    if let Some((id, name)) = mac {
+        line["mac"] = serde_json::json!({ "id": id, "name": name });
+    }
     let _ = write.write_all(format!("{line}\n").as_bytes());
     let (tell, ended) = channel();
     std::thread::spawn(move || {
@@ -582,9 +675,8 @@ fn with_port(
         return Err(Not::Tried("it could not be stopped".into()));
     }
 
-    let mut store = answer?
-        .store
-        .ok_or_else(|| works("it says nothing about its store"))?;
+    let health = answer?;
+    let store = (health.store.as_ref()).ok_or_else(|| works("it says nothing about its store"))?;
     let real = store::version_of_copy(copy).map_err(|e| works(&e.to_string()))?;
     if store.version != real {
         return Err(Not::Works(format!(
@@ -592,8 +684,7 @@ fn with_port(
             store.version
         )));
     }
-    store.version = real;
-    Ok(store)
+    Ok(health)
 }
 
 #[cfg(test)]
