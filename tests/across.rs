@@ -688,8 +688,17 @@ fn no_decision_gets_past_the_moment_when_the_right_is_switched_off() {
 
     // They are noted with the right, and wait for an update to end. It is switched off before they begin.
     switch(true);
-    let alone = Lock::open(&hub.at(".millryte")).unwrap().try_alone();
-    let alone = alone.expect("somebody has the lock");
+    // The last call has been answered, and can still have the lock for a moment.
+    let mut lock = Lock::open(&hub.at(".millryte")).unwrap();
+    let until = Instant::now() + LONG;
+    let alone = loop {
+        match lock.try_alone() {
+            Ok(alone) => break alone,
+            Err(held) => lock = held,
+        }
+        assert!(Instant::now() < until, "somebody has the lock");
+        std::thread::sleep(Duration::from_millis(10));
+    };
     std::thread::scope(|s| {
         let from = next.load(SeqCst);
         let wait: Vec<_> = (0..6)
