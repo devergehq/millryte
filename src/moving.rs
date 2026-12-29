@@ -9,7 +9,7 @@
 use crate::config::ToolConfig;
 use crate::old_records::{self, beside, clone, remove, there, Place, PARTS};
 use crate::update::look::Quiet;
-use crate::update::release::sha256;
+use crate::update::release::{sha256, sha256_of};
 use crate::update::store::{self, Problem};
 use crate::update::trial::{on_copies, Says};
 use crate::update::{Patience, Step};
@@ -95,6 +95,50 @@ pub fn copy_while_used(home: &Path, places: &[Place], to: &Path) -> Result<Vec<R
         }
         looked(p, to, work)
     })
+}
+
+/// The numbers and answers of calls, `calls.db`, as part of the copy in `to`. **Without them a call that is asked for again could run
+/// twice.** The app has this store open all the time, so SQLite makes the copy, and the numbers are those of the copy. For the copy that
+/// decides, no call may run any more.
+pub fn copy_calls(home: &Path, to: &Path) -> Result<Records> {
+    let (p, folder) = (calls_of(home), to.join(CALLS));
+    let cannot = |e: Problem| format!("{} could not be copied: {e}", p.title);
+    if there(&folder).map_err(|e| cannot(e.into()))?.is_some() {
+        return Err(format!(
+            "There is something in {} already",
+            folder.display()
+        ));
+    }
+    let work = beside(to, ".counting");
+    let one = || {
+        if there(&p.store())?.is_none() {
+            return Err(other("calls.db is not there"));
+        }
+        store::folder(&folder)?;
+        store::room(&folder, store::about(&p.store())?.1)?;
+        store::copy(&p.store(), &folder.join(&p.store))?;
+        File::open(&folder)?.sync_all()?;
+        File::open(to)?.sync_all()?;
+        looked(&p, &folder, &work)
+    };
+    let done = one();
+    let _ = remove(&work);
+    if done.is_err() {
+        let _ = remove(&folder);
+    }
+    done.map_err(cannot)
+}
+
+/// The folder of `calls.db` in a copy. No tool has this name.
+const CALLS: &str = "calls";
+
+fn calls_of(folder: &Path) -> Place {
+    Place {
+        tool: CALLS.into(),
+        title: "The answers to calls".into(),
+        folder: folder.into(),
+        store: "calls.db".into(),
+    }
 }
 
 /// Makes the folder `to` with a copy of each tool's records in it. If one fails, all of it is gone again.
@@ -365,14 +409,26 @@ fn looked(p: &Place, folder: &Path, work: &Path) -> std::result::Result<Records,
 const FORMAT: u32 = 1;
 const READY: &str = "ready.json";
 
-/// What the Mac with the records says of the copy that it has sent.
+/// What the Mac with the records says of a copy that it sends.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sent {
     /// The move that the copy belongs to.
     pub id: String,
+    /// This one copy. The trial's and the one that decides are two, also if nothing differs.
+    pub copy: String,
     pub records: Vec<Records>,
-    /// What each tool says there: the running one in `/health`, or in the trial one that runs on the copy.
+    /// `calls.db`, see `copy_calls`.
+    pub calls: Records,
+    /// What **each** tool says there: the running one in `/health`, or in the trial one that runs on the copy. One without a store in the
+    /// copy cannot run on it, so what the running one says stands here for it, in the trial too.
     pub says: Vec<(String, Says)>,
+}
+
+impl Sent {
+    /// The SHA-256 of all of it, and so of every file of the copy, too.
+    fn sum(&self) -> std::io::Result<String> {
+        sha256_of(&*serde_json::to_vec(self)?)
+    }
 }
 
 /// `ready.json` beside a copy: this Mac has checked it, with the numbers that it has found itself. **It gives no right to use the copy.**
@@ -380,7 +436,11 @@ pub struct Sent {
 pub struct Ready {
     pub format: u32,
     pub id: String,
+    pub copy: String,
+    /// Of the `Sent` that it was checked against.
+    pub sent: String,
     pub records: Vec<Records>,
+    pub calls: Records,
     pub says: Vec<(String, Says)>,
 }
 
@@ -400,8 +460,16 @@ pub fn check_arrived(
     let one = |e: String| vec![e];
     let disk = |e: std::io::Error| vec![format!("The check could not be written down: {e}")];
     not_ready(at).map_err(disk)?;
-    let arrived = look(places, at).map_err(one)?;
+    let look_at = || -> Result<_> { Ok((look(places, at)?, look_at_calls(at)?)) };
+    let (arrived, calls) = look_at().map_err(one)?;
     let mut found = differences(&sent.records, &arrived);
+    found.extend(differences(
+        std::slice::from_ref(&sent.calls),
+        std::slice::from_ref(&calls),
+    ));
+    if calls.version.is_none() {
+        found.push(format!("{} have not arrived", calls.title));
+    }
     if !found.is_empty() {
         return Err(found);
     }
@@ -411,9 +479,14 @@ pub fn check_arrived(
         .filter(|r| r.version.is_none())
         .map(|r| r.tool.as_str())
         .collect();
-    // It has rows where it runs, and no store has come: then the copy was not whole from the start, on both Macs.
-    for (tool, says) in &sent.says {
-        if none.contains(tool.as_str()) && says.counts.values().any(|n| *n != 0) {
+    // No store has come, and both Macs agree on that. So the tool itself has to say that it has none: a version is a store, whatever it
+    // counts, because it does not count every table.
+    for tool in &none {
+        let mut said = sent.says.iter().filter(|(t, _)| t == tool).peekable();
+        if said.peek().is_none() {
+            found.push(format!("Nobody has asked {tool} whether it has records"));
+        }
+        if said.any(|(_, s)| s.version != 0 || s.counts.values().any(|n| *n != 0)) {
             found.push(format!("{tool} has records, and no store has arrived"));
         }
     }
@@ -431,7 +504,7 @@ pub fn check_arrived(
     let with_store = |(t, _): &&(String, Says)| !none.contains(t.as_str());
     let theirs: Vec<_> = sent.says.iter().filter(with_store).cloned().collect();
     found = differences_said(&theirs, &says);
-    if look(places, at).map_err(one)? != arrived {
+    if look_at().map_err(one)? != (arrived.clone(), calls.clone()) {
         found.push("The copy has changed while it was checked".into());
     }
     if !found.is_empty() {
@@ -441,11 +514,14 @@ pub fn check_arrived(
     let ready = Ready {
         format: FORMAT,
         id: sent.id.clone(),
+        copy: sent.copy.clone(),
+        sent: sent.sum().map_err(disk)?,
         records: arrived,
+        calls,
         says,
     };
     let write = || {
-        for r in &ready.records {
+        for r in ready.records.iter().chain([&ready.calls]) {
             let folder = at.join(&r.tool);
             for file in r.files.keys() {
                 File::open(folder.join(file))?.sync_all()?;
@@ -469,7 +545,15 @@ pub fn check_arrived(
     Ok(ready)
 }
 
-fn not_ready(at: &Path) -> std::io::Result<()> {
+fn look_at_calls(at: &Path) -> Result<Records> {
+    let (p, work) = (calls_of(&at.join(CALLS)), beside(at, ".counting"));
+    let done = looked(&p, &p.folder, &work);
+    let _ = remove(&work);
+    done.map_err(|e| format!("The copy of calls.db could not be read: {e}"))
+}
+
+/// Takes back that the copy in `at` was checked, on the disk. **Whoever fetches a copy calls this before anything of it is written there.**
+pub fn not_ready(at: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(at.join(READY)) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
@@ -477,9 +561,9 @@ fn not_ready(at: &Path) -> std::io::Result<()> {
     }
 }
 
-/// What this Mac found when it checked the copy in `at` for this move. `None`: it has not, or it was for another move. **An error is not
-/// `None`**: then nobody knows.
-pub fn ready(at: &Path, id: &str) -> Result<Option<Ready>> {
+/// What this Mac found when it checked this copy in `at`. `None`: it has not, or it was another one, also one of the same move. **An error is
+/// not `None`**: then nobody knows.
+pub fn ready(at: &Path, sent: &Sent) -> Result<Option<Ready>> {
     let file = at.join(READY);
     let bad = |e: String| format!("{}: {e}", file.display());
     let text = match std::fs::read(&file) {
@@ -490,7 +574,8 @@ pub fn ready(at: &Path, id: &str) -> Result<Option<Ready>> {
     if r.format != FORMAT {
         return Err(bad("it is from another version of Millryte".into()));
     }
-    Ok(Some(r).filter(|r| r.id == id))
+    let sum = sent.sum().map_err(|e| bad(e.to_string()))?;
+    Ok(Some(r).filter(|r| r.id == sent.id && r.copy == sent.copy && r.sent == sum))
 }
 
 // ---------------------------------------------------------------- the comparison

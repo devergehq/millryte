@@ -26,6 +26,7 @@
 //! | `real` | Says in `/health` that it is not in safe mode |
 //! | `rows-of=<id>` | Says in `/health` that rows without a Mac belong to this one, if the start line names a Mac |
 //! | `writes` | Adds a row to its store at each start, also in safe mode |
+//! | `spoils=<path>` | Writes to this file at each start, which is not its own |
 //!
 //! `STAND_IN_APP` is the identifier of the app that may have its sign-in link. Without it, it sends none. A real tool
 //! has the app's name built in, and never takes it from its environment. For the link there are more words:
@@ -235,6 +236,9 @@ fn main() {
     let knows = number("store=").unwrap_or(1) as i64;
     let loses = words.iter().any(|w| w == "loses");
     let writes = words.iter().any(|w| w == "writes");
+    if let Some(at) = words.iter().find_map(|w| w.strip_prefix("spoils=")) {
+        std::fs::write(at, "spoilt").expect("a file to spoil");
+    }
     let again = db
         .as_ref()
         .is_some_and(|d| std::path::Path::new(d).exists());
