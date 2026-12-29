@@ -31,6 +31,8 @@ PATIENCE=20 # Seconds for one answer of macOS or of the app.
 TOOLS=(drafting-desk review-desk floor rulebook)
 # The app and its command get none of this terminal's settings: MILLRYTE_HOME would lead them to another Millryte.
 CLEAN=(env -i HOME="${HOME:-}" PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8)
+# For a question to a tool of which it is not known yet whether it shuts itself in: a home folder that is empty and stays so.
+NOWHERE=(env -i HOME=/var/empty PATH=/usr/bin:/bin LANG=en_US.UTF-8)
 TITLES=("Drafting Desk" "Review Desk" "Floor" "Rulebook")
 STORES=(.drafting-desk/desk.db .review-desk/review-desk.db .floor/floor.db .rulebook/rulebook.db)
 VARIABLES=(DRAFTING_DESK_DB REVIEW_DESK_DB FLOOR_DB RULEBOOK_DB)
@@ -108,12 +110,12 @@ whole() { # <folder>
 
 # Wherever it lies: while the trial's own folder is not there yet, it refuses to start. A tool without the wall does not know the question.
 walled() { # <program>
-  local said; said="$(within $PATIENCE "${CLEAN[@]}" "$1" --kept-in 2>&1)"
+  local said; said="$(within $PATIENCE "${NOWHERE[@]}" "$1" --kept-in 2>&1)"
   [[ "$said" == "${1##*/} is kept in $PLACE/$NAME" || "$said" == "${1##*/}: this is a trial, and its folder is not there. It was not started." ]]
 }
 # Each tool says so itself, after it has tried to get out: see scripts/trial-tool.c.
 kept_in() { # <tool>
-  [[ "$(within $PATIENCE "$APP/Contents/Helpers/$1" --kept-in 2>&1)" == "$1 is kept in $DIR" ]]
+  [[ "$(within $PATIENCE "${NOWHERE[@]}" "$APP/Contents/Helpers/$1" --kept-in 2>&1)" == "$1 is kept in $DIR" ]]
 }
 only_mine() { [[ "$(stat -f '%u %Lp' "$DIR")" == "$(id -u) 700" ]]; }
 # Until the first `show`, nothing may be in the folder but what was unpacked. `shown` names the build that was shown.
