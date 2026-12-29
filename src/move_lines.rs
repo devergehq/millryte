@@ -15,6 +15,7 @@ use crate::link::wire::unhex;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// How many sentences go into one line, and how many characters of each. So a copy in which every file is wrong still fits.
@@ -252,6 +253,7 @@ fn some<'de, T: Deserialize<'de>, D: Deserializer<'de>>(from: D) -> Result<Optio
     object(from).map(Some)
 }
 
+/// Each Mac once. **One that is there twice may sign off only if both say so**, and it is no reason to refuse, see `good`.
 fn macs<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Mac>, D::Error> {
     #[derive(Deserialize)]
     struct Said {
@@ -262,13 +264,22 @@ fn macs<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Mac>, D::Error> {
         sign_off: bool,
     }
     let all: Vec<Said> = objects(from)?;
-    let mac = |m: Said| Mac {
-        id: m.id,
-        name: m.name,
-        sign_off: m.sign_off,
-        more: Map::new(),
-    };
-    Ok(all.into_iter().map(mac).collect())
+    let (mut macs, mut places) = (Vec::<Mac>::new(), HashMap::new());
+    for m in all {
+        if let Some(place) = places.get(&m.id) {
+            let first: &mut Mac = &mut macs[*place];
+            first.sign_off &= m.sign_off;
+            continue;
+        }
+        places.insert(m.id.clone(), macs.len());
+        macs.push(Mac {
+            id: m.id,
+            name: m.name,
+            sign_off: m.sign_off,
+            more: Map::new(),
+        });
+    }
+    Ok(macs)
 }
 
 /// Each field once: serde refuses the second one. A field that is not known here is passed over, as part 4 says.
@@ -444,7 +455,11 @@ impl Word {
 
 // ---------------------------------------------------------------- who may say what
 
-/// How **one** move stands on this Mac. Whoever fills it holds the lock under which the lines of a move are written, until what `may` says is done.
+/// How **one** move stands on this Mac. Whoever fills it holds the lock under which the lines of a move are written, until the answer is chosen
+/// (`No`, `Say`) or what it says is on the disk (`WriteTaking`).
+///
+/// **For every other `Todo` it lets go of that lock first**: they can take minutes, and the other Mac decides how long. On New the lock on the
+/// copy stands for it, see `fetching::hold`. Before anything follows from what came of it, it looks again how the move stands.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Standing {
     /// Nobody knows: a file cannot be read, this Mac is `stopped`, or it is not known which Mac the other one is.
@@ -462,12 +477,24 @@ pub enum Standing {
 #[derive(Debug, Clone, PartialEq)]
 pub enum At {
     /// The move runs, and `"given":true` is not written.
-    OldOpen,
+    OldOpen {
+        /// The one copy that counts now, from before it is offered. The trial's and the one that decides belong to the same move, so **what New
+        /// says late about the one must not count for the other**. `None` before the first offer.
+        copy: Option<String>,
+    },
     /// It is, and surely on the disk.
     OldGiven(Given),
+    /// Old has heard `done` and written it down. It gives out nothing of the copy any more, and does not make it again: a part of it is deleted.
+    OldDone(Given),
     /// Old cannot say yet: `given` may not be on the disk, its files are being corrected, or it is still going back.
     OldUnsure,
-    /// This Mac is joined to Old, and has written nothing about the move.
+    /// This Mac is joined to Old, **but takes nothing now**: another move is open here, also one in which it has given its records away and has
+    /// not heard `done`, or the user joins another Mac or leaves. A newer copy of this same move is no other move.
+    NewBusy {
+        /// As in `NewJoined`.
+        whole: Option<Whole>,
+    },
+    /// This Mac is joined to Old, has written nothing about this move, and is free to take it: **none of `NewBusy` is so**.
     NewJoined {
         /// Its checked copy, **and never that of a trial**.
         whole: Option<Whole>,
@@ -530,6 +557,12 @@ fn unsure() -> May {
     no(Code::Unavailable, why)
 }
 
+/// It can be asked again, once the other move is over, or the user has left or not.
+fn busy() -> May {
+    let why = "This Mac cannot take records now";
+    no(Code::Unavailable, why)
+}
+
 /// It can be asked again, once New has set them aside. They can be back after an offer was taken: New has left and joined again.
 fn own_there() -> May {
     let why = "This Mac's own old records are not set aside yet";
@@ -563,29 +596,46 @@ pub fn may(line: &Line, from: &str, standing: &Standing) -> May {
     };
     match &line.what {
         What::Open => match at {
+            NewBusy { .. } => busy(),
             NewJoined { .. } => May::Do(Todo::Listen),
             OldUnsure | NewUnsure => unsure(),
-            OldOpen | OldGiven(_) | NewTaking | NewFinished { .. } | NewWithoutOld | NewGaveUp => {
-                not_now()
-            }
+            OldOpen { .. }
+            | OldGiven(_)
+            | OldDone(_)
+            | NewTaking
+            | NewFinished { .. }
+            | NewWithoutOld
+            | NewGaveUp => not_now(),
         },
         What::Offer(offer) => match at {
+            NewBusy { .. } => busy(),
             NewJoined { own_aside, .. } if *own_aside || offer.trial => May::Do(Todo::TakeOffer),
             NewJoined { .. } => own_there(),
             OldUnsure | NewUnsure => unsure(),
-            OldOpen | OldGiven(_) | NewTaking | NewFinished { .. } | NewWithoutOld | NewGaveUp => {
-                not_now()
-            }
+            OldOpen { .. }
+            | OldGiven(_)
+            | OldDone(_)
+            | NewTaking
+            | NewFinished { .. }
+            | NewWithoutOld
+            | NewGaveUp => not_now(),
         },
         What::Still(asked) => match at {
+            NewBusy { .. } => busy(),
             // The last moment that leads back to Old.
             NewJoined { own_aside, .. } if !own_aside => own_there(),
             NewJoined { whole, .. } if whole.as_ref() == Some(asked) => May::Do(Todo::HashAnew),
             NewJoined { .. } | NewGaveUp => May::Say(Answer::Still(false)),
             OldUnsure | NewUnsure => unsure(),
-            OldOpen | OldGiven(_) | NewTaking | NewFinished { .. } | NewWithoutOld => not_now(),
+            OldOpen { .. }
+            | OldGiven(_)
+            | OldDone(_)
+            | NewTaking
+            | NewFinished { .. }
+            | NewWithoutOld => not_now(),
         },
         What::Given(given) => match at {
+            NewBusy { .. } => busy(),
             // Old says it again, until they are set aside.
             NewJoined { own_aside, .. } if !own_aside => own_there(),
             NewJoined { whole: Some(w), .. } if w.copy == given.copy => May::Do(Todo::WriteTaking),
@@ -594,14 +644,20 @@ pub fn may(line: &Line, from: &str, standing: &Standing) -> May {
             NewTaking => May::Say(Answer::Given(true)),
             NewGaveUp => May::Say(Answer::Given(false)),
             OldUnsure | NewUnsure => unsure(),
-            OldOpen | OldGiven(_) | NewFinished { .. } | NewWithoutOld => not_now(),
+            OldOpen { .. } | OldGiven(_) | OldDone(_) | NewFinished { .. } | NewWithoutOld => {
+                not_now()
+            }
         },
         What::Fetch(Fetch { copy, .. }) => match at {
-            OldOpen => May::Do(Todo::Give { again: false }),
-            // Only the copy that was given still counts.
+            OldOpen { copy: Some(c) } if c == copy => May::Do(Todo::Give { again: false }),
+            // And nothing but the copy that was given, from then on.
             OldGiven(g) if g.copy == *copy => May::Do(Todo::Give { again: true }),
+            // It has deleted a part of it on purpose. Nobody needs it any more.
+            OldDone(_) => no(Code::NoCopy, "This Mac does not have this copy any more"),
             OldUnsure | NewUnsure => unsure(),
-            OldGiven(_)
+            OldOpen { .. }
+            | OldGiven(_)
+            | NewBusy { .. }
             | NewJoined { .. }
             | NewTaking
             | NewFinished { .. }
@@ -609,10 +665,13 @@ pub fn may(line: &Line, from: &str, standing: &Standing) -> May {
             | NewGaveUp => not_now(),
         },
         What::Checked(Checked { copy, .. }) => match at {
-            OldOpen => May::Do(Todo::Compare { decides: true }),
+            OldOpen { copy: Some(c) } if c == copy => May::Do(Todo::Compare { decides: true }),
             OldGiven(g) if g.copy == *copy => May::Do(Todo::Compare { decides: false }),
             OldUnsure | NewUnsure => unsure(),
-            OldGiven(_)
+            OldOpen { .. }
+            | OldGiven(_)
+            | OldDone(_)
+            | NewBusy { .. }
             | NewJoined { .. }
             | NewTaking
             | NewFinished { .. }
@@ -620,12 +679,12 @@ pub fn may(line: &Line, from: &str, standing: &Standing) -> May {
             | NewGaveUp => not_now(),
         },
         What::How => how(match at {
-            OldOpen | OldUnsure => Word::Open,
-            OldGiven(g) => Word::Given(g.clone()),
-            NewJoined { whole: Some(w), .. } => Word::Waiting {
+            OldOpen { .. } | OldUnsure => Word::Open,
+            OldGiven(g) | OldDone(g) => Word::Given(g.clone()),
+            NewBusy { whole: Some(w) } | NewJoined { whole: Some(w), .. } => Word::Waiting {
                 copy: w.copy.clone(),
             },
-            NewJoined { whole: None, .. } => Word::Unknown,
+            NewBusy { whole: None } | NewJoined { whole: None, .. } => Word::Unknown,
             NewTaking | NewUnsure | NewFinished { done: None } => Word::Taking,
             NewFinished { done: Some(d) } => Word::Done(d.clone()),
             NewWithoutOld => Word::Done(Done::default()),
@@ -742,18 +801,18 @@ mod tests {
 
     /// As in the plan. `no` is `not_allowed`, `?` is `unavailable`. The line names the copy that this Mac has, or that was given.
     #[rustfmt::skip]
-    const COLUMNS: [&str; 15] =
-        ["unclear", "none", "old", "old given", "old unsure", "own there", "own there, whole", "joined", "joined, whole", "new unsure", "taking", "finished", "done", "old removed", "gave up"];
+    const COLUMNS: [&str; 19] =
+        ["unclear", "none", "old, no copy", "old", "old given", "old done", "old unsure", "busy", "busy, whole", "own there", "own there, whole", "joined", "joined, whole", "new unsure", "taking", "finished", "done", "old removed", "gave up"];
     #[rustfmt::skip]
-    const ROWS: [(&str, [&str; 15]); 8] = [
-        ("open",    ["?"      , "no"     , "no"     , "no"     , "?"      , "listen" , "listen" , "listen" , "listen" , "?"      , "no"     , "no"     , "no"     , "no"     , "no"]),
-        ("trial",   ["?"      , "no"     , "no"     , "no"     , "?"      , "take"   , "take"   , "take"   , "take"   , "?"      , "no"     , "no"     , "no"     , "no"     , "no"]),
-        ("offer",   ["?"      , "no"     , "no"     , "no"     , "?"      , "?"      , "?"      , "take"   , "take"   , "?"      , "no"     , "no"     , "no"     , "no"     , "no"]),
-        ("still",   ["?"      , "no"     , "no"     , "no"     , "?"      , "?"      , "?"      , "false"  , "hash"   , "?"      , "no"     , "no"     , "no"     , "no"     , "false"]),
-        ("given",   ["?"      , "no"     , "no"     , "no"     , "?"      , "?"      , "?"      , "no_copy", "write"  , "?"      , "true"   , "no"     , "no"     , "no"     , "false"]),
-        ("fetch",   ["?"      , "no"     , "give"   , "again"  , "?"      , "no"     , "no"     , "no"     , "no"     , "?"      , "no"     , "no"     , "no"     , "no"     , "no"]),
-        ("checked", ["?"      , "no"     , "decides", "compares", "?"      , "no"     , "no"     , "no"     , "no"     , "?"      , "no"     , "no"     , "no"     , "no"     , "no"]),
-        ("how",     ["?"      , "over"   , "open"   , "given"  , "open"   , "unknown", "waiting", "unknown", "waiting", "taking" , "taking" , "taking" , "done"   , "bare"   , "gave_up"]),
+    const ROWS: [(&str, [&str; 19]); 8] = [
+        ("open",    ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "listen"  , "listen"  , "listen"  , "listen"  , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
+        ("trial",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "take"    , "take"    , "take"    , "take"    , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
+        ("offer",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "?"       , "?"       , "take"    , "take"    , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
+        ("still",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "?"       , "?"       , "false"   , "hash"    , "?"       , "no"      , "no"      , "no"      , "no"      , "false"   ]),
+        ("given",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "?"       , "?"       , "no_copy" , "write"   , "?"       , "true"    , "no"      , "no"      , "no"      , "false"   ]),
+        ("fetch",   ["?"       , "no"      , "no"      , "give"    , "again"   , "no_copy" , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
+        ("checked", ["?"       , "no"      , "no"      , "decides" , "compares", "no"      , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
+        ("how",     ["?"       , "over"    , "open"    , "open"    , "given"   , "given"   , "open"    , "unknown" , "waiting" , "unknown" , "waiting" , "unknown" , "waiting" , "taking"  , "taking"  , "taking"  , "done"    , "bare"    , "gave_up" ]),
     ];
 
     /// **A new standing does not compile here.**
@@ -764,9 +823,13 @@ mod tests {
             Standing::Of { at, .. } => at,
         };
         match at {
-            At::OldOpen => "old",
+            At::OldOpen { copy: None } => "old, no copy",
+            At::OldOpen { copy: Some(_) } => "old",
             At::OldGiven(_) => "old given",
+            At::OldDone(_) => "old done",
             At::OldUnsure => "old unsure",
+            At::NewBusy { whole: None } => "busy",
+            At::NewBusy { whole: Some(_) } => "busy, whole",
             At::NewJoined {
                 whole: None,
                 own_aside: false,
@@ -795,9 +858,15 @@ mod tests {
         let all = vec![
             Standing::Unclear,
             Standing::NoSuch,
-            of(At::OldOpen),
+            of(At::OldOpen { copy: None }),
+            of(At::OldOpen { copy: Some(n("2")) }),
             of(At::OldGiven(given_of("2"))),
+            of(At::OldDone(given_of("2"))),
             of(At::OldUnsure),
+            of(At::NewBusy { whole: None }),
+            of(At::NewBusy {
+                whole: whole.clone(),
+            }),
             of(joined(None, false)),
             of(joined(whole.clone(), false)),
             of(joined(None, true)),
@@ -875,7 +944,7 @@ mod tests {
             &key("d"),
             &Standing::Of {
                 other: key("c"),
-                at: At::OldOpen,
+                at: At::OldOpen { copy: None },
             },
         );
         for what in every_line("2") {
@@ -906,6 +975,12 @@ mod tests {
         for what in every_line("3") {
             let says = |at: &Standing| cell(&what, may(&line(what.clone()), &key("c"), at));
             let (joined, given) = (says(at("joined, whole")), says(at("old given")));
+            // The trial's, while the one that decides is on its way.
+            let open = match name(&what) {
+                "how" => "open",
+                _ => "no",
+            };
+            assert_eq!(says(at("old")), open, "{}", name(&what));
             let is = match name(&what) {
                 "open" => ("listen", "no"),
                 "offer" => ("take", "no"),
@@ -1057,6 +1132,25 @@ mod tests {
             format!(r#"{{"id":"{id}","name":"Laptop","sign_off":1}}"#),
         ] {
             assert_eq!(code(&given(&bad)), "malformed", "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_mac_that_is_in_the_list_twice_is_there_once() {
+        let mac = |id: &str, name: &str, sign_off| json!({ "id": key(id), "name": name, "sign_off": sign_off });
+        let (yes, no) = (mac("a", "Laptop", true), mac("a", "Other", false));
+        let studio = mac("b", "Studio", true);
+        for (macs, may) in [
+            (json!([yes, studio, no]), false),
+            (json!([no, studio, yes]), false),
+            (json!([yes, studio, yes]), true),
+        ] {
+            let body = json!({ "copy": n("2"), "macs": macs }).to_string();
+            let What::Given(g) = Line::read(with("given", &body).as_bytes()).unwrap().what else {
+                panic!("{body}")
+            };
+            let all: Vec<_> = g.macs.iter().map(|m| (&*m.id, m.sign_off)).collect();
+            assert_eq!(all, [(&*key("a"), may), (&*key("b"), true)], "{body}");
         }
     }
 
