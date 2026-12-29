@@ -6,7 +6,7 @@ This is version **1** of the link.
 
 - **The Mac with the records** has the four stores. **A joined Mac** has none in use, and passes every call on.
 - *Must* means a test fails without it. The design says why; `D-` and `R-` numbers point there.
-- It is the text that the app and the tools are built from. Not built yet: notices (DEV-1997), signing in to a page from the menu (DEV-1998), and moving the records (DEV-2006).
+- It is the text that the app and the tools are built from. Not built yet: notices (DEV-1997) and moving the records (DEV-2006).
 - A Mac that never joined another one is in **normal mode**. For it, [nothing changes](#10-normal-mode).
 
 | Part | The answer in one line |
@@ -328,7 +328,7 @@ The address in the browser is the same before joining, while joined and after le
 - **The cookies of the other Mac have a name of their own here**: `millryte-<16 characters>-` before the name that the tool gave. The characters are others with another Mac, and after leaving. Joining the same Mac again without leaving keeps them. Only cookies with that beginning are passed on, without it.
   So a sign-in from before joining never goes to the other Mac, and after leaving no tool here takes that Mac's for its own.
 - A cookie is given to the browser only with `HttpOnly`, `SameSite=Strict` and `Path=/`. Beside those it may have `Max-Age`, `Expires` and `Secure`. With anything else, such as `Domain`, it is left out.
-  **It ends with the browser**, whatever life it asks for: `Max-Age` and `Expires` are not passed on. One that takes a cookie away still does.
+  **It ends with the browser**, whatever life it asks for: `Max-Age` and `Expires` are not passed on. One that takes a cookie away still does: a `Max-Age` of zero or less, or without one an `Expires` in an earlier year.
 - **Before each stream is written to, `mac.json` is read again**: whether this Mac is joined, and still by the same joining.
 - **A Mac can join another one without leaving first**, while its own cannot be reached. The four ports then show that one's pages at once. What was under way is not said to it, and a change
   whose answer was still missing gets `unknown`.
@@ -373,8 +373,26 @@ If the answer got lost, the `status` says what became of it:
 
 **Signing in from the menu.** The joined Mac sends `{"sign_in":{"tool":"floor"}}`. The other one gets a link from its tool as in
 [part 7](tool-agreement.md#7-the-sign-in-link) and answers `{"sign_in":{"fragment":"sign-in=…"}}`: only what stands after `#`. The joined
-Mac's app puts it behind its own address and opens it. It never shows it, logs it or gives it to a command. For the rulebook without a
-passphrase, a Mac that may not sign off gets no `setup` link, and the plain page opens.
+Mac's app puts it behind its own address and opens it. It never shows it, logs it or gives it to a command.
+
+| Tool | The fragment |
+|---|---|
+| Drafting Desk | `auth=` |
+| Review Desk, the Floor | `sign-in=` |
+| Rulebook, while it has no passphrase | `setup=`, only for a Mac that may sign off |
+
+- After the `=` stand 1 to 128 of `A-Z a-z 0-9 _ -`. **Both Macs hold it against this list**, and the joined one opens nothing else.
+- `"fragment":null` says that there is nothing to sign in with: the rulebook has a passphrase, or that Mac may not sign off. For the
+  second, **the rulebook is not asked**, because a new set-up link ends the one before. The plain page opens, and nothing is wrong.
+- Anything else, and no answer within 10 seconds of the click: the plain page opens, and the menu says that it was opened without signing
+  in. It is never asked again by itself. A sign-in that got lost ends in its tool after a minute.
+- Whether that Mac is still approved, and for `setup` may still sign off, is looked at before the tool is asked and again directly before
+  the answer goes out.
+- **A second click joins the first while that one's question is open**: one question, and one page. Two could arrive in the other order. A click after
+  the question has ended, or failed, always asks anew.
+- At most one question for each tool and Mac is open. If a newer one comes all the same, it ends the older, and a tool is asked once a second at most for each Mac.
+- **What a sign-in lets a page do:** the changes that this tool's page offers a person who is signed in, and only as far as
+  [the list](#7-the-fixed-lists) lets that Mac make them. **Signing off is a right of its own**, which a sign-in does not give.
 
 *Test.* One command of each tool on both sides: same output, same exit code. The same with `--json` before the words, for the three tools that have it. Send a line of each kind that is too long, cut, unknown or
 not JSON: a refusal, and nothing changed. A value such as `--db=x` for `--title` arrives as a title.

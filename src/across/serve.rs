@@ -11,6 +11,7 @@ use super::list::Lists;
 use super::out::{self, Went, Wrong};
 use super::pages::{Pages, Site};
 use super::run::Runner;
+use super::sign_in::{self, Secret};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::cell::Cell;
@@ -266,6 +267,8 @@ impl<A: Approved + Sync> Records<A> {
             Some(kind) if kind == "page" => {
                 return self.page(mac, connection, line, stream.get_mut().as_mut())
             }
+            // Its answer signs in whoever has it, so it goes a way of its own.
+            Some(kind) if kind == "sign_in" => return self.sign_in(mac, line, &mut stream),
             Some(kind) if kind != "call" => self.other(mac, &kind, line, connection),
             // Before anything else sees it: what it says and what follows it can hold a sign-in, and is written into no file.
             _ if check::changes_a_page(&line) => {
@@ -482,6 +485,42 @@ impl<A: Approved + Sync> Records<A> {
         });
     }
 
+    /// Part 1, "Signing in from the menu". **Nothing of the answer is noted here, or said in a log.**
+    fn sign_in(&self, mac: &str, line: Vec<u8>, stream: &mut Reader) {
+        let refused = |r: Refused| (json!({ "refused": r }), None);
+        let check = Check {
+            lists: Lists::built_in(),
+            me: &self.me,
+            macs: &self.macs,
+        };
+        let got = check.sign_in(mac, &line).and_then(|(tool, may)| {
+            if sign_in::only_to_sign_off(tool) && !may {
+                return Ok(None);
+            }
+            let why = "There are no pages on that Mac";
+            let site = self.pages.site.as_ref();
+            site.ok_or_else(|| Refused::new(Code::Unavailable, why))?
+                .sign_in(mac, tool)
+        });
+        let secret = match got {
+            Ok(secret) => secret,
+            Err(r) => return self.send(mac, stream, refused(r)),
+        };
+        // The tool can have taken seconds. The right to sign off is that of now, and so is everything else.
+        let said = self.macs.while_approved(mac, |now| {
+            let may = |s: &&Secret| now.sign_off || !s.only_to_sign_off();
+            let given = secret.as_ref().filter(may);
+            let ours = self.runner.gives_answers();
+            ours.then(|| sign_in::line(given))
+        });
+        let Some(said) = said.flatten() else {
+            return self.send(mac, stream, refused(not_approved()));
+        };
+        let to = stream.get_mut();
+        // If it does not arrive, nobody has it, and the tool forgets it after a minute.
+        let _ = to.write_all(said.as_bytes()).and_then(|()| to.finish());
+    }
+
     fn other(
         &self,
         mac: &str,
@@ -537,7 +576,7 @@ impl<A: Approved + Sync> Records<A> {
                 let agents = self.runner.offers(Lists::built_in());
                 json!({ "list": { "commands": commands, "pages": pages, "agents": agents } })
             }
-            // To sign in: DEV-1998. Also whatever a newer Millryte has.
+            // Whatever a newer Millryte has.
             _ => {
                 let why = "This kind of exchange is not known there";
                 return Err(Refused::new(Code::UnknownKind, why));
@@ -1106,7 +1145,18 @@ pub(super) mod tests {
         for (line, code) in [
             (command(1, "serve", json!([])), "not_allowed"),
             (json!({ "page": {} }), "malformed"),
-            (json!({ "sign_in": { "tool": "floor" } }), "unknown_kind"),
+            (json!({ "sign_in": { "tool": "fifth" } }), "not_allowed"),
+            (json!({ "sign_in": { "tool": 1 } }), "malformed"),
+            (json!({ "sign_in": ["floor"] }), "malformed"),
+            (
+                json!({ "sign_in": { "tool": "floor" }, "x": 1 }),
+                "malformed",
+            ),
+            (
+                json!({ "sign_in": { "tool": "floor", "x": "a".repeat(5000) } }),
+                "malformed",
+            ),
+            (json!({ "sign_in": { "tool": "floor" } }), "unavailable"),
             (json!({ "sing": {} }), "unknown_kind"),
             (json!({ "ask": {} }), "malformed"),
             (json!({ "ask": { "number": "x", "age": 1 } }), "malformed"),

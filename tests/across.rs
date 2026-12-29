@@ -57,6 +57,7 @@ impl Mac {
             "place",
             "data",
             "desk",
+            "links",
         ] {
             std::fs::create_dir_all(at(d)).unwrap();
         }
@@ -85,7 +86,7 @@ impl Mac {
             { "name": "floor", "title": "Floor", "port": tool_port, "program": program,
               // Set aside when this Mac joins another one.
               "store": { "variable": "STAND_IN_DB", "path": at("data/store.db") },
-              "env": { "STAND_IN_DB": at("data/store.db"), "PLACE": at("place"), "SERVES": env!("CARGO_BIN_EXE_stand-in"),
+              "env": { "STAND_IN_DB": at("data/store.db"), "STAND_IN_LINKS": at("links"), "PLACE": at("place"), "SERVES": env!("CARGO_BIN_EXE_stand-in"),
                 "PLAYS": concat!(env!("CARGO_MANIFEST_DIR"), "/tests/far/tool.sh") } },
             { "name": "review-desk", "title": "Review Desk", "port": desk_port, "program": desk,
               "store": { "variable": "STAND_IN_DB", "path": at("desk/store.db") },
@@ -111,6 +112,8 @@ impl Mac {
         let mut c = Command::new(env!("CARGO_BIN_EXE_headless"));
         c.arg(self.at("table.json"))
             .env("MILLRYTE_LINK_PORT", self.port.to_string())
+            .env("MILLRYTE_TEST_LINKS", self.at("links"))
+            .env("RUST_BACKTRACE", "full")
             .stdin(Stdio::null())
             .stderr(std::fs::File::create(self.at("app.log")).unwrap());
         if let Some(step) = killed_at {
@@ -1133,4 +1136,216 @@ fn a_call_that_is_tried_again_goes_to_no_other_mac() {
     assert_eq!(second.numbers(), before, "it has heard of the call");
     // A new one goes there.
     assert_eq!(mac.say("echo there").1, "there\n");
+}
+
+impl Mac {
+    /// What the app has opened since the last look, once there is something, or nothing after `for_none`.
+    fn opened(&self, for_none: Option<Duration>) -> Vec<String> {
+        let file = self.at("links/opened");
+        let there = || std::fs::read_to_string(&file).unwrap_or_default();
+        match for_none {
+            Some(long) => std::thread::sleep(long),
+            None => self.waits_for("nothing is opened", || there().ends_with('\n')),
+        }
+        let all = there().lines().map(str::to_owned).collect();
+        let _ = std::fs::remove_file(&file);
+        all
+    }
+
+    fn opens(&self) -> String {
+        self.click("open floor");
+        let all = self.opened(None);
+        assert_eq!(all.len(), 1, "{all:?}");
+        all[0].clone()
+    }
+
+    fn page(&self) -> String {
+        format!("http://floor.localhost:{}", self.tool)
+    }
+
+    /// The token of an address that this Mac opened.
+    fn token(&self, opened: &str) -> String {
+        let own = format!("{}/#sign-in=", self.page());
+        opened.strip_prefix(&own).expect(opened).to_owned()
+    }
+
+    /// How its Floor answers the clicks from now on.
+    fn links(&self, how: &str) {
+        std::fs::write(self.at("links/how"), how).unwrap();
+    }
+
+    fn asked(&self) -> usize {
+        let all = std::fs::read_to_string(self.at("links/asked"));
+        all.unwrap_or_default().lines().count()
+    }
+
+    fn note(&self) -> Value {
+        self.now()["tools"][0]["note"].clone()
+    }
+
+    fn is_elsewhere(&self) {
+        self.until("not elsewhere", |s| s["tools"][0]["state"] == "elsewhere");
+    }
+
+    /// Everything that it has written, with these words in it. What a test itself notes is not looked at.
+    fn files_with(&self, words: &[&str]) -> Vec<PathBuf> {
+        let (mut left, mut found, mut seen) = (vec![self.dir.path().to_owned()], vec![], 0);
+        while let Some(at) = left.pop() {
+            let kind = std::fs::symlink_metadata(&at).unwrap().file_type();
+            if kind.is_dir() {
+                let all = std::fs::read_dir(&at).unwrap();
+                left.extend(all.map(|e| e.unwrap().path()));
+            } else if kind.is_file() {
+                seen += 1;
+                let has = std::fs::read(&at).unwrap();
+                let any = |w: &&str| has.windows(w.len()).any(|p| p == w.as_bytes());
+                if words.iter().any(any) {
+                    found.push(at);
+                }
+            }
+        }
+        assert!(seen > 5, "it looked at nothing");
+        found
+    }
+}
+
+const UNSIGNED: &str = "Opened without signing in. Click again to retry";
+
+/// Trades the token of an address for a cookie, and makes a change with it.
+fn signs_in(mac: &Mac, opened: &str) {
+    let token = json!({ "token": mac.token(opened) }).to_string();
+    let (status, head, _) = browser_with(mac, "POST", "/sign-in", "", &token);
+    assert_eq!(status, 200, "{head}");
+    let given = |l: &str| {
+        let (name, value) = l.split_once(": ")?;
+        name.eq_ignore_ascii_case("set-cookie")
+            .then(|| value.to_owned())
+    };
+    let cookie = head.lines().find_map(given).expect("no cookie");
+    let cookie = cookie.split(';').next().unwrap();
+    let close = |more: &str| browser_with(mac, "POST", "/close", more, "{}").0;
+    assert_eq!(close(""), 401);
+    assert_eq!(close(&format!("Cookie: {cookie}\r\n")), 204);
+    let (status, _) = browser(mac, "POST", "/sign-in", &token);
+    assert_eq!(status, 403, "it works once");
+}
+
+#[test]
+fn a_click_on_a_joined_mac_opens_the_page_signed_in_and_nothing_is_written_down() {
+    let _budget = Budget::take(8);
+    let (hub, mut mac) = (Mac::new(), Mac::new());
+    // Each is a Mac alone at first, and a click there is as ever.
+    let own = mac.opens();
+    signs_in(&mac, &own);
+    assert_eq!((hub.asked(), mac.asked()), (0, 1));
+    mac.joins(&hub);
+    mac.is_elsewhere();
+
+    let opened = mac.opens();
+    assert_eq!((hub.asked(), mac.asked()), (1, 1));
+    signs_in(&mac, &opened);
+    assert_eq!(mac.note(), Value::Null);
+    assert_eq!(hub.opened(Some(Duration::ZERO)), [""; 0]);
+
+    // Two quick clicks are one question and open one page. One on the other Mac, which waits already, still gets its own.
+    hub.links("late=1500");
+    hub.click("open floor");
+    hub.waits_for("its tool is not asked", || hub.asked() == 2);
+    mac.click("open floor\nopen floor");
+    let all = mac.opened(Some(Duration::from_secs(6)));
+    assert_eq!(all.len(), 1, "{all:?}");
+    signs_in(&mac, &all[0]);
+    let theirs = hub.opened(None);
+    assert_eq!(theirs.len(), 1);
+    signs_in(&hub, &theirs[0]);
+    assert_eq!((mac.note(), hub.note()), (Value::Null, Value::Null));
+
+    // It is no file of the app, and no agent gets one.
+    let words = ["SECRET-WORD", "COOKIE-WORD"];
+    for m in [&hub, &mac] {
+        let mut s = UnixStream::connect(m.at(".millryte/app.sock")).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let _ = s.write_all(b"{\"sign_in\":{\"tool\":\"floor\"}}\n");
+        let mut said = String::new();
+        let _ = BufReader::new(s).read_line(&mut said);
+        assert!(!said.contains("SECRET-WORD"), "{said}");
+        assert_eq!(m.files_with(&words), Vec::<PathBuf>::new());
+        assert!(!m.now().to_string().contains("-WORD"));
+    }
+    let between = between(&mac);
+    let no = hears(&mac, &between, &json!({ "sign_in": { "tool": "floor" } }));
+    assert_eq!(no["refused"]["code"], "not_allowed", "{no}");
+    // Once for each page.
+    assert_eq!(hub.asked(), 3);
+
+    // The app breaks with one in its hands, and says so in its log.
+    hub.links("");
+    std::fs::write(mac.at("links/panics"), "").unwrap();
+    mac.click("open floor");
+    let mut app = mac.app.take().unwrap();
+    let end = Instant::now() + LONG;
+    while app.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "it goes on");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(hub.asked(), 4);
+    let log = std::fs::read_to_string(mac.at("app.log")).unwrap();
+    assert!(log.contains("told to panic"), "{log}");
+    assert_eq!(mac.files_with(&words), Vec::<PathBuf>::new());
+    assert_eq!(hub.files_with(&words), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_click_without_a_sign_in_opens_the_page_and_says_so_until_this_mac_leaves() {
+    let _budget = Budget::take(12);
+    let (mut hub, new, mac) = (Mac::new(), Mac::new(), Mac::new());
+    // The one that it joins later is no new one: it has served its own user.
+    signs_in(&new, &new.opens());
+    mac.joins(&hub);
+    mac.is_elsewhere();
+    for how in ["none", "wrong"] {
+        hub.links(how);
+        let start = Instant::now();
+        assert_eq!(mac.opens(), mac.page(), "{how}");
+        assert!(start.elapsed() < Duration::from_secs(10), "{how}");
+        assert_eq!(mac.note(), UNSIGNED, "{how}");
+        // What helps against it.
+        hub.links("");
+        signs_in(&mac, &mac.opens());
+        assert_eq!(mac.note(), Value::Null, "{how}");
+    }
+    // There is nothing to sign in with, and nothing is wrong.
+    hub.links("plain");
+    assert_eq!(mac.opens(), mac.page());
+    assert_eq!(mac.note(), Value::Null);
+
+    // It leaves while it waits. The page is its own again by then.
+    hub.links("late=4000");
+    mac.click("open floor");
+    hub.waits_for("the tool is not asked", || hub.asked() == 6);
+    mac.leaves();
+    assert_eq!(mac.opened(None), [mac.page()]);
+    assert_eq!(mac.note(), Value::Null);
+    mac.until("its own tool does not run", |s| {
+        s["tools"][0]["state"] == "running"
+    });
+    signs_in(&mac, &mac.opens());
+
+    // Without the other Mac it says so at once, and joining another one ends that.
+    mac.joins(&hub);
+    mac.is_elsewhere();
+    hub.kills_its_app();
+    mac.until("the link still seems to be there", |s| {
+        s["link"]["joined"]["state"] != "connected"
+    });
+    let start = Instant::now();
+    assert_eq!(mac.opens(), mac.page());
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(mac.note(), UNSIGNED);
+    mac.asks_to_join(&new);
+    mac.until("the note stays", |s| s["tools"][0]["note"].is_null());
+    mac.is_connected();
+    let before = new.asked();
+    signs_in(&mac, &mac.opens());
+    assert_eq!(new.asked(), before + 1);
 }

@@ -748,6 +748,20 @@ fn is_plain_cookie(value: &str) -> bool {
         && all.iter().all(|p| SAID.contains(&&*key(p)))
 }
 
+/// Of `Thu, 01 Jan 1970 00:00:00 GMT`, however the rest of it is written.
+fn year_in(date: &str) -> Option<i32> {
+    let numbers = date.split(|c: char| !c.is_ascii_digit());
+    numbers
+        .filter(|n| n.len() == 4)
+        .find_map(|n| n.parse().ok())
+}
+
+fn this_year() -> i32 {
+    let mut parts: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::gmtime_r(&libc::time(std::ptr::null_mut()), &mut parts) };
+    parts.tm_year + 1900
+}
+
 /// Without a life of its own, so that it ends with the browser. One that takes a cookie away still does.
 fn for_now(cookie: &str) -> String {
     let (mut kept, mut age, mut date) = (vec![], None, None);
@@ -761,9 +775,14 @@ fn for_now(cookie: &str) -> String {
         }
     }
     let over = match age {
-        Some(age) => age == "0" || age.starts_with('-'),
-        // The usual way to say it with a date.
-        None => date.is_some_and(|d| d.contains("1970")),
+        Some(age) => {
+            let zero = !age.is_empty() && age.bytes().all(|b| b == b'0');
+            zero || age.starts_with('-')
+        }
+        // The usual way to say it with a date is 1970. One of this year is not looked at more closely.
+        None => date
+            .and_then(year_in)
+            .is_some_and(|year| year < this_year()),
     };
     if over {
         kept.push("Max-Age=0");
@@ -1526,6 +1545,12 @@ mod tests {
                     "Set-Cookie",
                     format!("expires=4; {FLAGS}; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
                 ],
+                ["Set-Cookie", format!("zeros=5; {FLAGS}; Max-Age=00")],
+                [
+                    "Set-Cookie",
+                    format!("year=6; {FLAGS}; Expires=Wed, 31-Dec-2025 23:59:59 GMT")
+                ],
+                ["Set-Cookie", format!("life=7; {FLAGS}; Max-Age=010")],
                 ["Set-Cookie", format!("{good}; Domain=localhost")],
                 ["Set-Cookie", format!("{good}; Path=/a")],
                 ["Set-Cookie", format!("{good}; SameSite=None")],
@@ -1556,6 +1581,9 @@ mod tests {
         // Each ends with the browser at the latest.
         let third = format!("set-cookie: {OURS}c=3; {FLAGS}");
         let fourth = format!("set-cookie: {OURS}expires=4; {FLAGS}; Max-Age=0");
+        let fifth = format!("set-cookie: {OURS}zeros=5; {FLAGS}; Max-Age=0");
+        let sixth = format!("set-cookie: {OURS}year=6; {FLAGS}; Max-Age=0");
+        let seventh = format!("set-cookie: {OURS}life=7; {FLAGS}");
         assert_eq!(
             lines,
             [
@@ -1570,6 +1598,9 @@ mod tests {
                 &*second,
                 &*third,
                 &*fourth,
+                &*fifth,
+                &*sixth,
+                &*seventh,
                 "Content-Length: 5",
                 "Cache-Control: no-store",
                 "Cross-Origin-Resource-Policy: same-origin",

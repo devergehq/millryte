@@ -33,14 +33,20 @@
 //! | `elsewhere` | Sends a link to another tool's page |
 //! | `two-links` | Sends two links for one ticket |
 //!
+//! With `STAND_IN_LINKS=<folder>` it brings the link to `links.sock` there instead, where `headless` listens. The file `how` in that folder
+//! says what it does at each click: nothing for one good link, `none`, `wrong` for one that is no sign-in of the Floor, `plain` for one
+//! without any, or `late=500`. It counts the clicks in `asked`, a line each. Such a link can be traded once at `/sign-in` for a cookie,
+//! and `/close` needs that.
+//!
 //! `STAND_IN_DB` names its store: SQLite, in WAL mode, with one table of notes. It stays open while the tool runs.
 //! Without it, `STAND_IN_DEFAULT_DB` does, which begins with `~/`, as a real tool has a store of its own there.
 
 use millryte::http::{self, Message};
 use serde_json::{json, Value};
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::FromRawFd;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -66,6 +72,10 @@ struct Tool {
     busy: AtomicUsize,
     stopping: AtomicBool,
     used: Mutex<(Option<String>, bool)>,
+    /// Those that were given out, and not used.
+    tokens: Mutex<Vec<String>>,
+    cookies: Mutex<Vec<String>>,
+    links: AtomicUsize,
 }
 
 fn end(code: i32, why: &str) -> ! {
@@ -265,6 +275,9 @@ fn main() {
         busy: AtomicUsize::new(0),
         stopping: AtomicBool::new(false),
         used: Mutex::new((None, false)),
+        tokens: Mutex::default(),
+        cookies: Mutex::default(),
+        links: AtomicUsize::new(0),
         words,
     });
     if !t.is("stubborn") {
@@ -304,7 +317,10 @@ fn main() {
                 .store(c && !(safe && TOOLS.contains(&t.name.as_str())), SeqCst);
         }
         if let Some(ticket) = v["open"].as_str() {
-            send_link(&t, ticket);
+            match std::env::var_os("STAND_IN_LINKS") {
+                Some(d) => bring_link(&t, ticket, d.into()),
+                None => send_link(&t, ticket),
+            }
         }
     }
     if !t.is("stubborn") {
@@ -337,6 +353,36 @@ fn send_link(t: &Tool, ticket: &str) {
             millryte::tell!("stand-in: no link was sent: {why}")
         });
     }
+}
+
+fn bring_link(t: &Arc<Tool>, ticket: &str, dir: std::path::PathBuf) {
+    let n = t.links.fetch_add(1, SeqCst);
+    let asked = std::fs::File::options()
+        .append(true)
+        .create(true)
+        .open(dir.join("asked"));
+    let _ = asked.and_then(|mut f| f.write_all(b"x\n"));
+    let how = std::fs::read_to_string(dir.join("how")).unwrap_or_default();
+    let token = format!("SECRET-WORD-{}-{n}", std::process::id());
+    let own = match &t.hostname {
+        Some(h) => format!("https://{h}"),
+        None => t.address.clone(),
+    };
+    let link = match &*how {
+        "none" => return,
+        "wrong" => format!("{own}/#auth={token}"),
+        "plain" => format!("{own}/"),
+        _ => format!("{own}/#sign-in={token}"),
+    };
+    let late = how.strip_prefix("late=").and_then(|ms| ms.parse().ok());
+    let (t, ticket) = (t.clone(), ticket.to_owned());
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(late.unwrap_or(0)));
+        t.tokens.lock().unwrap().push(token);
+        if let Ok(mut c) = UnixStream::connect(dir.join("links.sock")) {
+            let _ = c.write_all(format!("{ticket}\n{}\n{link}\n", t.name).as_bytes());
+        }
+    });
 }
 
 /// Part 2: take nothing new, finish what is being answered for up to 3 seconds, end with 0.
@@ -425,6 +471,26 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
                 wait,
                 "updating, try again in a moment\n".into(),
             );
+        }
+        if path == "/sign-in" && method == "POST" {
+            let v: Value = serde_json::from_slice(&m.body).unwrap_or_default();
+            let mut tokens = t.tokens.lock().unwrap();
+            let Some(at) = tokens.iter().position(|k| v["token"] == **k) else {
+                return plain("403 Forbidden", "used already, or too old");
+            };
+            let cookie = tokens.remove(at).replace("SECRET", "COOKIE");
+            t.cookies.lock().unwrap().push(cookie.clone());
+            let set = format!("Set-Cookie: signed={cookie}; HttpOnly; SameSite=Strict; Path=/\r\n");
+            return ("200 OK", set, String::new());
+        }
+        let sent = m.header("cookie").unwrap_or_default();
+        let all = t.cookies.lock().unwrap();
+        let signed = sent
+            .split("; ")
+            .filter_map(|c| c.strip_prefix("signed="))
+            .any(|c| all.iter().any(|k| k == c));
+        if path == "/close" && method == "POST" && signed {
+            return ("204 No Content", String::new(), String::new());
         }
         return plain(
             "401 Unauthorized",

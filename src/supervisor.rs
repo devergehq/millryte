@@ -1,9 +1,11 @@
 //! All the tools together.
 
 use crate::across::front::Front;
+use crate::across::sign_in::{self, No, Secret};
 use crate::config::{Config, Timing, ToolConfig};
 use crate::hosts::{self, Hosts, Saved};
-use crate::link::Link;
+use crate::link::{keep, Link};
+use crate::links::{Known, Links};
 use crate::status::{Notice, State, Status, ToolStatus};
 use crate::tool::{Msg, Runner, Shared};
 use crate::update;
@@ -66,6 +68,8 @@ pub struct Supervisor {
     link: OnceLock<Link>,
     /// The pages of the other Mac, at the ports of the tools here. It does nothing on a Mac that has not joined one.
     front: Arc<Front>,
+    /// Gets the sign-in links of the tools. Not there until the app listens for them.
+    links: OnceLock<Known>,
 }
 
 impl Supervisor {
@@ -96,6 +100,7 @@ impl Supervisor {
             not_shown: Mutex::default(),
             link: OnceLock::new(),
             front: Arc::default(),
+            links: OnceLock::new(),
         }
     }
 
@@ -201,6 +206,7 @@ impl Supervisor {
             not_shown: Mutex::default(),
             link: OnceLock::new(),
             front,
+            links: OnceLock::new(),
         })
     }
 
@@ -409,11 +415,18 @@ impl Supervisor {
         Some(t.shared.lock().unwrap().now())
     }
 
-    /// Shown with the tool until it is taken back with `None`.
-    pub(crate) fn note(&self, tool: &str, note: Option<&str>) {
-        if let Some(t) = self.tools.iter().find(|t| t.name == tool) {
-            t.shared.lock().unwrap().note(note);
-        }
+    /// Shown with the tool until it is taken back with `None`, or this Mac joins another one or leaves it. `joining` is what
+    /// [`Supervisor::joining`] said at the click. False, and nothing is noted, if that has changed since.
+    pub(crate) fn note(&self, tool: &str, joining: Option<&str>, note: Option<&str>) -> bool {
+        let t = self.tools.iter().find(|t| t.name == tool);
+        t.is_some_and(|t| t.shared.lock().unwrap().note(joining, note))
+    }
+
+    /// By which joining this tool's page here is that of another Mac. `None` if it is this Mac's own.
+    pub(crate) fn joining(&self, tool: &str) -> Option<String> {
+        let t = self.tools.iter().find(|t| t.name == tool)?;
+        let s = t.shared.lock().unwrap();
+        s.joining().map(Into::into)
     }
 
     /// Have a tool send a sign-in link for this ticket (part 7). False when it does not run or does not listen.
@@ -425,6 +438,33 @@ impl Supervisor {
         let (tx, heard) = channel();
         t.tx.send(Msg::Open(ticket.into(), tx)).is_ok()
             && heard.recv_timeout(Duration::from_secs(1)) == Ok(true)
+    }
+
+    /// Ask the Mac that this one has joined for a sign-in to its tool, for a click made while `joining` was the joining. `left` is how
+    /// long the click still waits.
+    pub(crate) fn far_sign_in(
+        &self,
+        tool: &str,
+        joining: &str,
+        left: impl Fn() -> Duration,
+    ) -> std::result::Result<Option<Secret>, No> {
+        let starting = No::Why("Millryte is still starting");
+        let road = self.link.get().ok_or(starting)?.handle();
+        sign_in::fetch(&road, &self.home, joining, tool, left)
+    }
+
+    /// Whether this Mac is still joined as it was at the click. The file changes first, and each tool hears of it a little later.
+    pub(crate) fn still(&self, joining: &str) -> bool {
+        keep::still(&self.home, joining)
+    }
+
+    pub(crate) fn links_are(&self, known: Known) {
+        // There is one for as long as the app runs.
+        let _ = self.links.set(known);
+    }
+
+    pub(crate) fn links(&self) -> Option<Links> {
+        self.links.get()?.links()
     }
 
     /// Call off an update that is going on, stop every tool, all at the same time, and wait until they have ended: at

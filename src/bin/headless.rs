@@ -6,6 +6,11 @@
 //! A line in the file `test-link` in the app's folder is a click in the menu about other Macs: `let`, `stop`, `approve <number>`,
 //! `refuse <number>`, `remove <name>`, `join localhost:<port>`, `yes`, `no` or `leave`. `MILLRYTE_LINK_PORT` is the port to listen on.
 //!
+//! `open <tool>` there is a click on a tool, with `--open` or with `MILLRYTE_TEST_LINKS=<folder>`. With the second, what the app would open goes to the
+//! file `opened` in that folder, a line each. The links do not come from macOS then, which gives them only to a signed job: whoever
+//! connects to `links.sock` there brings one, as the ticket, the tool and the link, a line each. With a file `panics` there, the app
+//! panics with the address in its hands.
+//!
 //! For tests, and for trying a tool against the app before there is a release. The table has the form of
 //! resources/millryte.json. Use ports and a `home` of your own. It is not part of the bundle.
 //!
@@ -25,7 +30,8 @@ use millryte::update::begin::Begin;
 use millryte::update::jobs::Launchd;
 use millryte::update::release::Releases;
 use millryte::update::{hold, look::Looker, trial, words, CalledOff, Patience};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -91,17 +97,27 @@ fn main() {
         }
         std::thread::sleep(Duration::from_millis(200));
     });
+    let links = match (opened, std::env::var_os("MILLRYTE_TEST_LINKS")) {
+        (Some(file), _) => {
+            let service = format!("{}.links", config.identifier);
+            Some(click_each(&app.tools, &service, file))
+        }
+        (_, Some(d)) => Some(made_up(&app.tools, Path::new(&d)).unwrap_or_else(|e| fail(e))),
+        _ => None,
+    };
     let (tools, clicked) = (app.tools.clone(), config.home.join("test-link"));
     std::thread::spawn(move || loop {
         let clicks = std::fs::read_to_string(&clicked).unwrap_or_default();
         if std::fs::remove_file(&clicked).is_ok() {
-            clicks.lines().for_each(|c| click_link(&tools, c));
+            for c in clicks.lines() {
+                match (c.strip_prefix("open "), &links) {
+                    (Some(tool), Some(links)) => links.open(tool),
+                    _ => click_link(&tools, c),
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(50));
     });
-    if let Some(file) = opened {
-        click_each(&app.tools, &format!("{}.links", config.identifier), file);
-    }
     if let Some(new) = new {
         match update(&config, &load(new), &app.tools, at) {
             Ok(what) => millryte::answer!("{what}"),
@@ -149,6 +165,38 @@ fn main() {
     loop {
         std::thread::park();
     }
+}
+
+fn made_up(tools: &Arc<Supervisor>, dir: &Path) -> std::io::Result<Links> {
+    let (opened, panics) = (dir.join("opened"), dir.join("panics"));
+    let open = move |address: &str| {
+        assert!(!panics.exists(), "told to panic");
+        note(&opened, address)
+    };
+    let links = Links::without_macos(tools.clone(), Box::new(open));
+    let at = dir.join("links.sock");
+    let _ = std::fs::remove_file(&at);
+    let l = UnixListener::bind(at)?;
+    let brought = links.clone();
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut said = String::new();
+            let _ = (&c).read_to_string(&mut said);
+            if let [ticket, tool, link] = said.lines().collect::<Vec<_>>()[..] {
+                brought.brought(tool, ticket, link);
+            }
+        }
+    });
+    Ok(links)
+}
+
+fn note(file: &Path, address: &str) {
+    let f = std::fs::File::options()
+        .append(true)
+        .create(true)
+        .open(file);
+    let _ = f.and_then(|mut f| f.write_all(format!("{address}\n").as_bytes()));
 }
 
 fn click_link(tools: &Supervisor, click: &str) {
@@ -285,14 +333,8 @@ fn update(now: &Config, new: &Config, tools: &Supervisor, at: &str) -> Result<St
     Ok(format!("held: {}", what.join(", ")))
 }
 
-fn click_each(tools: &Arc<Supervisor>, service: &str, file: String) {
-    let write = move |address: &str| {
-        let f = std::fs::File::options()
-            .append(true)
-            .create(true)
-            .open(&file);
-        let _ = f.and_then(|mut f| f.write_all(format!("{address}\n").as_bytes()));
-    };
+fn click_each(tools: &Arc<Supervisor>, service: &str, file: String) -> Links {
+    let write = move |address: &str| note(Path::new(&file), address);
     let links = Links::listen(service, tools.clone(), Box::new(write));
     let mut left: Vec<String> = tools.status().tools.into_iter().map(|t| t.name).collect();
     while !left.is_empty() {
@@ -304,4 +346,5 @@ fn click_each(tools: &Arc<Supervisor>, service: &str, file: String) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    links
 }

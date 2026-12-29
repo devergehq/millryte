@@ -11,6 +11,7 @@
 mod launchd;
 
 use launchd::JobFolder;
+use serde_json::Value;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -35,6 +36,11 @@ fn company() -> String {
     identity("Developer ID Application").expect("a Developer ID Application certificate")
 }
 
+fn free() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
 fn domain() -> String {
     format!("gui/{}", unsafe { libc::getuid() })
 }
@@ -48,6 +54,8 @@ struct App {
 
 /// Everything that the job reads and writes is in `dir`, also what it would look for in the user's home folder. Its `PATH` is
 /// not launchd's short one, so it does not start the user's shell, which can read anything.
+///
+/// Its port for other Macs is one that nobody else has. It listens there only once a test lets a Mac join.
 fn prepare(dir: &Path, app: &Path, label: &str, port: u16, stand_in: &str) -> PathBuf {
     let at = |p: &str| dir.join(p).display().to_string();
     for (from, to) in [
@@ -66,6 +74,7 @@ fn prepare(dir: &Path, app: &Path, label: &str, port: u16, stand_in: &str) -> Pa
     std::fs::write(at("table.json"), table.to_string()).unwrap();
     let (app, tables, opened, log) = (at("app"), at("table.json"), at("opened"), at("app.log"));
     let (user, tmp, path) = (at("user"), at("tmp"), at("bin") + ":/usr/bin:/bin");
+    let link = free();
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
 <key>Label</key><string>{label}</string>
@@ -73,7 +82,7 @@ fn prepare(dir: &Path, app: &Path, label: &str, port: u16, stand_in: &str) -> Pa
 <string>--open</string><string>{opened}</string></array>
 <key>EnvironmentVariables</key><dict><key>HOME</key><string>{user}</string>
 <key>TMPDIR</key><string>{tmp}</string><key>PATH</key><string>{path}</string>
-<key>SHELL</key><string>/bin/sh</string></dict>
+<key>SHELL</key><string>/bin/sh</string><key>MILLRYTE_LINK_PORT</key><string>{link}</string></dict>
 <key>StandardErrorPath</key><string>{log}</string>
 <key>RunAtLoad</key><true/><key>ExitTimeOut</key><integer>15</integer>
 <key>MachServices</key><dict><key>{label}.links</key><true/></dict></dict></plist>"#
@@ -86,10 +95,7 @@ fn prepare(dir: &Path, app: &Path, label: &str, port: u16, stand_in: &str) -> Pa
 impl App {
     /// `suffix`: what follows the app's identifier in the identifier it is signed with.
     fn new(name: &str, certificate: &str, suffix: &str, stand_in: &str) -> App {
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let port = free();
         let job = JobFolder::new("links", name);
         // Not signed in the home folder: `codesign` writes a second copy beside the program.
         let d = tempfile::tempdir().unwrap();
@@ -154,6 +160,31 @@ impl App {
             .output()
             .unwrap();
         String::from_utf8_lossy(&o.stdout).into()
+    }
+
+    #[track_caller]
+    fn until(&self, what: &str, is: impl Fn(&Value) -> bool) -> Value {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let now = serde_json::from_str(&self.status()).unwrap_or_default();
+            if is(&now) {
+                return now;
+            }
+            assert!(Instant::now() < end, "{what}: {now:#}\n{}", self.said());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// A click in the menu, as `headless` takes it.
+    fn click(&self, line: &str) {
+        let at = self.job.path.join("home/test-link");
+        std::fs::write(at.with_extension("new"), line).unwrap();
+        std::fs::rename(at.with_extension("new"), &at).unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        while at.exists() {
+            assert!(Instant::now() < end, "{line}: {}", self.said());
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Everything written down by the app and its tool.
@@ -233,6 +264,59 @@ fn the_signed_app_opens_the_tool_signed_in_and_the_link_is_nowhere_else() {
     }
     assert_eq!(app.read("opened").lines().count(), 1);
     assert!(!app.said().contains("MADE-UP"), "{}", app.said());
+}
+
+/// The whole way of a sign-in to a joined Mac, with macOS in it: `tests/across.rs` brings the links itself. Alone:
+///
+/// `cargo test --test links -- --ignored --exact a_click_on_a_joined_mac_has_a_link_that_macos_has_checked`
+///
+/// **Not with the others without a person's word:** the first app listens for the second, so the firewall of macOS can ask about it on the
+/// screen.
+#[test]
+#[ignore = "signs a program, makes two temporary launchd jobs, and one of them listens for another Mac"]
+fn a_click_on_a_joined_mac_has_a_link_that_macos_has_checked() {
+    let hub = App::new("hub", &company(), "", "");
+    let mac = App::new("joined", &company(), "", "");
+    // Each has opened its own page, so both services work.
+    for app in [&hub, &mac] {
+        assert_eq!(
+            app.opened(),
+            format!("{}/#sign-in=MADE-UP-0", app.address),
+            "{}",
+            app.said()
+        );
+    }
+    let plist = std::fs::read_to_string(hub.file(&format!("{}.plist", hub.job.label))).unwrap();
+    let port = plist
+        .split_once("<key>MILLRYTE_LINK_PORT</key><string>")
+        .and_then(|(_, rest)| rest.split('<').next())
+        .unwrap();
+    hub.click("let");
+    hub.until("it does not let", |s| s["link"]["letting"].is_array());
+    std::thread::sleep(Duration::from_millis(500));
+    mac.click(&format!("join localhost:{port}"));
+    let s = mac.until("no number", |s| s["link"]["joining"]["step"] == "compare");
+    let number = s["link"]["joining"]["number"].as_str().unwrap();
+    hub.until("no question", |s| s["link"]["asking"][0].is_object());
+    hub.click(&format!("approve {number}"));
+    mac.click("yes");
+    mac.until("not joined", |s| {
+        s["link"]["joined"]["state"] == "connected" && s["tools"][0]["state"] == "elsewhere"
+    });
+    mac.click("open floor");
+    let end = Instant::now() + Duration::from_secs(20);
+    while mac.read("opened").lines().count() < 2 {
+        assert!(Instant::now() < end, "{}{}", hub.said(), mac.said());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let second = mac.read("opened").lines().nth(1).map(str::to_owned);
+    // The link of the other Mac, behind the address of this one.
+    let own = format!("{}/#sign-in=MADE-UP-0", mac.address);
+    assert_eq!(second, Some(own), "{}{}", hub.said(), mac.said());
+    assert_eq!(hub.read("opened").lines().count(), 1);
+    for app in [&hub, &mac] {
+        assert!(!(app.said() + &app.status()).contains("MADE-UP"));
+    }
 }
 
 #[test]
