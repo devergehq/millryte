@@ -224,6 +224,7 @@ mod tests {
     }
 
     fn said(mut s: Box<dyn Stream>) -> String {
+        s.limit(Some(Duration::from_secs(20))).unwrap();
         // It may fail if the other side has refused it already.
         let _ = s.write_all(b"how are you\n").and_then(|()| s.finish());
         let mut all = String::new();

@@ -87,8 +87,9 @@ fn named(id: &str) -> Named {
 
 /// The Mac with the records, "hub".
 struct Hub {
-    place: Place,
+    // Before its folder, which has the socket that ends it.
     allele: Stand,
+    place: Place,
     macs: Arc<Macs>,
     sessions: Arc<Sessions>,
     has_records: Arc<AtomicBool>,
@@ -107,8 +108,8 @@ fn hub() -> Hub {
     let here = Arc::new(place.allele(SOON));
     let sessions = Sessions::new(Box::new(me), here, macs.clone(), QUICK);
     Hub {
-        place,
         allele,
+        place,
         macs,
         sessions: Arc::new(sessions),
         has_records,

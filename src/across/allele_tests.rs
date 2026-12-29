@@ -98,9 +98,17 @@ impl Stand {
 impl Drop for Stand {
     fn drop(&mut self) {
         self.i.over.store(true, SeqCst);
-        let _ = UnixStream::connect(&self.at);
+        let woken = UnixStream::connect(&self.at);
         if let Some(t) = self.takes.take() {
-            let _ = t.join();
+            let end = Instant::now() + Duration::from_secs(20);
+            while woken.is_ok() && !t.is_finished() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Its thread hears of the end only over the socket.
+            let ended = t.is_finished();
+            if !std::thread::panicking() {
+                assert!(ended, "the stand-in does not end: is its folder gone?");
+            }
         }
         let _ = std::fs::remove_file(&self.at);
     }

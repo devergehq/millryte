@@ -537,21 +537,24 @@ fn a_notice_that_is_given_twice_is_counted_by_the_stand_in() {
     let short = tempfile::tempdir_in(budget::short()).unwrap();
     let near = short.path().join("m");
     symlink(&folder, &near).unwrap();
-    let mut stand_in = t
-        .command(&["allele"])
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let starts = || {
+        let mut c = t.command(&["allele"]);
+        Runs(c.stdout(Stdio::null()).spawn().unwrap())
+    };
+    let mut stand_in = starts();
     let allele = near.join("stand-in-allele.sock");
     let end = Instant::now() + Duration::from_secs(20);
     while UnixStream::connect(&allele).is_err() {
         assert!(Instant::now() < end, "the stand-in does not answer");
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(!t.script("allele").0, "a second one");
+    let mut second = starts();
+    assert!(second.ends(), "a second one runs beside the first");
+    assert!(!second.0.wait().unwrap().success());
 
     let ask = |line: &str| {
         let mut c = UnixStream::connect(&allele).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         c.write_all(format!("{line}\n").as_bytes()).unwrap();
         let mut said = String::new();
         BufReader::new(c).read_line(&mut said).unwrap();
@@ -595,12 +598,5 @@ fn a_notice_that_is_given_twice_is_counted_by_the_stand_in() {
 
     // It goes with the folder.
     std::fs::remove_file(t.own.join("trial")).unwrap();
-    let end = Instant::now() + Duration::from_secs(20);
-    while stand_in.try_wait().unwrap().is_none() {
-        if Instant::now() > end {
-            stand_in.kill().unwrap();
-            panic!("the stand-in did not end");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    assert!(stand_in.ends(), "the stand-in did not end");
 }
