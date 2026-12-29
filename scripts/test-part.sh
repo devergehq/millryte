@@ -53,6 +53,8 @@ run() { # <name> <program> [<arguments>]
   scripts/within.pl "$LIMIT" "$2" "${@:3}" < /dev/null > "$OUT" 2>&1 || CODE=$?
   cat "$OUT"
   if [[ $CODE == 0 ]]; then
+    # One that ends in the middle of its tests can still end with 0.
+    grep -q '^test result: ok' "$OUT" || { echo "== $1 ended before its tests were over."; FAILED+=" $1"; return 0; }
     # The second is how tests/settings.rs says it, which is not Rust's own kind of test.
     [[ "$EMPTY" == *" $1 "* ]] || grep -qE '^running [1-9][0-9]* tests?$|^test [^ ]+ \.\.\. ok$' "$OUT" || {
       echo "== $1 ran no test. If it has none, name it in EMPTY, at the top of $0."; FAILED+=" $1"; }
