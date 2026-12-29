@@ -62,6 +62,47 @@ clean() {
     CFLAGS="-ffile-prefix-map=$w=/build" "$@"
 }
 
+# Shows the end of the log if it goes wrong.
+quietly() { local log="$1"; shift; "$@" > "$log" 2>&1 || { tail -n 40 "$log" >&2; return 1; }; } # <log> <command...>
+
+# Puts exactly this Node and pnpm into the work folder's bin. Installs neither.
+web_programs() { # <work folder> <folder with Rust's programs> <node> <pnpm>
+  local w="$1" node="$HOME/.nvm/versions/node/v$3/bin/node"
+  [[ -x "$node" ]] || node="$(command -v node || true)"
+  [[ -n "$node" && "$("$node" --version)" == "v$3" ]] || fail "Node $3 is not installed"
+  # From version 10, pnpm runs install scripts only of the packages that a project allows.
+  [[ "${4%%.*}" -ge 10 ]] || fail "pnpm $4 would run the install scripts of every package"
+  mkdir -p "$w/bin"
+  ln -sf "$node" "$w/bin/node"
+  printf '#!/bin/sh\nCOREPACK_HOME=%q COREPACK_ENABLE_NETWORK=0 exec %q %q pnpm@%s "$@"\n' \
+    "${COREPACK_HOME:-$HOME/.cache/node/corepack}" "$node" "$(dirname "$node")/corepack" "$4" > "$w/bin/pnpm"
+  chmod +x "$w/bin/pnpm"
+  [[ "$(cd "$w" && clean "$w" "$2" pnpm --version 2>/dev/null)" == "$4" ]] \
+    || fail "pnpm $4 is not here. To get it: corepack prepare pnpm@$4"
+}
+
+# Builds the pages of a tool, before the tool itself, which takes them in. <packages> gets a list of what is in them.
+dashboard() { # <work folder> <folder with Rust's programs> <tool> <its folder> <node> <pnpm> <packages>
+  local w="$1" rust="$2"
+  web_programs "$w" "$rust" "$5" "$6"
+  # Nuxt also reads the settings in the home folder, which is this build's own.
+  cp "$(dirname "${BASH_SOURCE[0]}")/pages-of.mjs" "$w/pages-of.mjs"
+  mkdir -p "$w/home"; echo "modules[]=$w/pages-of.mjs" > "$w/home/.nuxtrc"
+  # If nobody fills it, the notices say so.
+  : > "$7"
+  (cd "$4/web" && quietly "$w/log" clean "$w" "$rust" MILLRYTE_PACKAGES=/dev/null pnpm install --frozen-lockfile \
+    && quietly "$w/log" clean "$w" "$rust" MILLRYTE_PACKAGES="$7" pnpm run generate) || fail "$3: its dashboard cannot be built"
+  [[ -s "$4/web/.output/public/index.html" ]] || fail "$3: there is no dashboard after building it"
+}
+
+# Whether every file of the dashboard is in the program, byte for byte. Both programs also build without one, and say nothing.
+dashboard_in() { # <program> <folder>
+  find "$2" -type f -print0 | perl -0ne '
+    BEGIN { $program = shift; local $/; open my $f, "<:raw", $program or die; $all = <$f> }
+    chomp; local $/; open my $f, "<:raw", $_ or die; my $one = <$f> // "";
+    if (index($all, $one) < 0) { print STDERR "not in it: $_\n"; $bad = 1 } END { exit($bad // 0) }' "$1"
+}
+
 # Says why a release may not be given to others. Nothing if it may. Fails if it does not say either.
 not_for_others() { # <built-from.json>
   local n i; n="$(field "$1" not_for_others)" && [[ "$n" =~ ^[0-9]+$ ]] || fail "$1 does not say whether it may be given to others"

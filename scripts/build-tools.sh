@@ -19,33 +19,6 @@ no_settings_above "$W"
 mkdir "$OUT/inside"
 RUST="$(rust_folder "$RUST_IS")"
 
-# Shows the end of the log if it goes wrong.
-quietly() { "$@" > "$W/log" 2>&1 || { tail -n 40 "$W/log" >&2; return 1; }; }
-
-# Puts exactly this Node and pnpm into the work folder's bin.
-web_programs() { # <node> <pnpm>
-  local node="$HOME/.nvm/versions/node/v$1/bin/node"
-  [[ -x "$node" ]] || node="$(command -v node || true)"
-  [[ -n "$node" && "$("$node" --version)" == "v$1" ]] || fail "Node $1 is not installed"
-  # From version 10, pnpm runs install scripts only of the packages that a project allows.
-  [[ "${2%%.*}" -ge 10 ]] || fail "pnpm $2 would run the install scripts of every package"
-  mkdir -p "$W/bin"
-  ln -sf "$node" "$W/bin/node"
-  printf '#!/bin/sh\nCOREPACK_HOME=%q COREPACK_ENABLE_NETWORK=0 exec %q %q pnpm@%s "$@"\n' \
-    "${COREPACK_HOME:-$HOME/.cache/node/corepack}" "$node" "$(dirname "$node")/corepack" "$2" > "$W/bin/pnpm"
-  chmod +x "$W/bin/pnpm"
-  [[ "$(cd "$W" && clean "$W" "$RUST" pnpm --version 2>/dev/null)" == "$2" ]] \
-    || fail "pnpm $2 is not here. To get it: corepack prepare pnpm@$2"
-}
-
-# Whether every file of the dashboard is in the program, byte for byte. Both programs also build without one, and say nothing.
-dashboard_in() { # <program> <folder>
-  find "$2" -type f -print0 | perl -0ne '
-    BEGIN { $program = shift; local $/; open my $f, "<:raw", $program or die; $all = <$f> }
-    chomp; local $/; open my $f, "<:raw", $_ or die; my $one = <$f> // "";
-    if (index($all, $one) < 0) { print STDERR "not in it: $_\n"; $bad = 1 } END { exit($bad // 0) }' "$1"
-}
-
 N="$(field "$LIST" tools)" || fail "$LIST has no tools"
 BUILT=""
 for ((i = 0; i < N; i++)); do
@@ -65,15 +38,7 @@ for ((i = 0; i < N; i++)); do
 
   WEB=""
   if NODE="$(get web.node)" && PNPM="$(get web.pnpm)"; then
-    web_programs "$NODE" "$PNPM"
-    # Nuxt also reads the settings in the home folder, which is this build's own.
-    cp "$(dirname "$0")/pages-of.mjs" "$W/pages-of.mjs"
-    mkdir -p "$W/home"; echo "modules[]=$W/pages-of.mjs" > "$W/home/.nuxtrc"
-    # If nobody fills it, the notices say so.
-    : > "$OUT/inside/$NAME.packages"
-    (cd "$SRC/web" && quietly clean "$W" "$RUST" MILLRYTE_PACKAGES=/dev/null pnpm install --frozen-lockfile \
-      && quietly clean "$W" "$RUST" MILLRYTE_PACKAGES="$OUT/inside/$NAME.packages" pnpm run generate) || fail "$NAME: its dashboard cannot be built"
-    [[ -s "$SRC/web/.output/public/index.html" ]] || fail "$NAME: there is no dashboard after building it"
+    dashboard "$W" "$RUST" "$NAME" "$SRC" "$NODE" "$PNPM" "$OUT/inside/$NAME.packages"
     WEB=", \"node\": \"$NODE\", \"pnpm\": \"$PNPM\", \"pnpm_lock\": \"$(sum_of "$SRC/web/pnpm-lock.yaml")\""
   elif get web >/dev/null; then
     fail "$NAME: its dashboard needs a version of Node and of pnpm"
@@ -81,7 +46,7 @@ for ((i = 0; i < N; i++)); do
     fail "$NAME has a dashboard, and the list does not say so"
   fi
 
-  (cd "$SRC" && quietly clean "$W" "$RUST" cargo build -v --release --locked --bin "$NAME" --target-dir "$W/target/$NAME") \
+  (cd "$SRC" && quietly "$W/log" clean "$W" "$RUST" cargo build -v --release --locked --bin "$NAME" --target-dir "$W/target/$NAME") \
     || fail "$NAME cannot be built"
   # In the commands that ran, because the setting can come from several places. The tools survive a lost connection by catching a
   # panic.
