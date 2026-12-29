@@ -314,8 +314,8 @@ fn good(g: &Given) -> bool {
 impl Given {
     /// Whether New will read this as it is said, by New's own reader: not too long, each id is one, and no Mac twice.
     ///
-    /// **Old asks this before it writes the first line of the move.** After `given` the list cannot change any more. What New's reader refuses then,
-    /// it refuses each time, and nobody would ever get the records.
+    /// **Old asks this before it writes the first line of the move**, about exactly the list that goes into that line, and under the same lock.
+    /// After `given` the list cannot change any more. What New's reader refuses then, it refuses each time, and nobody would ever get the records.
     pub fn arrives(&self, id: &str) -> bool {
         let line = Line {
             id: id.into(),
@@ -505,6 +505,9 @@ pub enum At {
     OldUnsure,
     /// This Mac is joined to Old, **but takes nothing now**: another move is open here, also one in which it has given its records away and has
     /// not heard `done`, or the user joins another Mac or leaves. A newer copy of this same move is no other move.
+    ///
+    /// **And it has written nothing about this move.** What is written comes first, also while it is not free: after `gave_up` it is `NewGaveUp`,
+    /// and Old hears that it can take its records back.
     NewBusy {
         /// As in `NewJoined`.
         whole: Option<Whole>,
