@@ -6,15 +6,19 @@ mod budget;
 
 use budget::Budget;
 use millryte::across::link::Road;
+use millryte::across::list::Lists;
 use millryte::link::{find, Link, LinkState, Pace, With};
+use millryte::update::lock::Lock;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 const LONG: Duration = Duration::from_secs(45);
@@ -450,14 +454,8 @@ fn an_app_that_is_killed_inside_the_files_of_a_call_leaves_nothing_and_runs_noth
     }
 }
 
-/// What stands on the link itself. Once two apps have joined, this takes the place of the joined one, with its key, and speaks to the other
-/// over the link.
-#[test]
-fn a_page_of_the_mac_with_the_records_is_read_and_changed_over_the_link() {
-    let _budget = Budget::take(8);
-    let (hub, mut mac) = (Mac::new(), Mac::new());
-    mac.joins(&hub);
-    mac.kills_its_app();
+/// The link of a Mac whose app has ended, with its key: a joined Mac that checks nothing.
+fn in_its_place(mac: &Mac) -> Link {
     let link = Link::start(With {
         own: None,
         home: mac.at(".millryte"),
@@ -477,16 +475,31 @@ fn a_page_of_the_mac_with_the_records_is_read_and_changed_over_the_link() {
         let joined = link.status().and_then(|s| s.joined);
         joined.is_some_and(|j| j.state == LinkState::Connected)
     });
-    // The first line of the answer, and what stands behind it. An error if the stream was not finished.
-    let sends = |line: Value, body: &str| -> (Value, String) {
-        let mut s = link.handle().open().expect("a stream");
-        write!(s, "{line}\n{body}").unwrap();
-        s.finish().unwrap();
-        let mut all = String::new();
-        s.read_to_string(&mut all).unwrap();
-        let (first, rest) = all.split_once('\n').expect("a line");
-        (serde_json::from_str(first).unwrap(), rest.into())
-    };
+    link
+}
+
+/// The first line of the answer, and what stands behind it. An error if the stream was not finished.
+fn sends(link: &Link, line: &Value, body: &str) -> (Value, String) {
+    let mut s = link.handle().open().expect("a stream");
+    // In one piece: a refusal can come after the line, and before a body that is sent by itself.
+    s.write_all(format!("{line}\n{body}").as_bytes()).unwrap();
+    s.finish().unwrap();
+    let mut all = String::new();
+    s.read_to_string(&mut all).unwrap();
+    let (first, rest) = all.split_once('\n').expect("a line");
+    (serde_json::from_str(first).unwrap(), rest.into())
+}
+
+/// What stands on the link itself. Once two apps have joined, this takes the place of the joined one, with its key, and speaks to the other
+/// over the link.
+#[test]
+fn a_page_of_the_mac_with_the_records_is_read_and_changed_over_the_link() {
+    let _budget = Budget::take(8);
+    let (hub, mut mac) = (Mac::new(), Mac::new());
+    mac.joins(&hub);
+    mac.kills_its_app();
+    let link = in_its_place(&mac);
+    let sends = |line: Value, body: &str| sends(&link, &line, body);
     let ask = |line: Value| sends(line, "");
     let page = |method: &str, path: &str| json!({ "page": { "tool": "floor", "method": method, "path": path, "headers": [] } });
 
@@ -542,6 +555,160 @@ fn a_page_of_the_mac_with_the_records_is_read_and_changed_over_the_link() {
     link.shut_down();
 }
 
+/// The user switches the right to sign off while changes are on their way over the link, from a Mac that checks nothing itself.
+#[test]
+fn no_decision_gets_past_the_moment_when_the_right_is_switched_off() {
+    let _budget = Budget::take(8);
+    let (hub, mut mac) = (Mac::new(), Mac::new());
+    mac.joins(&hub);
+    let name = hub.now()["link"]["macs"][0]["name"].clone();
+    let shown = |s: &Value| s["link"]["macs"][0]["sign_off"].clone();
+    let switch = |may: bool| {
+        let what = if may { "may" } else { "may-not" };
+        hub.click(&format!("{what} {}", name.as_str().unwrap()));
+        hub.until("not switched", |s| shown(s) == may);
+    };
+    let list = || std::fs::read(hub.at(".millryte/mac.json")).unwrap();
+    let before = list();
+
+    // Nothing that is said to an app on either Mac, or over the link, switches it on.
+    let id = hub.now()["link"]["macs"][0]["id"].clone();
+    let lies = [
+        json!({ "do": "status", "sign_off": true }),
+        json!({ "do": "sign_off", "id": id, "may": true }),
+        json!({ "list": {}, "sign_off": true }),
+        json!({ "sign_off": { "id": id, "may": true } }),
+        json!({ "page": { "tool": "floor", "method": "GET", "path": "/", "headers": [], "sign_off": true } }),
+        json!({ "ask": { "number": "e".repeat(32), "age": 1, "sign_off": true } }),
+    ];
+    let to = between(&mac);
+    for line in &lies {
+        for m in [&hub, &mac] {
+            let mut s = UnixStream::connect(m.at(".millryte/app.sock")).unwrap();
+            s.set_read_timeout(Some(LONG)).unwrap();
+            writeln!(s, "{line}").unwrap();
+            BufReader::new(s).read_line(&mut String::new()).unwrap();
+        }
+        hears(&mac, &to, line);
+    }
+    mac.kills_its_app();
+    let link = in_its_place(&mac);
+    for line in &lies {
+        sends(&link, line, "");
+    }
+    assert_eq!(list(), before);
+    assert_eq!(shown(&hub.now()), false);
+
+    let next = AtomicU32::new(1);
+    let number = |n: u32| format!("{n:032x}");
+    // The number, and whether it was made.
+    let decides = |method: &str, path: &str| {
+        let n = next.fetch_add(1, SeqCst);
+        let line = json!({ "call": { "number": number(n), "kind": "page", "tool": "review-desk", "method": method, "path": path,
+            "headers": [["Origin", "http://localhost:1"]], "start_within": 20, "sign_off": true,
+            "files": [{ "name": "", "size": 2, "modified": 0 }] } });
+        let said = sends(&link, &line, "{}").0;
+        let made = said["answer"]["status"] == 204;
+        assert!(made || said["refused"]["code"] == "sign_off", "{said}");
+        (n, made)
+    };
+    let decided = || std::fs::read_to_string(hub.at("place/decided")).unwrap_or_default();
+
+    // Every line of the list, on one connection.
+    let all = &Lists::built_in().pages;
+    let all = all.iter().filter(|p| p.sign_off && p.tool == "review-desk");
+    let all: Vec<_> = all
+        .map(|p| {
+            let parts = p.path.split('/');
+            let parts = parts.map(|p| if p.starts_with('{') { "1" } else { p });
+            (p.method.as_str(), parts.collect::<Vec<_>>().join("/"))
+        })
+        .collect();
+    assert!(all.len() > 10);
+    for may in [false, true, false] {
+        if may != shown(&hub.now()) {
+            switch(may);
+        }
+        for (method, path) in &all {
+            assert_eq!(decides(method, path).1, may, "{method} {path}");
+        }
+    }
+    assert_eq!(decided().lines().count(), all.len());
+
+    // Many at once, while it is switched again and again. What began after it was off, and ended before it was on, is refused.
+    const CONFIRM: &str = "/api/v1/reviews/1/brief/confirm";
+    let over = AtomicBool::new(false);
+    let mut off = vec![];
+    let made: Vec<_> = std::thread::scope(|s| {
+        let sender = || {
+            let mut all = vec![];
+            while !over.load(SeqCst) {
+                let began = Instant::now();
+                let (n, made) = decides("POST", CONFIRM);
+                all.push((n, made, began, Instant::now()));
+            }
+            all
+        };
+        let senders: Vec<_> = (0..6).map(|_| s.spawn(sender)).collect();
+        // Also if a switch fails: otherwise the others would never end.
+        let switched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for _ in 0..10 {
+                switch(true);
+                std::thread::sleep(Duration::from_millis(150));
+                switch(false);
+                let since = Instant::now();
+                std::thread::sleep(Duration::from_millis(150));
+                off.push((since, Instant::now()));
+            }
+        }));
+        over.store(true, SeqCst);
+        let all = senders
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect();
+        switched.unwrap();
+        all
+    });
+    let at_the_tool = decided();
+    let at_the_tool: BTreeSet<_> = at_the_tool.lines().collect();
+    let (mut yes, mut no) = (0, 0);
+    for (n, made, began, ended) in made {
+        // Refused means that the tool has heard nothing of it.
+        assert_eq!(at_the_tool.contains(&*number(n)), made, "{n}");
+        if off.iter().any(|(from, to)| began >= *from && ended <= *to) {
+            assert!(!made, "{n} was made while the right was off");
+            no += 1;
+        }
+        yes += usize::from(made);
+    }
+    assert!(
+        yes > 10 && no > 10,
+        "{yes} made, {no} refused: too few to say anything"
+    );
+
+    // They are noted with the right, and wait for an update to end. It is switched off before they begin.
+    switch(true);
+    let alone = Lock::open(&hub.at(".millryte")).unwrap().try_alone();
+    let alone = alone.ok().expect("somebody has the lock");
+    std::thread::scope(|s| {
+        let from = next.load(SeqCst);
+        let wait: Vec<_> = (0..6)
+            .map(|_| s.spawn(|| decides("POST", CONFIRM)))
+            .collect();
+        hub.waits_for("they are not noted", || {
+            let noted = hub.numbers();
+            (from..from + 6).all(|n| noted.contains(&number(n)))
+        });
+        switch(false);
+        drop(alone);
+        for t in wait {
+            let (n, made) = t.join().unwrap();
+            assert!(!made && !decided().contains(&number(n)), "{n}");
+        }
+    });
+    link.shut_down();
+}
+
 /// What a browser on this Mac gets from a tool's usual address.
 fn browser(m: &Mac, method: &str, path: &str, body: &str) -> (u16, String) {
     let (status, _, body) = browser_with(m, method, path, "", body);
@@ -556,7 +723,6 @@ fn browser_with(
     more: &str,
     body: &str,
 ) -> (u16, String, String) {
-    use std::io::Read;
     let mut c = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, m.tool)).unwrap();
     c.set_read_timeout(Some(LONG)).unwrap();
     let host = format!("floor.localhost:{}", m.tool);

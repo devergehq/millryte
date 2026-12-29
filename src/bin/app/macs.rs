@@ -361,6 +361,7 @@ pub fn examples() -> Vec<(&'static str, Option<LinkStatus>)> {
         name: name.into(),
         connected,
         sign_off: false,
+        approval: 0,
         versions,
     };
     let (host, name, number) = (

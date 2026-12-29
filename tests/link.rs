@@ -458,6 +458,119 @@ fn removing_cuts_off_also_when_it_cannot_be_saved() {
 }
 
 #[test]
+fn the_right_to_sign_off_is_for_one_mac_and_one_approval() {
+    let (mut hub, mut mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    // Of the same name.
+    let other = Mac::new("Laptop");
+    mac.joins(&hub);
+    other.joins(&hub);
+    let may = |hub: &Mac, m: &Mac| hub.link.while_approved(&m.id(), |m| m.sign_off);
+    let its = |hub: &Mac| {
+        let id = mac.id();
+        let all = hub.now().macs;
+        all.into_iter().find(|m| m.id == id).unwrap()
+    };
+    let first = its(&hub).approval;
+    assert!(hub.link.set_sign_off(&mac.id(), first, true));
+    assert!(its(&hub).sign_off);
+    assert_eq!(
+        (may(&hub, &mac), may(&hub, &other)),
+        (Some(true), Some(false))
+    );
+    // Of another approval, and nobody at all.
+    assert!(!hub.link.set_sign_off(&other.id(), first, true));
+    assert!(!hub.link.set_sign_off(&"0".repeat(64), 0, true));
+    assert_eq!(may(&hub, &other), Some(false));
+
+    hub.restart();
+    assert_eq!(
+        (may(&hub, &mac), may(&hub, &other)),
+        (Some(true), Some(false))
+    );
+    let first = its(&hub).approval;
+    assert!(hub.link.set_sign_off(&mac.id(), first, false));
+    assert_eq!(may(&hub, &mac), Some(false));
+    assert!(hub.link.set_sign_off(&mac.id(), first, true));
+
+    // It joins again. The right is gone, and a question that is still open is about the entry before.
+    let id = mac.id();
+    hub.link.remove(&id);
+    assert!(
+        !hub.link.set_sign_off(&id, first, true),
+        "it is not on the list"
+    );
+    mac.state(LinkState::Removed);
+    mac.joins(&hub);
+    assert_eq!(may(&hub, &mac), Some(false));
+    assert!(!hub.link.set_sign_off(&id, first, true));
+    assert_eq!(may(&hub, &mac), Some(false));
+    mac.restart();
+    mac.state(LinkState::Connected);
+    assert_eq!(may(&hub, &mac), Some(false));
+}
+
+#[test]
+fn a_right_that_cannot_be_saved_is_off() {
+    use std::os::unix::fs::PermissionsExt;
+    let (hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    mac.joins(&hub);
+    let (id, approval) = (mac.id(), hub.now().macs[0].approval);
+    let closed =
+        |m| std::fs::set_permissions(hub.dir.path(), PermissionsExt::from_mode(m)).unwrap();
+    let may = || hub.link.while_approved(&id, |m| m.sign_off);
+    let saved = || {
+        let text = std::fs::read(keep::file(hub.dir.path())).unwrap();
+        serde_json::from_slice::<keep::Book>(&text).unwrap().macs[0].sign_off
+    };
+    closed(0o500);
+    assert!(hub.link.set_sign_off(&id, approval, true));
+    assert_eq!((may(), saved()), (Some(false), false));
+    let now = hub.now();
+    assert!(now.wrong.unwrap().contains("may still not sign off") && !now.stays);
+    closed(0o700);
+    assert!(hub.link.set_sign_off(&id, approval, true));
+    assert_eq!((may(), saved(), hub.now().wrong), (Some(true), true, None));
+
+    // Off at once, and it is said for as long as the disk has it otherwise.
+    closed(0o500);
+    assert!(hub.link.set_sign_off(&id, approval, false));
+    assert_eq!((may(), saved()), (Some(false), true));
+    hub.link.seen();
+    let now = hub.now();
+    assert!(now.wrong.unwrap().contains("could not be saved") && now.stays);
+    closed(0o700);
+    becomes("not saved later", || !saved());
+    becomes("still says so", || hub.now().wrong.is_none());
+    assert_eq!(may(), Some(false));
+}
+
+/// Whoever adds a caller has to change this, and says why.
+#[test]
+fn only_the_menu_and_the_program_for_tests_give_the_right() {
+    fn all(at: &Path, found: &mut Vec<String>) {
+        for e in std::fs::read_dir(at).unwrap() {
+            let at = e.unwrap().path();
+            if at.is_dir() {
+                all(&at, found);
+            } else if at.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&at).unwrap();
+                if text.contains(".set_sign_off(") {
+                    found.push(at.display().to_string());
+                }
+            }
+        }
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut found = vec![];
+    all(&src, &mut found);
+    let of = |f: &String| f.strip_prefix(src.to_str().unwrap()).unwrap().to_owned();
+    let mut found: Vec<_> = found.iter().map(of).collect();
+    found.sort();
+    // The last one only in its tests.
+    assert_eq!(found, ["/bin/headless.rs", "/link/mod.rs"]);
+}
+
+#[test]
 fn a_list_that_cannot_be_read_is_said_and_stays() {
     let d = tempfile::tempdir().unwrap();
     std::fs::write(keep::file(d.path()), "not a list").unwrap();

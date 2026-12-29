@@ -227,6 +227,10 @@ pub struct Approved {
     pub name: String,
     pub connected: bool,
     pub sign_off: bool,
+    /// Which approval it is on the list by: the ticket of that question, or 0 for one from before the app began. A click is for this one,
+    /// and not for the entry that the same Mac has after it has joined again.
+    #[serde(default)]
+    pub approval: u64,
     /// It connects, and its version does not fit: which Mac to update.
     pub versions: Option<Update>,
 }
@@ -382,7 +386,7 @@ struct State {
     link: LinkState,
     /// The connection to the Mac with the records.
     up: Option<Connection>,
-    /// A Mac was removed, and that is not on the disk yet.
+    /// A Mac was removed, or may not sign off any more, and that is not on the disk yet.
     unsaved: bool,
     /// Its socket is open. The greeting waits for that, because it tells another Mac to come now.
     hears: watch::Sender<bool>,
@@ -505,6 +509,7 @@ impl State {
                         name: m.name.clone(),
                         connected: open.is_some_and(|o| o.said_hello && o.fits.is_none()),
                         sign_off: m.sign_off,
+                        approval: s.approval(&m.id),
                         versions: open.and_then(|o| o.fits),
                     }
                 })
@@ -533,6 +538,33 @@ impl State {
 
     fn is_free(&self) -> bool {
         self.role() == Role::Records && !matches!(self.mode, Mode::Broken(_))
+    }
+
+    /// The ticket of the last question that this Mac was approved by, since the app began.
+    fn approval(&self, id: &str) -> u64 {
+        let last = self.approved_by.iter().rev().find(|(_, mac)| mac == id);
+        last.map_or(0, |(ticket, _)| *ticket)
+    }
+
+    /// Like `keep`, for what the user must not be told wrongly. An error can come after the file has changed, and then the next start
+    /// would do what nobody was told. Only the very list that was to be written counts. An older one can have the same Macs too, and
+    /// others that were removed since. While the app ends there is no new one, and nothing begins again.
+    fn keep_or_find(&mut self, i: &Inner, change: impl FnOnce(&mut Book)) -> std::io::Result<()> {
+        let mut new = None;
+        let saved = self.keep(i, |b| {
+            change(b);
+            new = Some(b.clone());
+        });
+        saved.or_else(|e| {
+            let there = new.filter(|new| keep::is_saved(&i.with.home, new));
+            match (&mut self.mode, there) {
+                (Mode::Known(b, _), Some(new)) => {
+                    **b = new;
+                    Ok(())
+                }
+                _ => Err(e),
+            }
+        })
     }
 
     /// Change what is kept. Nothing has changed if it cannot be saved.
@@ -577,7 +609,8 @@ struct Inner {
     state: Mutex<State>,
     /// Only while something is written to the disk.
     before: Mutex<Option<Before>>,
-    /// Held for reading while a call is noted, and for writing by whoever takes a Mac off the list. Always taken before `state`.
+    /// Held for reading while a call is noted, and for writing by whoever takes a Mac off the list or changes what it
+    /// may do. Always taken before `state`.
     noting: RwLock<()>,
     /// Only once something needs the network.
     runtime: OnceLock<tokio::runtime::Runtime>,
@@ -1330,6 +1363,46 @@ mod tests {
         std::fs::create_dir(dir.path().join("mac.json.new")).unwrap();
         assert_eq!(link.0.on_list(1), Err(wire::why::NOT_SAVED));
         assert_eq!(link.0.lock().lets(&other), Lets::NotApproved);
+        link.shut_down();
+    }
+
+    /// The disk fails just after the file has changed. What the user is told is what the next start does.
+    #[test]
+    fn a_right_that_was_saved_all_the_same_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = Link::start(With {
+            own: None,
+            home: dir.path().into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(BTreeMap::new),
+            calls: None,
+            still: at_once(),
+        });
+        let (mut b, k) = keep::begin(dir.path(), "Mac").unwrap();
+        let id = wire::hex(Key::generate().public().as_bytes());
+        b.macs = vec![keep::Mac {
+            id: id.clone(),
+            name: "Laptop".into(),
+            sign_off: false,
+            more: Default::default(),
+        }];
+        keep::save(dir.path(), &b).unwrap();
+        link.0.lock().mode = Mode::Known(Box::new(b), k);
+        let on_disk = || match keep::load(dir.path(), &|| "Mac".into()).unwrap() {
+            keep::Found::Good(b, _) => b.macs[0].sign_off,
+            _ => panic!("no list"),
+        };
+        for may in [true, false] {
+            keep::fails::NEXT.set(true);
+            assert!(link.set_sign_off(&id, 0, may));
+            assert!(!keep::fails::NEXT.get(), "nothing failed");
+            let now = link.while_approved(&id, |m| m.sign_off);
+            assert_eq!((now, on_disk()), (Some(may), may));
+        }
         link.shut_down();
     }
 
