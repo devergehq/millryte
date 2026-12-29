@@ -1304,4 +1304,312 @@ mod tests {
         );
         link.shut_down();
     }
+
+    // ------------------------------------------------------------ the steps, without another Mac
+
+    /// Nobody holds anything here, so nothing goes on by itself.
+    struct NoHands;
+
+    impl Hands for NoHands {
+        fn places(&self) -> Result<Vec<Place>, String> {
+            Ok(vec![])
+        }
+        fn says(&self) -> Result<Vec<(String, Says)>, String> {
+            Err("not in this test".into())
+        }
+        fn held(&self, _: &mut dyn FnMut(&Alone) -> Result<(), String>) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn quiet<'a>(&self, _: &'a Alone, _: &[PathBuf]) -> Result<Quiet<'a>, String> {
+            Err("not in this test".into())
+        }
+        fn tried(&self, _: Option<&Sent>) -> Option<Vec<Tried>> {
+            None
+        }
+    }
+
+    fn mover(link: &Link) -> Arc<Mover> {
+        let m = Mover::new(&link.handle(), Box::new(NoHands));
+        m.sure.store(true, SeqCst);
+        m
+    }
+
+    /// Another Mac that always gives this answer. It counts how often it is asked.
+    struct Always(Option<Answer>, std::sync::atomic::AtomicU32);
+
+    impl Other for Always {
+        fn ask(&self, _: &said::Line, _: Duration) -> Option<Answer> {
+            self.1.fetch_add(1, SeqCst);
+            self.0.clone()
+        }
+    }
+
+    fn always(a: Answer) -> Always {
+        Always(Some(a), 0.into())
+    }
+
+    fn studio() -> String {
+        "ab".repeat(32)
+    }
+
+    fn line(what: What) -> said::Line {
+        said::Line {
+            id: "1".into(),
+            what,
+        }
+    }
+
+    fn given() -> Given {
+        Given {
+            copy: "c1".into(),
+            macs: vec![],
+        }
+    }
+
+    #[test]
+    fn what_is_written_about_a_move_wins_over_what_the_user_does_meanwhile() {
+        for (kinds, says) in [(&["gave_up"][..], false), (&["takes"], true)] {
+            for leaving in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let link = moved(dir.path(), kinds);
+                let m = mover(&link);
+                link.0.lock().leaving = leaving;
+                let may = m.heard(&studio(), &line(What::Given(given())));
+                assert_eq!(may, May::Say(Answer::Given(says)), "{kinds:?} {leaving}");
+                link.0.lock().leaving = false;
+                link.shut_down();
+            }
+        }
+    }
+
+    #[test]
+    fn a_mac_that_is_not_sure_of_its_files_says_neither_yes_nor_no() {
+        for kinds in [&["gave_up"][..], &["takes"]] {
+            let dir = tempfile::tempdir().unwrap();
+            let link = moved(dir.path(), kinds);
+            let m = mover(&link);
+            m.sure.store(false, SeqCst);
+            let may = m.heard(&studio(), &line(What::Given(given())));
+            assert!(matches!(may, May::No(r) if r.code == Code::Unavailable));
+            link.shut_down();
+        }
+    }
+
+    /// Rule 5: from `given` on `mac.json` first.
+    #[test]
+    fn old_says_given_only_once_mac_json_names_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = moved(dir.path(), &["gives"]);
+        let m = mover(&link);
+        let i = &link.0;
+        let mut s = i.lock();
+        let mut l = s.moves.last().unwrap().clone();
+        l.kind = Kind::Given;
+        i.line(&mut s, l).unwrap();
+        let now = m.standing(i, &s, "1", &studio());
+        assert!(
+            matches!(
+                now,
+                Standing::Of {
+                    at: At::OldUnsure,
+                    ..
+                }
+            ),
+            "{now:?}"
+        );
+        i.follow(&mut s).unwrap();
+        let now = m.standing(i, &s, "1", &studio());
+        assert!(
+            matches!(
+                now,
+                Standing::Of {
+                    at: At::OldGiven(_),
+                    ..
+                }
+            ),
+            "{now:?}"
+        );
+        drop(s);
+        link.shut_down();
+    }
+
+    fn told(link: &Link) -> bool {
+        let s = link.0.lock();
+        s.moves.still_to_say(s.book().unwrap(), "1").is_none()
+    }
+
+    #[test]
+    fn new_says_that_it_gave_up_until_old_has_confirmed_it() {
+        let is_given = |done| {
+            Answer::How(Word::Given(said::IsGiven {
+                given: given(),
+                done,
+            }))
+        };
+        for (answer, ends) in [
+            (None, false),
+            (Some(Answer::How(Word::Open)), false),
+            (Some(is_given(false)), false),
+            (Some(is_given(true)), false),
+            (Some(Answer::How(Word::Over)), true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let link = moved(dir.path(), &["gave_up"]);
+            let steps = MoverRef(mover(&link));
+            let old = Always(answer.clone(), 0.into());
+            assert_eq!(steps.connected(&studio(), &old), Next::Nothing);
+            assert_eq!(told(&link), ends, "{answer:?}");
+            link.shut_down();
+            // Also after a start.
+            let link = quiet_link(dir.path());
+            assert_eq!(told(&link), ends, "{answer:?}");
+            let steps = MoverRef(mover(&link));
+            let asked = old.1.load(SeqCst);
+            steps.connected(&studio(), &old);
+            assert_eq!(old.1.load(SeqCst) == asked, ends, "{answer:?}");
+            link.shut_down();
+        }
+    }
+
+    /// Only a Mac with its records in use says it. After `takes` that would be two.
+    #[test]
+    fn not_approved_confirms_giving_up_and_nothing_else() {
+        for (kinds, ends) in [(&["gave_up"][..], true), (&["takes"], false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let link = moved(dir.path(), kinds);
+            let steps = MoverRef(mover(&link));
+            steps.not_approved(&studio());
+            let s = link.0.lock();
+            let has = s.book().unwrap().has_told("1", keep::Said::GaveUp);
+            assert_eq!(has, ends, "{kinds:?}");
+            assert!(!s.book().unwrap().has_told("1", keep::Said::Done));
+            drop(s);
+            link.shut_down();
+        }
+        // While a copy is on its way, the user may give up at once, and nothing happens by itself.
+        let dir = tempfile::tempdir().unwrap();
+        let link = coming(dir.path());
+        MoverRef(mover(&link)).not_approved(&studio());
+        assert!(link.can_give_up());
+        assert_eq!(last_kind(&link), None);
+        link.shut_down();
+    }
+
+    #[test]
+    fn old_stays_at_given_after_new_has_given_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = moved(dir.path(), &["gives", "given"]);
+        let m = mover(&link);
+        let new = always(Answer::How(Word::GaveUp));
+        let steps = MoverRef(m.clone());
+        steps.connected(&studio(), &new);
+        assert_eq!(new.1.load(SeqCst), 1);
+        steps.connected(&studio(), &new);
+        assert_eq!(new.1.load(SeqCst), 1, "it is not asked again");
+        let s = link.0.lock();
+        assert_eq!(s.moves.last().unwrap().kind, Kind::Given);
+        assert_eq!(s.role(), Role::Joined);
+        assert_eq!(s.steps.why.as_deref(), Some(words::MOVE_GIVEN_UP));
+        // Whoever asks it hears that the records are New's, as before.
+        let now = m.standing(&link.0, &s, "1", &studio());
+        assert!(matches!(
+            now,
+            Standing::Of {
+                at: At::OldGiven(_),
+                ..
+            }
+        ));
+        drop(s);
+        link.shut_down();
+    }
+
+    /// Old and one Mac on its list, before anything has moved.
+    fn has_records(home: &std::path::Path) -> Link {
+        let (mut b, _) = keep::begin(home, "Mac").unwrap();
+        b.macs.push(keep::Mac {
+            id: studio(),
+            name: "Studio".into(),
+            sign_off: false,
+            more: Default::default(),
+        });
+        keep::save(home, &b).unwrap();
+        quiet_link(home)
+    }
+
+    #[test]
+    fn a_new_that_cannot_listen_yet_is_asked_again_and_a_no_ends_it() {
+        for (code, ends) in [("unavailable", false), ("versions", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let link = has_records(dir.path());
+            let m = mover(&link);
+            m.give_to(&studio()).unwrap();
+            assert!(link.join("localhost").is_err(), "from the first step on");
+            assert!(m.give_to(&studio()).is_err(), "once");
+            let steps = MoverRef(m);
+            steps.connected(
+                &studio(),
+                &always(Answer::Refused {
+                    code: code.into(),
+                    text: "Not yet".into(),
+                }),
+            );
+            let open = || link.0.lock().steps.gives.is_some();
+            if ends {
+                becomes("it does not end", || !open());
+                let wrong = link.0.lock().wrong.clone();
+                assert_eq!(wrong, Some(words::move_ended("Not yet")));
+                assert_eq!(link.whereabouts(), Whereabouts::Here);
+                assert!(link.0.lock().moves.last().is_none());
+            } else {
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(open());
+            }
+            link.shut_down();
+        }
+    }
+
+    #[test]
+    fn records_go_only_to_a_mac_on_the_list_and_only_from_the_mac_that_has_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = has_records(dir.path());
+        assert!(mover(&link).give_to(&"cd".repeat(32)).is_err());
+        assert!(!link.0.lock().is_moving());
+        link.shut_down();
+        for kinds in [&["joined"][..], &["takes"], &["gives", "given", "done"]] {
+            let dir = tempfile::tempdir().unwrap();
+            let link = moved(dir.path(), kinds);
+            assert!(mover(&link).give_to(&studio()).is_err(), "{kinds:?}");
+            link.shut_down();
+        }
+    }
+
+    /// No menu entry, no command and no agent tool: only its own file has the name of what begins a move.
+    #[test]
+    fn nothing_that_a_user_can_reach_begins_a_move() {
+        fn walk(at: &std::path::Path, all: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(at).unwrap() {
+                let p = e.unwrap().path();
+                match p.is_dir() {
+                    true => walk(&p, all),
+                    false => all.push(p),
+                }
+            }
+        }
+        let mut all = vec![];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        walk(&src, &mut all);
+        let mut has = vec![];
+        for p in all
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+        {
+            let text = std::fs::read_to_string(p).unwrap();
+            let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+            let calls = code.lines().filter(|l| !l.trim_start().starts_with("//"));
+            if calls.filter(|l| l.contains("give_to(")).count() > 0 {
+                has.push(p.strip_prefix(&src).unwrap().to_owned());
+            }
+        }
+        assert_eq!(has, [PathBuf::from("link/giving.rs")]);
+    }
 }

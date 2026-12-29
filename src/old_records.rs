@@ -1124,4 +1124,52 @@ mod tests {
             .contains(&on));
         assert!(!format!("{moved:?}").contains(&on));
     }
+
+    /// The table of a Mac that takes records, a folder at a time.
+    #[test]
+    fn records_that_arrive_are_never_put_over_others() {
+        let has = |at: &Path, what: &str| {
+            std::fs::create_dir_all(at).unwrap();
+            std::fs::write(at.join("store.db"), what).unwrap();
+        };
+        let reads = |at: &Path| std::fs::read_to_string(at.join("store.db")).ok();
+        for (ours, theirs, is) in [
+            (None, Some("new"), Ok(Arrives::Comes)),
+            (None, None, Ok(Arrives::NotThere)),
+            (Some("here"), None, Ok(Arrives::Is)),
+            (Some("here"), Some("new"), Err(())),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = Place {
+                tool: "floor".into(),
+                title: "Floor".into(),
+                folder: dir.path().join("floor"),
+                store: "store.db".into(),
+            };
+            let from = dir.path().join("copy");
+            match ours {
+                Some(what) => has(&p.folder, what),
+                None => {
+                    placeholder(&p.folder, "Floor", dir.path()).unwrap();
+                    mode(&p.folder, 0o500).unwrap();
+                }
+            }
+            if let Some(what) = theirs {
+                has(&from, what);
+            }
+            let way = arrives(&p, &from);
+            assert_eq!(way.clone().map_err(|_| ()), is, "{ours:?} {theirs:?}");
+            if let Ok(way) = way {
+                bring(&p, &from, way).unwrap();
+                assert_eq!(reads(&p.folder).as_deref(), ours.or(theirs));
+                // Done again after a stop, it changes nothing.
+                let again = arrives(&p, &from).unwrap();
+                bring(&p, &from, again).unwrap();
+                assert_eq!(reads(&p.folder).as_deref(), ours.or(theirs));
+            } else {
+                assert_eq!(reads(&p.folder).as_deref(), ours);
+                assert_eq!(reads(&from).as_deref(), theirs);
+            }
+        }
+    }
 }
