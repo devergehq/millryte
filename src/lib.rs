@@ -13,6 +13,7 @@ pub mod hosts;
 pub mod http;
 pub mod link;
 pub mod links;
+pub mod move_lines;
 pub mod moving;
 pub mod offer;
 pub mod old_records;
