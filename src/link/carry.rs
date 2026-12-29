@@ -1132,7 +1132,10 @@ mod tests {
             for mut s in silent {
                 s.limit(Some(SOON)).unwrap();
                 let mut all = vec![];
-                assert!(s.read_to_end(&mut all).is_err() && all.is_empty());
+                let end = s.read_to_end(&mut all).unwrap_err();
+                // Ended by the other side, and not only by the limit here.
+                assert_ne!(end.kind(), ErrorKind::WouldBlock);
+                assert!(all.is_empty());
             }
         }
     }
