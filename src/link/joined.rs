@@ -833,6 +833,7 @@ async fn once(i: &Arc<Inner>, ep: &Endpoint, r: &Records, stop: &Arc<Notify>) ->
             }
         }
     }
+    super::streams::back::answer(i, &r.id, &conn);
     tokio::select! {
         _ = conn.closed() => {}
         () = i.woke.notified() => {

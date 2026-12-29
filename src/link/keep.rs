@@ -329,9 +329,14 @@ fn book(home: &Path) -> Result<Option<Book>> {
 
 /// What the file says at this moment, and the id of this Mac. `None`: it has never joined one or let one in. An error is never that.
 pub fn role(home: &Path) -> Result<Option<(Role, String)>> {
+    Ok(me(home)?.map(|(role, id, _)| (role, id)))
+}
+
+/// The same with the name of this Mac, last.
+pub fn me(home: &Path) -> Result<Option<(Role, String, String)>> {
     let b = book(home).map_err(named(file(home)))?;
     moves_of(home, b.as_ref())?;
-    Ok(b.map(|b| (b.role, b.id)))
+    Ok(b.map(|b| (b.role, b.id, b.name)))
 }
 
 /// The lines of `moves.json`, once they and `mac.json` fit together. **An error means that nobody knows whether this Mac has the records, so

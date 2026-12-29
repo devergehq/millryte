@@ -20,6 +20,9 @@ use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+#[path = "back.rs"]
+pub(super) mod back;
+
 /// Streams of one Mac at once, and of all together. A call takes its place until it has ended, also if nobody waits for it any more, and a
 /// new connection does not begin at zero. So it is more than one Mac may have running: `stop` needs room, too, and after a break each call
 /// can be there twice.
@@ -244,6 +247,12 @@ impl Handle {
         let i = self.0.upgrade();
         i.is_some_and(|i| i.look(State::is_joined, |b| b.road.joined))
     }
+    /// Something that does not work for now, in a sentence, or that it works again.
+    pub fn shows(&self, what: Option<String>) {
+        if let Some(i) = self.0.upgrade() {
+            i.lock().not_told = what;
+        }
+    }
 }
 
 /// How a call would get to the Mac with the records.
@@ -343,6 +352,8 @@ impl check::Approved for Handle {
 pub(super) enum News {
     /// A Mac is on the list, so one could call soon.
     Wanted,
+    /// `mac.json` says that this Mac has the records: at the start, and since a Mac was approved.
+    Records,
     Role,
     Removed(String),
 }
@@ -390,6 +401,9 @@ impl Inner {
                 if let Err(e) = self.answers() {
                     crate::tell!("millryte: calls of other Macs are refused: {e}");
                 }
+            }
+            (News::Records, Some(calls)) if !self.quits.load(SeqCst) => {
+                calls.records(&Handle(Arc::downgrade(self)));
             }
             (News::Role, Some(calls)) if !self.quits.load(SeqCst) => {
                 // Held to the end, as in `ask_before_joining`: this must not open again what the next join has just had closed.
@@ -618,6 +632,9 @@ mod tests {
         fn role_changed(&self, _: &Handle) {
             self.hears("role");
         }
+        fn records(&self, _: &Handle) {
+            self.hears("records");
+        }
         fn before_joining(&self) -> Result<(), String> {
             self.hears("before_joining");
             Ok(())
@@ -638,11 +655,11 @@ mod tests {
         fn removed(&self, _: &str) {}
     }
 
-    struct Both {
-        rt: tokio::runtime::Runtime,
+    pub(super) struct Both {
+        pub(super) rt: tokio::runtime::Runtime,
         /// On the Mac with the records, and on the joined one.
-        there: Connection,
-        here: Connection,
+        pub(super) there: Connection,
+        pub(super) here: Connection,
         /// The one of the Mac with the records.
         port: u16,
         _ends: [Endpoint; 2],
@@ -664,7 +681,7 @@ mod tests {
     }
 
     /// A connection between two Macs, and nothing that looks after it.
-    fn connected() -> Both {
+    pub(super) fn connected() -> Both {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (there, here, port, ends) = rt.block_on(async {
             let (key, s) = (Key::generate(), Duration::from_secs(15));
@@ -719,6 +736,36 @@ mod tests {
         // For a `serve` on a thread of its own.
         thread::sleep(Duration::from_millis(200));
         n.heard.lock().unwrap().clone()
+    }
+
+    /// Also after the last Mac was removed. The tools ask for the sessions of this one there too.
+    #[test]
+    fn a_mac_that_has_the_records_says_so_at_its_start_also_with_no_other_mac() {
+        for has in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            if has {
+                let (b, _) = keep::begin(dir.path(), "Mac").unwrap();
+                keep::save(dir.path(), &b).unwrap();
+            }
+            let (link, notes) = link(dir.path());
+            let end = Instant::now() + Duration::from_secs(if has { 10 } else { 1 });
+            while notes.heard.lock().unwrap().is_empty() && Instant::now() < end {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let want: &[&str] = if has { &["records"] } else { &[] };
+            assert_eq!(*notes.heard.lock().unwrap(), want);
+            // And what it says does not work is shown, for as long as it is so.
+            if has {
+                link.handle().shows(Some("Not now.".into()));
+                let s = link.status().unwrap();
+                assert_eq!((s.wrong.as_deref(), s.stays), (Some("Not now."), true));
+                link.seen();
+                assert!(link.status().unwrap().needs_attention());
+                link.handle().shows(None);
+                assert!(link.status().is_none_or(|s| s.wrong.is_none()));
+            }
+            link.shut_down();
+        }
     }
 
     /// `quinn` still gives out what came before the end.

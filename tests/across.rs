@@ -15,10 +15,11 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const LONG: Duration = Duration::from_secs(45);
@@ -314,7 +315,13 @@ fn a_command_of_a_joined_mac_runs_on_the_one_with_the_records() {
     for m in [&hub, &mac] {
         assert_eq!(m.say("echo here").1, "here\n");
         assert_eq!(m.starts(), 1);
-        for f in ["mac.json", "calls.db", "calls.sock"] {
+        for f in [
+            "mac.json",
+            "calls.db",
+            "calls.sock",
+            "sessions.sock",
+            "notices.db",
+        ] {
             assert!(!m.at(".millryte").join(f).exists(), "{f}");
         }
     }
@@ -737,6 +744,17 @@ fn browser_with(
     more: &str,
     body: &str,
 ) -> (u16, String, String) {
+    answer(m, method, path, more, body).expect("an answer")
+}
+
+/// `None`: closed without a byte.
+fn answer(
+    m: &Mac,
+    method: &str,
+    path: &str,
+    more: &str,
+    body: &str,
+) -> Option<(u16, String, String)> {
     let mut c = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, m.tool)).unwrap();
     c.set_read_timeout(Some(LONG)).unwrap();
     let host = format!("floor.localhost:{}", m.tool);
@@ -752,9 +770,12 @@ fn browser_with(
     .unwrap();
     let mut all = String::new();
     c.read_to_string(&mut all).unwrap();
-    let (head, body) = all.split_once("\r\n\r\n").expect("an answer");
+    if all.is_empty() {
+        return None;
+    }
+    let (head, body) = all.split_once("\r\n\r\n").expect("a whole answer");
     let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-    (status, head.into(), body.into())
+    Some((status, head.into(), body.into()))
 }
 
 /// The other one is gone, in the middle of a change on a page, and this Mac joins again: another one.
@@ -762,12 +783,11 @@ fn browser_with(
 fn a_mac_that_joins_another_one_without_leaving_first_shows_the_pages_of_that_one() {
     let _budget = Budget::take(12);
     let (mut hub, new, mac) = (Mac::new(), Mac::new(), Mac::new());
-    let store = |m: &Mac| {
-        let (status, body) = browser(m, "GET", "/health", "");
-        let v: Value = serde_json::from_str(&body).unwrap_or_default();
-        (status == 200).then(|| v["store"]["path"].clone())
+    let store = |health: &str| {
+        let v: Value = serde_json::from_str(health).unwrap();
+        v["store"]["path"].clone()
     };
-    let own = |m: &Mac| Some(json!(m.at("data/store.db")));
+    let own = |m: &Mac| json!(m.at("data/store.db"));
     // Which cookies the tool got, and the one that it gave, as the browser sends it.
     let cookies = |sends: &str| {
         let sends = format!("Cookie: {sends}\r\n");
@@ -779,7 +799,9 @@ fn a_mac_that_joins_another_one_without_leaving_first_shows_the_pages_of_that_on
     };
     mac.joins(&hub);
     mac.until("not elsewhere", |s| s["tools"][0]["state"] == "elsewhere");
-    assert_eq!(store(&mac), own(&hub));
+    let (status, body) = browser(&mac, "GET", "/health", "");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(store(&body), own(&hub));
     let (got, old) = cookies("a=b");
     assert_eq!(got, "none");
     assert!(cookies(&old).0.starts_with("who="));
@@ -798,7 +820,24 @@ fn a_mac_that_joins_another_one_without_leaving_first_shows_the_pages_of_that_on
             s["link"]["joined"]["state"] != "connected"
         });
         mac.asks_to_join(&new);
-        mac.waits_for("not the pages of the new one", || store(&mac) == own(&new));
+        // What comes for the one before while it changes over is closed without a byte, so that nothing of it reaches the new one. Only here
+        // that counts as "not yet".
+        let (end, mut closed) = (Instant::now() + LONG, 0);
+        loop {
+            match answer(&mac, "GET", "/health", "", "") {
+                None => closed += 1,
+                Some((200, _, body)) => {
+                    assert_eq!(store(&body), own(&new), "{body}");
+                    break;
+                }
+                Some(_) => {}
+            }
+            assert!(
+                Instant::now() < end,
+                "not the pages of the new one, and closed {closed} times without an answer"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let (status, said) = change.join().unwrap();
         assert!(
             status == 502 && said.contains("It is not known whether this was done"),
@@ -1612,4 +1651,280 @@ fn a_click_without_a_sign_in_opens_the_page_and_says_so_until_this_mac_leaves() 
     let before = new.asked();
     signs_in(&mac, &mac.opens());
     assert_eq!(new.asked(), before + 1);
+}
+
+/// In the place of the Allele of a Mac, where a test copy asks. It has one session, `s1`.
+struct Allele {
+    at: PathBuf,
+    i: Arc<(Mutex<Heard>, Condvar)>,
+}
+
+#[derive(Default)]
+struct Heard {
+    all: Vec<Value>,
+    /// It does not answer this request until it may go on.
+    stops_at: &'static str,
+    stands: bool,
+    /// It ends instead of the answer that it is waited for.
+    ends: bool,
+    /// No workspace is open: it knows no session, and says `internal` to every notice.
+    closed: bool,
+}
+
+impl Allele {
+    fn of(m: &Mac) -> Allele {
+        let a = Allele {
+            at: m.at(".millryte/test-allele.sock"),
+            i: Arc::default(),
+        };
+        a.starts();
+        a
+    }
+    fn starts(&self) {
+        let l = UnixListener::bind(&self.at).unwrap();
+        let mine = self.i.clone();
+        // Until the test program ends.
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let (c, i) = (c.unwrap(), mine.clone());
+                std::thread::spawn(move || answers(&c, &i));
+            }
+        });
+    }
+    /// Nobody can connect any more. Allele leaves its socket behind only if it is killed, and then nobody answers there either.
+    fn quits(&self) {
+        std::fs::remove_file(&self.at).unwrap();
+    }
+    fn is_closed(&self, closed: bool) {
+        self.i.0.lock().unwrap().closed = closed;
+    }
+    fn stops_at(&self, op: &'static str) {
+        self.i.0.lock().unwrap().stops_at = op;
+    }
+    #[track_caller]
+    fn stands(&self) {
+        let s = self.i.0.lock().unwrap();
+        let (s, _) = self.i.1.wait_timeout_while(s, LONG, |s| !s.stands).unwrap();
+        assert!(s.stands, "it was not asked");
+    }
+    fn goes_on(&self) {
+        let mut s = self.i.0.lock().unwrap();
+        (s.stops_at, s.stands) = ("", false);
+        self.i.1.notify_all();
+    }
+    /// How often it has typed this.
+    fn typed(&self, text: &str) -> usize {
+        let s = self.i.0.lock().unwrap();
+        s.all.iter().filter(|v| v["prompt"] == text).count()
+    }
+}
+
+fn answers(mut c: &UnixStream, i: &(Mutex<Heard>, Condvar)) -> Option<()> {
+    for line in BufReader::new(c).lines() {
+        let v: Value = serde_json::from_str(&line.ok()?).ok()?;
+        let op = v["op"].as_str()?.to_owned();
+        let mut s = i.0.lock().unwrap();
+        s.all.push(v);
+        if s.stops_at == op {
+            s.stands = true;
+            i.1.notify_all();
+            s = i.1.wait_timeout_while(s, LONG, |s| s.stands).unwrap().0;
+            if s.ends {
+                return None;
+            }
+        }
+        let closed = s.closed;
+        drop(s);
+        let one = json!({ "session_id": "s1", "name": "One", "project": "bakery", "state": "idle",
+            "input": "deliverable_now", "turn": 1, "state_age_secs": 5, "reply_to": null });
+        let says = match &*op {
+            "hello" => {
+                json!({ "result": "hello", "granted": ["observe", "prompt"], "prompt_guards": ["unsent_text"] })
+            }
+            "sessions_list" if closed => json!({ "result": "sessions", "sessions": [] }),
+            "sessions_status" if closed => {
+                json!({ "result": "error", "code": "session_not_found", "message": "none" })
+            }
+            _ if closed => json!({ "result": "error", "code": "internal", "message": "none" }),
+            "sessions_list" => json!({ "result": "sessions", "sessions": [one] }),
+            "sessions_status" => json!({ "result": "status", "session": one }),
+            _ => json!({ "result": "prompted", "session": { "session_id": "s1" } }),
+        };
+        c.write_all(format!("{says}\n").as_bytes()).ok()?;
+    }
+    None
+}
+
+/// As a tool asks. `None`: the app ended before it answered.
+fn asks_all(sock: &Path, ask: &Value) -> Option<Value> {
+    let mut c = UnixStream::connect(sock).ok()?;
+    c.set_read_timeout(Some(Duration::from_secs(75))).unwrap();
+    c.write_all(format!("{ask}\n").as_bytes()).ok()?;
+    let mut said = String::new();
+    BufReader::new(c).read_line(&mut said).ok()?;
+    serde_json::from_str(&said).ok()
+}
+
+impl Mac {
+    fn sessions(&self) -> PathBuf {
+        self.at(".millryte/sessions.sock")
+    }
+    /// The Macs in the list of this one, and whether each was reached.
+    fn reaches(&self) -> Vec<bool> {
+        let list = asks_all(&self.sessions(), &json!({ "op": "sessions_list" }));
+        let macs = list.map(|mut l| l["macs"].take()).unwrap_or_default();
+        let macs = macs.as_array().cloned().unwrap_or_default();
+        macs.iter().map(|m| m["reached"] == true).collect()
+    }
+}
+
+#[test]
+fn the_sessions_of_both_macs_are_at_one_socket_for_as_long_as_there_are_records() {
+    let _budget = Budget::take(8);
+    let (mut hub, mac) = (Mac::new(), Mac::new());
+    let (_here, _there) = (Allele::of(&hub), Allele::of(&mac));
+    mac.joins(&hub);
+    hub.waits_for("not both", || hub.reaches() == [true, true]);
+    let list = asks_all(&hub.sessions(), &json!({ "op": "sessions_list" })).unwrap();
+    let of = |i: usize| (&list["sessions"][i]["mac"], &list["macs"][i]["id"]);
+    assert_eq!(list["sessions"].as_array().unwrap().len(), 2);
+    assert!(of(0).0 == of(0).1 && of(1).0 == of(1).1 && of(0).0 != of(1).0);
+    assert!(!mac.sessions().exists(), "a joined Mac has no such socket");
+    mac.leaves();
+    hub.until("it is still on the list", |s| {
+        s["link"]["macs"].as_array().is_none_or(Vec::is_empty)
+    });
+    // Also with no other Mac any more, and after a new start.
+    assert_eq!(hub.reaches(), [true]);
+    hub.kills_its_app();
+    hub.starts_its_app(None);
+    hub.waits_for("the socket is not there again", || hub.reaches() == [true]);
+}
+
+/// Either app is killed before the notice is typed, while it is, and after it. The tool asks again with the same id.
+#[test]
+fn a_notice_is_typed_once_wherever_an_app_is_killed() {
+    let _budget = Budget::take(8);
+    let (mut hub, mut mac) = (Mac::new(), Mac::new());
+    let allele = Allele::of(&mac);
+    mac.joins(&hub);
+    let id = asks_all(&hub.sessions(), &json!({ "op": "sessions_list" })).unwrap()["macs"][1]["id"]
+        .take();
+    for there in [true, false] {
+        for at in ["sessions_status", "sessions_prompt", ""] {
+            let what = format!("floor:{there}:{at}");
+            hub.waits_for("the other Mac is not reached", || {
+                hub.reaches().get(1) == Some(&true)
+            });
+            let ask = json!({ "op": "sessions_prompt", "mac": id, "session_id": "s1", "notice": what, "prompt": what });
+            allele.stops_at(at);
+            let (sock, first) = (hub.sessions(), ask.clone());
+            let first = std::thread::spawn(move || asks_all(&sock, &first));
+            let first = match at {
+                "" => {
+                    let said = first.join().unwrap().unwrap();
+                    assert_eq!(said["result"], "prompted", "{what}: {said}");
+                    None
+                }
+                _ => {
+                    allele.stands();
+                    Some(first)
+                }
+            };
+            let killed = if there { &mut mac } else { &mut hub };
+            killed.kills_its_app();
+            allele.goes_on();
+            killed.starts_its_app(None);
+            // The tool's first question has no answer from Allele. What the link says to it is that nobody knows.
+            if let Some(said) = first.and_then(|f| f.join().unwrap()) {
+                assert_eq!(said["code"], "not_known", "{what}: {said}");
+            }
+            hub.waits_for("the other Mac does not come back", || {
+                hub.reaches().get(1) == Some(&true)
+            });
+            let said = asks_all(&hub.sessions(), &ask).unwrap();
+            // Killed while Allele typed it: nobody can know, so it is not typed again.
+            match there && at == "sessions_prompt" {
+                true => assert_eq!(
+                    said["code"], "prompt_delivery_unconfirmed",
+                    "{what}: {said}"
+                ),
+                false => assert_eq!(said["result"], "prompted", "{what}: {said}"),
+            }
+            assert_eq!(allele.typed(&what), 1, "{what}");
+        }
+    }
+}
+
+/// A tool keeps its notice and asks again with the same id, whatever is not there at the moment.
+#[test]
+fn a_notice_waits_for_allele_for_its_workspace_and_for_the_other_mac() {
+    let _budget = Budget::take(8);
+    let (hub, mut mac) = (Mac::new(), Mac::new());
+    let allele = Allele::of(&mac);
+    mac.joins(&hub);
+    let far = |hub: &Mac| hub.reaches().get(1).copied();
+    hub.waits_for("the other Mac is not reached", || far(&hub) == Some(true));
+    let list = || asks_all(&hub.sessions(), &json!({ "op": "sessions_list" })).unwrap();
+    let id = list()["macs"][1]["id"].take();
+    let gives = |what: &str| {
+        let ask = json!({ "op": "sessions_prompt", "mac": id, "session_id": "s1", "notice": what, "prompt": what });
+        asks_all(&hub.sessions(), &ask).unwrap()
+    };
+
+    // Allele restarts: first it is not there, and then it has no workspace open yet.
+    allele.quits();
+    let said = gives("restart");
+    assert_eq!(said["code"], "cannot_reach", "{said}");
+    assert_eq!(
+        far(&hub),
+        Some(false),
+        "without a list no session has ended"
+    );
+    allele.is_closed(true);
+    allele.starts();
+    let said = gives("restart");
+    assert_eq!(said["code"], "session_not_live", "{said}");
+    let now = list();
+    assert_eq!(now["macs"][1]["reached"], true, "{now}");
+    let one = &now["sessions"][0];
+    let is = (&one["session_id"], &one["state"]);
+    assert_eq!(is, (&json!("s1"), &json!("suspended")), "{now}");
+    assert_eq!(allele.typed("restart"), 0);
+    allele.is_closed(false);
+    for _ in 0..2 {
+        let said = gives("restart");
+        assert_eq!(said["result"], "prompted", "{said}");
+    }
+    assert_eq!(allele.typed("restart"), 1);
+
+    // It ends while it types.
+    allele.stops_at("sessions_prompt");
+    std::thread::scope(|s| {
+        let first = s.spawn(|| gives("typing"));
+        allele.stands();
+        allele.i.0.lock().unwrap().ends = true;
+        allele.goes_on();
+        let said = first.join().unwrap();
+        assert_eq!(said["code"], "prompt_delivery_unconfirmed", "{said}");
+    });
+    allele.i.0.lock().unwrap().ends = false;
+    let said = gives("typing");
+    assert_eq!(said["code"], "prompt_delivery_unconfirmed", "{said}");
+    assert_eq!(allele.typed("typing"), 1);
+
+    mac.kills_its_app();
+    hub.until("it still counts as connected", |s| {
+        s["link"]["macs"][0]["connected"] == false
+    });
+    let said = gives("away");
+    assert_eq!(said["code"], "cannot_reach", "{said}");
+    assert_eq!(far(&hub), Some(false));
+    mac.starts_its_app(None);
+    hub.waits_for("the other Mac does not come back", || {
+        far(&hub) == Some(true)
+    });
+    let said = gives("away");
+    assert_eq!(said["result"], "prompted", "{said}");
+    assert_eq!(allele.typed("away"), 1);
 }

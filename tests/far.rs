@@ -18,7 +18,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
@@ -937,15 +937,22 @@ fn a_name_that_the_other_mac_would_refuse_is_left_out() {
     assert_eq!(c["workspace"], "9f2c1a7b");
 }
 
+/// What is started gets what this process has, so one test at a time changes that.
+static CTRL_C: Mutex<()> = Mutex::new(());
+
+/// Not with `pre_exec`: with that, Rust uses `fork`, and beside other threads macOS can end the new process before it has begun.
+fn start_with_ctrl_c(mut c: Command, on: bool) -> Child {
+    let _one = CTRL_C.lock().unwrap();
+    let new = if on { libc::SIG_DFL } else { libc::SIG_IGN };
+    let before = unsafe { libc::signal(libc::SIGINT, new) };
+    let c = c.spawn();
+    unsafe { libc::signal(libc::SIGINT, before) };
+    c.unwrap()
+}
+
 /// Ctrl-C, as in a terminal: whoever ran the tests can have switched it off.
-fn interrupted(mut c: Command, when: impl FnOnce()) -> (Option<i32>, Said) {
-    unsafe {
-        c.pre_exec(|| {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            Ok(())
-        })
-    };
-    let mut c = c.spawn().unwrap();
+fn interrupted(c: Command, when: impl FnOnce()) -> (Option<i32>, Said) {
+    let mut c = start_with_ctrl_c(c, true);
     when();
     unsafe { libc::kill(c.id() as i32, libc::SIGINT) };
     let start = Instant::now();
@@ -1009,14 +1016,7 @@ fn ctrl_c_that_was_switched_off_stays_so() {
     let t = Two::new();
     let does =
         "touch began; while [ ! -e go ]; do kill -0 $PPID || exit 1; sleep 0.02; done; echo done";
-    let mut c = t.command("floor", &["say", does]);
-    unsafe {
-        c.pre_exec(|| {
-            libc::signal(libc::SIGINT, libc::SIG_IGN);
-            Ok(())
-        })
-    };
-    let c = c.spawn().unwrap();
+    let c = start_with_ctrl_c(t.command("floor", &["say", does]), false);
     t.until("began");
     unsafe { libc::kill(c.id() as i32, libc::SIGINT) };
     std::thread::sleep(Duration::from_millis(100));

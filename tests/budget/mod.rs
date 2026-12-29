@@ -12,7 +12,8 @@ const ALL: usize = 30;
 
 /// Where tests put their folders: on the disk that `scripts/test.sh` names, or in TMPDIR, or in /tmp if that is not set.
 ///
-/// macOS allows 103 bytes for the path of a socket. The longest here is `<this>/t/.tmpXXXXXX/app-home/app.sock`.
+/// macOS allows 103 bytes for the path of a socket. The longest here is `<this>/.tmpXXXXXX/.millryte/test-allele.sock`, and `scripts/test.sh`
+/// makes a folder of 64 in the TMPDIR of macOS.
 #[allow(dead_code)]
 pub fn short() -> PathBuf {
     let set = |name| std::env::var_os(name).filter(|v| !v.is_empty());
@@ -20,8 +21,8 @@ pub fn short() -> PathBuf {
     let at = at.map_or("/tmp".into(), PathBuf::from);
     let long = at.as_os_str().len();
     assert!(
-        long <= 72,
-        "{} has {long} bytes, and the sockets of the tests allow 72. Set TMPDIR to a shorter folder.",
+        long <= 65,
+        "{} has {long} bytes, and the sockets of the tests allow 65. Set TMPDIR to a shorter folder.",
         at.display()
     );
     at

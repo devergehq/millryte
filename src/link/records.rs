@@ -443,6 +443,9 @@ impl Inner {
             }
             Err(e) => s.wrong = Some(words::not_begun(&e.to_string())),
         }
+        if saved.is_ok() {
+            self.news(streams::News::Records);
+        }
         self.settle(s);
         saved.map_err(|_| why::NOT_SAVED)
     }

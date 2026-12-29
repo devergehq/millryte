@@ -578,12 +578,8 @@ fn a_waiting_command_ends_at_once_when_it_is_told_to() {
         let mut c = m.floor("echo ran");
         c.env("LAUNCHER_PATIENCE_MS", "20000");
         // A shell ignores SIGINT for what it starts with `&`, such as a whole run of the tests, and that is passed on.
-        unsafe {
-            c.pre_exec(|| {
-                libc::signal(libc::SIGINT, libc::SIG_DFL);
-                Ok(())
-            })
-        };
+        // It is set for this process, and what it starts gets it. No other test here needs it to be off.
+        unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
         let mut c = c.spawn().unwrap();
         assert!(waits(&mut c, MS(300)));
         let start = Instant::now();

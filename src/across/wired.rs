@@ -1,12 +1,14 @@
 //! Puts the link and [`Side`] together. The app gives one of these to its link.
 
+use super::allele;
 use super::check::{Code, Refused};
-use super::link::{Answers, Calls};
+use super::link::{Answers, Calls, Tells};
 use super::pages::{At, Site};
 use super::pass;
 use super::run::Tool;
 use super::side::{Is, Side};
 use super::sign_in::Secret;
+use super::waker::Waker;
 use crate::config::Config;
 use crate::link::keep::{self, Role};
 use crate::link::Handle;
@@ -23,6 +25,7 @@ pub struct Wired {
     home: PathBuf,
     side: Side,
     tools: Weak<Supervisor>,
+    waker: Arc<Waker>,
     /// This Mac's agents are answered at `calls.sock`. That stays once it has begun: after this Mac has left the other one, no launcher
     /// asks there, and whoever does hears that it has not joined one.
     passes: Arc<Mutex<bool>>,
@@ -88,6 +91,7 @@ impl Wired {
                 Some(Arc::new(Pages(Arc::downgrade(tools)))),
             ),
             tools: Arc::downgrade(tools),
+            waker: Arc::new(Waker::new(config.home.clone(), allele::socket(config))),
             passes: Arc::default(),
         }
     }
@@ -131,12 +135,22 @@ impl Calls for Wired {
         if link.joined() {
             self.pass_on(link);
         }
+        self.records(link);
         self.side.role_changed();
+    }
+    fn records(&self, link: &Handle) {
+        let shows = link.clone();
+        let shows = move |what| shows.shows(what);
+        self.waker.look(Arc::new(link.clone()), Arc::new(shows));
+    }
+    fn sessions(&self) -> Result<Tells, String> {
+        self.waker.tells()
     }
     fn before_joining(&self) -> Result<(), String> {
         self.side.before_joining()
     }
     fn ending(&self) {
+        self.waker.ending();
         self.side.ending()
     }
 }

@@ -402,6 +402,23 @@ mod tests {
         assert_eq!(at(dir.path(), &now).before("floor:1"), Ok(Before::New));
     }
 
+    /// The app ends after a notice, and before it has saved again how long it has run.
+    #[test]
+    fn the_time_until_the_last_notice_counts_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = clock();
+        let n = at(dir.path(), &now);
+        now.fetch_add(KEPT / 2, SeqCst);
+        n.note("floor:1").unwrap();
+        drop(n);
+        let n = at(dir.path(), &now);
+        now.fetch_add(KEPT, SeqCst);
+        n.listed(vec![], &[]);
+        drop(n);
+        // Counted from the last save, it would be kept for half as long again.
+        assert_eq!(at(dir.path(), &now).before("floor:1"), Ok(Before::New));
+    }
+
     /// The Mac was off meanwhile, or its clock is wrong.
     #[test]
     fn a_clock_that_says_something_else_at_a_start_costs_neither_an_id_nor_a_session() {

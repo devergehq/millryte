@@ -223,6 +223,7 @@ the link to the app, and notices a command that was replaced. Nothing puts the c
 | This Mac keeps records, and another one is on its list or connects | It opens `calls.db`, ends what an app before it has left waiting, and answers |
 | This Mac has joined another one | It answers its own agents at `calls.sock`, and passes on what they say |
 | This Mac is about to join another one | No call runs any more, also none that an app before this one had started and that went on when that one was killed. If one goes on after five seconds, it does not join. Nothing is removed |
+| `mac.json` says that this Mac has the records | `sessions.sock` is there, also when no other Mac is approved any more, and goes with the role. It needs `notices.db` |
 | The new role is in `mac.json` | The kept answers are removed, now and at each start, until it has worked. The numbers of the calls stay |
 | The app ends | No new call is taken. What waits is ended, and the others get five seconds. Their answers go out, for a second at most, and only then the connections are closed. The tools stop at the same time |
 
@@ -443,6 +444,13 @@ All in `~/.millryte`, for this user only (0600):
 | `mac.json` | The role of this Mac, its id and name, the approved Macs, or the one it has joined. An id is always 64 lower-case hexadecimal digits. The name follows the one in System Settings, at each start and each time a Mac may join. It is first written when a Mac is approved or this one joins another, and never deleted. One that cannot be read means that nothing listens and nothing connects |
 | `mac.key` | This Mac's key, with the id of its hardware |
 | `moves.json` | Each step of a move of the records from or to this Mac. There is none on a Mac whose records have never moved. No version writes it yet |
+| `notices.db` | Which notices this Mac's Allele was given, so that none is typed twice, and which sessions it has named |
+
+**If the menu says that Millryte cannot use its file `notices.db`**, look at the reason in `app.log`. A full disk, missing rights and a file of a
+newer version go away without it, and then it works again by itself. Only if the reason is that the file is malformed or not a database: quit
+Millryte, move `notices.db`, `notices.db-wal` and `notices.db-shm` into another folder, keep them, and open Millryte again. **The price:** a
+notice whose answer was lost just before can be typed a second time, and a session whose workspace is closed at that moment counts as ended
+until Allele names it again. Millryte never does this by itself.
 
 If the hardware is another, such as after moving to a new Mac, the key is not used: the new Mac gets its own, and approves nobody. **This is
 against a copy made by accident. It does not stop an attacker** who can read the files of this user: they can change the id as well.
@@ -814,4 +822,4 @@ The tests in `together::` are about `millryte mcp`, which a launcher up to 0.13.
 Putting the commands on PATH.
 
 Using the tools of another Mac, as [mac-agreement.md](mac-agreement.md) describes it. What passes calls on and answers them is in `src/across/`, and the
-link carries it. The Mac with the records gives out the tools' pages to read (`pages.rs`) and makes changes on them (`change.rs`), and a joined Mac shows them at the usual addresses (`front.rs`). A click in its menu opens them signed in (`sign_in.rs`). What is missing: notices. The part on the Mac with the session is there (`allele.rs`, `notices.rs`), and nothing starts it yet.
+link carries it. The Mac with the records gives out the tools' pages to read (`pages.rs`) and makes changes on them (`change.rs`), and a joined Mac shows them at the usual addresses (`front.rs`). A click in its menu opens them signed in (`sign_in.rs`). Notices and the states of sessions go through `sessions.rs`, `allele.rs` and `notices.rs`: `waker.rs` has `sessions.sock` there while this Mac has the records, and a test copy asks a stand-in for Allele in its own folder. A trial between two Macs is still to come.

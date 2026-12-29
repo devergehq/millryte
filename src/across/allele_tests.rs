@@ -3,11 +3,10 @@
 use super::*;
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixListener;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 /// What the stand-in does with a line.
-enum Does {
+pub enum Does {
     Says(Value),
     /// Says this as it is, and ends the connection.
     Cuts(&'static str),
@@ -15,7 +14,7 @@ enum Does {
     Hangs,
 }
 
-use Does::{Cuts, Hangs, Says};
+pub use Does::{Cuts, Hangs, Says};
 
 type Script = Box<dyn FnMut(&Value) -> Does + Send>;
 
@@ -26,19 +25,19 @@ struct Inside {
     ended: AtomicUsize,
 }
 
-struct Stand {
+pub struct Stand {
     at: PathBuf,
     i: Arc<Inside>,
     takes: Option<std::thread::JoinHandle<()>>,
 }
 
-fn hello() -> Value {
+pub fn hello() -> Value {
     json!({ "result": "hello", "granted": ["observe", "prompt"], "prompt_guards": ["unsent_text"] })
 }
 
 impl Stand {
     /// Says hello as Allele does, and the rest is up to `script`.
-    fn new(at: &Path, mut script: impl FnMut(&Value) -> Does + Send + 'static) -> Stand {
+    pub fn new(at: &Path, mut script: impl FnMut(&Value) -> Does + Send + 'static) -> Stand {
         Stand::whole(at, move |v| match v["op"] == "hello" {
             true => Says(hello()),
             false => script(v),
@@ -74,19 +73,19 @@ impl Stand {
         }
     }
 
-    fn now(&self, mut script: impl FnMut(&Value) -> Does + Send + 'static) {
+    pub fn now(&self, mut script: impl FnMut(&Value) -> Does + Send + 'static) {
         *self.i.script.lock().unwrap() = Box::new(move |v| match v["op"] == "hello" {
             true => Says(hello()),
             false => script(v),
         });
     }
 
-    fn heard(&self, op: &str) -> Vec<Value> {
+    pub fn heard(&self, op: &str) -> Vec<Value> {
         let all = self.i.heard.lock().unwrap();
         all.iter().filter(|v| v["op"] == op).cloned().collect()
     }
 
-    fn until(&self, what: &str, f: impl Fn() -> bool) {
+    pub fn until(&self, what: &str, f: impl Fn() -> bool) {
         let t = Instant::now();
         while !f() {
             assert!(t.elapsed() < Duration::from_secs(20), "{what}");
@@ -99,9 +98,17 @@ impl Stand {
 impl Drop for Stand {
     fn drop(&mut self) {
         self.i.over.store(true, SeqCst);
-        let _ = UnixStream::connect(&self.at);
+        let woken = UnixStream::connect(&self.at);
         if let Some(t) = self.takes.take() {
-            let _ = t.join();
+            let end = Instant::now() + Duration::from_secs(20);
+            while woken.is_ok() && !t.is_finished() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Its thread hears of the end only over the socket.
+            let ended = t.is_finished();
+            if !std::thread::panicking() {
+                assert!(ended, "the stand-in does not end: is its folder gone?");
+            }
         }
         let _ = std::fs::remove_file(&self.at);
     }
@@ -136,22 +143,22 @@ fn serve(s: &UnixStream, i: &Inside) {
     }
 }
 
-const SOON: Pace = Pace {
+pub const SOON: Pace = Pace {
     look: Duration::from_millis(1500),
     hello: Duration::from_millis(1500),
     notice: Duration::from_secs(20),
 };
 
-struct Place(tempfile::TempDir);
+pub struct Place(pub tempfile::TempDir);
 
 impl Place {
-    fn new() -> Place {
+    pub fn new() -> Place {
         Place(tempfile::tempdir().unwrap())
     }
-    fn sock(&self) -> PathBuf {
+    pub fn sock(&self) -> PathBuf {
         self.0.path().join("a.sock")
     }
-    fn allele(&self, pace: Pace) -> Allele {
+    pub fn allele(&self, pace: Pace) -> Allele {
         let known = Notices::open(self.0.path()).unwrap();
         Allele::new(Some(self.sock()), known, pace)
     }
@@ -161,15 +168,15 @@ fn give(a: &Allele, notice: &str) -> Value {
     a.prompt(notice, "s1", "[From the Floor] hello", &mut || false)
 }
 
-fn prompted() -> Value {
+pub fn prompted() -> Value {
     json!({ "result": "prompted", "session": { "session_id": "s1", "now_state": "running" } })
 }
 
-fn no(code: &str) -> Value {
+pub fn no(code: &str) -> Value {
     error(code, "as planned")
 }
 
-fn entry(id: &str, state: &str) -> Value {
+pub fn entry(id: &str, state: &str) -> Value {
     let input = match state {
         "suspended" | "archived" | "done" => "no_process",
         _ => "deliverable_now",
@@ -199,7 +206,7 @@ fn is(all: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 /// Allele with the workspaces open: it knows every session, and `then` says what comes of a notice.
-fn knows(mut then: impl FnMut(&Value) -> Does + Send) -> impl FnMut(&Value) -> Does + Send {
+pub fn knows(mut then: impl FnMut(&Value) -> Does + Send) -> impl FnMut(&Value) -> Does + Send {
     move |v| match v["op"] == "sessions_status" {
         true => {
             let id = v["session_id"].as_str().unwrap();
@@ -587,7 +594,7 @@ fn an_allele_that_is_too_old_and_one_that_is_too_new_are_told_apart() {
 }
 
 /// Lists `all`, and knows these besides, as Allele knows the archived ones.
-fn lists(all: Vec<Value>, besides: Vec<Value>) -> impl FnMut(&Value) -> Does + Send {
+pub fn lists(all: Vec<Value>, besides: Vec<Value>) -> impl FnMut(&Value) -> Does + Send {
     move |v| {
         let known = || all.iter().chain(&besides);
         let one = |id: &Value| known().find(|e| e["session_id"] == *id).cloned();
@@ -750,6 +757,57 @@ fn a_question_about_what_the_user_typed_goes_to_allele_as_it_is() {
     assert_eq!(v, no("bad_request"));
     let want = json!({ "op": "prompts_verify", "session_id": "s1", "text": "yes", "typed_at": 7 });
     assert_eq!(stand.heard("prompts_verify"), [want]);
+}
+
+#[test]
+fn only_the_users_own_app_gets_the_socket_of_the_users_allele() {
+    let shipped = include_str!("../../resources/millryte.json");
+    let at = |place: &str, from: &str, to: &str| {
+        assert!(shipped.contains(from), "{from}");
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join(place);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, shipped.replace(from, to)).unwrap();
+        let c = Config::load(&f).unwrap();
+        (socket(&c), c.home)
+    };
+    let bundle = "A.app/Contents/Resources/millryte.json";
+    let users = crate::env::home().join(".allele/control.sock");
+    assert_eq!(at(bundle, "", "").0, users);
+
+    for (place, from, to) in [
+        ("millryte.json", "", ""),
+        (
+            bundle,
+            "au.com.deverge.millryte",
+            "au.com.deverge.millryte.trial",
+        ),
+        (bundle, "4777", "24777"),
+        (bundle, "~/.millryte", "/Users/Shared/trial/.millryte"),
+        // Not even one that has its home there.
+        (bundle, "~/.millryte", "~/.allele"),
+    ] {
+        let (asked, home) = at(place, from, to);
+        assert_eq!(asked, home.join(STAND_IN), "{to}");
+        assert_ne!(asked, users, "{to}");
+    }
+}
+
+#[test]
+fn a_link_in_the_place_of_the_socket_is_not_followed() {
+    let p = Place::new();
+    let users = p.0.path().join("users.sock");
+    let stand = Stand::new(&users, lists(vec![entry("s1", "idle")], vec![]));
+    let known = p.0.path().join("known");
+    std::fs::create_dir(&known).unwrap();
+    // It answers when it is asked itself.
+    let direct = Allele::new(Some(users.clone()), Notices::open(&known).unwrap(), SOON);
+    assert_eq!(direct.list().unwrap().len(), 1);
+    let before = stand.heard("hello").len();
+
+    std::os::unix::fs::symlink(&users, p.sock()).unwrap();
+    assert_eq!(p.allele(SOON).list().unwrap_err()["code"], "cannot_reach");
+    assert_eq!(stand.heard("hello").len(), before);
 }
 
 #[test]
