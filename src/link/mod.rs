@@ -387,8 +387,11 @@ struct State {
     /// The connection to the Mac with the records.
     up: Option<Connection>,
     /// What is so already and not on the disk yet: a Mac was removed, or may not sign off any more. At the next start it would be as before,
-    /// so nothing else takes the place of these sentences until it is saved.
-    unsaved: Vec<String>,
+    /// so nothing else takes the place of these sentences until it is saved. Each with the id of its Mac.
+    unsaved: Vec<(String, String)>,
+    /// The last save has not said that all is well, so the app saves again every second. Read back, the file can say what it should, and the
+    /// one before can still return after a power cut.
+    unsure: bool,
     /// Its socket is open. The greeting waits for that, because it tells another Mac to come now.
     hears: watch::Sender<bool>,
     /// Ends what listens, or what keeps this Mac connected.
@@ -537,29 +540,37 @@ impl State {
 
     /// What is not saved, and behind it the last thing that did not work.
     fn wrong(&self) -> Option<String> {
-        let all: Vec<&str> = self
-            .unsaved
-            .iter()
-            .chain(&self.wrong)
-            .map(|w| &**w)
-            .collect();
+        let unsaved = self.unsaved.iter().map(|(_, warning)| warning);
+        let all: Vec<&str> = unsaved.chain(&self.wrong).map(|w| &**w).collect();
         (!all.is_empty()).then(|| all.join(" "))
     }
 
     /// Writes down what is so already. If that does not work, the app tries again every second, and says `warning` until it has.
-    fn save_or_warn(&mut self, i: &Inner, what: &str, warning: String) {
+    fn save_or_warn(&mut self, i: &Inner, id: &str, what: &str, warning: String) {
         let Some(new) = self.book().cloned() else {
             return;
         };
         match i.on_disk(self, || keep::save(&i.with.home, &new)) {
-            Ok(()) => self.unsaved.clear(),
+            Ok(()) => self.all_saved(),
             Err(e) => {
                 crate::tell!("millryte: {what} was not saved: {e}");
+                self.unsure = true;
+                let warning = (id.to_owned(), warning);
                 if !self.unsaved.contains(&warning) {
                     self.unsaved.push(warning);
                 }
             }
         }
+    }
+
+    fn all_saved(&mut self) {
+        self.unsaved.clear();
+        self.unsure = false;
+    }
+
+    /// This Mac is as the user wants it now, so what was said about it before is not true any more. The others' sentences stay.
+    fn no_warning(&mut self, id: &str) {
+        self.unsaved.retain(|(mac, _)| mac != id);
     }
 
     fn is_free(&self) -> bool {
@@ -586,7 +597,7 @@ impl State {
             match (&mut self.mode, there) {
                 (Mode::Known(b, _), Some(new)) => {
                     **b = new;
-                    self.unsaved.clear();
+                    self.unsure = true;
                     Ok(())
                 }
                 _ => Err(e),
@@ -609,7 +620,7 @@ impl State {
             *b = new;
         }
         // The whole list is there now.
-        self.unsaved.clear();
+        self.all_saved();
         Ok(())
     }
 }
@@ -731,6 +742,7 @@ impl Link {
                 joins: 0,
                 up: None,
                 unsaved: vec![],
+                unsure: false,
                 hears: watch::Sender::new(false),
                 stop_greeting: None,
                 open: BTreeMap::new(),
@@ -1169,7 +1181,7 @@ async fn each_second(link: std::sync::Weak<Inner>) {
             s.window = None;
         }
         s.asking.retain(|a| a.until > time.all);
-        if !s.unsaved.is_empty() {
+        if s.unsure {
             let _ = s.keep(&i, |_| {});
         }
         i.settle(s);
@@ -1442,6 +1454,34 @@ mod tests {
             let now = link.while_approved(&ids[0], |m| m.sign_off);
             assert_eq!((now, on_disk(dir.path())), (Some(may), vec![may]));
         }
+        link.shut_down();
+    }
+
+    /// The file has changed, and the disk has not said that it stays so. That is enough for the click, and not for what was not saved before.
+    #[test]
+    fn only_a_save_without_an_error_ends_the_warning_about_another_mac() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, ids) = with_macs(dir.path(), &[("Laptop", true), ("Tower", false)]);
+        let full = dir.path().join("mac.json.new");
+        std::fs::create_dir(&full).unwrap();
+        assert!(link.set_sign_off(&ids[0], 0, false));
+        std::fs::remove_dir(&full).unwrap();
+        keep::fails::NEXT.set(true);
+        assert!(link.set_sign_off(&ids[1], 0, true));
+        assert!(!keep::fails::NEXT.get(), "nothing failed");
+        assert_eq!(on_disk(dir.path()), [false, true]);
+        let now = link.status().unwrap();
+        let says = now.wrong.unwrap_or_default();
+        assert!(
+            says.starts_with("Laptop may not sign off any more"),
+            "{says}"
+        );
+        assert!(now.stays);
+        let mut s = link.0.lock();
+        assert!(s.unsure, "nobody saves again");
+        s.keep(&link.0, |_| {}).unwrap();
+        assert!(!s.unsure && s.wrong().is_none());
+        drop(s);
         link.shut_down();
     }
 

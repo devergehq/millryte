@@ -121,7 +121,12 @@ impl Link {
             o.conn.close(code(why::REMOVED), b"removed");
         }
         s.asking.retain(|a| a.id != id);
-        s.save_or_warn(i, "removing a Mac", words::removed_not_saved(&gone.name));
+        s.save_or_warn(
+            i,
+            id,
+            "removing a Mac",
+            words::removed_not_saved(&gone.name),
+        );
         i.news(streams::News::Removed(gone.id));
         i.settle(s);
     }
@@ -149,13 +154,15 @@ impl Link {
             its.for_each(|m| m.sign_off = may);
         };
         if may {
-            if let Err(e) = s.keep_or_find(i, set) {
-                s.wrong = Some(words::may_not_yet(&name, &e.to_string()));
+            match s.keep_or_find(i, set) {
+                Ok(()) => s.no_warning(id),
+                Err(e) => s.wrong = Some(words::may_not_yet(&name, &e.to_string())),
             }
         } else if let Mode::Known(b, _) = &mut s.mode {
             set(b);
             s.save_or_warn(
                 i,
+                id,
                 "that a Mac may not sign off",
                 words::may_not_unsaved(&name),
             );
@@ -424,7 +431,10 @@ impl Inner {
         // One click lets one Mac join. Those that are on the screen already stay there.
         s.window = None;
         match &saved {
-            Ok(()) => s.approved_by.push((ticket, a.id)),
+            Ok(()) => {
+                s.no_warning(&a.id);
+                s.approved_by.push((ticket, a.id));
+            }
             Err(e) => s.wrong = Some(words::not_begun(&e.to_string())),
         }
         self.settle(s);
