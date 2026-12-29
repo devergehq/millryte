@@ -571,6 +571,9 @@ A secret from Millryte at a tool's start would close it for the header only. Eve
 borrow what a command is given. **So the name of a Mac prevents mix-ups between programs that follow the agreement.** What protects the user's
 decisions is the sign-in and the passphrase. Over the link it is different: there the Mac is proved by its key.
 
+**Only the user gives the right to sign off**, in the menu of the Mac with the records, for one approval of one Mac. No command, no request to the app, no line over the link and no
+page changes it. Taken away, it is gone for everything that the tool has not got yet. A change that the tool already has runs to its end, and counts.
+
 *Example.* A changed Millryte on the laptop sends `floor serve`, which is not on the list. The answer is `not_allowed`, and no tool was started.
 
 *Test.* With a joined side that checks nothing: a line break and a second request in `method`, in `path`, and in the name and the value of a header, each refused before a byte reaches the tool. An encoded `/` where the list has `{id}`. A `GET` with a body.
@@ -1161,7 +1164,7 @@ The 45 seconds for an agent tool are not among them. They come from [the MCP pro
 
 ## Limits
 
-- **Agents run as the user, on every Mac.** An agent on a joined Mac can do there what an agent on the Mac with the records can do with these commands, except sign off. It can
+- **Agents run as the user, on every Mac.** An agent on a joined Mac can do there what an agent on the Mac with the records can do with these commands, except sign off while that Mac may not. It can
   say a wrong project or session, as today. It cannot say a wrong Mac.
 - **A joined Mac that is lost or taken over** can use the lists until it is removed. Removing it holds from the next call on. A call that was already noted runs to its end.
 - **Joining means trusting the Mac with the records.** The texts of its introductions, the descriptions of its agent tools and all outputs reach the agents on the joined Mac as they are. Whoever controls that Mac can tell those agents
