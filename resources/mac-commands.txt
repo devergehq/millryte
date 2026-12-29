@@ -51,11 +51,13 @@ write review-desk review nit-ticket --review= --ticket=
 write review-desk review fresh-session --review= --declined=
 write review-desk review out-of-play --repo= --pr= --reason=
 write review-desk review in-play --repo= --pr=
+write review-desk review take --review= --repo= --pr= --head= --title= --ticket= --ledger= --session=
+write review-desk review release --review=
 read  review-desk review show --review=
 write review-desk brief put --review= --file=<-
 read  review-desk brief problem-statement --review=
 write review-desk layer set --review= --layer= --state= --detail= --fact= --clear-facts
-write review-desk draft put --review= --file=<- --sections=<- --lint=<- --drafting --after-edit=
+write review-desk draft put --review= --file=<- --sections=<- --lint=<- --drafting --after-edit= --commit=
 read  review-desk draft show --review= --version=
 read  review-desk draft versions --review=
 read  review-desk draft handover --review=

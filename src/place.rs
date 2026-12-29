@@ -223,7 +223,7 @@ pub(crate) fn take_off(at: &Path) {
 }
 
 /// Fails with `AlreadyExists` when anything has that name.
-fn rename_to_new(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn rename_to_new(from: &Path, to: &Path) -> Result<()> {
     let c = |p: &Path| CString::new(p.as_os_str().as_bytes());
     let (from, to) = (c(from)?, c(to)?);
     match unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } {
