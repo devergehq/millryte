@@ -27,19 +27,19 @@ if [[ "${1:-}" == --check ]]; then
 fi
 [[ $# == 1 ]] && MINE="$(takes "$1")" || { sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 64; }
 
+# A build or a test that hangs must not take the whole job with it: GitHub ends that after 20 minutes, and then nobody may hear which it was.
+# The longest program needs about 4 minutes there, and the longest part 12.
+ONE=600 TOGETHER=1020
+left() { local L=$((TOGETHER - SECONDS)); ((L < ONE)) || L=$ONE; ((L > 0)) || L=1; echo "$L"; }
+
 mkdir -p target
-cargo test --locked --no-run 2>&1 | tee target/part-build.txt
+scripts/within.pl "$(left)" cargo test --locked --no-run 2>&1 | tee target/part-build.txt
 # "<name> <program>": tests/update.rs is "update", and src/bin/helper.rs is "src/bin/helper".
 ALL="$(sed -n 's/^ *Executable \(unittests \)\{0,1\}\([^ ]*\)\.rs (\(.*\))$/\2 \3/p' target/part-build.txt | sed 's|^tests/||')"
 [[ -n "$ALL" ]] || { echo "It names no test programs."; exit 1; }
 # A line that does not fit the pattern above would leave its tests out, and nobody would notice.
 [[ "$(grep -c '^ *Executable' target/part-build.txt)" == "$(wc -l <<< "$ALL" | tr -d ' ')" ]] || {
   echo "Not every test program of cargo's list is understood:"; grep '^ *Executable' target/part-build.txt; exit 1; }
-
-# A test that hangs must not take the whole job with it: GitHub ends that after 20 minutes, and then nobody may hear which test it was. The
-# longest program needs about 4 minutes there, and the longest part 12.
-ONE=600 TOGETHER=1020
-left() { local L=$((TOGETHER - SECONDS)); ((L < ONE)) || L=$ONE; ((L > 0)) || L=1; echo "$L"; }
 
 FAILED=""
 run() { # <name> <program> [<arguments>]

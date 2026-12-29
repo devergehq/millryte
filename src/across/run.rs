@@ -1695,7 +1695,15 @@ pub(super) mod tests {
         assert_eq!(p.out(1), "a\n");
         assert_eq!((p.became(2), p.starts()), (Became::Never, 1));
         // The updater has the lock.
-        let alone = Lock::open(&p.r.home).unwrap().try_alone().unwrap();
+        // Not at the first look: a program that another test starts at this moment has a copy of the open file for an instant.
+        let end = Instant::now() + Duration::from_secs(5);
+        let alone = loop {
+            match Lock::open(&p.r.home).unwrap().try_alone() {
+                Ok(l) => break l,
+                Err(_) => assert!(Instant::now() < end, "the lock is held"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
         let c = p.say(3, "echo a");
         assert_eq!(
             p.r.run(&c, steady() - 20_000).unwrap_err().code,
