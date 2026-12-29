@@ -33,6 +33,7 @@ mod number;
 pub(crate) mod places;
 mod records;
 pub mod speaks;
+mod steps;
 mod streams;
 pub mod wire;
 pub mod words;
@@ -379,6 +380,8 @@ struct State {
     mode: Mode,
     /// The lines of `moves.json`. They stand beside the mode, because they count more than it.
     moves: Moves,
+    /// What is so about a move and does not stand in a line.
+    steps: steps::Now,
     window: Option<Window>,
     asking: Vec<Ask>,
     tickets: u64,
@@ -464,12 +467,13 @@ impl State {
 
     /// The records are being moved from or to this Mac.
     fn is_moving(&self) -> bool {
-        self.book().is_some_and(|b| self.moves.is_open(b))
+        self.steps.is_open() || self.book().is_some_and(|b| self.moves.is_open(b))
     }
 
     /// Why this Mac can neither join another one nor leave the one that it has joined.
     fn in_the_way(&self) -> Option<&'static str> {
-        self.moves.in_the_way(self.book())
+        let lines = self.moves.in_the_way(self.book());
+        lines.or(self.steps.is_open().then_some(words::NOT_WHILE_MOVING))
     }
 
     /// The Macs that may connect to this one: also while it gives its records away, and afterwards, until they have followed.
@@ -806,6 +810,7 @@ impl Link {
             state: Mutex::new(State {
                 mode,
                 moves,
+                steps: steps::Now::begin(),
                 window: None,
                 asking: vec![],
                 tickets: 0,
@@ -1325,6 +1330,7 @@ async fn each_second(link: std::sync::Weak<Inner>) {
         if s.unsure {
             let _ = s.keep(&i, |_| {});
         }
+        i.make_sure(s);
         i.settle(s);
     }
 }
@@ -1853,7 +1859,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
-    fn quiet_link(home: &std::path::Path) -> Link {
+    pub(super) fn quiet_link(home: &std::path::Path) -> Link {
         Link::start(With {
             own: None,
             home: home.into(),
@@ -1869,7 +1875,7 @@ mod tests {
     }
 
     /// A joined Mac with these lines about a move with the one that it has joined, as its app finds it at the start.
-    fn moved(home: &std::path::Path, kinds: &[&str]) -> Link {
+    pub(super) fn moved(home: &std::path::Path, kinds: &[&str]) -> Link {
         let (mut b, _) = keep::begin(home, "Mac").unwrap();
         let to = "ab".repeat(32);
         b.role = Role::Joined;
