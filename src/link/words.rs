@@ -163,6 +163,15 @@ pub fn too_many_calls(name: &str) -> String {
     format!("Too many calls from this Mac to {name} are open. Try again in a moment")
 }
 
+/// Why a joined Mac is not asked about its sessions.
+pub fn not_asked(name: &str, fits: Option<Update>) -> String {
+    fits.map_or_else(|| format!("{name} is not connected"), |u| versions(u, name))
+}
+
+pub fn takes_no_questions(name: &str) -> String {
+    format!("{name} takes no questions about its sessions at the moment")
+}
+
 fn versions(u: Update, other: &str) -> String {
     match u {
         Update::This => "Update Millryte on this Mac".into(),

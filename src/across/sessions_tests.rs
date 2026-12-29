@@ -16,6 +16,8 @@ enum Reached {
     Away,
     /// Takes the question and says this, or nothing.
     Odd(&'static str),
+    /// Says this and ends, before it has read anything.
+    Refuses(&'static str),
     /// Never answers.
     Silent,
 }
@@ -57,12 +59,14 @@ impl Others for Macs {
                 std::thread::spawn(move || answer(&a, Box::new(Socket(theirs))));
             }
             Reached::Odd(says) => {
+                let says = *says;
                 std::thread::spawn(move || {
                     let mut from = BufReader::new(Socket(&theirs));
                     let _ = from.read_until(b'\n', &mut vec![]);
                     let _ = (&theirs).write_all(says.as_bytes());
                 });
             }
+            Reached::Refuses(says) => (&theirs).write_all(says.as_bytes()).unwrap(),
             Reached::Silent => self.open.lock().unwrap().push(theirs),
         }
         Ok(Box::new(Socket(ours)))
@@ -445,4 +449,19 @@ fn the_socket_is_there_as_long_as_it_is_served_and_only_for_this_user() {
         assert!(!file(&home).exists());
         assert!(UnixStream::connect(file(&home)).is_err());
     }
+}
+
+/// Nobody has read the notice, so it is sent again later. Taken for a break, nobody would know what became of it.
+#[test]
+fn a_refusal_that_comes_before_the_question_is_heard() {
+    let h = hub();
+    let says =
+        r#"{"refused":{"code":"unavailable","text":"It is ending there. Nothing was done."}}"#;
+    h.macs.set("laptop", Reached::Refuses(says), false);
+    let v = h.gives("laptop", "floor:1");
+    let want = json!([v["code"], v["message"]]);
+    assert_eq!(
+        want,
+        json!(["cannot_reach", "It is ending there. Nothing was done."])
+    );
 }

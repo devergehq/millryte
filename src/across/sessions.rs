@@ -285,8 +285,8 @@ fn left(s: &mut dyn Stream, until: Instant) -> Option<()> {
 /// Its whole answer, or nothing.
 fn exchange(s: &mut dyn Stream, line: &[u8], until: Instant) -> Option<Value> {
     left(s, until)?;
-    s.write_all(line).ok()?;
-    s.finish().ok()?;
+    // It fails if the other side has refused it before all of it was there. What that side has said can still be read.
+    let _ = s.write_all(line).and_then(|()| s.finish());
     let (mut all, mut some) = (vec![], vec![0; 16 << 10]);
     loop {
         // It may fail once the other side has ended. What that has said is still there, and no read waits then.

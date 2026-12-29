@@ -14,6 +14,7 @@
 //! | `records.rs` | The Mac with the records: who gets in |
 //! | `joined.rs` | The Mac that joins, and stays joined |
 //! | `streams.rs` | Calls: a stream for each, on both Macs |
+//! | `back.rs` | Questions of the Mac with the records about the sessions of a joined one |
 //! | `words.rs` | Every text about it |
 //!
 //! **A Mac in normal mode opens nothing.** Without `mac.json` there is not even a thread for it. This Mac listens only while the user

@@ -20,6 +20,9 @@ use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+#[path = "back.rs"]
+pub(super) mod back;
+
 /// Streams of one Mac at once, and of all together. A call takes its place until it has ended, also if nobody waits for it any more, and a
 /// new connection does not begin at zero. So it is more than one Mac may have running: `stop` needs room, too, and after a break each call
 /// can be there twice.
@@ -613,18 +616,18 @@ mod tests {
         fn removed(&self, _: &str) {}
     }
 
-    struct Both {
-        rt: tokio::runtime::Runtime,
+    pub(super) struct Both {
+        pub(super) rt: tokio::runtime::Runtime,
         /// On the Mac with the records, and on the joined one.
-        there: Connection,
-        here: Connection,
+        pub(super) there: Connection,
+        pub(super) here: Connection,
         /// The one of the Mac with the records.
         port: u16,
         _ends: [Endpoint; 2],
     }
 
     /// A connection between two Macs, and nothing that looks after it.
-    fn connected() -> Both {
+    pub(super) fn connected() -> Both {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let free = UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = free.local_addr().unwrap().port();

@@ -52,6 +52,9 @@ pub trait Answers: Send + Sync {
     fn removed(&self, mac: &str);
 }
 
+/// Answers one stream of the Mac with the records, of which nothing was read yet, on a thread of its own.
+pub type Tells = Arc<dyn Fn(Box<dyn Stream>) + Send + Sync>;
+
 /// What the link tells whoever sends calls and answers them. **None of it is called with a lock of the link held or on one of its threads,
 /// and none on a Mac that never joined another one or let one in, but for `before_joining`.** Each can wait, but nothing else is said meanwhile.
 pub trait Calls: Send + Sync {
@@ -71,6 +74,11 @@ pub trait Calls: Send + Sync {
     /// Nothing else is asked for any more, but it can still run, and `removed` can still come. **Whoever hears this stays closed, whatever
     /// comes after it:** something else can have been on its way at that moment.
     fn ending(&self);
+    /// On a joined Mac: whoever answers for its sessions. Asked for with each question, on a thread of its own. With an error that one is
+    /// refused with this text, and nothing was done.
+    fn sessions(&self) -> std::result::Result<Tells, String> {
+        Err("Millryte does not answer for the sessions there".into())
+    }
 }
 
 impl Stream for Socket<UnixStream> {
