@@ -45,10 +45,10 @@ ALL="$(sed -n 's/^ *Executable \(unittests \)\{0,1\}\([^ ]*\)\.rs (\(.*\))$/\2 \
 
 FAILED=""
 run() { # <name> <program> [<arguments>]
-  local LIMIT BEGAN CODE=0 OUT=target/part-output.txt
+  local LIMIT BEGAN DATE CODE=0 OUT=target/part-output.txt
   echo; echo "== $1 ${*:3}"
   LIMIT="$(left)"
-  BEGAN=$SECONDS
+  BEGAN=$SECONDS DATE="$(date +%s)"
   # Not through a pipe: a program that a test leaves behind would keep it open, and this would wait for that one.
   scripts/within.pl "$LIMIT" "$2" "${@:3}" < /dev/null > "$OUT" 2>&1 || CODE=$?
   cat "$OUT"
@@ -64,6 +64,8 @@ run() { # <name> <program> [<arguments>]
   elif [[ $CODE -gt 128 ]]; then echo "== $1 was ended by signal $((CODE - 128)) (SIG$(kill -l $((CODE - 128)))) after $((SECONDS - BEGAN)) seconds."
   elif [[ $CODE != 101 ]] || ! grep -q '^test result: ' "$OUT"; then echo "== $1 ended with exit code $CODE after $((SECONDS - BEGAN)) seconds, without a result."
   else return 0; fi
+  # On a developer's Mac only if it is asked for.
+  [[ $CODE -le 128 || ( "${GITHUB_ACTIONS:-}" != true && -z "${CRASH_REPORT:-}" ) ]] || scripts/crash.pl "$2" "$DATE" || true
   echo "These tests had not ended, or not begun. They begin in this order, so it was at one of the first:"
   scripts/within.pl 20 "$2" --list "${@:3}" < /dev/null 2> /dev/null | sed -n 's/: test$//p' \
     | grep -vxF -f <(sed -nE 's/^.*test ([^ ]+)( - should panic)? \.\.\. (ok|FAILED|ignored).*$/\1/p' "$OUT") || echo "(it names none)"

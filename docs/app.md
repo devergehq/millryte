@@ -559,6 +559,9 @@ the top of the script. A name that is gone stops the run. A test program that ta
 tests that had not ended by then. One that runs no test fails, unless the script names it as one that has none. A
 fourth Mac checks the release scripts, and the lint runs on Linux. All our repositories share the few Macs that GitHub gives us, so a fifth
 would mostly wait. There is no cache: it would save about ten seconds in a build of 40.
+If a program ends without a result, the script names the signal or the exit code and the tests without an answer. On GitHub it also shows what
+macOS wrote about the crash (`scripts/crash.pl`): the reason and the functions, never the whole report, which names the computer. On your own Mac
+only with `CRASH_REPORT=1`.
 
 While you work, `scripts/test.sh --changed` runs only what your changes can affect, and says what it left out.
 
