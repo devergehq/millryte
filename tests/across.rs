@@ -1048,11 +1048,9 @@ fn a_command_whose_mac_is_removed_while_it_runs_does_not_hear_that_nothing_was_d
 /// number, and must not be believed.
 #[test]
 fn a_command_whose_mac_was_left_and_joined_again_has_its_answer_unless_the_key_is_new() {
-    let _budget = Budget::take(12);
+    let _budget = Budget::take(8);
     for new_key in [false, true] {
-        let (hub, mac, other) = (Mac::new(), Mac::new(), Mac::new());
-        // So the hub goes on listening once the first one has left it.
-        other.joins(&hub);
+        let (hub, mac) = (Mac::new(), Mac::new());
         mac.joins(&hub);
         std::thread::sleep(Duration::from_millis(2500));
         let id = || {
@@ -1080,6 +1078,92 @@ fn a_command_whose_mac_was_left_and_joined_again_has_its_answer_unless_the_key_i
         }
         assert_eq!(hub.starts(), 1);
     }
+}
+
+/// It holds the port no longer than a moment, whatever still runs for that Mac.
+#[track_caller]
+fn lets_go_of_the_port(hub: &Mac) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !is_free(hub.port) {
+        assert!(Instant::now() < end, "port {} is still taken", hub.port);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// No other Mac is joined here, so the hub stops listening, and begins again for the next one.
+#[test]
+fn the_only_mac_leaves_during_a_command_and_joins_again_before_its_end() {
+    let _budget = Budget::take(8);
+    let (hub, mac) = (Mac::new(), Mac::new());
+    mac.joins(&hub);
+    // It has a history, or the hub could not tell a call that never came.
+    std::thread::sleep(Duration::from_millis(2500));
+    let mut c = mac.command(&["say", SLOW]).spawn().unwrap();
+    hub.waits_for("it does not run", || hub.at("place/runs").exists());
+    mac.leaves();
+    lets_go_of_the_port(&hub);
+    mac.joins(&hub);
+    assert!(c.try_wait().unwrap().is_none(), "it ran no longer");
+    std::fs::write(hub.at("place/go"), "").unwrap();
+    assert_eq!(said(c), (Some(0), "done\n".into(), String::new()));
+    assert_eq!(hub.starts(), 1);
+}
+
+#[test]
+fn the_only_mac_is_removed_during_a_command_and_joins_again_before_its_end() {
+    let _budget = Budget::take(8);
+    let (hub, mac) = (Mac::new(), Mac::new());
+    mac.joins(&hub);
+    std::thread::sleep(Duration::from_millis(2500));
+    let c = mac
+        .command(&["say", &format!("{SLOW}; touch ended")])
+        .spawn()
+        .unwrap();
+    hub.waits_for("it does not run", || hub.at("place/runs").exists());
+    let name = hub.now()["link"]["macs"][0]["name"].take();
+    hub.click(&format!("remove {}", name.as_str().unwrap()));
+    let all = said(c);
+    nobody_knows(&all);
+    lets_go_of_the_port(&hub);
+    mac.joins(&hub);
+    assert!(!hub.at("place/ended").exists(), "it ran no longer");
+    let look = || {
+        let mut c = Command::new(mac.at("bin/millryte"));
+        c.args(["call", &number_in(&all.2)])
+            .env_clear()
+            .env("HOME", mac.dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        said(c.spawn().unwrap())
+    };
+    std::fs::write(hub.at("place/go"), "").unwrap();
+    hub.waits_for("it does not end", || hub.at("place/ended").exists());
+    mac.waits_for("its outcome is not there", || {
+        look() == (Some(0), "done\n".into(), String::new())
+    });
+    assert_eq!(hub.starts(), 1);
+}
+
+/// One that waits is ended with that. It would wait for hours.
+#[test]
+fn the_only_mac_leaves_while_a_command_waits_and_can_join_again() {
+    let _budget = Budget::take(8);
+    let (hub, mac) = (Mac::new(), Mac::new());
+    mac.joins(&hub);
+    std::thread::sleep(Duration::from_millis(2500));
+    let c = mac
+        .command(&["inbox", "--wait", "--timeout", &format!("x; {SLOW}")])
+        .spawn()
+        .unwrap();
+    hub.waits_for("it does not run", || hub.at("place/runs").exists());
+    mac.leaves();
+    lets_go_of_the_port(&hub);
+    mac.joins(&hub);
+    let (code, out, err) = said(c);
+    assert!(code != Some(0) && out.is_empty(), "{code:?} {out} {err}");
+    assert!(!err.contains("Nothing was done"), "{err}");
+    assert_eq!(hub.starts(), 1);
 }
 
 #[test]
