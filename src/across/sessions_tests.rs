@@ -488,7 +488,7 @@ fn nothing_is_typed_for_one_who_has_left_neither_here_nor_on_a_joined_mac() {
         let mut says = knows(|_| Says(prompted()));
         stand.now(move |v| {
             if v["op"] == "sessions_status" {
-                ours = None;
+                drop(ours.take());
             }
             says(v)
         });
