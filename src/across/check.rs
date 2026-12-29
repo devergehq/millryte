@@ -443,7 +443,8 @@ impl Allowed {
         let (at, which) = self.out.as_ref()?;
         Some((at, which))
     }
-    /// As it was when the call was noted. **A tool gets the one of [`Check::still`] or [`Check::caller_now`]**: the call can have waited.
+    /// As it was when the call was checked. Reading a page does not wait, so it goes with this one. **A change and a command get the one of
+    /// [`Check::still`] or [`Check::caller_now`]**: they can have waited.
     pub fn caller(&self) -> &str {
         &self.caller
     }
