@@ -75,6 +75,11 @@ pub struct Line {
     pub archive: Option<String>,
 }
 
+/// For a move, a copy, or a change of the role. Never used again.
+pub fn new_id() -> String {
+    super::wire::hex(&super::number::random()[..16])
+}
+
 impl Line {
     /// Whether all is there that a line of this kind needs.
     fn is_whole(&self) -> bool {
@@ -310,6 +315,41 @@ impl Moves {
         self.lines.iter().rev().find(|l| l.id == id)
     }
 
+    /// What `mac.json` has to say after the last line. `None`: it says that already. **Every step of a move and every start writes it with this, and
+    /// nothing else decides it**, but for the end of `takes`: that one needs the folders in their places first.
+    ///
+    /// A list or a promise that is there stays as long as the role does.
+    pub fn follows(&self, b: &Book) -> Option<Book> {
+        let last = self.last()?;
+        let mut new = b.clone();
+        let named = b.line().ok().flatten() == Some(last.named());
+        match last.kind {
+            Kind::Takes if named && b.role == Role::Records => return None,
+            Kind::Gives | Kind::Given | Kind::Done | Kind::Takes | Kind::Joined => {
+                let to = b.records.as_ref().filter(|_| b.role == Role::Joined);
+                if to.is_none_or(|r| r.id != last.other.id) {
+                    new.is_joined_to(&last.other);
+                }
+                // `given` and `done` have none of their own.
+                let of = |l: &&Line| l.id == last.id && l.archive.is_some();
+                let with = self.lines.iter().rev().find(of);
+                if let Some(a) = with.and_then(|l| l.archive.as_deref()) {
+                    new.set_archive(a);
+                }
+            }
+            Kind::Undone | Kind::Records => {
+                if b.role == Role::Joined {
+                    let of = |l: &&Line| l.id == last.id && l.kind == Kind::Gives;
+                    let gave = self.lines.iter().rev().find(of);
+                    new.has_records(gave.and_then(|l| l.macs.clone()).unwrap_or_default());
+                }
+            }
+            Kind::GaveUp => return None,
+        }
+        new.set_line(&last.named());
+        (new != *b).then_some(new)
+    }
+
     /// This Mac has said that it still has a copy, and does not know yet what became of it: see `keep::Promised`. **One that cannot be read binds
     /// as well.** One of a move that has ended here is from an older `mac.json`.
     pub fn binds(&self, b: &Book) -> bool {
@@ -447,6 +487,23 @@ impl Moves {
             .then_some(words::NOT_WHILE_MOVING)
     }
 
+    /// Whoever may connect to a joined Mac that gives its records to the one that it has joined, or gave them: its own Macs, and **the other one
+    /// itself, whatever the list says**. Otherwise it could never hear `given`.
+    pub fn let_in(&self) -> Vec<Mac> {
+        let mut all = self.macs().to_vec();
+        let Some(last) = self.last() else { return all };
+        let gives = matches!(last.kind, Kind::Gives | Kind::Given | Kind::Done);
+        if gives && all.iter().all(|m| m.id != last.other.id) {
+            all.push(Mac {
+                id: last.other.id.clone(),
+                name: last.other.name.clone(),
+                sign_off: false,
+                more: Map::new(),
+            });
+        }
+        all
+    }
+
     /// The Macs that were approved here when the records began to move away. They ask here where the records are.
     pub fn macs(&self) -> &[Mac] {
         let Some(last) = self.last() else { return &[] };
@@ -461,6 +518,29 @@ impl Moves {
 }
 
 impl Line {
+    /// For a change of the role without a move: `b` is how it will be, and `was` how it is. **It names the Mac that is joined, or that is left.**
+    pub fn of_role(b: &Book, was: Option<&Book>) -> Result<Line> {
+        let (kind, to) = match b.role {
+            Role::Joined => (Kind::Joined, b.records.as_ref()),
+            Role::Records => (Kind::Records, was.and_then(|w| w.records.as_ref())),
+        };
+        let to = to.ok_or_else(|| keep::bad("no other Mac belongs to this change"))?;
+        Ok(Line {
+            mac: b.id.clone(),
+            kind,
+            id: new_id(),
+            other: Peer {
+                id: to.id.clone(),
+                name: to.name.clone(),
+                host: to.host.clone(),
+            },
+            copy: None,
+            sha256: None,
+            macs: None,
+            archive: b.archive().map(Into::into),
+        })
+    }
+
     pub fn named(&self) -> Named {
         Named {
             kind: self.kind,

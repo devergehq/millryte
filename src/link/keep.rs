@@ -144,6 +144,30 @@ impl Book {
         self.id = id;
     }
 
+    /// Without a list, which a joined Mac never has.
+    pub(super) fn is_joined_to(&mut self, to: &moves::Peer) {
+        self.role = Role::Joined;
+        self.macs = vec![];
+        self.records = Some(Records {
+            id: to.id.clone(),
+            name: to.name.clone(),
+            host: to.host.clone(),
+            last: None,
+            removed: false,
+            more: Map::new(),
+        });
+        self.no_promise();
+    }
+
+    pub(super) fn has_records(&mut self, mut macs: Vec<Mac>) {
+        macs.retain(|m| m.id != self.id);
+        self.role = Role::Records;
+        self.records = None;
+        self.macs = macs;
+        self.no_archive();
+        self.no_promise();
+    }
+
     pub(super) fn set_line(&mut self, line: &Named) {
         self.more.insert(LINE.into(), json(line));
     }
@@ -291,6 +315,11 @@ pub(super) fn writing() -> Writing {
 impl Writing {
     pub fn save(&self, home: &Path, b: &Book) -> Result<()> {
         save_it(home, b)
+    }
+
+    /// Whether the file says exactly this.
+    pub fn is_saved(&self, home: &Path, b: &Book) -> bool {
+        says(home, b)
     }
 
     /// One more line, on the disk when this returns. See `moves::add`.
@@ -513,10 +542,35 @@ fn moves_of(home: &Path, b: Option<&Book>) -> Result<Moves> {
     Ok(all)
 }
 
-/// The lines, also if `mac.json` does not say what follows from them: rules 1 to 3 only. **For the start alone**, which puts that right.
-pub(super) fn lines(home: &Path) -> Result<Moves> {
-    let _files = reading();
-    lines_of(home, book(home).map_err(named(file(home)))?.as_ref())
+/// At the start of the app, before the first tool and before anything listens: `mac.json` can be older than the last line of `moves.json`, or lost,
+/// and then it is written anew from that line. **Only the files.** What is left to do with the folders is done later, and until then this Mac is
+/// joined and gives out nothing.
+///
+/// After `load`, because a new key comes first: the lines of the old one count for nothing.
+pub fn put_right(home: &Path, name: &dyn Fn() -> String) -> Result<()> {
+    let files = writing();
+    let b = book(home).map_err(named(file(home)))?;
+    let moves = lines_of(home, b.as_ref())?;
+    if moves.last().is_none() {
+        return Ok(());
+    }
+    let b = match b {
+        Some(b) => b,
+        // Lines count only for a key that is there.
+        None => match key(home).map_err(named(key_file(home)))? {
+            Some(k) => fresh(&k, &name()),
+            None => return Ok(()),
+        },
+    };
+    match moves.follows(&b) {
+        Some(new) => {
+            crate::tell!(
+                "millryte: mac.json did not say what follows from moves.json, and was written anew"
+            );
+            files.save(home, &new)
+        }
+        None => Ok(()),
+    }
 }
 
 fn lines_of(home: &Path, b: Option<&Book>) -> Result<Moves> {
@@ -650,6 +704,10 @@ pub fn this_mac(home: &Path) -> Result<Option<ThisMac>> {
 /// Whether the file says exactly this.
 pub(super) fn is_saved(home: &Path, b: &Book) -> bool {
     let _files = reading();
+    says(home, b)
+}
+
+fn says(home: &Path, b: &Book) -> bool {
     matches!(book(home), Ok(Some(there)) if there == *b)
 }
 
@@ -681,8 +739,18 @@ pub(super) mod fails {
     thread_local!(pub static NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
     thread_local!(pub static BEFORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
+    // Not the next file but one after it, counted from 1.
+    thread_local!(pub static ONLY: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) });
+
     /// As when there is no room for the new file at all.
     pub fn before() -> std::io::Result<()> {
+        if let Some(n) = ONLY.take() {
+            if n > 1 {
+                ONLY.set(Some(n - 1));
+            } else {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+        }
         match BEFORE.take() {
             true => Err(std::io::ErrorKind::StorageFull.into()),
             false => Ok(()),
