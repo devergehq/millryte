@@ -130,7 +130,7 @@ pub fn copy_calls(home: &Path, to: &Path) -> Result<Records> {
 }
 
 /// The folder of `calls.db` in a copy. No tool has this name.
-const CALLS: &str = "calls";
+pub(crate) const CALLS: &str = "calls";
 
 fn calls_of(folder: &Path) -> Place {
     Place {
