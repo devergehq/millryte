@@ -412,6 +412,8 @@ installed that can bring the store up to date, or the tool fails in the same way
   still has the small folder, and the menu says where its records are. To use them, for example for the Floor:
   `chmod u+w <the small folder>`, `rm -r <the small folder>`, and `mv <the records> <the place of the small folder>`.
   For a tool that had no records, the first two are enough. The Finder may refuse, because the small folder can only be read.
+  **Not if the menu says that the records have moved to another Mac**, or that Millryte cannot tell. Those here are then old, or may be. With
+  them in their place, two Macs would have records.
 - `~/.millryte/calls.db` stays where it is. It is about this Mac, not about its records.
 - The folder is deleted when this Mac has left and nothing but the small folders is in it. One with records in it is never deleted.
 
