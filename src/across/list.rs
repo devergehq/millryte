@@ -736,6 +736,26 @@ mod tests {
         assert_eq!(l.pages.iter().filter(|p| !p.sign_off).count(), 14);
     }
 
+    /// What a command hears about the right can be some milliseconds old when its tool begins. So none may need it: only a change on a page
+    /// is looked at in one step with its start.
+    #[test]
+    fn no_command_and_no_agent_tool_signs_off() {
+        assert!(Lists::read("sign-off review-desk post", "").is_err());
+        assert!(Lists::read("", "sign-off floor_say").is_err());
+        // What the lists of the pages say with that word.
+        // Not `reopen`: any agent may do that to a thread of the Floor.
+        const DECIDE: [&str; 12] = [
+            "approve", "choose", "confirm", "decide", "defer", "dismiss", "promote", "release",
+            "restore", "retire", "setup", "unlock",
+        ];
+        let l = Lists::built_in();
+        let commands = l.commands.iter().flat_map(|c| c.words.split(' '));
+        let tools = l.agent_tools.keys().flat_map(|n| n.split('_'));
+        for word in commands.chain(tools) {
+            assert!(!DECIDE.contains(&word), "{word}: does it need the right?");
+        }
+    }
+
     /// `serve`, a store by its path, and what only the user does.
     #[test]
     fn what_was_left_off_is_not_there() {
