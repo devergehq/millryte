@@ -581,6 +581,11 @@ fn no_decision_gets_past_the_moment_when_the_right_is_switched_off() {
         json!({ "page": { "tool": "floor", "method": "GET", "path": "/", "headers": [], "sign_off": true } }),
         json!({ "ask": { "number": "e".repeat(32), "age": 1, "sign_off": true } }),
     ];
+    // The app opens it a moment after it has joined.
+    let calls = mac.at(".millryte/calls.sock");
+    mac.waits_for("nobody hears this Mac's programs", || {
+        UnixStream::connect(&calls).is_ok()
+    });
     let to = between(&mac);
     for line in &lies {
         for m in [&hub, &mac] {
