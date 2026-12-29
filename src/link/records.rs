@@ -121,12 +121,7 @@ impl Link {
             o.conn.close(code(why::REMOVED), b"removed");
         }
         s.asking.retain(|a| a.id != id);
-        let new = b.clone();
-        if let Err(e) = i.on_disk(s, || keep::save(&i.with.home, &new)) {
-            crate::tell!("millryte: removing a Mac was not saved: {e}");
-            s.unsaved = true;
-            s.wrong = Some(words::removed_not_saved(&gone.name));
-        }
+        s.save_or_warn(i, "removing a Mac", words::removed_not_saved(&gone.name));
         i.news(streams::News::Removed(gone.id));
         i.settle(s);
     }
@@ -159,12 +154,11 @@ impl Link {
             }
         } else if let Mode::Known(b, _) = &mut s.mode {
             set(b);
-            let new = b.clone();
-            if let Err(e) = i.on_disk(s, || keep::save(&i.with.home, &new)) {
-                crate::tell!("millryte: that a Mac may not sign off was not saved: {e}");
-                s.unsaved = true;
-                s.wrong = Some(words::may_not_unsaved(&name));
-            }
+            s.save_or_warn(
+                i,
+                "that a Mac may not sign off",
+                words::may_not_unsaved(&name),
+            );
         }
         true
     }

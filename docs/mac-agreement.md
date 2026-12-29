@@ -544,7 +544,7 @@ The joined Mac looks at its own copy of the list first, to save a trip and to gi
 - **Every request has a connection of its own** to the tool, with `Connection: close`. Millryte reads one answer from it and closes it.
 - **A `{…}` in the list stands for exactly one part of the path**, compared before anything is decoded. What stands after `?` is not compared, and is passed on.
 - **`unless:<field>`** makes a change a sign-off if its body has this field with anything but `false`. A body that is not one JSON object, or that has the field twice, is refused: the tool could read it in another way.
-- **A sign-off needs a Mac that may sign off** when its number is noted, and again directly before the first byte goes to the tool. That is one step with the look whether the Mac is still approved. Taken away in between, it is refused with `sign_off`, and an `ask` for it says `never`. The tool hears nothing of it.
+- **A sign-off needs a Mac that may sign off** when its number is noted, and again directly before the first byte goes to the tool. That is one step with the look whether the Mac is still approved. Taken away in between, it is refused with `sign_off`, and an `ask` for it says `never`. The tool hears nothing of it. In that same step, `Millryte-Caller` is made anew for every change, so a free message that had to wait carries the name and the right of this moment.
 - **The headers of an answer are held to the same two rules**, on the Mac with the records and again on the joined one, before the browser gets them. The same ones are thrown away, and an answer that breaks a rule is refused as a whole.
 - A tool is asked only while Millryte itself knows that it runs. At any other time its port could be another program's, and a request can hold a sign-in.
 

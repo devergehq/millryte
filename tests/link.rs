@@ -580,18 +580,94 @@ fn a_right_that_cannot_be_saved_is_off() {
     assert_eq!(may(), Some(false));
 }
 
+/// The warning is about what the next start would do, so nothing else that fails takes its place.
+#[test]
+fn an_off_that_is_not_saved_is_said_until_it_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let (hub, first, second) = (Mac::new("Studio"), Mac::new("Laptop"), Mac::new("Tower"));
+    first.joins(&hub);
+    second.joins(&hub);
+    let switch = |m: &Mac, may: bool| {
+        let all = hub.now().macs;
+        let its = all.iter().find(|a| a.id == m.id()).unwrap();
+        assert!(hub.link.set_sign_off(&its.id, its.approval, may));
+    };
+    let closed =
+        |m| std::fs::set_permissions(hub.dir.path(), PermissionsExt::from_mode(m)).unwrap();
+    const WARNS: &str = "Laptop may not sign off any more, but that could not be saved. Millryte keeps trying. Do not quit it before this message is gone.";
+    switch(&first, true);
+    closed(0o500);
+    switch(&first, false);
+    assert_eq!(hub.now().wrong.as_deref(), Some(WARNS));
+    switch(&second, true);
+    let now = hub.now();
+    let both = now.wrong.unwrap();
+    let after = both.strip_prefix(WARNS).expect(&both);
+    assert!(
+        after.starts_with(" Tower may still not sign off, because"),
+        "{both}"
+    );
+    assert!(now.stays);
+    // Seen, only the second one goes.
+    hub.link.seen();
+    assert_eq!(hub.now().wrong.as_deref(), Some(WARNS));
+
+    // Another one that is not saved stands beside it.
+    hub.link.remove(&second.id());
+    let both = hub.now().wrong.unwrap();
+    assert!(
+        both.starts_with(WARNS) && both.contains("Tower is cut off"),
+        "{both}"
+    );
+    closed(0o700);
+    becomes("still says so", || hub.now().wrong.is_none());
+    let text = std::fs::read(keep::file(hub.dir.path())).unwrap();
+    let macs = serde_json::from_slice::<keep::Book>(&text).unwrap().macs;
+    assert_eq!((macs.len(), macs[0].sign_off), (1, false));
+}
+
+/// Nothing can be written, and the file still has the right: then on is what it says, and the warning would be wrong.
+#[test]
+fn on_again_after_an_off_that_was_not_saved_is_on_and_says_nothing_else() {
+    use std::os::unix::fs::PermissionsExt;
+    let (hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    mac.joins(&hub);
+    let (id, approval) = (mac.id(), hub.now().macs[0].approval);
+    let closed =
+        |m| std::fs::set_permissions(hub.dir.path(), PermissionsExt::from_mode(m)).unwrap();
+    assert!(hub.link.set_sign_off(&id, approval, true));
+    closed(0o500);
+    assert!(hub.link.set_sign_off(&id, approval, false));
+    assert!(hub.now().wrong.is_some());
+    assert!(hub.link.set_sign_off(&id, approval, true));
+    let now = hub.now();
+    assert_eq!(
+        (now.macs[0].sign_off, now.wrong, now.stays),
+        (true, None, false)
+    );
+    closed(0o700);
+}
+
 /// Whoever adds a caller has to change this, and says why.
 #[test]
 fn only_the_menu_and_the_program_for_tests_give_the_right() {
-    fn all(at: &Path, found: &mut Vec<String>) {
+    fn all(at: &Path, found: &mut Vec<(String, usize, usize)>) {
         for e in std::fs::read_dir(at).unwrap() {
             let at = e.unwrap().path();
             if at.is_dir() {
                 all(&at, found);
             } else if at.extension().is_some_and(|e| e == "rs") {
                 let text = std::fs::read_to_string(&at).unwrap();
-                if text.contains(".set_sign_off(") {
-                    found.push(at.display().to_string());
+                let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+                let code: Vec<&str> = code.lines().map(str::trim_start).collect();
+                let has = |what: &str| {
+                    let lines = code.iter().filter(|l| !l.starts_with("//"));
+                    lines.filter(|l| l.contains(what)).count()
+                };
+                // In any way of calling it, and past it.
+                let (calls, writes) = (has("set_sign_off"), has(".sign_off = "));
+                if (calls, writes) != (0, 0) {
+                    found.push((at.display().to_string(), calls, writes));
                 }
             }
         }
@@ -599,11 +675,15 @@ fn only_the_menu_and_the_program_for_tests_give_the_right() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut found = vec![];
     all(&src, &mut found);
-    let of = |f: &String| f.strip_prefix(src.to_str().unwrap()).unwrap().to_owned();
-    let mut found: Vec<_> = found.iter().map(of).collect();
     found.sort();
-    // The last one only in its tests.
-    assert_eq!(found, ["/bin/headless.rs", "/link/mod.rs"]);
+    let of = |(f, calls, writes): &(String, usize, usize)| {
+        let file = f.strip_prefix(src.to_str().unwrap()).unwrap();
+        (file.to_owned(), *calls, *writes)
+    };
+    let found: Vec<_> = found.iter().map(of).collect();
+    // The second is the function itself.
+    let known = [("/bin/headless.rs", 1, 0), ("/link/records.rs", 1, 1)];
+    assert_eq!(found, known.map(|(f, c, w)| (f.to_owned(), c, w)));
 }
 
 #[test]

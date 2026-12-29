@@ -739,17 +739,20 @@ impl<A: Approved> Check<'_, A> {
         may.unwrap_or_else(|| Err(not_approved()))
     }
 
-    /// One step with the start of a change that was noted: it can have waited for an update, and its Mac or the right can be gone by now.
-    pub fn still<T>(
+    /// One step with the start of a change on a page that was noted: it can have waited for an update, and its Mac or the right can be gone
+    /// by now. What it gives is for the tool in place of [`Allowed::caller`]: the name and the right are those of this moment.
+    pub fn still(
         &self,
         call: &Allowed,
-        starts: impl FnOnce() -> Result<T, Refused>,
-    ) -> Result<T, Refused> {
+        starts: impl FnOnce() -> Result<(), Refused>,
+    ) -> Result<String, Refused> {
         let started = self.macs.while_approved(&call.mac, |approved| {
             if matches!(call.what, What::Page(_, _, true)) {
                 may_sign_off(approved)?;
             }
-            starts()
+            starts()?;
+            let (from, number) = (From::default(), Some(&*call.number));
+            Ok(caller(&call.mac, approved, &from, number, &[]))
         });
         started.unwrap_or_else(|| Err(not_approved()))
     }
