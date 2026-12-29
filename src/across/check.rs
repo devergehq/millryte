@@ -41,6 +41,8 @@ pub enum Code {
     Unavailable,
     /// The Millrytes of the two Macs do not fit together.
     Versions,
+    /// While the records move, part 11: it has no whole copy with this number.
+    NoCopy,
     /// Only between two programs of one Mac: it has joined another one than the one this is for.
     OtherMac,
 }
@@ -148,7 +150,7 @@ impl Incoming {
 
 /// A line: an object with one field, its kind, and what that has. **What a type does not name is passed over and never kept.** Read into
 /// values, a line can take a hundred times its own size.
-pub(super) struct Line<T>(pub String, pub T);
+pub(crate) struct Line<T>(pub String, pub T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Line<T> {
     fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {

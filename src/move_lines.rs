@@ -1,0 +1,1219 @@
+//! What two Macs say to each other while the records move: part 11 of docs/mac-agreement.md (DEV-2006). "Old" gives them, "New" gets them.
+//!
+//! Three things are here, and **nothing of it writes to the disk or knows a link**: each line and each answer, the strict reader for them, and
+//! `may`, the one place that decides who may say what while a move stands as it does.
+//!
+//! What follows a line (the list, a file, what New found) is not read here.
+
+use crate::across::asks::{shown, LINE};
+use crate::across::check::{object, Code, Line as One, Refused};
+use crate::across::folder::is_name;
+use crate::fetching::{Fetch, Offer};
+use crate::link::find;
+use crate::link::keep::Mac;
+use crate::link::wire::unhex;
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, Map, Value};
+use std::time::Duration;
+
+/// How many sentences go into one line, and how many characters of each. So a copy in which every file is wrong still fits.
+const SENTENCES: (usize, usize) = (100, 1000);
+
+// ---------------------------------------------------------------- the lines
+
+/// One line, and the move that it is about.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Line {
+    pub id: String,
+    pub what: What,
+}
+
+/// `where` comes with part 9 of DEV-2006, and `two`, `pick` and `picked` with part 10b. Until then the reader does not know them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum What {
+    /// Old: listen for me, and for nobody else.
+    Open,
+    /// Old: there is a copy to fetch. Its list follows.
+    Offer(Offer),
+    /// New: one file, from this byte on.
+    Fetch(Fetch),
+    /// New: I have checked the copy. What it found follows.
+    Checked(Checked),
+    /// Old: do you still have this copy?
+    Still(Whole),
+    /// Old: the records are yours.
+    Given(Given),
+    /// Each to the other: what about this move?
+    How,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Checked {
+    pub copy: String,
+    /// Empty, or what is wrong, a sentence each.
+    pub wrong: Vec<String>,
+    /// How long that is which follows.
+    pub bytes: u64,
+}
+
+/// One copy, by the SHA-256 of its list.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Whole {
+    pub copy: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Given {
+    pub copy: String,
+    /// The approved Macs. **`more` does not arrive**: read into values, it could take a hundred times its size.
+    #[serde(deserialize_with = "macs")]
+    pub macs: Vec<Mac>,
+}
+
+// ---------------------------------------------------------------- the answers
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Answer {
+    Open {
+        host: String,
+    },
+    Offer,
+    Fetch {
+        bytes: u64,
+    },
+    /// What Old found when it compared.
+    Checked {
+        wrong: Vec<String>,
+    },
+    Still(bool),
+    /// `true`: `taking` is written. `false`: New has given this move up, and will never say `true`.
+    Given(bool),
+    How(Word),
+    /// `code` is a word of `Code`, or one that this Mac does not know.
+    Refused {
+        code: String,
+        text: String,
+    },
+}
+
+/// How a move stands, as one Mac says it to the other.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Word {
+    /// Old: not decided, or not surely on the disk yet.
+    Open,
+    /// Old: there is no such move any more.
+    Over,
+    /// Old: the records are New's.
+    Given(Given),
+    /// New: they are, and it is not finished yet.
+    Taking,
+    /// New: it has the records and has tried to start the tools.
+    Done(Done),
+    /// New: it has left, and will never take them.
+    GaveUp,
+    /// New: it has this copy, whole and checked, and has heard nothing else.
+    Waiting { copy: String },
+    /// New: none of these.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Done {
+    #[serde(deserialize_with = "objects")]
+    pub tools: Vec<Tried>,
+    /// The ids of the Macs that have come.
+    pub macs: Vec<String>,
+}
+
+/// What became of the start of one tool.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Tried {
+    pub tool: String,
+    /// `None`: it runs, with the numbers that it should have.
+    pub wrong: Option<String>,
+}
+
+/// The other Mac of a move, as the steps see it.
+pub trait Other {
+    /// `None` is silence, whatever the reason, and also something that was not agreed. **A silence is never an answer.** Whoever hears an
+    /// answer looks again how the move stands before acting on it: it can be old.
+    fn ask(&self, line: &Line, limit: Duration) -> Option<Answer>;
+}
+
+// ---------------------------------------------------------------- writing them
+
+fn sentence(text: &str) -> String {
+    shown(text).chars().take(SENTENCES.1).collect()
+}
+
+/// Never empty if `all` is not: empty means that nothing is wrong.
+fn sentences(all: &[String]) -> Vec<String> {
+    let mut some: Vec<_> = all.iter().take(SENTENCES.0).map(|s| sentence(s)).collect();
+    if all.len() > some.len() {
+        some.push(format!("And {} more", all.len() - some.len()));
+    }
+    some
+}
+
+/// The other Mac has left out what is too much already.
+fn heard(all: &[String]) -> Vec<String> {
+    all.iter().map(|s| sentence(s)).collect()
+}
+
+impl Line {
+    /// Without its end.
+    pub fn text(&self) -> String {
+        let (kind, with) = match &self.what {
+            What::Open => ("open", json!({})),
+            What::Offer(o) => ("offer", json!(o)),
+            What::Fetch(f) => ("fetch", json!(f)),
+            What::Checked(c) => (
+                "checked",
+                json!({ "copy": c.copy, "wrong": sentences(&c.wrong), "bytes": c.bytes }),
+            ),
+            What::Still(w) => ("still", json!({ "copy": w.copy, "sha256": w.sha256 })),
+            What::Given(g) => ("given", given(g)),
+            What::How => ("how", json!({})),
+        };
+        json!({ "move": { "id": self.id, kind: with } }).to_string()
+    }
+}
+
+fn given(g: &Given) -> Value {
+    let mac = |m: &Mac| json!({ "id": m.id, "name": m.name, "sign_off": m.sign_off });
+    json!({ "copy": g.copy, "macs": g.macs.iter().map(mac).collect::<Vec<_>>() })
+}
+
+impl Answer {
+    /// Without its end.
+    pub fn text(&self) -> String {
+        match self {
+            Answer::Open { host } => json!({ "open": { "host": host } }),
+            Answer::Offer => json!({ "offer": true }),
+            Answer::Fetch { bytes } => json!({ "fetch": { "bytes": bytes } }),
+            Answer::Checked { wrong } => json!({ "checked": { "wrong": sentences(wrong) } }),
+            Answer::Still(yes) => json!({ "still": yes }),
+            Answer::Given(yes) => json!({ "given": yes }),
+            Answer::How(word) => json!({ "how": word.value() }),
+            Answer::Refused { code, text } => {
+                json!({ "refused": { "code": code, "text": text } })
+            }
+        }
+        .to_string()
+    }
+}
+
+impl Word {
+    /// Always an object with one field, so that each word can bring something.
+    fn value(&self) -> Value {
+        match self {
+            Word::Open => json!({ "open": {} }),
+            Word::Over => json!({ "over": {} }),
+            Word::Given(g) => json!({ "given": given(g) }),
+            Word::Taking => json!({ "taking": {} }),
+            Word::Done(d) => {
+                let one = |t: &Tried| json!({ "tool": t.tool, "wrong": t.wrong.as_deref().map(sentence) });
+                let tools: Vec<_> = d.tools.iter().map(one).collect();
+                json!({ "done": { "tools": tools, "macs": d.macs } })
+            }
+            Word::GaveUp => json!({ "gave_up": {} }),
+            Word::Waiting { copy } => json!({ "waiting": { "copy": copy } }),
+            Word::Unknown => json!({ "unknown": {} }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- reading them
+
+/// Something with nothing in it that is known here.
+#[derive(Deserialize)]
+struct Empty {}
+
+/// By itself serde takes a list for an object, with the values in the order of the fields.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        object(from).map(Object)
+    }
+}
+
+fn objects<'de, T: Deserialize<'de>, D: Deserializer<'de>>(from: D) -> Result<Vec<T>, D::Error> {
+    let all = Vec::<Object<T>>::deserialize(from)?;
+    Ok(all.into_iter().map(|Object(one)| one).collect())
+}
+
+/// It is there, and `null` is not an object either.
+fn some<'de, T: Deserialize<'de>, D: Deserializer<'de>>(from: D) -> Result<Option<T>, D::Error> {
+    object(from).map(Some)
+}
+
+fn macs<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Mac>, D::Error> {
+    #[derive(Deserialize)]
+    struct Said {
+        id: String,
+        name: String,
+        // Missing is no, as in `mac.json`.
+        #[serde(default)]
+        sign_off: bool,
+    }
+    let all: Vec<Said> = objects(from)?;
+    let mac = |m: Said| Mac {
+        id: m.id,
+        name: m.name,
+        sign_off: m.sign_off,
+        more: Map::new(),
+    };
+    Ok(all.into_iter().map(mac).collect())
+}
+
+/// Each field once: serde refuses the second one. A field that is not known here is passed over, as part 4 says.
+#[derive(Deserialize)]
+struct Move {
+    id: Option<String>,
+    #[serde(default, deserialize_with = "some")]
+    open: Option<Empty>,
+    #[serde(default, deserialize_with = "some")]
+    offer: Option<Offer>,
+    #[serde(default, deserialize_with = "some")]
+    fetch: Option<Fetch>,
+    #[serde(default, deserialize_with = "some")]
+    checked: Option<Checked>,
+    #[serde(default, deserialize_with = "some")]
+    still: Option<Whole>,
+    #[serde(default, deserialize_with = "some")]
+    given: Option<Given>,
+    #[serde(default, deserialize_with = "some")]
+    how: Option<Empty>,
+}
+
+fn is_mac(id: &str) -> bool {
+    unhex(id).is_some()
+}
+
+/// The ids of the Macs only. **A name is no reason to refuse**: Old may have written `given` already, and then nobody would get the records.
+fn good(g: &Given) -> bool {
+    is_name(&g.copy) && g.macs.iter().all(|m| is_mac(&m.id))
+}
+
+impl Line {
+    /// Reads a line without its end. **Nothing of what was said is in the refusal.** It says nothing about who may say it: see `may`.
+    pub fn read(text: &[u8]) -> Result<Line, Refused> {
+        let bad = || Refused::new(Code::Malformed, "What was said about a move cannot be read");
+        if text.len() > LINE {
+            let why = "What was said about a move is too large";
+            return Err(Refused::new(Code::TooLarge, why));
+        }
+        let One(kind, _) = serde_json::from_slice::<One<IgnoredAny>>(text).map_err(|_| bad())?;
+        let unknown = || Refused::new(Code::UnknownKind, "This is not known there");
+        if kind != "move" {
+            return Err(unknown());
+        }
+        let One(_, Object(m)) =
+            serde_json::from_slice::<One<Object<Move>>>(text).map_err(|_| bad())?;
+        let said = [
+            m.open.map(|_| What::Open),
+            m.offer.map(What::Offer),
+            m.fetch.map(What::Fetch),
+            m.checked.map(What::Checked),
+            m.still.map(What::Still),
+            m.given.map(What::Given),
+            m.how.map(|_| What::How),
+        ];
+        let mut said = said.into_iter().flatten();
+        let mut what = said.next().ok_or_else(unknown)?;
+        if said.next().is_some() {
+            return Err(bad());
+        }
+        let good = match &mut what {
+            What::Open | What::How => true,
+            What::Offer(o) => is_name(&o.copy) && unhex(&o.sha256).is_some(),
+            What::Fetch(f) => is_name(&f.copy),
+            What::Checked(c) => {
+                c.wrong = heard(&c.wrong);
+                is_name(&c.copy)
+            }
+            What::Still(w) => is_name(&w.copy) && unhex(&w.sha256).is_some(),
+            What::Given(g) => good(g),
+        };
+        let id = m.id.filter(|id| good && is_name(id)).ok_or_else(bad)?;
+        Ok(Line { id, what })
+    }
+}
+
+/// `{"<kind>":…}` and nothing else, or `None`.
+fn under<'de, T: Deserialize<'de>>(kind: &str, text: &'de [u8]) -> Option<T> {
+    let One(said, with) = serde_json::from_slice::<One<T>>(text).ok()?;
+    (said == kind).then_some(with)
+}
+
+impl Answer {
+    /// What was answered to `to`. `None`: it cannot be read, or it is no answer to that. Then nobody knows, as after a silence.
+    pub fn read(to: &What, text: &[u8]) -> Option<Answer> {
+        #[derive(Deserialize)]
+        struct Host {
+            host: String,
+        }
+        #[derive(Deserialize)]
+        struct Bytes {
+            bytes: u64,
+        }
+        #[derive(Deserialize)]
+        struct Wrong {
+            wrong: Vec<String>,
+        }
+        #[derive(Deserialize)]
+        struct No {
+            code: String,
+            text: String,
+        }
+        if text.len() > LINE {
+            return None;
+        }
+        if let Some(Object(no)) = under::<Object<No>>("refused", text) {
+            return Some(Answer::Refused {
+                code: sentence(&no.code),
+                text: sentence(&no.text),
+            });
+        }
+        Some(match to {
+            What::Open => {
+                let Object(Host { host }) = under("open", text)?;
+                // It is looked up on the network.
+                let host = find::host(&host).ok()?;
+                Answer::Open { host }
+            }
+            What::Offer(_) => under::<bool>("offer", text)?.then_some(Answer::Offer)?,
+            What::Fetch(_) => {
+                let Object(Bytes { bytes }) = under("fetch", text)?;
+                Answer::Fetch { bytes }
+            }
+            What::Checked(_) => {
+                let Object(Wrong { wrong }) = under("checked", text)?;
+                let wrong = heard(&wrong);
+                Answer::Checked { wrong }
+            }
+            What::Still(_) => Answer::Still(under("still", text)?),
+            What::Given(_) => Answer::Given(under("given", text)?),
+            What::How => Answer::How(Word::read(text)?),
+        })
+    }
+}
+
+impl Word {
+    fn read(text: &[u8]) -> Option<Word> {
+        #[derive(Deserialize)]
+        struct Copy {
+            copy: String,
+        }
+        /// What stands under the word.
+        fn with<'de, T: Deserialize<'de>>(text: &'de [u8]) -> Option<T> {
+            let One(_, Object(with)) = under::<One<Object<T>>>("how", text)?;
+            Some(with)
+        }
+        let One(word, _) = under::<One<IgnoredAny>>("how", text)?;
+        let empty = |word| with::<Empty>(text).map(|_| word);
+        match word.as_str() {
+            "open" => empty(Word::Open),
+            "over" => empty(Word::Over),
+            "given" => with(text).filter(good).map(Word::Given),
+            "taking" => empty(Word::Taking),
+            "done" => {
+                let mut done: Done = with(text)?;
+                for t in &mut done.tools {
+                    t.tool = sentence(&t.tool);
+                    t.wrong = t.wrong.as_deref().map(sentence);
+                }
+                let macs = done.macs.iter().all(|id| is_mac(id));
+                macs.then_some(Word::Done(done))
+            }
+            "gave_up" => empty(Word::GaveUp),
+            "waiting" => {
+                let Copy { copy } = with(text)?;
+                is_name(&copy).then_some(Word::Waiting { copy })
+            }
+            "unknown" => empty(Word::Unknown),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- who may say what
+
+/// How **one** move stands on this Mac. Whoever fills it holds the lock under which `mac.json` is written, until what `may` says is done.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Standing {
+    /// Nobody knows: a file cannot be read, this Mac is `stopped`, or it is not known which Mac the other one is.
+    Unclear,
+    /// This Mac has the records, and nothing here names this move.
+    NoSuch,
+    Of {
+        /// The id of the one other Mac of this move, which is the key of its connection. On a joined Mac that has not heard of the move, it
+        /// is the one that it has joined.
+        other: String,
+        at: At,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum At {
+    /// The move runs, and `"given":true` is not written.
+    OldOpen,
+    /// It is, and surely on the disk.
+    OldGiven(Given),
+    /// Old cannot say yet: `given` may not be on the disk, `mac.json` is being corrected, or only the mark names this move.
+    OldUnsure,
+    /// This Mac is joined to Old, and has written nothing about the move. `whole` is its checked copy, **and never that of a trial**.
+    NewJoined {
+        whole: Option<Whole>,
+    },
+    /// `mac.json` is being corrected. The records are this Mac's.
+    NewUnsure,
+    /// `taking` is written.
+    NewTaking,
+    /// The role is written. `None`: the tools were not tried yet.
+    NewFinished {
+        done: Option<Done>,
+    },
+    NewGaveUp,
+}
+
+/// What this Mac does about a line.
+#[derive(Debug, Clone, PartialEq)]
+pub enum May {
+    /// Say this, and write nothing. **`not_allowed` is for good, and after `unavailable` it can be asked again.**
+    No(Refused),
+    /// Say this, and write nothing.
+    Say(Answer),
+    Do(Todo),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Todo {
+    /// Listen for Old, and say on which name.
+    Listen,
+    /// Read the list, and answer.
+    TakeOffer,
+    /// Give a piece of a file.
+    Give,
+    /// Compare what New found, and say what differs. **Unless it `decides`, nothing goes back, whatever is wrong**: the records are New's.
+    Compare { decides: bool },
+    /// Hash the files anew, and say whether they are still those of the copy.
+    HashAnew,
+    /// Write `taking`, and only then say `{"given":true}`.
+    WriteTaking,
+}
+
+fn no(code: Code, why: &str) -> May {
+    May::No(Refused::new(code, why))
+}
+
+/// For good: this line has no place where the move stands.
+fn not_now() -> May {
+    no(Code::NotAllowed, "This cannot be said about this move now")
+}
+
+/// It can be asked again.
+fn unsure() -> May {
+    let why = "This Mac cannot say yet how the move stands";
+    no(Code::Unavailable, why)
+}
+
+fn how(word: Word) -> May {
+    May::Say(Answer::How(word))
+}
+
+/// **The one place that decides whether a line counts.** `from` is the key that the connection has proved. A line that has no row here does
+/// not compile, and neither does a standing.
+pub fn may(line: &Line, from: &str, standing: &Standing) -> May {
+    use At::*;
+    let at = match standing {
+        Standing::Unclear => return unsure(),
+        Standing::NoSuch => {
+            return match line.what {
+                What::How => how(Word::Over),
+                What::Open
+                | What::Offer(_)
+                | What::Fetch(_)
+                | What::Checked(_)
+                | What::Still(_)
+                | What::Given(_) => not_now(),
+            }
+        }
+        // The same words as for a line at the wrong time: it hears nothing about the move, not even that there is one.
+        Standing::Of { other, .. } if other != from => return not_now(),
+        Standing::Of { at, .. } => at,
+    };
+    match &line.what {
+        What::Open => match at {
+            NewJoined { .. } => May::Do(Todo::Listen),
+            OldUnsure | NewUnsure => unsure(),
+            OldOpen | OldGiven(_) | NewTaking | NewFinished { .. } | NewGaveUp => not_now(),
+        },
+        What::Offer(_) => match at {
+            NewJoined { .. } => May::Do(Todo::TakeOffer),
+            OldUnsure | NewUnsure => unsure(),
+            OldOpen | OldGiven(_) | NewTaking | NewFinished { .. } | NewGaveUp => not_now(),
+        },
+        What::Still(asked) => match at {
+            NewJoined { whole } if whole.as_ref() == Some(asked) => May::Do(Todo::HashAnew),
+            NewJoined { .. } | NewGaveUp => May::Say(Answer::Still(false)),
+            OldUnsure | NewUnsure => unsure(),
+            OldOpen | OldGiven(_) | NewTaking | NewFinished { .. } => not_now(),
+        },
+        What::Given(given) => match at {
+            NewJoined { whole: Some(w) } if w.copy == given.copy => May::Do(Todo::WriteTaking),
+            // Never `false`: Old would take the records back.
+            NewJoined { .. } => no(Code::NoCopy, "This Mac does not have this copy"),
+            NewTaking => May::Say(Answer::Given(true)),
+            NewGaveUp => May::Say(Answer::Given(false)),
+            OldUnsure | NewUnsure => unsure(),
+            OldOpen | OldGiven(_) | NewFinished { .. } => not_now(),
+        },
+        What::Fetch(Fetch { copy, .. }) => match at {
+            OldOpen => May::Do(Todo::Give),
+            // Only the copy that was given still counts.
+            OldGiven(g) if g.copy == *copy => May::Do(Todo::Give),
+            OldUnsure | NewUnsure => unsure(),
+            OldGiven(_) | NewJoined { .. } | NewTaking | NewFinished { .. } | NewGaveUp => {
+                not_now()
+            }
+        },
+        What::Checked(Checked { copy, .. }) => match at {
+            OldOpen => May::Do(Todo::Compare { decides: true }),
+            OldGiven(g) if g.copy == *copy => May::Do(Todo::Compare { decides: false }),
+            OldUnsure | NewUnsure => unsure(),
+            OldGiven(_) | NewJoined { .. } | NewTaking | NewFinished { .. } | NewGaveUp => {
+                not_now()
+            }
+        },
+        What::How => how(match at {
+            OldOpen | OldUnsure => Word::Open,
+            OldGiven(g) => Word::Given(g.clone()),
+            NewJoined { whole: Some(w) } => Word::Waiting {
+                copy: w.copy.clone(),
+            },
+            NewJoined { whole: None } => Word::Unknown,
+            NewTaking | NewUnsure | NewFinished { done: None } => Word::Taking,
+            NewFinished { done: Some(d) } => Word::Done(d.clone()),
+            NewGaveUp => Word::GaveUp,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(c: &str) -> String {
+        c.repeat(32)
+    }
+
+    fn key(c: &str) -> String {
+        c.repeat(64)
+    }
+
+    fn whole(copy: &str, sum: &str) -> Whole {
+        Whole {
+            copy: n(copy),
+            sha256: key(sum),
+        }
+    }
+
+    fn given_of(copy: &str) -> Given {
+        let mac = |id: &str, name: &str, sign_off| Mac {
+            id: key(id),
+            name: name.into(),
+            sign_off,
+            more: Map::new(),
+        };
+        Given {
+            copy: n(copy),
+            macs: vec![mac("a", "Laptop", true), mac("b", "Studio", false)],
+        }
+    }
+
+    fn done() -> Done {
+        let tried = |tool: &str, wrong: Option<&str>| Tried {
+            tool: tool.into(),
+            wrong: wrong.map(Into::into),
+        };
+        Done {
+            tools: vec![tried("floor", None), tried("rulebook", Some("No answer"))],
+            macs: vec![key("a")],
+        }
+    }
+
+    /// The name of each line. **A new one does not compile here**, and `every_line` has to have it then.
+    fn name(what: &What) -> &'static str {
+        match what {
+            What::Open => "open",
+            What::Offer(_) => "offer",
+            What::Fetch(_) => "fetch",
+            What::Checked(_) => "checked",
+            What::Still(_) => "still",
+            What::Given(_) => "given",
+            What::How => "how",
+        }
+    }
+
+    /// Each about the copy `copy`.
+    fn every_line(copy: &str) -> Vec<What> {
+        let all = vec![
+            What::Open,
+            What::Offer(Offer {
+                copy: n(copy),
+                trial: true,
+                bytes: 7,
+                sha256: key("5"),
+            }),
+            What::Still(whole(copy, "5")),
+            What::Given(given_of(copy)),
+            What::Fetch(Fetch {
+                copy: n(copy),
+                file: 3,
+                from: 1 << 40,
+            }),
+            What::Checked(Checked {
+                copy: n(copy),
+                wrong: vec!["A row is missing".into()],
+                bytes: 9,
+            }),
+            What::How,
+        ];
+        let names: Vec<_> = all.iter().map(name).collect();
+        let rows: Vec<_> = ROWS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, rows, "a line without a row");
+        all
+    }
+
+    fn line(what: What) -> Line {
+        Line { id: n("1"), what }
+    }
+
+    // ------------------------------------------------------------ the table
+
+    /// As in the plan. `no` is `not_allowed`, `?` is `unavailable`. The line names the copy that this Mac has, or that was given.
+    #[rustfmt::skip]
+    const COLUMNS: [&str; 12] =
+        ["unclear", "none", "old", "old given", "old unsure", "joined", "joined, whole", "new unsure", "taking", "finished", "done", "gave up"];
+    #[rustfmt::skip]
+    const ROWS: [(&str, [&str; 12]); 7] = [
+        ("open",    ["?", "no",   "no",      "no",       "?",    "listen",  "listen",  "?",      "no",     "no",     "no",   "no"]),
+        ("offer",   ["?", "no",   "no",      "no",       "?",    "take",    "take",    "?",      "no",     "no",     "no",   "no"]),
+        ("still",   ["?", "no",   "no",      "no",       "?",    "false",   "hash",    "?",      "no",     "no",     "no",   "false"]),
+        ("given",   ["?", "no",   "no",      "no",       "?",    "no_copy", "write",   "?",      "true",   "no",     "no",   "false"]),
+        ("fetch",   ["?", "no",   "give",    "give",     "?",    "no",      "no",      "?",      "no",     "no",     "no",   "no"]),
+        ("checked", ["?", "no",   "decides", "compares", "?",    "no",      "no",      "?",      "no",     "no",     "no",   "no"]),
+        ("how",     ["?", "over", "open",    "given",    "open", "unknown", "waiting", "taking", "taking", "taking", "done", "gave_up"]),
+    ];
+
+    /// **A new standing does not compile here.**
+    fn column(s: &Standing) -> &'static str {
+        let at = match s {
+            Standing::Unclear => return "unclear",
+            Standing::NoSuch => return "none",
+            Standing::Of { at, .. } => at,
+        };
+        match at {
+            At::OldOpen => "old",
+            At::OldGiven(_) => "old given",
+            At::OldUnsure => "old unsure",
+            At::NewJoined { whole: None } => "joined",
+            At::NewJoined { whole: Some(_) } => "joined, whole",
+            At::NewUnsure => "new unsure",
+            At::NewTaking => "taking",
+            At::NewFinished { done: None } => "finished",
+            At::NewFinished { done: Some(_) } => "done",
+            At::NewGaveUp => "gave up",
+        }
+    }
+
+    fn every_standing() -> Vec<Standing> {
+        let of = |at| Standing::Of {
+            other: key("c"),
+            at,
+        };
+        let whole = Some(whole("2", "5"));
+        let all = vec![
+            Standing::Unclear,
+            Standing::NoSuch,
+            of(At::OldOpen),
+            of(At::OldGiven(given_of("2"))),
+            of(At::OldUnsure),
+            of(At::NewJoined { whole: None }),
+            of(At::NewJoined { whole }),
+            of(At::NewUnsure),
+            of(At::NewTaking),
+            of(At::NewFinished { done: None }),
+            of(At::NewFinished { done: Some(done()) }),
+            of(At::NewGaveUp),
+        ];
+        assert_eq!(all.iter().map(column).collect::<Vec<_>>(), COLUMNS);
+        all
+    }
+
+    fn cell(what: &What, may: May) -> String {
+        let word = match may {
+            May::No(r) => {
+                assert!(r.text.ends_with(" Nothing was done."), "{}", r.text);
+                match json!(r.code).as_str().unwrap() {
+                    "not_allowed" => "no".into(),
+                    "unavailable" => "?".into(),
+                    other => other.to_owned(),
+                }
+            }
+            May::Do(todo) => match todo {
+                Todo::Listen => "listen",
+                Todo::TakeOffer => "take",
+                Todo::Give => "give",
+                Todo::Compare { decides: true } => "decides",
+                Todo::Compare { decides: false } => "compares",
+                Todo::HashAnew => "hash",
+                Todo::WriteTaking => "write",
+            }
+            .into(),
+            May::Say(a) => {
+                // The other Mac can read it, as an answer to this line.
+                assert_eq!(Answer::read(what, a.text().as_bytes()), Some(a.clone()));
+                match a {
+                    Answer::Still(yes) | Answer::Given(yes) => yes.to_string(),
+                    Answer::How(word) => {
+                        if let Word::Given(g) = &word {
+                            assert_eq!(*g, given_of("2"));
+                        }
+                        if let Word::Waiting { copy } = &word {
+                            assert_eq!(*copy, n("2"));
+                        }
+                        let word = word.value();
+                        word.as_object().unwrap().keys().next().unwrap().clone()
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        word
+    }
+
+    #[test]
+    fn who_may_say_what_is_as_in_the_table() {
+        for (what, (row, cells)) in every_line("2").into_iter().zip(ROWS) {
+            for (standing, (cell_is, at)) in every_standing().iter().zip(cells.iter().zip(COLUMNS))
+            {
+                let said = may(&line(what.clone()), &key("c"), standing);
+                assert_eq!(cell(&what, said), *cell_is, "{row}, {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn any_other_mac_hears_nothing_about_the_move() {
+        let first = may(
+            &line(What::How),
+            &key("d"),
+            &Standing::Of {
+                other: key("c"),
+                at: At::OldOpen,
+            },
+        );
+        for what in every_line("2") {
+            for standing in every_standing() {
+                for from in [&key("d"), "", &key("C")] {
+                    let said = may(&line(what.clone()), from, &standing);
+                    let at = format!("{}, {}", name(&what), column(&standing));
+                    match standing {
+                        // The same as for everybody.
+                        Standing::Unclear | Standing::NoSuch => {
+                            assert_eq!(said, may(&line(what.clone()), &key("c"), &standing));
+                        }
+                        // Always the same words, so that they do not tell where it stands.
+                        Standing::Of { .. } => {
+                            assert_eq!(cell(&what, said.clone()), "no", "{at}");
+                            assert_eq!(said, first, "{at}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn another_copy_is_not_this_one() {
+        let standings = every_standing();
+        let at = |column_is: &str| standings.iter().find(|s| column(s) == column_is).unwrap();
+        for what in every_line("3") {
+            let says = |at: &Standing| cell(&what, may(&line(what.clone()), &key("c"), at));
+            let (joined, given) = (says(at("joined, whole")), says(at("old given")));
+            let is = match name(&what) {
+                "open" => ("listen", "no"),
+                "offer" => ("take", "no"),
+                "still" => ("false", "no"),
+                "given" => ("no_copy", "no"),
+                "fetch" | "checked" => ("no", "no"),
+                _ => ("waiting", "given"),
+            };
+            assert_eq!((&*joined, &*given), is, "{}", name(&what));
+        }
+        // The same copy with another list.
+        let still = What::Still(whole("2", "6"));
+        let said = may(&line(still), &key("c"), at("joined, whole"));
+        assert_eq!(said, May::Say(Answer::Still(false)));
+    }
+
+    // ------------------------------------------------------------ the reader
+
+    #[track_caller]
+    fn code(text: &str) -> &'static str {
+        let no = Line::read(text.as_bytes()).expect_err(text);
+        assert!(!no.text.contains("secret"), "{}", no.text);
+        match no.code {
+            Code::Malformed => "malformed",
+            Code::UnknownKind => "unknown_kind",
+            Code::TooLarge => "too_large",
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn each_line_arrives_as_it_was_said() {
+        for what in every_line("2") {
+            let l = line(what);
+            assert_eq!(Line::read(l.text().as_bytes()), Ok(l));
+        }
+        let id = n("1");
+        let open = format!(r#"{{"move":{{"id":"{id}","open":{{}}}}}}"#);
+        assert_eq!(line(What::Open).text(), open);
+        // The other order, too, and what a newer Millryte says besides.
+        let open = format!(r#"{{"move":{{"open":{{"new":[1]}},"later":7,"id":"{id}"}}}}"#);
+        assert_eq!(Line::read(open.as_bytes()), Ok(line(What::Open)));
+    }
+
+    /// What `fetching.rs` says by itself is read here.
+    #[test]
+    fn the_lines_of_a_fetch_are_these() {
+        for what in every_line("2") {
+            let (kind, with) = match &what {
+                What::Offer(o) => ("offer", json!(o)),
+                What::Fetch(f) => ("fetch", json!(f)),
+                _ => continue,
+            };
+            let said = json!({ "move": { "id": n("1"), kind: with } }).to_string();
+            assert_eq!(Line::read(said.as_bytes()), Ok(line(what)));
+        }
+    }
+
+    /// The object of each line with something in it, and its fields.
+    fn bodies() -> Vec<(&'static str, Value)> {
+        let all = every_line("2").into_iter().map(|what| {
+            let mut said: Value = serde_json::from_str(&line(what.clone()).text()).unwrap();
+            (name(&what), said["move"][name(&what)].take())
+        });
+        all.collect()
+    }
+
+    fn with(kind: &str, body: &str) -> String {
+        format!(r#"{{"move":{{"id":"{}","{kind}":{body}}}}}"#, n("1"))
+    }
+
+    #[test]
+    fn a_field_twice_or_missing_or_of_another_kind_and_the_line_is_refused() {
+        for (kind, body) in bodies() {
+            let fields = body.as_object().unwrap();
+            let text = body.to_string();
+            assert!(Line::read(with(kind, &text).as_bytes()).is_ok());
+            for (field, value) in fields {
+                let twice = format!(r#"{},"{field}":{value}}}"#, &text[..text.len() - 1]);
+                assert_eq!(code(&with(kind, &twice)), "malformed", "{twice}");
+                let mut less = fields.clone();
+                less.remove(field);
+                let less = json!(less).to_string();
+                assert_eq!(code(&with(kind, &less)), "malformed", "{less}");
+                let mut other = fields.clone();
+                other[field] = json!({ "secret": 1 });
+                let other = json!(other).to_string();
+                assert_eq!(code(&with(kind, &other)), "malformed", "{other}");
+            }
+            // The values in the order of the fields. serde would take them.
+            let list: Vec<_> = fields.values().collect();
+            for bad in [
+                json!(list),
+                json!([]),
+                json!(null),
+                json!(true),
+                json!("secret"),
+            ] {
+                assert_eq!(
+                    code(&with(kind, &bad.to_string())),
+                    "malformed",
+                    "{kind} {bad}"
+                );
+            }
+            // The whole line a second time in the same object.
+            let twice = with(kind, &format!(r#"{text},"{kind}":{text}"#));
+            assert_eq!(code(&twice), "malformed", "{twice}");
+        }
+        let id = n("1");
+        for bad in [
+            format!(r#"{{"move":{{"id":"{id}","id":"{id}","open":{{}}}}}}"#),
+            format!(r#"{{"move":{{"id":"{id}","open":{{}},"how":{{}}}}}}"#),
+            format!(r#"{{"move":{{"id":"{id}","open":{{}}}},"move":{{}}}}"#),
+            format!(r#"{{"move":{{"id":"{id}","open":{{}}}},"later":1}}"#),
+            format!(r#"{{"move":["{id}",{{}}]}}"#),
+            format!(r#"[{{"id":"{id}","open":{{}}}}]"#),
+            format!(r#"{{"move":{{"id":"{id}","open":{{}}}}}} x"#),
+            format!(r#"{{"move":{{"id":"{id}","open":{{}}"#),
+            r#"{"move":{"open":{}}}"#.into(),
+            String::new(),
+        ] {
+            assert_eq!(code(&bad), "malformed", "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_mac_in_the_list_is_read_as_strictly() {
+        let id = key("a");
+        let given = |mac: &str| {
+            with(
+                "given",
+                &format!(r#"{{"copy":"{}","macs":[{mac}]}}"#, n("2")),
+            )
+        };
+        let mac = |text: &str| Line::read(given(text).as_bytes());
+        // What another version keeps about a Mac does not come along.
+        let l = mac(&format!(
+            r#"{{"id":"{id}","name":"Laptop","later":{{"a":1}}}}"#
+        ))
+        .unwrap();
+        let What::Given(g) = l.what else { panic!() };
+        assert_eq!((&*g.macs[0].id, &*g.macs[0].name), (&*id, "Laptop"));
+        assert!(!g.macs[0].sign_off && g.macs[0].more.is_empty());
+        for bad in [
+            format!(r#"["{id}","Laptop",true]"#),
+            format!(r#"{{"id":"{id}"}}"#),
+            r#"{"id":"secret","name":"Laptop"}"#.into(),
+            format!(r#"{{"id":"{id}","name":"Laptop","sign_off":false,"sign_off":true}}"#),
+            format!(r#"{{"id":"{id}","name":"Laptop","sign_off":1}}"#),
+        ] {
+            assert_eq!(code(&given(&bad)), "malformed", "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_number_or_sum_is_refused() {
+        let bad_name = [
+            "",
+            "../1",
+            &n("A"),
+            &n("1")[1..],
+            &format!("{}1", n("1")),
+            &n("g"),
+        ];
+        let bad_sum = ["", &key("A"), &key("1")[1..], &n("1")];
+        for (kind, body) in bodies() {
+            for bad in bad_name {
+                let l = json!({ "move": { "id": bad, kind: body } }).to_string();
+                assert_eq!(code(&l), "malformed", "{l}");
+            }
+            for (field, all) in [("copy", &bad_name[..]), ("sha256", &bad_sum[..])] {
+                for bad in all.iter().filter(|_| body.get(field).is_some()) {
+                    let mut body = body.clone();
+                    body[field] = json!(bad);
+                    let l = with(kind, &body.to_string());
+                    assert_eq!(code(&l), "malformed", "{l}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_not_known_here_is_said_to_be_so() {
+        for later in ["where", "two", "pick", "picked", "secret"] {
+            assert_eq!(code(&with(later, "{}")), "unknown_kind");
+        }
+        // It names no move.
+        assert_eq!(code(r#"{"move":{"where":{}}}"#), "unknown_kind");
+        assert_eq!(code(r#"{"call":{}}"#), "unknown_kind");
+    }
+
+    #[test]
+    fn a_line_has_an_end() {
+        let mut l = line(What::Open).text();
+        l.push_str(&" ".repeat(LINE - l.len()));
+        assert!(Line::read(l.as_bytes()).is_ok());
+        l.push(' ');
+        assert_eq!(code(&l), "too_large");
+        let yes = |more: usize| format!("{{\"still\":true}}{}", " ".repeat(LINE - 14 + more));
+        let still = What::Still(whole("2", "5"));
+        assert_eq!(
+            Answer::read(&still, yes(0).as_bytes()),
+            Some(Answer::Still(true))
+        );
+        assert_eq!(Answer::read(&still, yes(1).as_bytes()), None);
+    }
+
+    /// Something is wrong in every file, and what New says about it still fits into a line. It never becomes "nothing is wrong".
+    #[test]
+    fn many_sentences_become_few_and_never_none() {
+        let wrong: Vec<_> = (0..5000).map(|_| "\"é\u{1b}[2J".repeat(500)).collect();
+        let checked = |wrong| Checked {
+            copy: n("2"),
+            wrong,
+            bytes: 0,
+        };
+        let text = line(What::Checked(checked(wrong.clone()))).text();
+        let What::Checked(c) = Line::read(text.as_bytes()).unwrap().what else {
+            panic!()
+        };
+        assert_eq!(c.wrong.len(), 101);
+        assert_eq!(c.wrong[100], "And 4900 more");
+        assert_eq!(c.wrong[0].chars().count(), 1000);
+        assert!(!text.contains("\\u001b"));
+        let said = Answer::Checked { wrong }.text();
+        let heard = Answer::read(&What::Checked(c.clone()), said.as_bytes());
+        assert_eq!(heard, Some(Answer::Checked { wrong: c.wrong }));
+        // Nothing of it can be shown, and it still counts.
+        let text = line(What::Checked(checked(vec!["\u{1b}".into()]))).text();
+        let What::Checked(c) = Line::read(text.as_bytes()).unwrap().what else {
+            panic!()
+        };
+        assert_eq!(c.wrong, [""]);
+    }
+
+    // ------------------------------------------------------------ the answers
+
+    fn every_word() -> Vec<Word> {
+        let all = vec![
+            Word::Open,
+            Word::Over,
+            Word::Given(given_of("2")),
+            Word::Taking,
+            Word::Done(done()),
+            Word::GaveUp,
+            Word::Waiting { copy: n("2") },
+            Word::Unknown,
+        ];
+        // A new one does not compile here.
+        for w in &all {
+            match w {
+                Word::Open | Word::Over | Word::Given(_) | Word::Taking | Word::Done(_) => {}
+                Word::GaveUp | Word::Waiting { .. } | Word::Unknown => {}
+            }
+        }
+        all
+    }
+
+    /// The good answers to a line.
+    fn answers(to: &What) -> Vec<Answer> {
+        match to {
+            What::Open => vec![Answer::Open {
+                host: "tower.local".into(),
+            }],
+            What::Offer(_) => vec![Answer::Offer],
+            What::Fetch(_) => vec![Answer::Fetch { bytes: 7 }],
+            What::Checked(_) => vec![
+                Answer::Checked { wrong: vec![] },
+                Answer::Checked {
+                    wrong: vec!["A row is missing".into()],
+                },
+            ],
+            What::Still(_) => vec![Answer::Still(true), Answer::Still(false)],
+            What::Given(_) => vec![Answer::Given(true), Answer::Given(false)],
+            What::How => every_word().into_iter().map(Answer::How).collect(),
+        }
+    }
+
+    #[test]
+    fn an_answer_counts_only_for_its_own_line() {
+        let no = Answer::Refused {
+            code: "no_copy".into(),
+            text: "There is none. Nothing was done.".into(),
+        };
+        for to in every_line("2") {
+            assert_eq!(Answer::read(&to, no.text().as_bytes()), Some(no.clone()));
+            for other in every_line("2") {
+                for a in answers(&other) {
+                    let heard = Answer::read(&to, a.text().as_bytes());
+                    let own = name(&to) == name(&other);
+                    assert_eq!(heard, own.then_some(a), "{} {}", name(&to), name(&other));
+                }
+            }
+        }
+        // The words of a refusal are the same on both sides.
+        let r = Refused::new(Code::NoCopy, "There is none");
+        assert_eq!(Answer::read(&What::How, r.line().as_bytes()), Some(no));
+    }
+
+    #[test]
+    fn what_was_not_agreed_is_a_silence() {
+        let [open, offer, still, given, fetch, checked, how] =
+            <[What; 7]>::try_from(every_line("2")).unwrap();
+        let g = given_of("2");
+        let (copy, mac) = (&g.copy, key("a"));
+        for (to, bad) in [
+            (&open, r#"{"open":{}}"#.into()),
+            (&open, r#"{"open":["tower.local"]}"#.into()),
+            (
+                &open,
+                r#"{"open":{"host":"tower.local","host":"b.local"}}"#.into(),
+            ),
+            (&open, r#"{"open":{"host":"example.com"}}"#.into()),
+            (&offer, r#"{"offer":false}"#.into()),
+            (&fetch, r#"{"fetch":{"bytes":-1}}"#.into()),
+            (&checked, r#"{"checked":{}}"#.into()),
+            (&checked, r#"{"checked":{"wrong":"no"}}"#.into()),
+            (&still, r#"{"still":1}"#.into()),
+            (&still, r#"{"still":true,"still":false}"#.into()),
+            (&still, r#"{"still":true,"later":1}"#.into()),
+            (&given, r#"{"given":null}"#.into()),
+            (&given, r#"{"given":"true"}"#.into()),
+            (&given, r#"{"given":tru"#.into()),
+            (&given, r#"{"refused":["no_copy","x"]}"#.into()),
+            (&given, r#"{"refused":{"code":"no_copy"}}"#.into()),
+            (&how, r#"{"how":"over"}"#.into()),
+            (&how, r#"{"how":{}}"#.into()),
+            (&how, r#"{"how":{"over":null}}"#.into()),
+            (&how, r#"{"how":{"over":[]}}"#.into()),
+            (&how, r#"{"how":{"open":{},"over":{}}}"#.into()),
+            (&how, r#"{"how":{"taken_back":{}}}"#.into()),
+            (&how, r#"{"how":{"moved":{}}}"#.into()),
+            (&how, r#"{"how":{"waiting":{}}}"#.into()),
+            (&how, r#"{"how":{"waiting":{"copy":"../x"}}}"#.into()),
+            (&how, r#"{"how":{"done":{}}}"#.into()),
+            (
+                &how,
+                r#"{"how":{"done":{"tools":[["floor",null]],"macs":[]}}}"#.into(),
+            ),
+            (&how, r#"{"how":{"done":{"tools":[],"macs":["x"]}}}"#.into()),
+            (&how, r#"{"how":{"given":{"copy":"x","macs":[]}}}"#.into()),
+            (
+                &how,
+                format!(r#"{{"how":{{"given":{{"copy":"{copy}"}}}}}}"#),
+            ),
+            (
+                &how,
+                format!(r#"{{"how":{{"given":{{"copy":"{copy}","macs":[["{mac}","a",true]]}}}}}}"#),
+            ),
+            (
+                &how,
+                format!(
+                    r#"{{"how":{{"given":{{"copy":"{copy}","macs":[{{"id":"x","name":"a"}}]}}}}}}"#
+                ),
+            ),
+        ] as [(&What, String); 32]
+        {
+            assert_eq!(Answer::read(to, bad.as_bytes()), None, "{bad}");
+        }
+        // What a newer Millryte says besides is passed over.
+        let more = Answer::read(&how, br#"{"how":{"over":{"later":1}}}"#);
+        assert_eq!(more, Some(Answer::How(Word::Over)));
+        // Nothing that a terminal obeys.
+        let no = Answer::read(&how, br#"{"refused":{"code":"x\u001b","text":"a\nb"}}"#);
+        let is = |code: &str, text: &str| Answer::Refused {
+            code: code.into(),
+            text: text.into(),
+        };
+        assert_eq!(no, Some(is("x", "a b")));
+    }
+}
