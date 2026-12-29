@@ -45,7 +45,8 @@ impl Link {
         let i = &self.0;
         let mut s = i.lock();
         let s = &mut *s;
-        if s.role() != Role::Records || s.joining.is_some() || i.quits.load(SeqCst) {
+        if s.role() != Role::Records || s.is_moving() || s.joining.is_some() || i.quits.load(SeqCst)
+        {
             return;
         }
         s.put_away();
@@ -416,6 +417,11 @@ impl Inner {
         let s = &mut *s;
         let n = s.asking.iter().position(|a| a.shown.ticket == ticket);
         let a = s.asking.remove(n.ok_or(why::REFUSED)?);
+        // This Mac has joined another one since the question came. With a list, its `mac.json` would count as damaged.
+        if s.role() != Role::Records || s.is_moving() {
+            self.settle(s);
+            return Err(why::REFUSED);
+        }
         let mac = Mac {
             id: a.id.clone(),
             name: a.name,

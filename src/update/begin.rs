@@ -122,6 +122,7 @@ impl Begin<'_> {
             return Err(CalledOff::Later(why));
         }
         let home = &self.now.home;
+        no_move(home)?;
         let new_at = new_app(home);
         let first = "The update could not start";
         let (old, new) = self.possible(&new_at).map_err(later(first))?;
@@ -261,6 +262,11 @@ impl Begin<'_> {
         let looker = Looker::new(&self.now.helper);
         let home = &self.now.home;
         let held = hold::hold(tried, home, self.tools, &looker, &self.patience, self.step)?;
+        // A move can have begun while the trial ran. From here on none can: it needs the journal, which this update has.
+        if let Err(why) = no_move(home) {
+            held.let_go();
+            return Err(why);
+        }
         let signed = met.hand(held.lock.as_deref(), READY).and_then(|()| {
             (self.step)("helper ready");
             held.pen.sign_over()
@@ -275,6 +281,16 @@ impl Begin<'_> {
                 Err(later("The update could not be handed to its helper")(e))
             }
         }
+    }
+}
+
+/// The app is not exchanged in the middle of a move of the records.
+fn no_move(home: &Path) -> std::result::Result<(), CalledOff> {
+    match crate::link::keep::holds_up_an_update(home) {
+        true => Err(CalledOff::Later(
+            "The records are being moved to or from this Mac".into(),
+        )),
+        false => Ok(()),
     }
 }
 

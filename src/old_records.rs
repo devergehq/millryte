@@ -385,6 +385,19 @@ fn is_placeholder(at: &Path) -> std::io::Result<bool> {
     Ok(note)
 }
 
+/// The marks of all archives. One whose `about.json` cannot be read is left out: that is as it was before there were moves, and the mark decides
+/// nothing. `left_behind` and leaving look at such an archive themselves.
+pub fn marks(home: &Path) -> std::io::Result<Vec<Moved>> {
+    let all = match std::fs::read_dir(all(home)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+        other => other?.collect::<std::io::Result<Vec<_>>>()?,
+    };
+    Ok(all
+        .iter()
+        .filter_map(|e| about(&e.path()).ok()?.moved)
+        .collect())
+}
+
 /// What the records in the archives of this Mac are, as far as that can be read.
 enum Moves {
     None,
@@ -768,16 +781,29 @@ pub fn put_back(places: &[Place], archive: &Path, quiet: &Quiet) -> Result<()> {
     Ok(())
 }
 
-/// How each folder comes back, or why one of them cannot. **Not one that has moved to another Mac:** those here are old.
-fn ways(places: &[Place], archive: &Path) -> Result<Vec<Way>> {
-    let a = about(archive);
-    if let Ok(About { moved: Some(m), .. }) = &a {
-        return Err(format!(
+/// Whether the records in this archive may be this Mac's again when it leaves. **Never with the mark of a move, of whatever id**: they are old. It
+/// also holds when no line of `moves.json` counts any more, as after a new key.
+///
+/// Where records have ever moved, an `about.json` that cannot be read is no "no mark".
+pub fn may_come_back(home: &Path, archive: &Path) -> Result<()> {
+    match about(archive) {
+        Ok(About { moved: Some(m), .. }) => Err(format!(
             "The records have moved to {}, or were about to. Those in {} are old, so they are not put back",
             m.to,
             archive.display()
-        ));
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if crate::link::moves::is_there(home).map_err(|e| e.to_string())? => Err(format!(
+            "Millryte cannot tell whether the records in {} have moved to another Mac, so they are not put back: {e}",
+            archive.display()
+        )),
+        Err(_) => Ok(()),
     }
+}
+
+/// How each folder comes back, or why one of them cannot. Whether it may at all is up to `may_come_back`.
+fn ways(places: &[Place], archive: &Path) -> Result<Vec<Way>> {
+    let a = about(archive);
     // Without `about.json`, a folder that is missing counts as lost.
     let had = |p: &Place| match &a {
         Ok(a) => a.tools.iter().any(|k| k.tool == p.tool && k.had_folder),

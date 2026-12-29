@@ -194,6 +194,7 @@ impl Own for Records {
                 write();
                 return Ok(());
             };
+            old::may_come_back(home, &archive)?;
             let quiet = self.look(lock, &old::stores(&places, &archive), until)?;
             let again = || {
                 if let Err(e) = old::put_aside(home, &places, &archive, &quiet) {

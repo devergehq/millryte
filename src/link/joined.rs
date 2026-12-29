@@ -1,6 +1,7 @@
 //! The Mac that joins another one, and then stays connected to it.
 
 use super::keep::{Records, Role};
+use super::moves::Kind;
 use super::net::{closed, last_words, Endpoint, Id, Key, Not};
 use super::wire::{self, code, hex, why, Cut, Line, Lines, SHORT};
 use super::{
@@ -98,7 +99,13 @@ impl Link {
         let i = &self.0;
         let there = i.there(typed)?;
         // Before the other Mac is asked anything, and without the lock: it can take a while.
-        let first = !i.lock().is_joined();
+        let first = {
+            let s = i.lock();
+            if let Some(why) = s.in_the_way() {
+                return Err(why.into());
+            }
+            !s.is_joined()
+        };
         if let Some(own) = i.with.own.as_ref().filter(|_| first) {
             own.check().map_err(|e| words::own_records(&e))?;
         }
@@ -196,6 +203,7 @@ impl Link {
             if s.role() != Role::Joined || s.leaving {
                 return Ok(());
             }
+            may_leave(&s)?;
             s.leaving = true;
         }
         let mut done = Ok(());
@@ -232,16 +240,34 @@ impl Inner {
             // The app is ending.
             return Err("this Mac's settings cannot be used now".into());
         }
-        let more = s.book().map(|b| b.more.clone()).unwrap_or_default();
+        // Again, in the same step as the write: a move can have begun since the click.
+        may_leave(s)?;
+        let more = s.book().map(|b| (b.id.clone(), b.more.clone()));
+        let (was, more) = more.unwrap_or_default();
         // The same key as before, unless that one is gone.
         let begun = self.on_disk(s, || keep::begin(&self.with.home, &(self.with.name)()));
         let (mut b, k) = begun.map_err(|e| e.to_string())?;
+        // Its line stays only if this is still the same Mac.
+        let id = std::mem::replace(&mut b.id, was);
         b.more = more;
+        b.has_id(id);
         b.no_archive();
         self.take_role(s, b, k).map_err(|e| e.to_string())?;
         s.old = None;
         self.settle(s);
         Ok(())
+    }
+}
+
+/// Not while the records move, and not after they have moved away: then those here are old. The mark in their folder says the same, also when no
+/// line counts any more, and is looked at by `old_records`.
+fn may_leave(s: &State) -> Result<(), String> {
+    if let Some(why) = s.in_the_way() {
+        return Err(why.into());
+    }
+    match s.moves.has_given() {
+        Some(to) => Err(words::records_have_moved(&wire::letters(&to.name))),
+        None => Ok(()),
     }
 }
 
@@ -538,6 +564,10 @@ pub(super) fn write_joined(
         // Given up in the last moment. The other one takes it off its list again.
         return Err(NotJoined::Refused);
     }
+    // A move can have begun since the click.
+    if let Some(why) = s.in_the_way() {
+        return Err(NotJoined::NotSaved(why.into()));
+    }
     if Instant::now() > by {
         // Nobody waits for calls any more by now. What has taken the time is the counting, if there was any.
         return Err(match archive {
@@ -556,7 +586,7 @@ pub(super) fn write_joined(
     if b.role == Role::Records && !b.macs.is_empty() {
         return Err(NotJoined::OwnRecords(words::KEEPS_RECORDS.into()));
     }
-    b.id = hex(key.public().as_bytes());
+    b.has_id(hex(key.public().as_bytes()));
     b.name = (i.with.name)();
     b.role = Role::Joined;
     b.records = Some(records);
@@ -691,17 +721,25 @@ async fn again_and_again(i: &Arc<Inner>, ep: &Endpoint, stop: &Arc<Notify>) {
     let pace = i.with.pace;
     let mut wait = pace.again;
     loop {
-        let r = match i.lock().book().and_then(|b| b.records.clone()) {
-            Some(r) => r,
-            None => return,
+        let (r, given) = {
+            let s = i.lock();
+            let given = s.moves.last().is_some_and(|l| l.kind == Kind::Given);
+            match s.book().and_then(|b| b.records.clone()) {
+                Some(r) => (r, given),
+                None => return,
+            }
         };
         let mut end = LinkState::Removed;
-        if !r.removed {
+        if !r.removed || given {
             let was;
             (was, end) = once(i, ep, &r, stop).await;
             if was {
                 wait = pace.again;
             }
+        }
+        // The other Mac has to hear that the records are its own, and this one that it has them. If the asking ended here, nobody would.
+        if given && end == LinkState::Removed {
+            end = LinkState::CannotReach;
         }
         {
             let mut s = i.lock();
@@ -783,10 +821,11 @@ async fn once(i: &Arc<Inner>, ep: &Endpoint, r: &Records, stop: &Arc<Notify>) ->
             .filter(|h| i.there(h).is_ok() && !r.host.starts_with("localhost:"));
         let host = host.unwrap_or_else(|| r.host.clone());
         let last = reached(&conn).or(r.last);
-        if (&host, last) != (&r.host, r.last) {
+        // It can have been removed there and be on the list again: one that has given its records away goes on asking.
+        if (&host, last, false) != (&r.host, r.last, r.removed) {
             let kept = s.keep(i, |b| {
                 if let Some(r) = &mut b.records {
-                    (r.host, r.last) = (host, last);
+                    (r.host, r.last, r.removed) = (host, last, false);
                 }
             });
             if let Err(e) = kept {

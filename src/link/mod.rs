@@ -6,6 +6,7 @@
 //! | File | What |
 //! |---|---|
 //! | `keep.rs` | This Mac's key, its mode, and the Macs that are approved |
+//! | `moves.rs` | The steps of a move of the records, which decide who has them |
 //! | `net.rs` | The encrypted connection, and whose key is at the other end |
 //! | `number.rs` | The number on both screens |
 //! | `places.rs` | How many at once, and how many of them from one |
@@ -25,6 +26,7 @@
 pub mod find;
 mod joined;
 pub mod keep;
+pub mod moves;
 pub mod net;
 mod number;
 mod places;
@@ -43,7 +45,8 @@ use crate::role;
 use crate::supervisor::Supervisor;
 use crate::update::healthy::Time;
 use crate::update::Patience;
-use keep::{Book, Found, Role};
+use keep::{Book, Found, Mac, Role};
+use moves::{Kind, Moves};
 use net::{Endpoint, Id, Key, Lets};
 use places::Places;
 use quinn::Connection;
@@ -366,12 +369,15 @@ enum Mode {
     Normal,
     Known(Box<Book>, Key),
     JoinAgain(Box<Book>),
-    /// `mac.json` or the key cannot be read, so nobody knows. Nothing is opened.
+    /// `mac.json`, the key or `moves.json` cannot be read, or they do not fit together, so nobody knows. Nothing is opened. With the sentence for
+    /// the user.
     Broken(String),
 }
 
 struct State {
     mode: Mode,
+    /// The lines of `moves.json`. They stand beside the mode, because they count more than it.
+    moves: Moves,
     window: Option<Window>,
     asking: Vec<Ask>,
     tickets: u64,
@@ -453,12 +459,50 @@ impl State {
         })
     }
 
-    /// The one rule for when this Mac can be reached from the network.
+    /// The records are being moved from or to this Mac.
+    fn is_moving(&self) -> bool {
+        self.book().is_some_and(|b| self.moves.is_open(b))
+    }
+
+    /// Why this Mac can neither join another one nor leave the one that it has joined.
+    fn in_the_way(&self) -> Option<&'static str> {
+        self.moves.in_the_way(self.book())
+    }
+
+    /// The Macs that may connect to this one: also while it gives its records away, and afterwards, until they have followed.
+    fn let_in(&self) -> &[Mac] {
+        let Mode::Known(b, _) = &self.mode else {
+            return &[];
+        };
+        if b.role == Role::Records {
+            return &b.macs;
+        }
+        match (&b.records, self.moves.last()) {
+            // One that has joined yet another Mac since cannot say where the records are now.
+            (Some(r), Some(last)) if r.id == last.other.id => self.moves.macs(),
+            _ => &[],
+        }
+    }
+
+    /// The one rule for when this Mac can be reached from the network. **It goes on without a gap when the records move away**: the other Macs
+    /// ask here where they are.
     fn listens(&self) -> bool {
         match &self.mode {
             Mode::Known(b, _) => {
-                b.role == Role::Records
-                    && (self.window.is_some() || !self.asking.is_empty() || !b.macs.is_empty())
+                let asked = self.window.is_some() || !self.asking.is_empty();
+                b.role == Role::Records && asked || !self.let_in().is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    /// The one rule for when this Mac connects to the one in `records`. One that is giving its records away does so only once they are given:
+    /// before that the other Mac connects here.
+    fn connects(&self) -> bool {
+        match &self.mode {
+            Mode::Known(b, _) => {
+                let gives = self.moves.last().is_some_and(|l| l.kind == Kind::Gives);
+                b.role == Role::Joined && !gives
             }
             _ => false,
         }
@@ -467,12 +511,13 @@ impl State {
     /// Whether that Mac is let in on the link. "Not approved" is only said by a Mac that has its records and knows its list.
     fn lets(&self, id: &str) -> Lets {
         match &self.mode {
-            _ if self.approved(id) => Lets::In,
+            _ if self.let_in().iter().any(|m| m.id == id) => Lets::In,
             Mode::Known(b, _) if b.role == Role::Records => Lets::NotApproved,
             _ => Lets::NotNow,
         }
     }
 
+    /// Whether that Mac may use the records here. Not the same as `lets`: while they move, nobody may.
     fn approved(&self, id: &str) -> bool {
         matches!(&self.mode, Mode::Known(b, _) if b.role == Role::Records && b.macs.iter().any(|m| m.id == id))
     }
@@ -483,7 +528,7 @@ impl State {
             return None;
         }
         let wrong = match &s.mode {
-            Mode::Broken(why) => Some(words::broken(why)),
+            Mode::Broken(why) => Some(why.clone()),
             _ => s.wrong().or(s.port_wrong.clone()),
         };
         let broken = matches!(s.mode, Mode::Broken(_));
@@ -721,13 +766,20 @@ impl Link {
 
     /// Reads what is kept, and takes up from there. In normal mode that is nothing at all.
     pub fn start(with: With) -> Link {
-        let mode = match keep::load(&with.home, &with.name) {
-            Ok(Found::Nothing) => Mode::Normal,
-            Ok(Found::Good(b, k)) => Mode::Known(b, k),
-            Ok(Found::JoinAgain(b)) => Mode::JoinAgain(b),
-            Err(e) => {
+        // A new key comes before the lines: those of the old one count for nothing.
+        let found = keep::load(&with.home, &with.name);
+        let found = found.map_err(|e| (words::broken(&e.to_string()), e));
+        let found = found.and_then(|f| match keep::moves(&with.home) {
+            Ok(moves) => Ok((f, moves)),
+            Err(e) => Err((words::unclear(&e.to_string()), e)),
+        });
+        let (mode, moves) = match found {
+            Ok((Found::Nothing, moves)) => (Mode::Normal, moves),
+            Ok((Found::Good(b, k), moves)) => (Mode::Known(b, k), moves),
+            Ok((Found::JoinAgain(b), moves)) => (Mode::JoinAgain(b), moves),
+            Err((text, e)) => {
                 crate::tell!("millryte: no link to other Macs: {e}");
-                Mode::Broken(e.to_string())
+                (Mode::Broken(text), Moves::default())
             }
         };
         let link = Link(Arc::new(Inner {
@@ -735,6 +787,7 @@ impl Link {
             first: Mutex::new(()),
             state: Mutex::new(State {
                 mode,
+                moves,
                 window: None,
                 asking: vec![],
                 tickets: 0,
@@ -851,7 +904,7 @@ impl Link {
             s.was_joined = Some(to);
         }
         // Nothing starts again, and this Mac does not join another one while its tools end.
-        s.mode = Mode::Broken("Millryte is ending".into());
+        s.mode = Mode::Broken(words::broken("Millryte is ending"));
         s.joining = None;
         s.same = None;
         drop(s);
@@ -971,7 +1024,12 @@ impl Inner {
 
     /// This Mac has joined another one, and its own records may not all be set aside: the app was killed, or a program has a store open. It
     /// goes on until they are. Everything else works meanwhile, and nothing is ended for it.
+    ///
+    /// **Not while the records move.** The folders are then in other places on purpose, and what has come would be set aside.
     fn repair(self: &Arc<Self>, s: &mut State) {
+        if s.is_moving() {
+            return;
+        }
         let Some((old, done)) = self.with.own.as_ref().and_then(|o| o.now()) else {
             return;
         };
@@ -996,16 +1054,17 @@ impl Inner {
         let (Some(own), false) = (&self.with.own, self.quits.load(SeqCst)) else {
             return true;
         };
-        let wanted = || self.lock().is_joined();
+        let still = |s: &State| s.is_joined() && !s.is_moving();
+        let wanted = || still(&self.lock());
         // From before folders were set aside: it has none yet.
         let mut name = |archive: &str| {
             let mut s = self.lock();
-            s.is_joined() && s.keep(self, |b| b.set_archive(archive)).is_ok()
+            still(&s) && s.keep(self, |b| b.set_archive(archive)).is_ok()
         };
         let tried = own.set_aside(std::time::Instant::now() + own::TRY, &wanted, &mut name);
         let mut s = self.lock();
-        if !s.is_joined() {
-            // The user has left the other Mac meanwhile, or the app ends.
+        if !still(&s) {
+            // The user has left the other Mac meanwhile, the records move, or the app ends.
             self.repairing.store(false, SeqCst);
             return true;
         }
@@ -1084,8 +1143,7 @@ impl Inner {
             }
             _ => {}
         }
-        let wants = matches!(&s.mode, Mode::Known(b, _) if b.role == Role::Joined);
-        match (wants, &s.stop_link) {
+        match (s.connects(), &s.stop_link) {
             (true, None) => {
                 let stop = Arc::new(Notify::new());
                 s.stop_link = Some(stop.clone());
@@ -1671,5 +1729,224 @@ mod tests {
         assert_eq!(link.status(), None);
         link.shut_down();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    fn quiet_link(home: &std::path::Path) -> Link {
+        Link::start(With {
+            own: None,
+            home: home.into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(BTreeMap::new),
+            calls: None,
+            still: at_once(),
+        })
+    }
+
+    /// A joined Mac with these lines about a move with the one that it has joined, as its app finds it at the start.
+    fn moved(home: &std::path::Path, kinds: &[&str]) -> Link {
+        let (mut b, _) = keep::begin(home, "Mac").unwrap();
+        let to = "ab".repeat(32);
+        b.role = Role::Joined;
+        b.records = Some(keep::Records {
+            id: to.clone(),
+            name: "Studio".into(),
+            host: "localhost".into(),
+            last: None,
+            removed: false,
+            more: Default::default(),
+        });
+        let last = serde_json::json!({ "kind": kinds.last(), "move": "1" });
+        b.more.insert("line".into(), last);
+        keep::save(home, &b).unwrap();
+        let line = |kind: &&str| {
+            serde_json::json!({ "mac": b.id, "kind": kind, "move": "1",
+                "other": { "id": to, "name": "Studio", "host": "localhost" }, "copy": "c1", "sha256": "5".repeat(64),
+                "macs": [{ "id": "ef".repeat(32), "name": "Air" }], "archive": "20261229T000000.000Z" })
+        };
+        let all: Vec<_> = kinds.iter().map(line).collect();
+        let text = serde_json::json!({ "format": 1, "lines": all }).to_string();
+        let at = moves::file(home);
+        std::fs::write(&at, text).unwrap();
+        std::fs::set_permissions(at, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        quiet_link(home)
+    }
+
+    /// Every click while a move is open. Nothing on the disk changes.
+    #[test]
+    fn while_the_records_move_nobody_joins_leaves_or_is_let_in() {
+        for kinds in [&["gives"][..], &["gives", "given"], &["takes"]] {
+            let dir = tempfile::tempdir().unwrap();
+            let link = moved(dir.path(), kinds);
+            let before = std::fs::read(keep::file(dir.path())).unwrap();
+            assert!(link.0.lock().is_moving(), "{kinds:?}");
+            let wait = words::NOT_WHILE_MOVING;
+            assert_eq!(link.join("localhost").unwrap_err(), wait, "{kinds:?}");
+            assert_eq!(link.leave().unwrap_err(), wait, "{kinds:?}");
+            link.let_join();
+            let new = "cd".repeat(32);
+            asks(&link, &new);
+            assert!(link.0.on_list(1).is_err(), "{kinds:?}");
+            assert_ne!(link.0.lock().lets(&new), Lets::In, "{kinds:?}");
+            let Err(no) = link.0.lock().way().to else {
+                panic!("a call of this Mac's own agents went through: {kinds:?}");
+            };
+            assert!(
+                matches!(no.code, crate::across::check::Code::Moving),
+                "{kinds:?}"
+            );
+            assert_eq!(std::fs::read(keep::file(dir.path())).unwrap(), before);
+            link.shut_down();
+        }
+    }
+
+    /// Those that this Mac had let in may ask where the records are, and it goes on listening for them.
+    #[test]
+    fn a_mac_that_gave_its_records_away_still_knows_its_macs() {
+        for (kinds, connects) in [
+            (&["gives"][..], false),
+            (&["gives", "given"], true),
+            (&["gives", "given", "done"], true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let link = moved(dir.path(), kinds);
+            let s = link.0.lock();
+            assert_eq!(s.lets(&"ef".repeat(32)), Lets::In, "{kinds:?}");
+            assert_eq!(s.connects(), connects, "{kinds:?}");
+            drop(s);
+            link.shut_down();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let link = moved(dir.path(), &["gives", "given", "done"]);
+        let e = link.leave().unwrap_err();
+        assert!(e.contains("moved to Studio"), "{e}");
+        assert_eq!(link.0.lock().role(), Role::Joined);
+        link.shut_down();
+    }
+
+    /// The question came before this Mac joined another one. A list in the `mac.json` of a joined Mac would count as damaged.
+    #[test]
+    fn a_late_yes_to_an_old_question_does_not_damage_a_mac_that_has_joined() {
+        let dir = tempfile::tempdir().unwrap();
+        keep::has_joined(dir.path(), "one");
+        let link = quiet_link(dir.path());
+        let before = std::fs::read(keep::file(dir.path())).unwrap();
+        asks(&link, &"cd".repeat(32));
+        assert_eq!(link.0.on_list(1), Err(wire::why::REFUSED));
+        assert_eq!(std::fs::read(keep::file(dir.path())).unwrap(), before);
+        link.shut_down();
+    }
+
+    /// The folders of such a Mac can be half moved.
+    #[test]
+    fn a_mac_that_lost_its_key_in_the_middle_of_a_move_neither_joins_nor_leaves() {
+        for (kinds, refused) in [(&["takes"][..], true), (&["gives", "given", "done"], false)] {
+            let dir = tempfile::tempdir().unwrap();
+            moved(dir.path(), kinds).shut_down();
+            std::fs::remove_file(dir.path().join("mac.key")).unwrap();
+            let link = quiet_link(dir.path());
+            assert!(matches!(link.0.lock().mode, Mode::JoinAgain(_)));
+            assert_eq!(link.0.lock().in_the_way().is_some(), refused, "{kinds:?}");
+            if refused {
+                for e in [link.join("localhost"), link.leave()] {
+                    assert_eq!(e.unwrap_err(), words::NOT_FINISHED);
+                }
+                assert!(!dir.path().join("mac.key").exists(), "no new key either");
+            }
+            link.shut_down();
+        }
+    }
+
+    #[test]
+    fn a_mac_that_cannot_tell_who_has_the_records_says_so_and_opens_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        moved(dir.path(), &["gives", "given"]).shut_down();
+        std::fs::remove_file(moves::file(dir.path())).unwrap();
+        let link = quiet_link(dir.path());
+        let s = link.0.lock();
+        assert!(matches!(&s.mode, Mode::Broken(why) if why.contains("still has the records")));
+        assert!(!s.listens() && !s.connects());
+        assert_eq!(s.lets(&"ef".repeat(32)), Lets::NotNow);
+        drop(s);
+        link.shut_down();
+    }
+
+    /// Its own records are not all aside, as after a stop in the middle.
+    struct HalfAside(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Own for HalfAside {
+        fn check(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_aside(
+            &self,
+            _: std::time::Instant,
+            _: &dyn Fn() -> bool,
+            _: &mut dyn FnMut(&str) -> bool,
+        ) -> Result<Option<Old>, String> {
+            self.0.fetch_add(1, SeqCst);
+            Ok(None)
+        }
+        fn put_back(&self, _: &mut dyn FnMut() -> bool) -> Result<(), String> {
+            self.0.fetch_add(1, SeqCst);
+            Err("not in this test".into())
+        }
+        fn now(&self) -> Option<(Old, bool)> {
+            Some((Old::default(), false))
+        }
+        fn tidy(&self) {}
+    }
+
+    /// The folders of such a Mac can be half moved, in either direction. The last case has only the mark in a folder of old records.
+    #[test]
+    fn nothing_is_set_aside_or_put_back_while_a_move_is_open() {
+        for (kinds, key, lines, moves_folders) in [
+            (&["gives"][..], true, true, false),
+            (&["gives", "given"], true, true, false),
+            (&["takes"], true, true, false),
+            (&["takes"], false, true, false),
+            (&["gives", "given", "done"], false, true, true),
+            (&[], false, false, false),
+        ] {
+            let what = format!("{kinds:?}, key: {key}");
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            if lines {
+                moved(home, kinds).shut_down();
+            } else {
+                keep::has_joined(home, "one");
+                let archive = home.join("old-records/20261229T000000.000Z");
+                std::fs::create_dir_all(&archive).unwrap();
+                let about = serde_json::json!({ "format": 1, "made": "x", "finished": false, "tools": [],
+                    "moved": { "mac": "a".repeat(64), "id": "1", "to": "Studio" } });
+                std::fs::write(archive.join("about.json"), about.to_string()).unwrap();
+            }
+            if !key && lines {
+                std::fs::remove_file(home.join("mac.key")).unwrap();
+            }
+            let tried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let link = Link::start(With {
+                own: Some(Box::new(HalfAside(tried.clone())) as _),
+                home: home.into(),
+                real: false,
+                port: 0,
+                pace: Pace::default(),
+                near: |_| false,
+                name: Box::new(|| "Mac".into()),
+                tools: Box::new(BTreeMap::new),
+                calls: None,
+                still: at_once(),
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(tried.load(SeqCst) > 0, moves_folders, "{what}");
+            if !moves_folders {
+                assert!(link.leave().is_err(), "{what}");
+                assert_eq!(tried.load(SeqCst), 0, "{what}");
+            }
+            link.shut_down();
+        }
     }
 }

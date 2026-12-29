@@ -866,19 +866,27 @@ fn a_mac_cannot_leave_with_records_that_have_moved() {
     // It would need a backup first. None is made for nothing.
     made_by(&archive, Some("0.1.0"));
     moved(&archive);
-    for e in [
-        w.back_up(&archive).unwrap_err(),
-        w.put_back(&archive).unwrap_err(),
-    ] {
-        assert!(
-            e.contains("moved to Studio") && e.contains("not put back"),
-            "{e}"
-        );
-    }
-    assert_eq!(w.backups(), [] as [PathBuf; 0]);
+    let e = old::may_come_back(w.home(), &archive).unwrap_err();
+    assert!(
+        e.contains("moved to Studio") && e.contains("not put back"),
+        "{e}"
+    );
     is_aside(&w, &archive, &before);
     // The mark survives what else is written into the file, and without it all is as before.
     assert_eq!(old::about(&archive).unwrap().moved.unwrap().to, "Studio");
     made_plain(&archive);
+    old::may_come_back(w.home(), &archive).unwrap();
+
+    // Nobody can read it. That stops a Mac only where records have ever moved.
+    let at = archive.join("about.json");
+    let good = std::fs::read(&at).unwrap();
+    std::fs::write(&at, "{").unwrap();
+    old::may_come_back(w.home(), &archive).unwrap();
+    let moves = w.home().join("moves.json");
+    std::fs::write(&moves, "{").unwrap();
+    let e = old::may_come_back(w.home(), &archive).unwrap_err();
+    assert!(e.contains("cannot tell"), "{e}");
+    std::fs::remove_file(moves).unwrap();
+    std::fs::write(at, good).unwrap();
     w.put_back(&archive).unwrap();
 }
