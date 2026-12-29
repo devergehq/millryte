@@ -762,11 +762,11 @@ impl Link {
         self.0.look(State::is_free, |b| b.is_free)
     }
 
-    /// Runs `f` only if this Mac is still approved, and as one step with that: it cannot be removed before `f` has ended. `f` gets its
-    /// name and whether it may sign off. For the number of a call, which has to be noted in that step.
+    /// Runs `f` only if this Mac is still approved, and as one step with that: it cannot be removed, and its right to sign off cannot
+    /// change, before `f` has ended. `f` gets its name and whether it may sign off. For the number of a call, which has to be noted in that step.
     ///
     /// `f` can wait for the disk, so the link's lock is not held meanwhile: the menu and the other Macs go on. `noting` alone keeps the
-    /// step whole, because `remove` waits for it before it looks at the list. A Mac that joins another
+    /// step whole, because `remove` and `set_sign_off` wait for it before they look at the list. A Mac that joins another
     /// one drops its whole list, and has `Calls::before_joining` for that. Several `f` can run at once. That a number is noted only once
     /// is not up to this lock but to whoever notes it.
     ///

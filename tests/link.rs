@@ -520,6 +520,31 @@ fn the_right_to_sign_off_is_for_one_mac_and_one_approval() {
     assert_eq!(may(&hub, &mac), Some(false));
 }
 
+/// Whoever hears that it is off knows that nothing still begins with the right.
+#[test]
+fn switching_off_waits_for_what_has_begun_with_the_right() {
+    let (hub, mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    mac.joins(&hub);
+    let (id, approval) = (mac.id(), hub.now().macs[0].approval);
+    assert!(hub.link.set_sign_off(&id, approval, true));
+    let (began, begins) = std::sync::mpsc::channel();
+    let ended = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            hub.link.while_approved(&id, |m| {
+                assert!(m.sign_off);
+                began.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(500));
+                ended.store(true, SeqCst);
+            })
+        });
+        begins.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(hub.link.set_sign_off(&id, approval, false));
+        assert!(ended.load(SeqCst), "it is off, and something still begins");
+    });
+    assert_eq!(hub.link.while_approved(&id, |m| m.sign_off), Some(false));
+}
+
 #[test]
 fn a_right_that_cannot_be_saved_is_off() {
     use std::os::unix::fs::PermissionsExt;
