@@ -311,6 +311,21 @@ fn good(g: &Given) -> bool {
     is_name(&g.copy) && g.macs.iter().all(|m| is_mac(&m.id))
 }
 
+impl Given {
+    /// Whether New will read this as it is said, by New's own reader: not too long, each id is one, and no Mac twice.
+    ///
+    /// **Old asks this before it writes the first line of the move.** After `given` the list cannot change any more. What New's reader refuses then,
+    /// it refuses each time, and nobody would ever get the records.
+    pub fn arrives(&self, id: &str) -> bool {
+        let line = Line {
+            id: id.into(),
+            what: What::Given(self.clone()),
+        };
+        let text = line.text();
+        Line::read(text.as_bytes()).is_ok_and(|read| read.text() == text)
+    }
+}
+
 impl Line {
     /// Reads a line without its end. **Nothing of what was said is in the refusal.** It says nothing about who may say it: see `may`.
     pub fn read(text: &[u8]) -> Result<Line, Refused> {
@@ -1154,6 +1169,29 @@ mod tests {
         }
     }
 
+    /// Whatever New would refuse for good, Old finds first.
+    #[test]
+    fn old_knows_whether_its_list_will_be_read() {
+        let (good, id) = (given_of("2"), n("1"));
+        assert!(good.arrives(&id));
+        let with = |f: &dyn Fn(&mut Given)| {
+            let mut g = good.clone();
+            f(&mut g);
+            g.arrives(&id)
+        };
+        // A name is no reason, and what only this Mac knows about another one is not said.
+        assert!(with(&|g| g.macs[0].name = "\"\n\u{202e}".into()));
+        assert!(with(&|g| {
+            g.macs[0].more.insert("new".into(), json!(1));
+        }));
+        assert!(with(&|g| g.macs.clear()));
+        assert!(!with(&|g| g.macs[0].id = "x".into()));
+        assert!(!with(&|g| g.copy = "../x".into()));
+        assert!(!with(&|g| g.macs.push(g.macs[0].clone())));
+        assert!(!with(&|g| g.macs[0].name = "a".repeat(LINE)));
+        assert!(!good.arrives("../x"));
+    }
+
     #[test]
     fn a_wrong_number_or_sum_is_refused() {
         let bad_name = [
@@ -1233,8 +1271,11 @@ mod tests {
             })
         );
         // Nothing follows, because the copy never became whole. Old hears it all the same.
-        let old = &every_standing()[2];
-        let said = may(&line(What::Checked(c)), &key("c"), old);
+        let old = Standing::Of {
+            other: key("c"),
+            at: At::OldOpen { copy: Some(n("2")) },
+        };
+        let said = may(&line(What::Checked(c)), &key("c"), &old);
         assert_eq!(said, May::Do(Todo::Compare { decides: true }));
         // Nothing of it can be shown, and it still counts.
         let text = line(What::Checked(checked(vec!["\u{1b}".into()]))).text();
