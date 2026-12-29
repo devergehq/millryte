@@ -63,11 +63,11 @@ run() { # <name> <program> [<arguments>]
   FAILED+=" $1"
   # With 101 it has said itself which tests failed.
   if [[ $CODE == 124 ]]; then echo "== $1 was ended after $LIMIT seconds."
-  elif [[ $CODE -gt 128 ]]; then echo "== $1 was ended by signal $((CODE - 128)) (SIG$(kill -l $((CODE - 128)))) after $((SECONDS - BEGAN)) seconds."
+  elif [[ $CODE -gt 128 && $CODE -lt 160 ]]; then echo "== $1 was ended by signal $((CODE - 128)) (SIG$(kill -l $((CODE - 128)))) after $((SECONDS - BEGAN)) seconds."
   elif [[ $CODE != 101 ]] || ! grep -q '^test result: ' "$OUT"; then echo "== $1 ended with exit code $CODE after $((SECONDS - BEGAN)) seconds, without a result."
   else return 0; fi
   # On a developer's Mac only if it is asked for.
-  [[ $CODE -le 128 || ( "${GITHUB_ACTIONS:-}" != true && -z "${CRASH_REPORT:-}" ) ]] || scripts/crash.pl "$2" "$DATE" || true
+  [[ $CODE -le 128 || $CODE -ge 160 || ( "${GITHUB_ACTIONS:-}" != true && -z "${CRASH_REPORT:-}" ) ]] || scripts/within.pl 45 scripts/crash.pl "$2" "$DATE" || true
   echo "These tests had not ended, or not begun. They begin in this order, so it was at one of the first:"
   scripts/within.pl 20 "$2" --list "${@:3}" < /dev/null 2> /dev/null | sed -n 's/: test$//p' \
     | grep -vxF -f <(sed -nE 's/^.*test ([^ ]+)( - should panic)? \.\.\. (ok|FAILED|ignored).*$/\1/p' "$OUT") || echo "(it names none)"
