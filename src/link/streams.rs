@@ -247,6 +247,12 @@ impl Handle {
         let i = self.0.upgrade();
         i.is_some_and(|i| i.look(State::is_joined, |b| b.road.joined))
     }
+    /// Something that does not work for now, in a sentence, or that it works again.
+    pub fn shows(&self, what: Option<String>) {
+        if let Some(i) = self.0.upgrade() {
+            i.lock().not_told = what;
+        }
+    }
 }
 
 /// How a call would get to the Mac with the records.
@@ -342,6 +348,8 @@ impl check::Approved for Handle {
 pub(super) enum News {
     /// A Mac is on the list, so one could call soon.
     Wanted,
+    /// `mac.json` says that this Mac has the records: at the start, and since a Mac was approved.
+    Records,
     Role,
     Removed(String),
 }
@@ -389,6 +397,9 @@ impl Inner {
                 if let Err(e) = self.answers() {
                     crate::tell!("millryte: calls of other Macs are refused: {e}");
                 }
+            }
+            (News::Records, Some(calls)) if !self.quits.load(SeqCst) => {
+                calls.records(&Handle(Arc::downgrade(self)));
             }
             (News::Role, Some(calls)) if !self.quits.load(SeqCst) => {
                 // Held to the end, as in `ask_before_joining`: this must not open again what the next join has just had closed.
@@ -596,6 +607,9 @@ mod tests {
         fn role_changed(&self, _: &Handle) {
             self.hears("role");
         }
+        fn records(&self, _: &Handle) {
+            self.hears("records");
+        }
         fn before_joining(&self) -> Result<(), String> {
             self.hears("before_joining");
             Ok(())
@@ -683,6 +697,36 @@ mod tests {
         // For a `serve` on a thread of its own.
         thread::sleep(Duration::from_millis(200));
         n.heard.lock().unwrap().clone()
+    }
+
+    /// Also after the last Mac was removed. The tools ask for the sessions of this one there too.
+    #[test]
+    fn a_mac_that_has_the_records_says_so_at_its_start_also_with_no_other_mac() {
+        for has in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            if has {
+                let (b, _) = keep::begin(dir.path(), "Mac").unwrap();
+                keep::save(dir.path(), &b).unwrap();
+            }
+            let (link, notes) = link(dir.path());
+            let end = Instant::now() + Duration::from_secs(if has { 10 } else { 1 });
+            while notes.heard.lock().unwrap().is_empty() && Instant::now() < end {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let want: &[&str] = if has { &["records"] } else { &[] };
+            assert_eq!(*notes.heard.lock().unwrap(), want);
+            // And what it says does not work is shown, for as long as it is so.
+            if has {
+                link.handle().shows(Some("Not now.".into()));
+                let s = link.status().unwrap();
+                assert_eq!((s.wrong.as_deref(), s.stays), (Some("Not now."), true));
+                link.seen();
+                assert!(link.status().unwrap().needs_attention());
+                link.handle().shows(None);
+                assert!(link.status().is_none_or(|s| s.wrong.is_none()));
+            }
+            link.shut_down();
+        }
     }
 
     /// `quinn` still gives out what came before the end.

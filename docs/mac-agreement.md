@@ -1104,6 +1104,10 @@ and the answer is Allele's own, unchanged, or an error of the same form with one
 - **One odd entry in Allele's list costs no session its notices.** Without a `project` it gets the one it had, or an empty one, and `input` is `unknown`, so nothing is sent to
   it for now. Without a `session_id` it is left out, and its session counts as missing, as above.
 - `notices.db` belongs to its Mac. It is not moved, copied or set aside with the records.
+- **If a Mac cannot open its `notices.db`, no agent there is told of anything**: without the ids a notice could be typed twice. On the Mac with the records there is no
+  `sessions.sock` then, so the notices to all Macs stop, also those to its own sessions. On a joined Mac only its own do. The tools keep the notices. Millryte tries again
+  after 1 second, then after twice as long each time, up to 30. After a minute the menu and `millryte status` say so until it works again. **It never deletes or replaces
+  the file by itself.**
 - **While an answer is `not_known`, the tool sends that session nothing else**, and keeps the text of that notice as it was. An id always has the same text.
 - An id is made by the tool, up to 200 plain characters, and begins with the tool's name. It names one notice to one session.
 - **A notice needs an Allele that looks for unsent text** (`unsent_text` in `prompt_guards`). The Millryte beside it checks that, and answers `cannot_reach` with a text that

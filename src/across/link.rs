@@ -64,6 +64,8 @@ pub trait Calls: Send + Sync {
     /// Look again at `link.joined()`. At the start of a joined Mac, after it has joined or left, and when `before_joining` came to nothing
     /// although it had said yes, or had said nothing in time.
     fn role_changed(&self, link: &Handle);
+    /// `mac.json` says that this Mac has the records: at its start, also when no Mac is approved any more, and each time one was approved.
+    fn records(&self, _link: &Handle) {}
     /// This Mac is about to join another one, and after that nothing may run on its own records. With an error it does not join, and the
     /// user sees the text. **Whoever gives the error goes on answering calls by itself:** no `role_changed` follows. Said also
     /// if nobody has asked for `answers` since the app began. The other Mac waits for this one, so it has seven seconds. After them this Mac does not join, whatever is said then,

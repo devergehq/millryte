@@ -393,6 +393,8 @@ struct State {
     stop_link: Option<Arc<Notify>>,
     /// What listening came to.
     port_wrong: Option<String>,
+    /// Why no agent is told of anything at the moment. Whoever answers calls says it.
+    not_told: Option<String>,
     /// The last thing that did not work after a click.
     wrong: Option<String>,
     /// The questions that have led to an approval, and the id of the Mac.
@@ -477,14 +479,17 @@ impl State {
         }
         let wrong = match &s.mode {
             Mode::Broken(why) => Some(words::broken(why)),
-            _ => s.wrong.clone().or(s.port_wrong.clone()),
+            _ => {
+                let lasts = s.port_wrong.clone().or(s.not_told.clone());
+                s.wrong.clone().or(lasts)
+            }
         };
         let broken = matches!(s.mode, Mode::Broken(_));
         let port_taken = s.port_wrong.is_some();
         let mut now_is = LinkStatus {
             listens: s.listens(),
             wrong,
-            stays: broken || s.unsaved || s.wrong.is_none() && port_taken,
+            stays: broken || s.unsaved || s.wrong.is_none() && (port_taken || s.not_told.is_some()),
             broken,
             port_taken,
             joining: s.joining.clone(),
@@ -679,6 +684,7 @@ impl Link {
                 stop_listening: None,
                 stop_link: None,
                 port_wrong: None,
+                not_told: None,
                 wrong: None,
                 approved_by: vec![],
                 joined_by: None,
@@ -713,8 +719,11 @@ impl Link {
             if s.is_joined() {
                 link.0.news(News::Role);
                 link.0.repair(&mut s);
-            } else if s.book().is_some_and(|b| !b.macs.is_empty()) {
-                link.0.news(News::Wanted);
+            } else if let Some(b) = s.book() {
+                link.0.news(News::Records);
+                if !b.macs.is_empty() {
+                    link.0.news(News::Wanted);
+                }
             }
         }
         link

@@ -309,6 +309,12 @@ pub fn role(home: &Path) -> Result<Option<(Role, String)>> {
     Ok(b.map(|b| (b.role, b.id)))
 }
 
+/// The same with the name of this Mac, last.
+pub fn me(home: &Path) -> Result<Option<(Role, String, String)>> {
+    let b = book(home).map_err(named(file(home)))?;
+    Ok(b.map(|b| (b.role, b.id, b.name)))
+}
+
 /// With the name of the file. The user reads it.
 fn named(at: PathBuf) -> impl Fn(Error) -> Error {
     move |e| {
