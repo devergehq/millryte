@@ -1097,7 +1097,7 @@ and the answer is Allele's own, unchanged, or an error of the same form with one
 - **If an id comes again while Allele still has it**, the second one waits for the first and gets the same answer. Allele has 5 seconds to say hello and 45 for the notice, so
   both end before the 60 seconds below are over. The state of the session is in the 5.
 - **A session whose workspace is closed in Allele has not ended**, but Allele neither lists it nor knows its id then. The same is so for all sessions while Allele has no
-  window open. So each Mac remembers in `notices.db` what its Allele has listed, and gives a session that is missing as `suspended`, in the list and as a state. A notice
+  window open. So each Mac remembers in `notices.db` which sessions its Allele has listed, or named when it was asked for a state, and gives a session that is missing as `suspended`, in the list and as a state. A notice
   for it gets `session_not_live`. It leaves the list as soon as Allele says `archived` or `done`, and counts as ended when it was not listed for 30 days in which
   Millryte ran there. One list asks Allele about 5 of the missing ones at most, so with many of them it can take some lists until that is seen. A session that
   was discarded, and of which Allele has no archive any more, is called suspended for those 30 days. A list is empty with `reached: true` only if nothing is remembered.

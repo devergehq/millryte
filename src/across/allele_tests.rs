@@ -233,7 +233,12 @@ fn may_be_tried_again_after(code: &'static str) {
     let p = Place::new();
     let stand = Stand::new(&p.sock(), knows(move |_| Says(no(code))));
     let a = p.allele(SOON);
-    assert_eq!(give(&a, "floor:1"), no(code), "it is passed on as it is");
+    let said = give(&a, "floor:1");
+    match code {
+        // Allele knew it a moment ago, so its workspace was closed in between.
+        "session_not_found" => assert_eq!(self::code(&said), "session_not_live"),
+        _ => assert_eq!(said, no(code), "it is passed on as it is"),
+    }
     stand.now(knows(|_| Says(prompted())));
     // Also after a restart: the store has to say that nothing was typed.
     drop(a);
@@ -494,6 +499,28 @@ fn a_notice_while_allele_has_no_window_open_is_typed_once_there_is_one() {
     let a = p.allele(SOON);
     assert_eq!(give(&a, "floor:1"), prompted());
     assert_eq!(give(&a, "floor:2"), prompted());
+}
+
+/// Review Desk asks for the state, and for a list only when the session is not found. With the notices of the Floor off, nobody else does.
+#[test]
+fn a_session_that_was_only_asked_about_is_remembered_too() {
+    let p = Place::new();
+    let mut odd = entry("s1", "idle");
+    odd.as_object_mut().unwrap().remove("project");
+    let stand = Stand::new(&p.sock(), lists(vec![entry("s1", "idle")], vec![]));
+    let a = p.allele(SOON);
+    assert_eq!(a.status("s1")["session"], entry("s1", "idle"));
+    // One odd answer does not take its project away.
+    stand.now(lists(vec![odd.clone()], vec![]));
+    assert_eq!(a.status("s1")["session"], odd);
+    assert_eq!(stand.heard("sessions_list").len(), 0);
+    stand.now(no_window);
+    drop(a);
+    let a = p.allele(SOON);
+    let one = a.status("s1");
+    assert_eq!(one["session"]["state"], "suspended");
+    assert_eq!(one["session"]["project"], "bakery");
+    assert_eq!(code(&give(&a, "floor:1")), "session_not_live");
 }
 
 #[test]

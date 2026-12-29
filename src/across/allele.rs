@@ -258,14 +258,22 @@ impl Allele {
         }
     }
 
-    /// What Allele itself says of a session.
+    /// What Allele itself says of a session. It is remembered as in a list, because a tool can ask for states and never for a list.
     fn state(&self, line: &mut Line, id: &str, until: Instant) -> Result<Value, Value> {
         let ask = json!({ "op": "sessions_status", "session_id": id });
         let said = line
             .ask(&ask, until)
             .map_err(|e| cannot_reach(format!("Allele there gave no answer: {e}")))?;
-        if has_ended(&said["session"]) {
+        let e = &said["session"];
+        if has_ended(e) {
             self.known.listed(vec![], &[id.to_owned()]);
+        } else if e["session_id"] == id {
+            let mut about = about(e);
+            if !about["project"].is_string() {
+                let old = self.known.session(id).map(|a| a["project"].clone());
+                about["project"] = old.filter(Value::is_string).unwrap_or_else(|| "".into());
+            }
+            self.known.listed(vec![(id.to_owned(), about)], &[]);
         }
         Ok(said)
     }
