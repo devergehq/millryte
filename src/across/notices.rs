@@ -167,6 +167,11 @@ impl Notices {
         t.commit()
     }
 
+    /// Nobody could begin to look after it, so the next failure is told again.
+    pub(super) fn unheeded(&self) {
+        self.fails.store(false, SeqCst);
+    }
+
     pub fn before(&self, id: &str) -> Result<Before, String> {
         self.heeds(self.look_up(id))
     }
@@ -555,6 +560,13 @@ mod tests {
         assert!(n.before("floor:1").is_err() && n.works().is_err());
         assert_eq!(told.load(SeqCst), 3);
         n.sql("ALTER TABLE away RENAME TO notices");
+        assert_eq!(n.works(), Ok(()));
+        n.full(true);
+        assert!(n.note("floor:1").is_err());
+        n.unheeded();
+        assert!(n.note("floor:1").is_err());
+        assert_eq!(told.load(SeqCst), 5);
+        n.full(false);
         assert_eq!(n.works(), Ok(()));
         // The try leaves nothing behind.
         n.sql("CREATE TABLE one (n INTEGER CHECK (n = 0)); INSERT INTO one SELECT count(*) FROM notices");

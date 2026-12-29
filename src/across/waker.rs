@@ -71,7 +71,7 @@ impl Waker {
     }
 
     /// The one of this Mac. Both roles use the same, because there may be only one that knows what is with Allele now.
-    fn allele(&self) -> Result<Arc<Allele>, String> {
+    pub(super) fn allele(&self) -> Result<Arc<Allele>, String> {
         let mut has = self.allele.lock().unwrap();
         if let Some(a) = &*has {
             return Ok(a.clone());
@@ -185,12 +185,24 @@ impl Waker {
             }
         };
         if std::thread::Builder::new().spawn(tries).is_err() {
-            // With the next change of the role.
+            // With the next change of the role, or the next notice that fails.
             now.tries = false;
+            if let Some(a) = &*self.allele.lock().unwrap() {
+                a.known.unheeded();
+            }
         }
     }
 
-    /// The app ends.
+    /// Whether it goes on trying, and whether it waits for the disk just now.
+    #[cfg(test)]
+    pub(super) fn tries(&self) -> (bool, bool) {
+        match self.now.try_lock() {
+            Ok(now) => (now.tries, false),
+            Err(_) => (true, true),
+        }
+    }
+
+    /// The app ends. It waits for a try that has begun. That one can wait behind notices, each for five seconds if another program has the store.
     pub fn ending(&self) {
         let mut now = self.now.lock().unwrap();
         now.ends = true;
