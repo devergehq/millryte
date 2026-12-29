@@ -385,7 +385,7 @@ Mac's app puts it behind its own address and opens it. It never shows it, logs i
 - `"fragment":null` says that there is nothing to sign in with: the rulebook has a passphrase, or that Mac may not sign off. For the
   second, **the rulebook is not asked**, because a new set-up link ends the one before. The plain page opens, and nothing is wrong.
 - Anything else, and no answer within 10 seconds of the click: the plain page opens, and the menu says that it was opened without signing
-  in. It is never asked again by itself. A sign-in that got lost ends in its tool after a minute.
+  in. If this Mac has left the other one meanwhile, or joined another, the menu says nothing: the page is not that Mac's any more. It is never asked again by itself. A sign-in that got lost ends in its tool after a minute.
 - Whether that Mac is still approved, and for `setup` may still sign off, is looked at before the tool is asked and again directly before
   the answer goes out.
 - **A second click joins the first while that one's question is open**: one question, and one page. Two could arrive in the other order. A click after
@@ -943,7 +943,7 @@ free      floor POST /close
 sign-off  review-desk POST /api/v1/reviews/{id}/draft/approve
 ```
 
-With taking a review comes `sign-off review-desk POST /api/v1/reviews/{id}/release`, the user's own release.
+With taking a review came `sign-off review-desk POST /api/v1/reviews/{id}/release`, the user's own release.
 
 **A message is free, and it is no approval.** A tool stores the `mac` and the `sign_off` of that moment with each message from a page. If `sign_off` was false, it says so in both
 places: on the page, "from Laptop, no approval", and to the agent, `"mac_name":"Laptop","approval":false` beside the text. An agent must not take
@@ -951,6 +951,7 @@ such a message for a yes, whatever its words are.
 
 *Test.* One that compares the lists with the tools in the bundle, before each release: every command and argument in their `--help`, every agent
 tool, and every page route that is not `GET`. Something new in a tool fails it until it is put on a list or left off by name.
+For the page routes that is `scripts/check-pages.sh`: each tool writes its own down in `docs/page-changes.txt`, and no release is built if one of them and the list differ.
 
 ## 8. Commands that wait
 

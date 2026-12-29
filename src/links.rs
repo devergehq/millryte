@@ -620,6 +620,23 @@ mod tests {
         );
         let note = || tools.tool("floor").unwrap().note;
         assert_eq!(note().as_deref(), Some(UNSIGNED));
+        // A click from just before it joined, whose link comes now: that is to the tool that ran here.
+        let before = |ticket: &str| links.0.tickets.lock().unwrap().give("floor", ticket, now());
+        before("a");
+        links.arrived("floor", "a", &format!("{own}/#sign-in=THE-SECRET"));
+        assert_eq!(
+            opened.try_iter().collect::<Vec<_>>(),
+            std::slice::from_ref(&own)
+        );
+        assert_eq!(note().as_deref(), Some(UNSIGNED), "it says nothing of it");
+        // And one whose link has not come. A click made since ends it, or it would open a second page.
+        before("b");
+        links.order("floor");
+        assert!(!links.expects("floor", "b"));
+        assert_eq!(
+            opened.try_iter().collect::<Vec<_>>(),
+            std::slice::from_ref(&own)
+        );
         // Its file says already that it has joined again, and the tool has not heard of that yet.
         tools.note("floor", tools.joining("floor").as_deref(), None);
         crate::link::keep::has_joined(d.path(), "two");

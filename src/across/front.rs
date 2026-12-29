@@ -384,7 +384,7 @@ impl Front {
         let (head, body) = shown.ok_or_else(|| {
             let (title, mac) = (&names.title, &names.mac);
             let why = format!("{mac} gave an answer for {title} that cannot be shown here. Try again. If that does not help, update Millryte on both Macs.");
-            No::new(502, None, why)
+            No::new(502, Some("unreachable"), why)
         })?;
         if says(c, &head, b"").is_ok() && passes(&mut from, c, body, r.old) == Err(End::Cut) {
             cuts(c);
@@ -1551,6 +1551,10 @@ mod tests {
                     format!("year=6; {FLAGS}; Expires=Wed, 31-Dec-2025 23:59:59 GMT")
                 ],
                 ["Set-Cookie", format!("life=7; {FLAGS}; Max-Age=010")],
+                [
+                    "Set-Cookie",
+                    format!("later=8; {FLAGS}; Expires=Fri, 01 Jan 2100 00:00:00 GMT")
+                ],
                 ["Set-Cookie", format!("{good}; Domain=localhost")],
                 ["Set-Cookie", format!("{good}; Path=/a")],
                 ["Set-Cookie", format!("{good}; SameSite=None")],
@@ -1584,6 +1588,7 @@ mod tests {
         let fifth = format!("set-cookie: {OURS}zeros=5; {FLAGS}; Max-Age=0");
         let sixth = format!("set-cookie: {OURS}year=6; {FLAGS}; Max-Age=0");
         let seventh = format!("set-cookie: {OURS}life=7; {FLAGS}");
+        let eighth = format!("set-cookie: {OURS}later=8; {FLAGS}");
         assert_eq!(
             lines,
             [
@@ -1601,6 +1606,7 @@ mod tests {
                 &*fifth,
                 &*sixth,
                 &*seventh,
+                &*eighth,
                 "Content-Length: 5",
                 "Cache-Control: no-store",
                 "Cross-Origin-Resource-Policy: same-origin",
@@ -1669,11 +1675,39 @@ mod tests {
             h.far().answers(line.clone(), "");
             let said = rest(c);
             assert_eq!(status(&said), "502", "{line}");
+            assert_eq!(of(&said, "millryte-says"), ["unreachable"], "{line}");
             assert_eq!(
                 body(&said),
                 "Tower gave an answer for Floor that cannot be shown here. Try again. If that does not help, update Millryte on both Macs.\n"
             );
         }
+    }
+
+    /// The other Mac may have made it, so never `unreachable`: a page takes that for "nothing has happened, ask again".
+    #[test]
+    fn a_change_whose_answer_cannot_be_shown_says_what_became_of_it() {
+        let h = Here::new();
+        let bad = json!([["a", "b\r\nSet-Cookie: c"]]);
+        let away = json!([["location", "https://example.com/"]]);
+        let answer = |status: u16, headers: &serde_json::Value| json!({ "answer": { "status": status, "headers": headers, "stdout": 0 } });
+        for (line, word) in [
+            (answer(200, &bad), "done"),
+            (answer(204, &bad), "done"),
+            (answer(403, &bad), "not_done"),
+            (answer(303, &away), "unknown"),
+            (answer(500, &bad), "unknown"),
+            (answer(999, &json!([])), "unknown"),
+            (json!({ "answer": { "status": 200 } }), "unknown"),
+            (json!({ "something": "new" }), "unknown"),
+            (json!([]), "unknown"),
+        ] {
+            let c = h.posts("{}");
+            h.far().answers(line.clone(), "");
+            let said = rest(c);
+            assert_eq!(status(&said), "502", "{line}");
+            assert_eq!(of(&said, "millryte-says"), [word], "{line}");
+        }
+        h.sends_nothing();
     }
 
     #[test]

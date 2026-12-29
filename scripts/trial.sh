@@ -35,8 +35,8 @@ TITLES=("Drafting Desk" "Review Desk" "Floor" "Rulebook")
 STORES=(.drafting-desk/desk.db .review-desk/review-desk.db .floor/floor.db .rulebook/rulebook.db)
 VARIABLES=(DRAFTING_DESK_DB REVIEW_DESK_DB FLOOR_DB RULEBOOK_DB)
 # The real tools of this trial, from their shared branches.
-COMMITS=(b21416dcbdee62fb9c3d03e028a32b42bb089b28 0fc2dd1576d21a0a2d6ab616df4919d5d0c2c13d
-  779903b71526050d20e16ecefda67b46a48acc78 f47e87e7de521c4d4315127a717dfb9b4ea7d9a8)
+COMMITS=(b13b01f7aad64f0ebdc11822fbda9a906c7890fb a294a736c894853bb097dd734f6d4cc39a51197d
+  00238937262b63daf51dc88a94c96f856adb54b4 577fd226d8a463176b63ecb3cc374193228dd0a7)
 PACKAGES=(drafting-desk-cli review-desk floor rulebook)
 BRANCHES=(several-macs several-macs several-macs work/several-macs)
 REAL=au.com.deverge.millryte
@@ -144,6 +144,7 @@ real_tools() { # <where to put them> <what keeps them in>
     mkdir -p "$src" && git init -q --template= "$src" \
       && GIT_TERMINAL_PROMPT=0 git -C "$src" fetch -q --no-tags "https://github.com/devergehq/$t.git" "${BRANCHES[i]}" \
       && git -C "$src" merge-base --is-ancestor "${COMMITS[i]}" FETCH_HEAD && git -C "$src" checkout -q --detach "${COMMITS[i]}" \
+      && "$ROOT/scripts/check-pages.sh" "$t" "$src" \
       && (cd "$src" && clean "$WORK" "$rust" CARGO_BUILD_JOBS=4 cargo rustc -q --release --locked -p "${PACKAGES[i]}" --bin "$t" \
         --target-dir "$WORK/target/$t" -- -C link-arg="$2") \
       && cp "$WORK/target/$t/release/$t" "$1/$t" || return 1
