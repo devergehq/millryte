@@ -140,7 +140,8 @@ that "and one that only our list has" stops "floor: resources/mac-commands.txt h
 change rulebook docs/page-changes.txt "rm"
 that "and a tool that does not say what its pages change" stops "rulebook: docs/page-changes.txt is missing in this commit"; undo
 change drafting-desk docs/page-changes.txt "sed -i '' -e 's/{slug}/{name}/'"
-that "but not another name for a part of a path" with true; undo
+list > "$DIR/list.json"
+that "but not another name for a part of a path" build "$DIR/list.json"; undo
 change floor Cargo.lock "sed -i '' -e 's/3.0.0/2.9.9/'"
 that "and so does one of cargo" stops "floor cannot be built"; undo
 change drafting-desk web/package.json "sed -i '' -e 's/\"private\"/\"pnpm\": { \"onlyBuiltDependencies\": [\"nosy\"] }, \"private\"/'"
