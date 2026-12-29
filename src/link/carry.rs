@@ -187,8 +187,11 @@ fn later(why: &str) -> Refused {
 }
 
 fn versions() -> Refused {
-    let why = "The records can only move between two Macs with the same version of Millryte";
-    Refused::new(Code::Versions, why)
+    let text = "The records can only move between two Macs with the same version of Millryte. Nothing was done. Update Millryte on both Macs, then try again.";
+    Refused {
+        code: Code::Versions,
+        text: text.into(),
+    }
 }
 
 impl State {
@@ -483,8 +486,11 @@ impl Other for To {
                 if !goes_on() {
                     return None;
                 }
-                let why = "The other Mac could not be reached from this one. macOS may have asked on either of them whether Millryte may use the network";
-                return Some(refused(later(why)));
+                let text = "The other Mac could not be reached from this one. Nothing was done. If macOS asks on either Mac whether Millryte may use the network, allow it, then try again.";
+                return Some(refused(Refused {
+                    code: Code::Unavailable,
+                    text: text.into(),
+                }));
             }
         }
         Some(answer)
@@ -1556,6 +1562,17 @@ mod tests {
         let says = old.says(&new, &[b"{\"sessions\":{}}\n"]);
         assert_eq!(code_of(&says), "not_approved");
         assert_eq!(new.tools.load(SeqCst), 0, "it has said which tools it has");
+        let conn = old.link.0.lock().connected_to(&new.id).unwrap().0;
+        has_few_streams(&conn);
+    }
+
+    /// The other Mac there may only ask how a move stands, and gets no more streams than that needs. It can be two fewer for a while: QUIC tells
+    /// of those that are free again only once they are more than an eighth of all.
+    fn has_few_streams(conn: &Connection) {
+        let opens = |_| wait(Some(Duration::from_millis(500)), conn.open_bi());
+        let all: Vec<_> = (0..=OF_ONE_MOVE).map_while(opens).collect();
+        let most = OF_ONE_MOVE - OF_ONE_MOVE / 8..=OF_ONE_MOVE;
+        assert!(most.contains(&all.len()), "{} have opened", all.len());
     }
 
     /// New listens for another Mac, so Old gets through by itself.
@@ -1587,6 +1604,8 @@ mod tests {
             to,
             Err(crate::across::sessions::NoWay::NotApproved)
         ));
+        // The one that Old has made. New has made one, too.
+        has_few_streams(&conn);
     }
 
     #[test]
