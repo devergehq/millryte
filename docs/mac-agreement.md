@@ -1212,15 +1212,16 @@ sequenceDiagram
 | `macs` | `gives`, `given`, `takes` | The approved Macs. They do not stand in `mac.json`, because a joined Mac has none there |
 | `archive` | `gives`, `takes` | Old: the folder that the records go to. New: the folder with its own old records |
 
-**The line is written first, and `mac.json` follows.** `mac.json` names the last line in its field `line`, `{"kind","move"}`, so an older `moves.json` is noticed. An older `mac.json` needs no rule of its own.
+**The line is written first, and `mac.json` follows.** `mac.json` names the last line in its field `line`, `{"kind","move"}`, so an older `moves.json` is noticed. An older `mac.json` is noticed as well, because the last line decides what it has to say.
 
 **Where the two do not fit together, nobody knows who has the records, and the app gives out nothing**: it starts no tool, opens no page and has no link. That is so if
 
 1. `moves.json` cannot be read, or has a `format` or a `kind` that this version does not know,
 2. it is missing, but `mac.json` names a line or a folder of old records has a mark of this Mac,
-3. `mac.json` names a line that is not in it.
+3. `mac.json` names a line that is not in it,
+4. `mac.json` does not say what follows from the last line. The app can put that right by itself, and until it has, nothing is given out.
 
-- **The launcher reads only `mac.json`.** So in these three cases commands and agents on that Mac can go on reading and writing the stores, and the app does not say that everything has stopped. That never makes two Macs that answer: before `given` is written, Old's places hold no store any more, and New has the only records once they are in theirs.
+- **The launcher reads only `mac.json`.** So in these cases commands and agents on that Mac can go on reading and writing the stores, and the app does not say that everything has stopped. That never makes two Macs that answer: before `given` is written, Old's places hold no store any more, and New has the only records once they are in theirs.
 - **An update is installed all the same**, because the newer version can be the one that knows more. It copies, backs up and puts back no store then.
 - **A new key makes a Mac another one**: a home folder that was copied to another Mac, or a lost `mac.key`. The lines and marks of the old id give it nothing, and `line` leaves `mac.json` together with the old id. A key that is there and cannot be read is no missing one: nothing is given out and nothing is changed.
 - **On a joined Mac the lines of the old id still forbid.** Joining again, leaving and setting its own records aside are refused, unless the last line, `gave_up` passed over, is `done` or `joined`, or there is none and `mac.json` names no line that is missing. Its folders can be half moved. A copy in `incoming` does not forbid: `given` only ever comes to the old id, so this Mac can never take it.
@@ -1276,7 +1277,7 @@ A move has one kind of exchange. Each line but `where` names the move by its `id
 - **While New is not free**, it refuses `open`, `offer`, `still` and `given` with `unavailable`: another move is open there, also one in which it gave its records away and has not heard `done`, or its user joins another Mac or leaves. **What New has already written about this move comes first**, also while it is not free: to `given` it says `{"given":true}` after the line `takes`, and `{"given":false}` after the line `gave_up`.
 - **A Mac that is in `macs` twice** counts once, and may sign off only if both entries say so. **What New refuses in the list of `given` it refuses each time, and then nobody gets the records.** So Old reads its own `given` as New will, before step 3, and the move does not go on if that line is too long, an id is none, or a Mac is there twice.
 - **While New's own old records are not all set aside**, it refuses the `offer` of the copy that decides, `still` and `given` with `unavailable`.
-- **The answer to `how` is one word with an object**, `{"how":{"<word>":{…}}}`. It is empty for `open`, `over`, `taken_back`, `taking`, `gave_up` and `unknown`. The others are `{"waiting":{"copy"}}`, `{"given":{"copy","macs":[{"id","name","sign_off"}]}}`, `{"done":{"tools":[{"tool","wrong"}],"macs":["<id>"]}}` and `{"moved":{"id","name","host"}}`. `wrong` is `null` for a tool that runs as it should.
+- **The answer to `how` is one word with an object**, `{"how":{"<word>":{…}}}`. It is empty for `open`, `over`, `taken_back`, `taking`, `gave_up` and `unknown`. The others are `{"waiting":{"copy"}}`, `{"given":{"copy","macs":[{"id","name","sign_off"}],"done"}}`, `{"done":{"tools":[{"tool","wrong"}],"macs":["<id>"]}}` and `{"moved":{"id","name","host"}}`. `wrong` is `null` for a tool that runs as it should.
 - **One Mac that is not approved gets a connection all the same:** the one that New took these records from, if the user on New has taken it off the list. It may ask `how` about this one move, and nothing else on that connection. For all else it is an unknown Mac, with the same limits on how often it may ask. It hears `done` with both lists empty. Otherwise it would wait for good.
 - **`fetch` gives out only the files of the list, by number, only to New, and only while the move is open or given.** Neither Mac sends a path that the other one opens. The names in the list follow [the rules for a `name`](#6-files), and New refuses the whole list over one that does not.
 - **A file larger than 64 MB is fetched in pieces**, so [the limit for one exchange](#1-a-call-and-its-answer) stays. After a break New goes on at the byte it has. It keeps a file only if its SHA-256 is the one in the list. If nothing arrives for 30 seconds, it asks again.
@@ -1331,12 +1332,12 @@ To `how` there is one word. Old gives it under the same lock that step 6 needs, 
 |---|---|---|
 | `open` | The move runs in this app and is not decided. Or `given` is not known to be on the disk yet | Keeps the copy and asks again |
 | `over` | Old has no such move any more | Deletes the copy |
-| `given`, with `copy` and `macs` | Step 6 is written | Writes `takes` |
+| `given`, with `copy` and `macs` | Step 6 is written. `given` has `"done":true` once Old has written the line `done`. If it is missing, Old has not | Writes `takes` |
 | `taken_back` | `taking_back` or `taken_back` is written | Deletes the copy, if it has not written `takes`. Otherwise [two Macs have records](#two-macs-have-records) |
 
 | New says | When | Old, after `given` | Old, after `taken_back` |
 |---|---|---|---|
-| `taking` | It is written, and the role is not | Asks again | [Two Macs have records](#two-macs-have-records) |
+| `taking` | The line `takes` is there, and the role is not written | Asks again | [Two Macs have records](#two-macs-have-records) |
 | `done`, with a result for each tool and the ids of the Macs that have come | A line `takes` is there, and New has the role `records`. For good, also after each restart | Lets go. It shows which Macs have not followed | Two Macs have records |
 | `moved`, with the `id`, `name` and `host` of a fourth Mac | A line `takes` is there, and the records have moved on from New | Follows, as [Third does](#the-others-follow) | Stops as for two Macs with records. [See there](#if-the-records-have-moved-on) |
 | `gave_up` | It is written | Takes the records back | The move is settled |

@@ -131,7 +131,7 @@ impl Old {
     }
 }
 
-fn all(home: &Path) -> PathBuf {
+pub(crate) fn all(home: &Path) -> PathBuf {
     home.join("old-records")
 }
 

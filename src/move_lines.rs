@@ -8,7 +8,7 @@
 use crate::across::asks::{shown, LINE};
 use crate::across::check::{object, Code, Line as One, Refused};
 use crate::across::folder::is_name;
-use crate::fetching::{Fetch, Offer};
+use crate::fetching::{Fetch, List, Offer, Stop};
 use crate::link::find;
 use crate::link::keep::Mac;
 use crate::link::wire::unhex;
@@ -16,6 +16,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How many sentences go into one line, and how many characters of each. So a copy in which every file is wrong still fits.
@@ -76,6 +77,14 @@ pub struct Given {
 
 // ---------------------------------------------------------------- the answers
 
+/// What Old says to `how` once the records are New's. **Not the line `given`:** that one never has `done`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IsGiven {
+    pub given: Given,
+    /// Old has written its line `done`, so it knows that New has the records. **Missing is "not yet"**, and New asks again.
+    pub done: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
     Open {
@@ -108,7 +117,7 @@ pub enum Word {
     /// Old: there is no such move any more.
     Over,
     /// Old: the records are New's.
-    Given(Given),
+    Given(IsGiven),
     /// New: they are, and it is not finished yet.
     Taking,
     /// New: it has the records and has tried to start the tools.
@@ -143,6 +152,78 @@ pub trait Other {
     /// `None` is silence, whatever the reason, and also something that was not agreed. **A silence is never an answer.** Whoever hears an
     /// answer looks again how the move stands before acting on it: it can be old.
     fn ask(&self, line: &Line, limit: Duration) -> Option<Answer>;
+}
+
+// ---------------------------------------------------------------- the steps, and the link that carries them
+
+/// What the link does next for the steps of a move. `id` is the move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Next {
+    /// Until the link asks again.
+    Nothing,
+    /// Old: offer this copy.
+    Offer {
+        id: String,
+        copy: String,
+        trial: bool,
+    },
+    /// New: fetch this copy and check it. With `tools` only the folders of these: the others have moved to their places already, and what is
+    /// there now is no part of the copy any more.
+    Fetch {
+        id: String,
+        copy: String,
+        tools: Option<Vec<String>>,
+    },
+}
+
+/// What came of something that the link did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Came {
+    /// Old: New has said yes to the offer. **Its list may not be on its disk yet.** After a silence Old asks `how`, and offers the same copy
+    /// again if New says `unknown`.
+    Accepted { copy: String },
+    /// New: the list is on the disk, and whether it is the trial's.
+    Offered { copy: String, trial: bool },
+    /// Old: what New found is compared. Empty: nothing is wrong.
+    Compared { copy: String, wrong: Vec<String> },
+    /// New: Old has answered `checked`. `wrong` is what either of them found.
+    Checked { copy: String, wrong: Vec<String> },
+    /// Old: this copy is not whole any more.
+    NotWhole { copy: String },
+    /// Either: a `Next` did not end well. After `Wrong` and `Refused` the same would come again, so the steps decide what follows.
+    Failed { copy: String, why: Stop },
+}
+
+/// Has the link look at this Mac again now, and not only after a minute of silence. It returns at once.
+pub type Again = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The steps of a move, for the link. **The link holds no lock while it calls one of these, except the one that keeps `connected` from running
+/// twice for one Mac**: each can wait for the disk, and `connected` for the other Mac.
+///
+/// **They never hold the lock on the state of the link while they hash or ask**: a line can come in at any time, and `how` is answered meanwhile.
+pub trait Steps: Send + Sync {
+    /// Once, at the start, before anything else here. The steps call `again` when a move begins, after a change of the role, and once the tools
+    /// were tried.
+    fn begin(&self, again: Again);
+
+    /// That Mac can be asked now. This can take minutes. The link calls it at the start, after each hello on both Macs, after a minute of silence,
+    /// at once after a `Next` or a `Todo` that ended well, and after `came`. After `Failed` it waits, longer each time, or for the next hello.
+    /// **Never two at once for one Mac**: one that is wanted meanwhile comes afterwards.
+    ///
+    /// `open`, `still`, `given` and `how` are said in here. `other` is silent at once when the app ends or the connection does.
+    fn connected(&self, mac: &str, other: &dyn Other) -> Next;
+
+    /// A line has come in. `from` is the key that the connection has proved. `Todo::HashAnew` and `Todo::WriteTaking` are done in here and never
+    /// given back: their answer is a `Say`. Every other `Todo` is for the link.
+    fn heard(&self, from: &str, line: &Line) -> May;
+
+    /// `id` is the move. It can come late, or twice for the same copy, and **an old one changes nothing**: how the move stands is looked at again
+    /// in here.
+    fn came(&self, from: &str, id: &str, what: Came);
+
+    /// The list of a copy that counts, for `Offer`, `Give` and `Compare` on Old, and on New for the tools that are missing. Only the steps know its
+    /// SHA-256 after a start, from their line. It is asked for with each piece of a file, and can be 64 MB: it stays in memory.
+    fn list(&self, id: &str, copy: &str) -> Option<Arc<List>>;
 }
 
 // ---------------------------------------------------------------- writing them
@@ -214,7 +295,13 @@ impl Word {
         match self {
             Word::Open => json!({ "open": {} }),
             Word::Over => json!({ "over": {} }),
-            Word::Given(g) => json!({ "given": given(g) }),
+            Word::Given(g) => {
+                let mut with = given(&g.given);
+                if g.done {
+                    with["done"] = true.into();
+                }
+                json!({ "given": with })
+            }
             Word::Taking => json!({ "taking": {} }),
             Word::Done(d) => {
                 let one = |t: &Tried| json!({ "tool": t.tool, "wrong": t.wrong.as_deref().map(sentence) });
@@ -436,6 +523,15 @@ impl Word {
         struct Copy {
             copy: String,
         }
+        // `flatten` would read all of it into values first, see `Given::macs`.
+        #[derive(Deserialize)]
+        struct Is {
+            copy: String,
+            #[serde(deserialize_with = "macs")]
+            macs: Vec<Mac>,
+            #[serde(default)]
+            done: bool,
+        }
         /// What stands under the word.
         fn with<'de, T: Deserialize<'de>>(text: &'de [u8]) -> Option<T> {
             let One(_, Object(with)) = under::<One<Object<T>>>("how", text)?;
@@ -446,7 +542,11 @@ impl Word {
         match word.as_str() {
             "open" => empty(Word::Open),
             "over" => empty(Word::Over),
-            "given" => with(text).filter(good).map(Word::Given),
+            "given" => {
+                let Is { copy, macs, done } = with(text)?;
+                let given = Given { copy, macs };
+                good(&given).then_some(Word::Given(IsGiven { given, done }))
+            }
             "taking" => empty(Word::Taking),
             "done" => {
                 let mut done: Done = with(text)?;
@@ -698,7 +798,10 @@ pub fn may(line: &Line, from: &str, standing: &Standing) -> May {
         },
         What::How => how(match at {
             OldOpen { .. } | OldUnsure => Word::Open,
-            OldGiven(g) | OldDone(g) => Word::Given(g.clone()),
+            OldGiven(g) | OldDone(g) => Word::Given(IsGiven {
+                given: g.clone(),
+                done: matches!(at, OldDone(_)),
+            }),
             NewBusy { whole: Some(w) } | NewJoined { whole: Some(w), .. } => Word::Waiting {
                 copy: w.copy.clone(),
             },
@@ -929,7 +1032,7 @@ mod tests {
                     Answer::How(Word::Done(d)) if d == Done::default() => "bare".into(),
                     Answer::How(word) => {
                         if let Word::Given(g) = &word {
-                            assert_eq!(*g, given_of("2"));
+                            assert_eq!(g.given, given_of("2"));
                         }
                         if let Word::Waiting { copy } = &word {
                             assert_eq!(*copy, n("2"));
@@ -1290,11 +1393,17 @@ mod tests {
 
     // ------------------------------------------------------------ the answers
 
+    fn is_given(done: bool) -> IsGiven {
+        let given = given_of("2");
+        IsGiven { given, done }
+    }
+
     fn every_word() -> Vec<Word> {
         let all = vec![
             Word::Open,
             Word::Over,
-            Word::Given(given_of("2")),
+            Word::Given(is_given(false)),
+            Word::Given(is_given(true)),
             Word::Taking,
             Word::Done(done()),
             Word::GaveUp,
@@ -1353,6 +1462,35 @@ mod tests {
     }
 
     #[test]
+    fn old_says_that_it_is_done_only_to_how_and_only_once_it_has_written_it() {
+        let said = |at| {
+            let other = key("c");
+            match may(&line(What::How), &key("c"), &Standing::Of { other, at }) {
+                May::Say(a) => a.text(),
+                no => panic!("{no:?}"),
+            }
+        };
+        let read = |text: &str| Answer::read(&What::How, text.as_bytes());
+        let is = |done| Some(Answer::How(Word::Given(is_given(done))));
+        // Not yet: the field is missing, and that is how it is read.
+        let not_yet = said(At::OldGiven(given_of("2")));
+        assert!(!not_yet.contains("done"), "{not_yet}");
+        assert_eq!(read(&not_yet), is(false));
+        let done = said(At::OldDone(given_of("2")));
+        assert!(done.contains(r#""done":true"#), "{done}");
+        assert_eq!(read(&done), is(true));
+        let no = done.replace(r#""done":true"#, r#""done":false"#);
+        assert_eq!(read(&no), is(false));
+
+        // The line `given` never has it, and there it means nothing.
+        let given = line(What::Given(given_of("2")));
+        assert!(!given.text().contains("done"));
+        let with = given.text().replace(r#""copy""#, r#""done":true,"copy""#);
+        assert!(with.contains("done"));
+        assert_eq!(Line::read(with.as_bytes()).unwrap(), given);
+    }
+
+    #[test]
     fn what_was_not_agreed_is_a_silence() {
         let [open, _, offer, still, given, fetch, checked, how] =
             <[What; 8]>::try_from(every_line("2")).unwrap();
@@ -1400,6 +1538,10 @@ mod tests {
             ),
             (
                 &how,
+                format!(r#"{{"how":{{"given":{{"copy":"{copy}","macs":[],"done":1}}}}}}"#),
+            ),
+            (
+                &how,
                 format!(r#"{{"how":{{"given":{{"copy":"{copy}","macs":[["{mac}","a",true]]}}}}}}"#),
             ),
             (
@@ -1408,7 +1550,7 @@ mod tests {
                     r#"{{"how":{{"given":{{"copy":"{copy}","macs":[{{"id":"x","name":"a"}}]}}}}}}"#
                 ),
             ),
-        ] as [(&What, String); 32]
+        ] as [(&What, String); 33]
         {
             assert_eq!(Answer::read(to, bad.as_bytes()), None, "{bad}");
         }

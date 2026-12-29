@@ -1851,6 +1851,64 @@ mod tests {
         }
     }
 
+    /// Its list is in the line then, and not in `mac.json`. Its closed connection must not count as an open one, or the menu would show it as
+    /// connected once the records are back.
+    #[test]
+    fn a_mac_that_leaves_while_the_records_move_is_not_connected_any_more() {
+        let (hub_dir, laptop_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (hub_home, home) = (hub_dir.path(), laptop_dir.path());
+        moved(hub_home, &["gives"]).shut_down();
+        let (mut b, _) = keep::begin(home, "Laptop").unwrap();
+        let on_list = std::fs::read_to_string(moves::file(hub_home)).unwrap();
+        let on_list = on_list.replace(&"ef".repeat(32), &b.id);
+        std::fs::write(moves::file(hub_home), on_list).unwrap();
+        let port = {
+            let any = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            any.local_addr().unwrap().port()
+        };
+        let hub: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(keep::file(hub_home)).unwrap()).unwrap();
+        b.role = Role::Joined;
+        b.records = Some(keep::Records {
+            id: hub["id"].as_str().unwrap().into(),
+            name: "Mac".into(),
+            host: format!("localhost:{port}"),
+            last: None,
+            removed: false,
+            more: Default::default(),
+        });
+        keep::save(home, &b).unwrap();
+        let start = |home: &std::path::Path, port| {
+            Link::start(With {
+                own: None,
+                home: home.into(),
+                real: false,
+                port,
+                pace: Pace::default(),
+                near: |_| true,
+                name: Box::new(|| "Mac".into()),
+                tools: Box::new(BTreeMap::new),
+                calls: None,
+                still: at_once(),
+            })
+        };
+        let hub = start(hub_home, port);
+        let laptop = start(home, 0);
+        let becomes = |open: bool| {
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            while hub.0.lock().open.get(&b.id).is_some_and(|o| o.said_hello) != open {
+                let now = laptop.status();
+                assert!(std::time::Instant::now() < end, "not {open}: {now:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        becomes(true);
+        laptop.leave().unwrap();
+        becomes(false);
+        laptop.shut_down();
+        hub.shut_down();
+    }
+
     /// Those that this Mac had let in may ask where the records are, and it goes on listening for them.
     #[test]
     fn a_mac_that_gave_its_records_away_still_knows_its_macs() {
