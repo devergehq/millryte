@@ -1668,8 +1668,15 @@ fn only_the_home_network_gets_an_answer() {
     });
     let mut text = String::new();
     let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, hub.port)).unwrap();
-    let _ = c.read_to_string(&mut text);
+    c.set_read_timeout(Some(STUCK)).unwrap();
+    let end = c.read_to_string(&mut text).map_err(|e| e.kind());
     assert_eq!(text, "", "it gives its key to somebody outside");
+    // Closed, in whichever way. An answer that did not come in time would look the same.
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    assert!(
+        !matches!(end, Err(TimedOut | WouldBlock)),
+        "it does not close it"
+    );
     let s = Stranger::new(Key::generate());
     let c = s.try_dial(&id, hub.port, wire::JOIN);
     assert!(c.is_none(), "it lets somebody outside in");

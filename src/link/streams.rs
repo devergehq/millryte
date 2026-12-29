@@ -641,21 +641,20 @@ mod tests {
     /// A connection between two Macs, and nothing that looks after it.
     fn connected() -> Both {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let free = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = free.local_addr().unwrap().port();
-        drop(free);
-        let (there, here, ends) = rt.block_on(async {
+        let (there, here, port, ends) = rt.block_on(async {
             let (key, s) = (Key::generate(), Duration::from_secs(15));
             let id = key.public();
             let lets = Some((&[wire::LINK][..], Arc::new(|_: &_| Lets::In) as Arc<_>));
-            let a = Endpoint::new(key, port, s, lets).unwrap();
+            // It chooses a free port itself. One that is looked for first can be taken before the end has it.
+            let a = Endpoint::new(key, 0, s, lets).unwrap();
+            let port = a.port();
             let b = Endpoint::new(Key::generate(), 0, s, None).unwrap();
             let at = [SocketAddr::from((Ipv4Addr::LOCALHOST, port))];
             let takes = async { a.accept().await.unwrap().accept().unwrap().await };
             let both = async { tokio::join!(takes, b.connect(id, &at, wire::LINK, s)) };
             let both = tokio::time::timeout(2 * s, both).await;
             let (there, here) = both.expect("the two do not connect");
-            (there.unwrap(), here.unwrap(), [a, b])
+            (there.unwrap(), here.unwrap(), port, [a, b])
         });
         Both {
             rt,

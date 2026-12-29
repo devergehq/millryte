@@ -24,6 +24,8 @@
 //! | `slow=500` | Takes so many milliseconds before it does anything |
 //! | `tells` | Prints its address and a link, and ends with code 1 |
 //! | `real` | Says in `/health` that it is not in safe mode |
+//! | `rows-of=<id>` | Says in `/health` that rows without a Mac belong to this one, if the start line names a Mac |
+//! | `writes` | Adds a row to its store at each start, also in safe mode |
 //!
 //! `STAND_IN_APP` is the identifier of the app that may have its sign-in link. Without it, it sends none. A real tool
 //! has the app's name built in, and never takes it from its environment. For the link there are more words:
@@ -66,6 +68,8 @@ struct Tool {
     db: Option<String>,
     store: Option<Mutex<rusqlite::Connection>>,
     words: Vec<String>,
+    /// The start line names a Mac.
+    has_mac: bool,
     changes: AtomicBool,
     /// Until then it says that it is failing.
     opening: Instant,
@@ -126,7 +130,7 @@ fn accepts(name: &str, safe: bool, changes: bool, hostname: bool) -> bool {
 }
 
 /// Refuses a store that is newer than it knows, before anything is written, and upgrades an older one.
-fn open(at: &str, knows: i64, loses: bool) -> Result<rusqlite::Connection, String> {
+fn open(at: &str, knows: i64, loses: bool, writes: bool) -> Result<rusqlite::Connection, String> {
     let bad = |e: rusqlite::Error| format!("the store cannot be opened: {e}");
     let c = rusqlite::Connection::open(at).map_err(bad)?;
     let found: i64 = c
@@ -147,6 +151,10 @@ fn open(at: &str, knows: i64, loses: bool) -> Result<rusqlite::Connection, Strin
              COMMIT;"
         ))
         .map_err(bad)?;
+    }
+    if writes {
+        c.execute("INSERT INTO notes VALUES ('written')", [])
+            .map_err(bad)?;
     }
     if loses {
         c.execute(
@@ -226,10 +234,11 @@ fn main() {
     }
     let knows = number("store=").unwrap_or(1) as i64;
     let loses = words.iter().any(|w| w == "loses");
+    let writes = words.iter().any(|w| w == "writes");
     let again = db
         .as_ref()
         .is_some_and(|d| std::path::Path::new(d).exists());
-    let store = db.as_ref().map(|d| match open(d, knows, loses) {
+    let store = db.as_ref().map(|d| match open(d, knows, loses, writes) {
         Ok(c) => Mutex::new(c),
         Err(e) => end(78, &format!("stand-in: {e}")),
     });
@@ -279,6 +288,7 @@ fn main() {
         cookies: Mutex::default(),
         links: AtomicUsize::new(0),
         words,
+        has_mac: start["mac"]["id"].is_string(),
     });
     if !t.is("stubborn") {
         let s = t.clone();
@@ -529,6 +539,10 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
             v["safe_mode"] = std::env::var("MILLRYTE_SAFE_MODE")
                 .is_ok_and(|v| !v.is_empty() && v != "0" && !t.is("real"))
                 .into();
+            if t.has_mac {
+                let of = t.words.iter().find_map(|w| w.strip_prefix("rows-of="));
+                v["old_rows_mac"] = of.into();
+            }
             match store {
                 Some(Some((version, notes))) => {
                     v["store"]["version"] = version.into();
