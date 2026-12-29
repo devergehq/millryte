@@ -92,6 +92,7 @@ fn fake(dir: &Path, body: &str) -> PathBuf {
 
 /// A process that starts at the same moment has a copy of every open file until it becomes its own program. So a lock that
 /// was closed can be held a moment longer.
+#[track_caller]
 fn alone(home: &Path) -> Alone {
     let end = std::time::Instant::now() + Duration::from_secs(5);
     let mut lock = Lock::open(home).unwrap();
@@ -719,7 +720,8 @@ impl World {
             journal::State::None,
             "the journal is not clear"
         );
-        assert!(Lock::open(home).unwrap().try_alone().is_ok());
+        // Not at the first look: see `alone`.
+        alone(home).unlock();
     }
 
     fn supervisor(&self) -> Supervisor {
@@ -1514,7 +1516,8 @@ fn killed_at_every_step_the_next_app_cleans_up_and_the_tools_run() {
                 assert!(!home.join("trial").exists(), "{step}: copies are left");
                 let j = journal::read(&home).unwrap();
                 assert_eq!(j.state, journal::State::None, "{step}");
-                assert!(Lock::open(&home).unwrap().try_alone().is_ok(), "{step}");
+                println!("{step}: is the lock free?");
+                alone(&home).unlock();
                 for name in ["floor", "rulebook"] {
                     let s = a.dir.path().join(format!("{name}.db"));
                     assert_eq!(store::about(&s).unwrap().0, 1, "{step}");
@@ -1546,7 +1549,8 @@ fn asked_to_stop_at_every_step_it_leaves_nothing_behind() {
         let j = journal::read(&home).unwrap();
         assert_eq!(j.state, journal::State::None, "{step}");
         assert!(!home.join("trial").exists(), "{step}: copies are left");
-        assert!(Lock::open(&home).unwrap().try_alone().is_ok(), "{step}");
+        println!("{step}: is the lock free?");
+        alone(&home).unlock();
         for name in ["floor", "rulebook"] {
             let s = dir.path().join(format!("{name}.db"));
             assert_eq!(store::about(&s).unwrap().0, 1, "{step}");

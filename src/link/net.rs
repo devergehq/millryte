@@ -260,6 +260,11 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    #[cfg(test)]
+    pub fn port(&self) -> u16 {
+        self.ep.local_addr().unwrap().port()
+    }
+
     /// In a runtime. `lets`: whom it lets in, with which protocols. `None` takes no connection at all.
     pub fn new(
         key: Key,
@@ -451,10 +456,7 @@ mod tests {
         client: &Endpoint,
         id: Id,
     ) -> (Option<Connection>, Result<Connection, Not>) {
-        let at = [SocketAddr::from((
-            Ipv4Addr::LOCALHOST,
-            server.ep.local_addr().unwrap().port(),
-        ))];
+        let at = [SocketAddr::from((Ipv4Addr::LOCALHOST, server.port()))];
         let take = async {
             let c = tokio::time::timeout(Duration::from_secs(2), server.accept()).await;
             c.ok()??.accept().ok()?.await.ok()
@@ -512,7 +514,8 @@ mod tests {
         let (s, c) = pair(&server, &client, a.public()).await;
         assert!(s.is_none());
         let c = c.unwrap();
-        c.closed().await;
+        let end = tokio::time::timeout(2 * SILENCE, c.closed()).await;
+        end.expect("it stays open");
         assert_eq!(closed(&c), Some(wire::why::NOT_APPROVED));
     }
 
@@ -576,7 +579,7 @@ mod tests {
         tls.alpn_protocols = vec![b"p".to_vec()];
         tls.enable_early_data = true;
         let to = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, server.ep.local_addr().unwrap().port()));
+        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, server.port()));
         for n in 0..3 {
             let c = client
                 .ep
@@ -585,7 +588,9 @@ mod tests {
             let c = c.into_0rtt().err();
             let c = c.unwrap_or_else(|| panic!("the {n}. one has a ticket"));
             let take = async { server.accept().await.unwrap().accept().unwrap().await };
-            let (s, c) = tokio::join!(take, c);
+            let both = async { tokio::join!(take, c) };
+            let both = tokio::time::timeout(2 * SILENCE, both).await;
+            let (s, c) = both.expect("the two do not connect");
             let (s, _c) = (s.unwrap(), c.unwrap());
             assert!(id(&s).is_some());
             let checks = checks.load(std::sync::atomic::Ordering::SeqCst);

@@ -563,8 +563,10 @@ looks for scripts and tests that mount in another way.
 
 **On GitHub, the same tests are divided over three Macs** by `scripts/test-part.sh`, because most of their time is waiting. In each part one
 file runs after the other. A new file or test is in the part "rest" by itself. If that part gets too slow, name the file in another one, at
-the top of the script. A name that is gone stops the run. A fourth Mac checks the release scripts, and the lint runs on Linux. All our repositories share the few
-Macs that GitHub gives us, so a fifth would mostly wait. There is no cache: it would save about ten seconds in a build of 40.
+the top of the script. A name that is gone stops the run. A test program that takes more than ten minutes is ended, and the log names the
+tests that had not ended by then. One that runs no test fails, unless the script names it as one that has none. A
+fourth Mac checks the release scripts, and the lint runs on Linux. All our repositories share the few Macs that GitHub gives us, so a fifth
+would mostly wait. There is no cache: it would save about ten seconds in a build of 40.
 
 While you work, `scripts/test.sh --changed` runs only what your changes can affect, and says what it left out.
 

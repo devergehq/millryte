@@ -9,7 +9,6 @@
 
 use crate::config::{Config, ToolConfig};
 use crate::update::look::Quiet;
-use crate::update::release::sha256;
 use crate::update::store::{self, Problem};
 use crate::update::swap::exchange;
 use serde::{Deserialize, Serialize};
@@ -28,7 +27,7 @@ const NO_MILLRYTE_BEFORE: u64 = 1_796_083_200;
 /// The only file in a placeholder.
 const NOTE: &str = "Where these records are.txt";
 /// What SQLite can have beside a store, and what belongs to the records. `-shm` does not: it is made anew.
-const PARTS: [&str; 3] = ["", "-wal", "-journal"];
+pub(crate) const PARTS: [&str; 3] = ["", "-wal", "-journal"];
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -200,7 +199,7 @@ pub fn places(config: &Config, variable: impl Fn(&str) -> Option<OsString>) -> R
 }
 
 /// `None` if there is nothing.
-fn there(at: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+pub(crate) fn there(at: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
     match std::fs::symlink_metadata(at) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         other => other.map(Some),
@@ -257,7 +256,7 @@ pub fn check(home: &Path, places: &[Place]) -> Result<()> {
     store::room(home, bytes).map_err(|e| e.to_string())
 }
 
-fn beside(store: &Path, part: &str) -> PathBuf {
+pub(crate) fn beside(store: &Path, part: &str) -> PathBuf {
     let mut at = store.as_os_str().to_owned();
     at.push(part);
     at.into()
@@ -405,38 +404,29 @@ fn contents(
     at: &Path,
 ) -> std::result::Result<(BTreeMap<String, u64>, BTreeMap<String, String>), Problem> {
     let copies = copies(home);
-    let name = at.file_name().unwrap_or_default();
-    let mut files = BTreeMap::new();
-    remove(&copies)?;
-    store::folder(&copies)?;
-    let mut count = || {
-        for part in PARTS {
-            let from = beside(at, part);
-            if there(&from)?.is_none() {
-                continue;
-            }
-            clone(&from, &beside(&copies.join(name), part))?;
-            let named = from.file_name().unwrap_or_default().to_string_lossy();
-            files.insert(named.into_owned(), sha256(&from)?);
-        }
-        if there(at)?.is_none() {
-            return Ok(BTreeMap::new());
-        }
-        store::rows_of_copy(&copies.join(name))
+    let count = || -> std::result::Result<_, Problem> {
+        // The hashes are of what is counted. A write in between makes them differ from the store, and is found later.
+        let files = crate::moving::cloned(at, &copies, &|_| {})?;
+        let copy = copies.join(at.file_name().unwrap_or_default());
+        let rows = match there(&copy)? {
+            Some(_) => store::rows_of_copy(&copy)?,
+            None => BTreeMap::new(),
+        };
+        Ok((rows, files))
     };
-    let rows = count();
+    let done = count();
     let _ = remove(&copies);
-    Ok((rows?, files))
+    done
 }
 
-fn remove(folder: &Path) -> std::io::Result<()> {
+pub(crate) fn remove(folder: &Path) -> std::io::Result<()> {
     match std::fs::remove_dir_all(folder) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
 }
 
-fn clone(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn clone(from: &Path, to: &Path) -> std::io::Result<()> {
     let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(Error::other);
     let (from, new) = (c(from)?, c(to)?);
     if unsafe { libc::clonefile(from.as_ptr(), new.as_ptr(), 0) } != 0 {

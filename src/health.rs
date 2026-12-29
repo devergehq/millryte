@@ -24,6 +24,9 @@ pub struct Health {
     pub unsent: bool,
     #[serde(default)]
     pub error: Option<String>,
+    /// The Mac that the rows without a Mac belong to: docs/mac-agreement.md. Only there once this Mac has joined, or was joined.
+    #[serde(default)]
+    pub old_rows_mac: Option<String>,
     /// Only the stand-in says this. With it in a real tool's place, the app is a test copy.
     #[serde(default)]
     pub stand_in: bool,
