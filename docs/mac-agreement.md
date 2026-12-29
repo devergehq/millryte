@@ -6,7 +6,7 @@ This is version **1** of the link.
 
 - **The Mac with the records** has the four stores. **A joined Mac** has none in use, and passes every call on.
 - *Must* means a test fails without it. The design says why; `D-` and `R-` numbers point there.
-- It is the text that the app and the tools are built from. Not built yet: notices (DEV-1997) and moving the records (DEV-2006).
+- It is the text that the app and the tools are built from. Not built yet: moving the records (DEV-2006).
 - A Mac that never joined another one is in **normal mode**. For it, [nothing changes](#10-normal-mode).
 
 | Part | The answer in one line |
@@ -1116,6 +1116,7 @@ and the answer is Allele's own, unchanged, or an error of the same form with one
 - **A damaged `notices.db` is set aside by the user only**, with Millryte quit: `notices.db`, `notices.db-wal` and `notices.db-shm` go into another folder and are kept
   there. The next start makes an empty one. Only for a file that the log calls malformed or not a database: a full disk, missing rights and a file of a newer version go away without it. **The price:** a notice whose
   answer was lost just before can be typed a second time, and a session whose workspace is closed at that moment counts as ended until Allele names it again.
+  At the very first start the file is empty, too, so a session whose workspace is closed then counts as ended in the same way.
 - **While an answer is `not_known`, the tool sends that session nothing else**, and keeps the text of that notice as it was. An id always has the same text.
 - An id is made by the tool, up to 200 plain characters, and begins with the tool's name. It names one notice to one session.
 - **A notice needs an Allele that looks for unsent text** (`unsent_text` in `prompt_guards`). The Millryte beside it checks that, and answers `cannot_reach` with a text that

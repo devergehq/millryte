@@ -122,7 +122,7 @@ kept_in() { # <tool>
   [[ "$(within $PATIENCE "${NOWHERE[@]}" "$APP/Contents/Helpers/$1" --kept-in 2>&1)" == "$1 is kept in $DIR" ]]
 }
 # The app says itself where it would look for Allele.
-asks_its_own() { [[ "$(within $PATIENCE "${CLEAN[@]}" "$APP/Contents/Helpers/millryte" allele-socket 2>/dev/null)" == "$DIR/.millryte/stand-in-allele.sock" ]]; }
+asks_its_own() { [[ "$(within $PATIENCE "${CLEAN[@]}" "$APP/Contents/Helpers/millryte" allele-socket 2>/dev/null)" == "$DIR/.millryte/test-allele.sock" ]]; }
 only_mine() { [[ "$(stat -f '%u %Lp' "$DIR")" == "$(id -u) 700" ]]; }
 # Until the first `show`, nothing may be in the folder but what was unpacked. `shown` names the build that was shown.
 unmixed() {
@@ -360,7 +360,7 @@ SAYS='use strict; use warnings; use JSON::PP; use IO::Socket::UNIX; use IO::Hand
 
 # One session, which is always ready. It ends when the folder of the trial is gone.
 allele() {
-  exec /usr/bin/perl -e "$SAYS"'my $at = "stand-in-allele.sock"; my $log = "$dir/typed.log";
+  exec /usr/bin/perl -e "$SAYS"'my $at = "test-allele.sock"; my $log = "$dir/typed.log";
     die "a stand-in runs already\n" if IO::Socket::UNIX->new(Peer => $at);
     die "$at is no socket, so it stays\n" if (-e $at || -l $at) && (-l $at || !-S $at);
     unlink $at; umask 077; $SIG{CHLD} = "IGNORE"; $SIG{PIPE} = "IGNORE";

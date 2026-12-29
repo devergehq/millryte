@@ -312,4 +312,35 @@ mod tests {
         );
         assert!(h.waker.tells().is_ok());
     }
+
+    /// Its own sessions only. The Mac with the records still tells all others.
+    #[test]
+    fn a_joined_mac_without_its_store_says_that_its_own_agents_are_not_told() {
+        let h = Home::new();
+        let (mut b, _) = keep::begin(h.at(), "Laptop").unwrap();
+        b.role = Role::Joined;
+        b.records = Some(keep::Records {
+            id: "ab".repeat(32),
+            name: "Tower".into(),
+            host: "tower.local".into(),
+            last: None,
+            removed: false,
+            more: serde_json::Map::new(),
+        });
+        keep::save(h.at(), &b).unwrap();
+        let store = h.at().join("notices.db");
+        std::fs::write(&store, "no store at all ".repeat(512)).unwrap();
+        h.look();
+        h.until("the user is not told", || {
+            !h.shown.lock().unwrap().is_empty()
+        });
+        let said = h.shown.lock().unwrap()[0].clone();
+        assert_eq!(said, Some(words::not_told("notices.db", false)));
+        assert!(!h.is_there() && h.waker.tells().is_err());
+        std::fs::remove_file(&store).unwrap();
+        h.until("the sentence stays", || {
+            h.shown.lock().unwrap().last() == Some(&None)
+        });
+        assert!(!h.is_there() && h.waker.tells().is_ok());
+    }
 }

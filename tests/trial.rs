@@ -383,7 +383,7 @@ fn check_refuses_a_tool_that_was_built_without_the_wall() {
         let said = t.script("check").1;
         said.contains("ok    it asks only its own stand-in, and never this user's Allele")
     };
-    let own = t.own.join(".millryte/stand-in-allele.sock");
+    let own = t.own.join(".millryte/test-allele.sock");
     assert!(says(own.to_str().unwrap()));
     assert!(!says("/somebody/.allele/control.sock"));
     let (well, said) = t.script("check");
@@ -542,7 +542,7 @@ fn a_notice_that_is_given_twice_is_counted_by_the_stand_in() {
         Runs(c.stdout(Stdio::null()).spawn().unwrap())
     };
     let mut stand_in = starts();
-    let allele = near.join("stand-in-allele.sock");
+    let allele = near.join("test-allele.sock");
     let end = Instant::now() + Duration::from_secs(20);
     while UnixStream::connect(&allele).is_err() {
         assert!(Instant::now() < end, "the stand-in does not answer");

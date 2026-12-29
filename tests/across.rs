@@ -1642,7 +1642,7 @@ struct Heard {
 impl Allele {
     fn of(m: &Mac) -> Allele {
         let a = Allele {
-            at: m.at(".millryte/stand-in-allele.sock"),
+            at: m.at(".millryte/test-allele.sock"),
             i: Arc::default(),
         };
         a.starts();

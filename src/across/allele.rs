@@ -70,7 +70,7 @@ pub const PACE: Pace = Pace {
 };
 
 /// What a test copy asks in the place of Allele. It lies in the copy's own folder.
-pub const STAND_IN: &str = "stand-in-allele.sock";
+pub const STAND_IN: &str = "test-allele.sock";
 
 /// The socket this app asks. **Only the user's own app gets the one of the user's Allele.** A test copy may have a copy of real records, and
 /// a notice from it would be typed into the user's sessions. What the app was built with decides that, and nothing that can be set.

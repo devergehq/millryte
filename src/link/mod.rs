@@ -1235,6 +1235,45 @@ mod tests {
         assert_eq!((kept.role, kept.name.as_str()), (Role::Records, "New"));
     }
 
+    /// What is lost at the next start comes first. A click that failed can be put away, and then what lasts is there again.
+    #[test]
+    fn of_several_things_that_are_wrong_the_worst_is_said_first_and_what_lasts_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = Link::start(With {
+            own: None,
+            home: dir.path().into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(BTreeMap::new),
+            calls: None,
+            still: at_once(),
+        });
+        // Held until the end, so that the link itself changes nothing.
+        let mut s = link.0.lock();
+        let (b, k) = keep::begin(dir.path(), "Mac").unwrap();
+        s.mode = Mode::Known(Box::new(b), k);
+        s.unsaved = vec![("laptop".into(), "Not saved.".into())];
+        s.wrong = Some("The click.".into());
+        s.port_wrong = Some("The port.".into());
+        s.not_told = Some("Not told.".into());
+        let is = |s: &State, wrong: Option<&str>, stays: bool| {
+            let now = s.shown().unwrap();
+            assert_eq!((now.wrong.as_deref(), now.stays), (wrong, stays));
+        };
+        is(&s, Some("Not saved. The click."), true);
+        s.unsaved.clear();
+        is(&s, Some("The click."), false);
+        s.wrong = None;
+        is(&s, Some("The port."), true);
+        s.port_wrong = None;
+        is(&s, Some("Not told."), true);
+        s.not_told = None;
+        is(&s, None, false);
+    }
+
     /// What the link says to whoever wants to join.
     fn greeting(port: u16) -> Option<String> {
         let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
