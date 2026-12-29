@@ -78,6 +78,7 @@ impl Wired {
             Ok(match keep::role(&home)? {
                 None => Is::Alone,
                 Some((Role::Records, me)) => Is::Records(me),
+                Some((Role::Joined, _)) if keep::is_moving(&home)? => Is::Moving,
                 Some((Role::Joined, _)) => Is::Joined,
             })
         };

@@ -61,6 +61,36 @@ pub fn broken(why: &str) -> String {
     format!("Millryte cannot tell whether this Mac has joined another one, so it connects to none. The reason: {why}.")
 }
 
+/// For `moves.json`. **It does not say that everything has stopped**: commands and agents on this Mac look at `mac.json` only.
+pub fn unclear(why: &str) -> String {
+    format!(
+        "Millryte cannot tell whether this Mac still has the records, so it starts no tool and connects to no other Mac. Nothing was deleted. \
+         The reason: {why}."
+    )
+}
+
+/// To whoever calls while the records move. Without the last full stop, because more follows.
+pub const MOVING: &str = "The records are being moved to another Mac. Try again in a few minutes";
+
+/// The same on this Mac, for its own agents.
+pub const MOVES_HERE: &str =
+    "The records are being moved between this Mac and another one. Try again in a few minutes";
+
+/// Without the last full stop.
+pub const NOT_WHILE_MOVING: &str =
+    "The records are being moved to or from this Mac. Wait until that is done";
+
+/// Without the last full stop. The user reads it when joining again and leaving are refused.
+pub const NOT_FINISHED: &str =
+    "The records were being moved when this Mac lost its key, and that was not finished. Nothing was changed, so that no records are lost";
+
+/// Without the last full stop.
+pub fn records_have_moved(to: &str) -> String {
+    format!(
+        "This Mac's records have moved to {to}. Those that are still here are old, so this Mac cannot leave and use them"
+    )
+}
+
 /// `file` is what Millryte cannot use. On the Mac with the records it stops the notices to the sessions of all Macs, its own too, and on a
 /// joined one those to its own.
 pub fn not_told(file: &str, all: bool) -> String {

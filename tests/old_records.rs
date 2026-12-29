@@ -794,3 +794,99 @@ fn records_that_were_compared_once_are_not_compared_again() {
     assert_eq!(w.put_aside(&archive).unwrap(), a);
     assert_eq!(floor.metadata().unwrap().mode() & 0o777, 0o500);
 }
+
+// ---------------------------------------------------------------- DEV-2006: records that move to another Mac
+
+fn moved(archive: &Path) {
+    let at = archive.join("about.json");
+    let mut a: serde_json::Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+    a["moved"] = serde_json::json!({ "mac": "a", "id": "b", "to": "Studio" });
+    std::fs::write(&at, a.to_string()).unwrap();
+}
+
+/// `mac.json` is lost, or an older one is back. Whoever follows the advice for a joined Mac then has the records on two Macs.
+#[test]
+fn nobody_is_told_to_put_records_back_that_have_moved() {
+    let w = World::full();
+    // One tool had none. "Delete that folder" would let it begin with none here.
+    std::fs::remove_dir_all(w.dir.path().join(TOOLS[1])).unwrap();
+    let (_, archive) = w.prepare();
+    w.put_aside(&archive).unwrap();
+    let says = |w: &World, n: usize| old::left_behind(w.home(), &w.config.tools[n]).unwrap();
+    let n = |t: &str| w.config.tools.iter().position(|c| c.name == t).unwrap();
+    let (had, none) = (n(TOOLS[0]), n(TOOLS[1]));
+    // As before, for a Mac that only joined another one.
+    assert!(says(&w, had).contains("To use them here, put that folder in the place of"));
+    assert!(says(&w, none).contains("Delete that folder"));
+
+    moved(&archive);
+    let silent = |e: &str| {
+        for advice in ["put that folder", "Delete that folder", "docs/app.md"] {
+            assert!(!e.contains(advice), "{e}");
+        }
+    };
+    for t in [had, none] {
+        let e = says(&w, t);
+        assert!(
+            e.contains("moved to Studio") && e.contains("do not put it back"),
+            "{e}"
+        );
+        silent(&e);
+    }
+    // Also if a later archive, of another time, has no mark.
+    let later = w.home().join("old-records/99991231T000000.000Z");
+    std::fs::create_dir(&later).unwrap();
+    std::fs::copy(archive.join("about.json"), later.join("about.json")).unwrap();
+    made_plain(&later);
+    silent(&says(&w, had));
+    std::fs::remove_dir_all(&later).unwrap();
+
+    // Nobody can read it: no advice either.
+    std::fs::write(archive.join("about.json"), "{").unwrap();
+    for t in [had, none] {
+        let e = says(&w, t);
+        assert!(e.contains("cannot tell") && e.contains("about.json"), "{e}");
+        silent(&e);
+    }
+}
+
+fn made_plain(archive: &Path) {
+    let at = archive.join("about.json");
+    let mut a: serde_json::Value = serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+    a.as_object_mut().unwrap().remove("moved");
+    std::fs::write(&at, a.to_string()).unwrap();
+}
+
+#[test]
+fn a_mac_cannot_leave_with_records_that_have_moved() {
+    let w = World::full();
+    let before = w.files(w.dir.path());
+    let (_, archive) = w.prepare();
+    w.put_aside(&archive).unwrap();
+    // It would need a backup first. None is made for nothing.
+    made_by(&archive, Some("0.1.0"));
+    moved(&archive);
+    let e = old::may_come_back(w.home(), &archive).unwrap_err();
+    assert!(
+        e.contains("moved to Studio") && e.contains("not put back"),
+        "{e}"
+    );
+    is_aside(&w, &archive, &before);
+    // The mark survives what else is written into the file, and without it all is as before.
+    assert_eq!(old::about(&archive).unwrap().moved.unwrap().to, "Studio");
+    made_plain(&archive);
+    old::may_come_back(w.home(), &archive).unwrap();
+
+    // Nobody can read it. That stops a Mac only where records have ever moved.
+    let at = archive.join("about.json");
+    let good = std::fs::read(&at).unwrap();
+    std::fs::write(&at, "{").unwrap();
+    old::may_come_back(w.home(), &archive).unwrap();
+    let moves = w.home().join("moves.json");
+    std::fs::write(&moves, "{").unwrap();
+    let e = old::may_come_back(w.home(), &archive).unwrap_err();
+    assert!(e.contains("cannot tell"), "{e}");
+    std::fs::remove_file(moves).unwrap();
+    std::fs::write(at, good).unwrap();
+    w.put_back(&archive).unwrap();
+}

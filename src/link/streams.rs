@@ -261,13 +261,17 @@ pub(super) struct Way {
     joined: bool,
     /// Between which Macs it leads. `None` if this one has joined none.
     between: Option<Between>,
-    to: Result<(Connection, String), Refused>,
+    pub(super) to: Result<(Connection, String), Refused>,
 }
 
 impl State {
     pub(super) fn way(&self) -> Way {
         let not = |code, why: String| Err(Refused::new(code, why));
         let to = match (self.joined(), &self.up) {
+            // Not under an old key: that does not pass by waiting.
+            _ if self.is_moving() && !self.moves.is_unfinished() => {
+                not(Code::Moving, words::MOVES_HERE.into())
+            }
             (Some(j), Some(c)) if j.state == LinkState::Connected => Ok((c.clone(), j.name)),
             (Some(j), _) => not(code(j.state), words::no_call(&j)),
             (None, _) => not(
@@ -507,20 +511,41 @@ pub(super) fn take(i: &Arc<Inner>, mac: &str, conn: &Connection) {
         let (served, roles, sending) = (i.served.clone(), i.roles.clone(), i.sending.clone());
         // Before the answers are asked for. If the role changes in between, this number is the old one and nothing is served. The other way
         // round, answers for the old role would pass for those of the new one.
-        let role = roles.load(SeqCst);
-        let answers = i.answers();
-        let n = i.connections.fetch_add(1, SeqCst);
+        let mut role = roles.load(SeqCst);
+        let mut answers = i.answers();
+        let mut n = i.connections.fetch_add(1, SeqCst);
         drop(i);
-        let answers = answers.inspect(|a| a.connected(n));
+        answers = answers.inspect(|a| a.connected(n));
         let mut open: Vec<Weak<Mutex<Ends>>> = vec![];
         while let Some(Ok(both)) = wait(None, c.accept_bi()) {
             // Those that came before the end are still given out after it, also for a Mac that was removed.
             // And whoever answers them was made for the role that this Mac had, and does not begin anything once the app ends.
             let ended = link.upgrade().is_none_or(|i| i.ended.load(SeqCst));
-            if ended || c.close_reason().is_some() || roles.load(SeqCst) != role {
+            if ended || c.close_reason().is_some() {
                 break;
             }
+            // A Mac that gives its records away, or takes them back, still lets the same Macs in: this connection has to outlive that.
+            if roles.load(SeqCst) != role {
+                let Some(i) = link
+                    .upgrade()
+                    .filter(|i| i.lock().lets(&mac) == super::Lets::In)
+                else {
+                    break;
+                };
+                if let Ok(a) = &answers {
+                    a.broke(n);
+                }
+                role = roles.load(SeqCst);
+                answers = i.answers();
+                n = i.connections.fetch_add(1, SeqCst);
+                drop(i);
+                answers = answers.inspect(|a| a.connected(n));
+            }
             let stream = Quic::new(both);
+            if link.upgrade().is_some_and(|i| i.lock().is_moving()) {
+                stream.refuse(&Refused::new(Code::Moving, words::MOVING));
+                continue;
+            }
             let refused = |why: &str| Refused::new(Code::Unavailable, why);
             match (&answers, served.place(mac.clone())) {
                 (Err(why), _) => stream.refuse(&refused(why)),

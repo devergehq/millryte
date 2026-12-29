@@ -413,8 +413,25 @@ installed that can bring the store up to date, or the tool fails in the same way
   still has the small folder, and the menu says where its records are. To use them, for example for the Floor:
   `chmod u+w <the small folder>`, `rm -r <the small folder>`, and `mv <the records> <the place of the small folder>`.
   For a tool that had no records, the first two are enough. The Finder may refuse, because the small folder can only be read.
+  **Not if the menu says that the records have moved to another Mac**, or that Millryte cannot tell. Those here are then old, or may be. With
+  them in their place, two Macs would have records.
 - `~/.millryte/calls.db` stays where it is. It is about this Mac, not about its records.
 - The folder is deleted when this Mac has left and nothing but the small folders is in it. One with records in it is never deleted.
+
+**When records move to another Mac**, the last line of `moves.json` says who has them, and `mac.json` follows. `src/link/moves.rs` reads it. Nothing
+starts a move yet. This is what the app does already when it finds such a file:
+
+| What it finds | What it does |
+|---|---|
+| The two files do not fit together, or `moves.json` cannot be read | No tool starts, no page opens and there is no link. The menu says why. **Commands and agents look only at `mac.json`, so they can go on** |
+| A move that is not over | Joining, leaving and approving another Mac are refused, and so is an update. Calls are refused with `moving`. Nothing is set aside, and no answer is removed |
+| The records have moved away | "Leave" is refused, because the records that are still here are old. The mark in `about.json` says the same, also after a new key |
+| A joined Mac has lost its key in the middle of a move | Joining again, leaving and setting aside are refused: its folders can be half moved |
+
+- **An update is made also where the two files do not fit together**, because the newer version may know more. It tries, backs up and puts back
+  no store then.
+- **A key that cannot be read is not a missing one.** With a missing one, or one of another Mac, the old lines give this Mac nothing. With one
+  that cannot be read nothing is given out, and nothing is changed.
 
 `src/own.rs` has the order of the steps, and `src/old_records.rs` moves the folders.
 
@@ -426,6 +443,7 @@ All in `~/.millryte`, for this user only (0600):
 |---|---|
 | `mac.json` | The role of this Mac, its id and name, the approved Macs, or the one it has joined. An id is always 64 lower-case hexadecimal digits. The name follows the one in System Settings, at each start and each time a Mac may join. It is first written when a Mac is approved or this one joins another, and never deleted. One that cannot be read means that nothing listens and nothing connects |
 | `mac.key` | This Mac's key, with the id of its hardware |
+| `moves.json` | Each step of a move of the records from or to this Mac. There is none on a Mac whose records have never moved. No version writes it yet |
 | `notices.db` | Which notices this Mac's Allele was given, so that none is typed twice, and which sessions it has named |
 
 **If the menu says that Millryte cannot use its file `notices.db`**, look at the reason in `app.log`. A full disk, missing rights and a file of a

@@ -4,6 +4,7 @@
 //! |---|---|---|
 //! | `mac.json` | Which mode this Mac is in, its id, and the Macs that are approved | The app, and the launcher before every command |
 //! | `mac.key` | This Mac's secret key | The app only |
+//! | `moves.json` | Each step of a move of the records: see `moves` | The app only |
 //!
 //! **No `mac.json`: this Mac has never joined another one and let none in.** Everything is as if this module were not there. The file is
 //! never deleted once it is there, because a joined Mac without it would quietly write to a store of its own.
@@ -13,9 +14,11 @@
 //! key is **no protection against an attacker**, who can write another one there. It is for copies made in good faith: after a move to
 //! a new Mac, the copy has to know that it is not the old one.
 
+use super::moves::{self, Moves, Named};
 use super::net::Key;
 use super::speaks::Between;
 use super::wire::{hex, unhex};
+use crate::old_records;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -78,12 +81,32 @@ pub struct Book {
     pub more: Map<String, Value>,
 }
 
+/// The last line of `moves.json` when this file was written: see `moves`.
+const LINE: &str = "line";
+
 /// The name of the folder with this Mac's own records, while it has joined another one: see `old_records`.
 const ARCHIVE: &str = "old_records";
 
 impl Book {
     pub fn archive(&self) -> Option<&str> {
         self.more.get(ARCHIVE)?.as_str()
+    }
+
+    /// An error is no "none": then a line of `moves.json` could be missing without a word.
+    pub fn line(&self) -> Result<Option<Named>> {
+        let Some(v) = self.more.get(LINE) else {
+            return Ok(None);
+        };
+        let line = Named::deserialize(v).map(Some);
+        line.map_err(|_| bad("`line` is not as this version of Millryte writes it"))
+    }
+
+    /// Whenever this Mac gets another id. The lines of the old one count for nothing, so naming one would stop this Mac for good.
+    pub(super) fn has_id(&mut self, id: String) {
+        if self.id != id {
+            self.more.remove(LINE);
+        }
+        self.id = id;
     }
 
     fn away(&self) -> Option<Away> {
@@ -133,6 +156,7 @@ pub struct Away {
 /// What the file says at this moment. `None`: this Mac uses its own records.
 pub fn away(home: &Path) -> Result<Option<Away>> {
     let b = book(home).map_err(named(file(home)))?;
+    moves_of(home, b.as_ref())?;
     Ok(b.and_then(|b| b.away()))
 }
 
@@ -160,7 +184,7 @@ fn key_file(home: &Path) -> PathBuf {
     home.join("mac.key")
 }
 
-fn bad(why: &str) -> Error {
+pub(super) fn bad(why: &str) -> Error {
     Error::new(ErrorKind::InvalidData, why)
 }
 
@@ -193,7 +217,7 @@ fn only_mine(owner: u32, mode: u32) -> bool {
 }
 
 /// Never through a link, and never a file that somebody else can read or has put there. `None` if there is none.
-fn read(at: &Path) -> Result<Option<Vec<u8>>> {
+pub(super) fn read(at: &Path) -> Result<Option<Vec<u8>>> {
     let open = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -305,18 +329,75 @@ fn book(home: &Path) -> Result<Option<Book>> {
 
 /// What the file says at this moment, and the id of this Mac. `None`: it has never joined one or let one in. An error is never that.
 pub fn role(home: &Path) -> Result<Option<(Role, String)>> {
-    let b = book(home).map_err(named(file(home)))?;
-    Ok(b.map(|b| (b.role, b.id)))
+    Ok(me(home)?.map(|(role, id, _)| (role, id)))
 }
 
 /// The same with the name of this Mac, last.
 pub fn me(home: &Path) -> Result<Option<(Role, String, String)>> {
     let b = book(home).map_err(named(file(home)))?;
+    moves_of(home, b.as_ref())?;
     Ok(b.map(|b| (b.role, b.id, b.name)))
 }
 
+/// The lines of `moves.json`, once they and `mac.json` fit together. **An error means that nobody knows whether this Mac has the records, so
+/// nothing is given out.**
+///
+/// **Without a key, or with one of another Mac, no line gives this Mac anything**: see `moves::of_old_id`. A key that cannot be read is no missing
+/// one, and an error.
+pub fn moves(home: &Path) -> Result<Moves> {
+    moves_of(home, book(home).map_err(named(file(home)))?.as_ref())
+}
+
+fn moves_of(home: &Path, b: Option<&Book>) -> Result<Moves> {
+    let line = b.map_or(Ok(None), Book::line).map_err(named(file(home)))?;
+    let marks = old_records::marks(home)?;
+    // Nothing has ever moved here. Then not even the key is looked at.
+    if line.is_none() && marks.is_empty() && !moves::is_there(home)? {
+        return Ok(Moves::default());
+    }
+    let me = key(home).map_err(named(key_file(home)))?;
+    let me = me.map(|k| hex(k.public().as_bytes()));
+    if let Some(b) = b.filter(|b| me.as_ref() != Some(&b.id)) {
+        // `load` gives one with the role `records` a new id. A joined one keeps the old one, until it has joined again.
+        return Ok(match b.role {
+            Role::Joined => moves::of_old_id(home, &b.id, line, &marks),
+            Role::Records => Moves::default(),
+        });
+    }
+    let Some(me) = me else {
+        return Ok(Moves::default());
+    };
+    let all = moves::load(home, &me, line.as_ref(), &marks)?;
+    all.fit(b)?;
+    Ok(all)
+}
+
+/// Whether the records are being moved from or to this Mac, or a move was not finished under an old key.
+pub fn is_moving(home: &Path) -> Result<bool> {
+    let b = book(home).map_err(named(file(home)))?;
+    let m = moves_of(home, b.as_ref())?;
+    Ok(b.is_some_and(|b| m.is_open(&b)))
+}
+
+/// Whether an update has to wait for a move. **Not where nobody can tell how one stands**: then nothing moves here, and a newer version can be
+/// the only one that knows.
+pub fn holds_up_an_update(home: &Path) -> bool {
+    let Ok(Some(b)) = book(home) else {
+        return false;
+    };
+    moves_of(home, Some(&b)).is_ok_and(|m| m.is_open(&b) && !m.is_unfinished())
+}
+
+/// For an update: whether the four stores in their places are none of its business. This Mac has joined another one, or nobody can tell whether
+/// it still has the records. **Then none is backed up, and none is ever put back.**
+pub fn leaves_stores_alone(home: &Path) -> Result<bool> {
+    let b = book(home).map_err(named(file(home)))?;
+    let joined = b.as_ref().is_some_and(|b| b.role == Role::Joined);
+    Ok(joined || moves_of(home, b.as_ref()).is_err())
+}
+
 /// With the name of the file. The user reads it.
-fn named(at: PathBuf) -> impl Fn(Error) -> Error {
+pub(super) fn named(at: PathBuf) -> impl Fn(Error) -> Error {
     move |e| {
         let name = at.file_name().unwrap_or_default().to_string_lossy();
         Error::new(e.kind(), format!("{name}: {e}"))
@@ -347,6 +428,7 @@ pub fn load(home: &Path, name: &dyn Fn() -> String) -> Result<Found> {
             let k = new_key(home).map_err(named(key_file(home)))?;
             let mut mine = fresh(&k, &name());
             mine.more = b.more;
+            mine.more.remove(LINE);
             save(home, &mine)?;
             Ok(Found::Good(Box::new(mine), k))
         }
@@ -368,6 +450,7 @@ pub struct ThisMac {
 /// `InvalidData` means that the files themselves are wrong. Any other error can pass.
 pub fn this_mac(home: &Path) -> Result<Option<ThisMac>> {
     let Some(b) = book(home).map_err(named(file(home)))? else {
+        moves_of(home, None)?;
         return Ok(None);
     };
     if key_of(home, &b)?.is_none() {
@@ -379,6 +462,7 @@ pub fn this_mac(home: &Path) -> Result<Option<ThisMac>> {
         };
         return Err(named(file(home))(bad(why)));
     }
+    moves_of(home, Some(&b))?;
     Ok(Some(ThisMac {
         joined: b.away(),
         id: b.id,
@@ -713,6 +797,210 @@ mod tests {
             b.macs[0].id = wrong;
             save(h.path(), &b).unwrap();
             assert!(load(h.path(), &|| "Mac".into()).is_err());
+        }
+    }
+
+    /// The lines of this Mac in `moves.json`, all of one move with `other`.
+    fn lines(h: &Path, b: &Book, kinds: &[&str]) {
+        let other = b.records.as_ref().map_or("cd".repeat(32), |r| r.id.clone());
+        let line = |kind: &&str| {
+            serde_json::json!({ "mac": b.id, "kind": kind, "move": "1",
+                "other": { "id": other, "name": "Studio", "host": "studio.example" }, "copy": "c1", "sha256": "5".repeat(64),
+                "macs": [{ "id": "ef".repeat(32), "name": "Air" }], "archive": "20261229T000000.000Z" })
+        };
+        let all: Vec<_> = kinds.iter().map(line).collect();
+        let text = serde_json::json!({ "format": 1, "lines": all }).to_string();
+        write(&moves::file(h), text.as_bytes()).unwrap();
+    }
+
+    fn names(b: &mut Book, kind: &str) {
+        let line = serde_json::json!({ "kind": kind, "move": "1" });
+        b.more.insert(LINE.into(), line);
+    }
+
+    fn gives_out_nothing(h: &Path) -> String {
+        let e = this_mac(h).unwrap_err();
+        assert!(away(h).is_err() && role(h).is_err() && moves(h).is_err());
+        assert!(is_moving(h).is_err(), "nobody can tell");
+        assert!(leaves_stores_alone(h).unwrap(), "an update leaves them");
+        assert!(!holds_up_an_update(h), "but it may be made");
+        e.to_string()
+    }
+
+    /// Normal mode, and a Mac that has only joined another one. A key that cannot be read stops neither where it did not before.
+    #[test]
+    fn where_nothing_has_ever_moved_nothing_more_is_read() {
+        let h = home();
+        assert_eq!(moves(h.path()).unwrap(), Moves::default());
+        assert!(!leaves_stores_alone(h.path()).unwrap());
+        assert_eq!(std::fs::read_dir(h.path()).unwrap().count(), 0);
+        has_joined(h.path(), "one");
+        write(&key_file(h.path()), b"{").unwrap();
+        assert!(away(h.path()).unwrap().is_some());
+        assert_eq!(moves(h.path()).unwrap(), Moves::default());
+        assert!(!is_moving(h.path()).unwrap() && leaves_stores_alone(h.path()).unwrap());
+    }
+
+    #[test]
+    fn a_mac_whose_lines_are_not_clear_gives_out_nothing() {
+        let h = home();
+        let h = h.path();
+        let (mut b, _) = begin(h, "This").unwrap();
+        save(h, &b).unwrap();
+        // 1: it cannot be read. Also without a `mac.json`, where it would count as a Mac on its own.
+        write(&moves::file(h), b"{").unwrap();
+        gives_out_nothing(h);
+        std::fs::remove_file(file(h)).unwrap();
+        gives_out_nothing(h);
+        // 2: it is missing, and `mac.json` names a line, or an archive has a mark of this Mac.
+        std::fs::remove_file(moves::file(h)).unwrap();
+        names(&mut b, "records");
+        save(h, &b).unwrap();
+        assert!(gives_out_nothing(h).contains("missing"));
+        b.more.remove(LINE);
+        save(h, &b).unwrap();
+        this_mac(h).unwrap();
+        let archive = h.join("old-records/20261229T000000.000Z");
+        std::fs::create_dir_all(&archive).unwrap();
+        let marked = |mac: &str| {
+            let about = serde_json::json!({ "format": 1, "made": "x", "finished": true, "tools": [],
+                "moved": { "mac": mac, "id": "1", "to": "Studio" } });
+            std::fs::write(archive.join("about.json"), about.to_string()).unwrap();
+        };
+        marked(&b.id);
+        assert!(gives_out_nothing(h).contains("moved"));
+        marked(&"cd".repeat(32));
+        this_mac(h).unwrap();
+        // 3: `mac.json` names a line that it does not have.
+        lines(h, &b, &["takes"]);
+        names(&mut b, "records");
+        save(h, &b).unwrap();
+        assert!(gives_out_nothing(h).contains("older"));
+        // And both fit together.
+        lines(h, &b, &["takes", "records"]);
+        assert!(this_mac(h).unwrap().is_some());
+        // A field that this version does not understand is no "no line".
+        b.more.insert(LINE.into(), 1.into());
+        save(h, &b).unwrap();
+        gives_out_nothing(h);
+    }
+
+    /// The last line decides, and `mac.json` has to follow. Until a later version repairs that, nothing is given out.
+    #[test]
+    fn a_mac_json_that_did_not_follow_the_last_line_counts_for_nothing() {
+        for (kind, fits_records, fits_joined) in [
+            ("gives", false, true),
+            ("done", false, true),
+            ("joined", false, true),
+            ("takes", false, true),
+            ("undone", true, false),
+            ("records", true, false),
+        ] {
+            let h = home();
+            let h = h.path();
+            let (b, _) = begin(h, "This").unwrap();
+            for (b, fits) in [(joined(&b), fits_joined), (b, fits_records)] {
+                save(h, &b).unwrap();
+                lines(h, &b, &[kind]);
+                assert_eq!(this_mac(h).is_ok(), fits, "{kind} {:?}", b.role);
+            }
+        }
+        // `given` only once it is named: the other Mac hears of a line only when `mac.json` allows no more than that line.
+        let h = home();
+        let h = h.path();
+        let (b, _) = begin(h, "This").unwrap();
+        let mut b = joined(&b);
+        lines(h, &b, &["gives", "given"]);
+        for kind in ["gives", "given"] {
+            names(&mut b, kind);
+            save(h, &b).unwrap();
+            assert_eq!(this_mac(h).is_ok(), kind == "given");
+        }
+        assert!(is_moving(h).unwrap() && holds_up_an_update(h));
+    }
+
+    /// "Missing" and "cannot be read" are two things. Only the first makes this Mac another one.
+    #[test]
+    fn a_key_that_cannot_be_read_is_not_a_missing_one() {
+        let made = |h: &Path| {
+            let (mut b, _) = begin(h, "This").unwrap();
+            names(&mut b, "records");
+            save(h, &b).unwrap();
+            lines(h, &b, &["takes", "records"]);
+            b
+        };
+        let all = |h: &Path| {
+            let text = |p: PathBuf| std::fs::read(p).ok();
+            (text(file(h)), text(moves::file(h)))
+        };
+        let h = home();
+        let h = h.path();
+        let b = made(h);
+        let before = all(h);
+        std::fs::set_permissions(key_file(h), PermissionsExt::from_mode(0o000)).unwrap();
+        gives_out_nothing(h);
+        assert!(load(h, &|| "Now".into()).is_err());
+        assert_eq!(all(h), before, "nothing is changed, and the line stays");
+        std::fs::set_permissions(key_file(h), PermissionsExt::from_mode(0o600)).unwrap();
+        assert_eq!(good(h).0, b);
+
+        // Lost, or in a home folder that was copied to another Mac: a new id, and the old line does not stop it for good.
+        for lost in [true, false] {
+            let h = home();
+            let h = h.path();
+            let b = made(h);
+            match lost {
+                true => std::fs::remove_file(key_file(h)).unwrap(),
+                false => from_another_mac(h),
+            }
+            let now = good(h).0;
+            assert!(now.id != b.id && !now.more.contains_key(LINE));
+            assert_eq!(moves(h).unwrap(), Moves::default());
+            assert!(this_mac(h).unwrap().is_some());
+        }
+    }
+
+    /// `given` can only ever come to the old id, so that copy can never be taken. It would block this Mac for good.
+    #[test]
+    fn a_copy_that_was_never_decided_does_not_stop_a_mac_with_a_new_key() {
+        let h = home();
+        let h = h.path();
+        let (b, _) = begin(h, "This").unwrap();
+        save(h, &joined(&b)).unwrap();
+        let copy = h.join("incoming/1/c1");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("records.json"), "{}").unwrap();
+        for lines in [None, Some(r#"{ "format": 1, "lines": [] }"#)] {
+            if let Some(text) = lines {
+                write(&moves::file(h), text.as_bytes()).unwrap();
+            }
+            from_another_mac(h);
+            assert!(matches!(load(h, &|| "Now".into()), Ok(Found::JoinAgain(_))));
+            assert!(!moves(h).unwrap().is_unfinished() && !is_moving(h).unwrap());
+            assert!(copy.join("records.json").exists());
+        }
+    }
+
+    #[test]
+    fn a_joined_mac_that_lost_its_key_in_the_middle_of_a_move_knows_that() {
+        for (kinds, open) in [
+            (&["takes"][..], true),
+            (&["gives", "given"], true),
+            (&["gives", "given", "done"], false),
+            (&["joined", "gave_up"], false),
+        ] {
+            let h = home();
+            let h = h.path();
+            let (b, _) = begin(h, "This").unwrap();
+            let b = joined(&b);
+            save(h, &b).unwrap();
+            lines(h, &b, kinds);
+            from_another_mac(h);
+            assert!(matches!(load(h, &|| "Now".into()), Ok(Found::JoinAgain(_))));
+            assert_eq!(moves(h).unwrap().is_unfinished(), open, "{kinds:?}");
+            assert_eq!(is_moving(h).unwrap(), open, "{kinds:?}");
+            assert!(!holds_up_an_update(h), "{kinds:?}");
+            assert!(away(h).unwrap().is_some(), "still joined: {kinds:?}");
         }
     }
 }
