@@ -1259,19 +1259,19 @@ mod tests {
         s.wrong = Some("The click.".into());
         s.port_wrong = Some("The port.".into());
         s.not_told = Some("Not told.".into());
-        let is = |s: &State, wrong: Option<&str>, stays: bool| {
+        let is = |s: &State, wrong: &str, stays: bool| {
             let now = s.shown().unwrap();
-            assert_eq!((now.wrong.as_deref(), now.stays), (wrong, stays));
+            assert_eq!((now.wrong.as_deref(), now.stays), (Some(wrong), stays));
         };
-        is(&s, Some("Not saved. The click."), true);
+        is(&s, "Not saved. The click.", true);
         s.unsaved.clear();
-        is(&s, Some("The click."), false);
-        s.wrong = None;
-        is(&s, Some("The port."), true);
+        is(&s, "The click.", false);
+        s.put_away();
+        is(&s, "The port.", true);
         s.port_wrong = None;
-        is(&s, Some("Not told."), true);
+        is(&s, "Not told.", true);
         s.not_told = None;
-        is(&s, None, false);
+        assert_eq!(s.shown(), None);
     }
 
     /// What the link says to whoever wants to join.
