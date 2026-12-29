@@ -445,17 +445,15 @@ mod tests {
     #[test]
     fn a_window_does_not_keep_the_app_from_being_stopped() {
         use std::io::{BufRead, BufReader};
-        use std::os::unix::process::CommandExt;
-        let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        // As in `main`: blocked before there is any thread. Perl does it and becomes the program. Not `pre_exec`: with that, Rust uses
+        // `fork`, and here, beside other threads, macOS can end the new process before it has begun.
+        let blocks = "use POSIX; my $s = POSIX::SigSet->new(SIGTERM, SIGINT); \
+                      sigprocmask(SIG_BLOCK, $s) or die; exec { $ARGV[0] } @ARGV or die";
+        let mut c = std::process::Command::new("/usr/bin/perl");
+        c.args(["-e", blocks]);
+        c.arg(std::env::current_exe().unwrap());
         c.args(["--ignored", "--nocapture", "waits_as_with_a_window"]);
         c.stdout(std::process::Stdio::piped());
-        // As in `main`: blocked before there is any thread.
-        unsafe {
-            c.pre_exec(|| {
-                millryte::signals::block();
-                Ok(())
-            })
-        };
         let mut child = c.spawn().unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         assert!(lines.any(|l| l.unwrap().contains("waits")));
