@@ -3,7 +3,6 @@
 use super::*;
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixListener;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 /// What the stand-in does with a line.
@@ -617,4 +616,55 @@ fn a_question_about_what_the_user_typed_goes_to_allele_as_it_is() {
     assert_eq!(v, no("bad_request"));
     let want = json!({ "op": "prompts_verify", "session_id": "s1", "text": "yes", "typed_at": 7 });
     assert_eq!(stand.heard("prompts_verify"), [want]);
+}
+
+#[test]
+fn only_the_users_own_app_gets_the_socket_of_the_users_allele() {
+    let shipped = include_str!("../../resources/millryte.json");
+    let at = |place: &str, from: &str, to: &str| {
+        assert!(shipped.contains(from), "{from}");
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join(place);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, shipped.replace(from, to)).unwrap();
+        let c = Config::load(&f).unwrap();
+        (socket(&c), c.home)
+    };
+    let bundle = "A.app/Contents/Resources/millryte.json";
+    let users = crate::env::home().join(".allele/control.sock");
+    assert_eq!(at(bundle, "", "").0, users);
+
+    for (place, from, to) in [
+        ("millryte.json", "", ""),
+        (
+            bundle,
+            "au.com.deverge.millryte",
+            "au.com.deverge.millryte.trial",
+        ),
+        (bundle, "4777", "24777"),
+        (bundle, "~/.millryte", "/Users/Shared/trial/.millryte"),
+        // Not even one that has its home there.
+        (bundle, "~/.millryte", "~/.allele"),
+    ] {
+        let (asked, home) = at(place, from, to);
+        assert_eq!(asked, home.join(STAND_IN), "{to}");
+        assert_ne!(asked, users, "{to}");
+    }
+}
+
+#[test]
+fn a_link_in_the_place_of_the_socket_is_not_followed() {
+    let p = Place::new();
+    let users = p.0.path().join("users.sock");
+    let stand = Stand::new(&users, lists(vec![entry("s1", "idle")], vec![]));
+    let known = p.0.path().join("known");
+    std::fs::create_dir(&known).unwrap();
+    // It answers when it is asked itself.
+    let direct = Allele::new(Some(users.clone()), Notices::open(&known).unwrap(), SOON);
+    assert_eq!(direct.list().unwrap().len(), 1);
+    let before = stand.heard("hello").len();
+
+    std::os::unix::fs::symlink(&users, p.sock()).unwrap();
+    assert_eq!(p.allele(SOON).list().unwrap_err()["code"], "cannot_reach");
+    assert_eq!(stand.heard("hello").len(), before);
 }
