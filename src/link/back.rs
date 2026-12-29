@@ -55,10 +55,20 @@ impl Others for Handle {
 }
 
 /// On a joined Mac: takes the questions of the Mac with the records, whose key this connection has proved, until the connection ends.
-pub(in crate::link) fn answer(i: &Arc<Inner>, records: &str, conn: &Connection) {
-    if i.with.calls.is_none() {
+///
+/// With `only_moves` the other Mac is there because of a move and for nothing else, on whichever side: it hears nothing about the sessions.
+/// `millryte` is its version.
+pub(in crate::link) fn answer(
+    i: &Arc<Inner>,
+    (records, millryte): (&str, &str),
+    only_moves: bool,
+    conn: &Connection,
+) {
+    let moves = i.can_move();
+    if !moves && (only_moves || i.with.calls.is_none()) {
         return;
     }
+    let millryte = millryte.to_owned();
     let (link, records, c) = (Arc::downgrade(i), records.to_owned(), conn.clone());
     let takes = move || {
         let mut open: Vec<Weak<Mutex<Ends>>> = vec![];
@@ -82,17 +92,33 @@ pub(in crate::link) fn answer(i: &Arc<Inner>, records: &str, conn: &Connection) 
             open.retain(|e| e.strong_count() > 0);
             open.push(Arc::downgrade(&ends));
             // Without a thread it is dropped, and the other Mac hears that.
+            let (mac, millryte, link) = (records.clone(), millryte.clone(), link.clone());
+            drop(i);
             let _ = thread::Builder::new().spawn(move || {
                 let _sending = sending;
-                let answers = match &i.with.calls {
-                    Some(calls) => calls.sessions(),
-                    None => return,
+                let looked = match moves {
+                    true => carry::look(stream),
+                    false => Ok((false, Box::new(stream) as Box<dyn Stream>)),
                 };
-                // Allele can take most of a minute, and the link may end meanwhile.
-                drop(i);
-                match answers {
-                    Ok(a) => a(Box::new(stream)),
-                    Err(why) => stream.refuse(&refused(&why)),
+                let (Ok((is_move, mut stream)), Some(i)) = (looked, link.upgrade()) else {
+                    return;
+                };
+                if is_move {
+                    carry::hears(&i, &mac, &millryte, stream);
+                } else if only_moves {
+                    let why = "This Mac is not approved there";
+                    no(stream.as_mut(), &Refused::new(Code::NotApproved, why));
+                } else {
+                    let answers = match &i.with.calls {
+                        Some(calls) => calls.sessions(),
+                        None => return,
+                    };
+                    // Allele can take most of a minute, and the link may end meanwhile.
+                    drop(i);
+                    match answers {
+                        Ok(a) => a(stream),
+                        Err(why) => no(stream.as_mut(), &refused(&why)),
+                    }
                 }
                 drop(place);
                 let arrived = poll_fn(|cx| ends.lock().unwrap().stopped(cx));
@@ -145,6 +171,7 @@ mod tests {
 
     fn link(home: &std::path::Path) -> Link {
         Link::start(With {
+            moving: None,
             own: None,
             home: home.into(),
             real: false,
@@ -195,6 +222,7 @@ mod tests {
             let conn = self.c.there.clone();
             let open = Open {
                 conn,
+                millryte: "1".into(),
                 fits,
                 said_hello,
             };
@@ -236,7 +264,7 @@ mod tests {
     fn the_mac_with_the_records_asks_a_joined_one() {
         let t = two();
         t.is_connected(true, None);
-        answer(&t.laptop.0, "studio", &t.c.here);
+        answer(&t.laptop.0, ("studio", "1"), false, &t.c.here);
         // More than the one that a connection begins with.
         let all: Vec<_> = (0..20).map(|_| t.opened()).collect();
         for s in all {
@@ -266,7 +294,7 @@ mod tests {
     fn only_a_mac_on_the_list_is_asked() {
         let t = two();
         t.is_connected(true, None);
-        answer(&t.laptop.0, "studio", &t.c.here);
+        answer(&t.laptop.0, ("studio", "1"), false, &t.c.here);
         drop(t.opened());
         let hub = t.hub.handle();
         let laptop = Named {
@@ -288,7 +316,7 @@ mod tests {
     fn a_joined_mac_that_ends_says_that_nothing_was_done() {
         let t = two();
         t.is_connected(true, None);
-        answer(&t.laptop.0, "studio", &t.c.here);
+        answer(&t.laptop.0, ("studio", "1"), false, &t.c.here);
         let before = t.opened();
         assert_eq!(said(before), "how are you\n");
         t.laptop.0.quits.store(true, SeqCst);
@@ -301,7 +329,7 @@ mod tests {
     fn an_answer_that_breaks_off_never_looks_whole() {
         let t = two();
         t.is_connected(true, None);
-        answer(&t.laptop.0, "studio", &t.c.here);
+        answer(&t.laptop.0, ("studio", "1"), false, &t.c.here);
         // It waits for the end of the question, so it cannot have answered yet.
         let mut s = t.opened();
         s.write_all(b"how are").unwrap();

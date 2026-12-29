@@ -22,6 +22,8 @@ use tokio::sync::oneshot;
 
 #[path = "back.rs"]
 pub(super) mod back;
+#[path = "carry.rs"]
+pub mod carry;
 
 /// Streams of one Mac at once, and of all together. A call takes its place until it has ended, also if nobody waits for it any more, and a
 /// new connection does not begin at zero. So it is more than one Mac may have running: `stop` needs room, too, and after a break each call
@@ -503,9 +505,16 @@ impl Inner {
     }
 }
 
-/// Takes the calls of an approved Mac whose version fits, until the connection ends.
-pub(super) fn take(i: &Arc<Inner>, mac: &str, conn: &Connection) {
+fn no(to: &mut dyn Stream, why: &Refused) {
+    let _ = to
+        .write_all(format!("{}\n", why.line()).as_bytes())
+        .and_then(|()| to.finish());
+}
+
+/// Takes the calls of an approved Mac whose version fits, until the connection ends. `millryte` is its version.
+pub(super) fn take(i: &Arc<Inner>, mac: &str, millryte: &str, conn: &Connection) {
     let (link, mac, c) = (Arc::downgrade(i), mac.to_owned(), conn.clone());
+    let (moves, millryte) = (i.can_move(), millryte.to_owned());
     let takes = move || {
         let Some(i) = link.upgrade() else { return };
         let (served, roles, sending) = (i.served.clone(), i.roles.clone(), i.sending.clone());
@@ -542,6 +551,50 @@ pub(super) fn take(i: &Arc<Inner>, mac: &str, conn: &Connection) {
                 answers = answers.inspect(|a| a.connected(n));
             }
             let stream = Quic::new(both);
+            if moves {
+                // Its first line has to be read before anybody can say no: while the records move, a line about that is the one that counts.
+                let Some(place) = served.place(mac.clone()) else {
+                    let why = "Too many calls of this Mac still run there. Try again later";
+                    stream.refuse(&Refused::new(Code::Unavailable, why));
+                    continue;
+                };
+                let (a, mac, link) = (answers.clone(), mac.clone(), link.clone());
+                let (sending, ends) = (Sending::new(&sending), stream.ends.clone());
+                let millryte = millryte.clone();
+                open.retain(|e| e.strong_count() > 0);
+                open.push(Arc::downgrade(&ends));
+                let _ = thread::Builder::new().spawn(move || {
+                    let _sending = sending;
+                    let Ok((is_move, mut stream)) = carry::look(stream) else {
+                        return;
+                    };
+                    let i = link.upgrade();
+                    let (moving, only_moves) = i.as_ref().map_or((false, false), |i| {
+                        let s = i.lock();
+                        (s.is_moving(), s.only_moves(&mac))
+                    });
+                    match (i, a) {
+                        (Some(i), _) if is_move => carry::hears(&i, &mac, &millryte, stream),
+                        _ if only_moves => {
+                            let why = "This Mac is not approved there";
+                            no(stream.as_mut(), &Refused::new(Code::NotApproved, why));
+                        }
+                        (_, Err(why)) if !moving => {
+                            no(stream.as_mut(), &Refused::new(Code::Unavailable, why));
+                        }
+                        (Some(i), Ok(a)) if !moving => {
+                            // A call can run for hours after the link has ended.
+                            drop(i);
+                            a.serve(&mac, n, stream);
+                        }
+                        _ => no(stream.as_mut(), &Refused::new(Code::Moving, words::MOVING)),
+                    }
+                    drop(place);
+                    let arrived = poll_fn(|cx| ends.lock().unwrap().stopped(cx));
+                    let _ = wait(Some(ARRIVES), arrived);
+                });
+                continue;
+            }
             if link.upgrade().is_some_and(|i| i.lock().is_moving()) {
                 stream.refuse(&Refused::new(Code::Moving, words::MOVING));
                 continue;
@@ -710,6 +763,7 @@ mod tests {
     fn link(home: &std::path::Path) -> (Link, Arc<Notes>) {
         let notes = Arc::new(Notes::default());
         let link = Link::start(With {
+            moving: None,
             own: None,
             home: home.into(),
             real: false,
@@ -781,7 +835,7 @@ mod tests {
             if ended {
                 c.there.close(wire::code(why::REMOVED), b"");
             }
-            take(&link.0, "laptop", &c.there);
+            take(&link.0, "laptop", "1", &c.there);
             if !ended {
                 thread::sleep(Duration::from_millis(300));
                 c.there.close(wire::code(why::REMOVED), b"");
@@ -803,7 +857,7 @@ mod tests {
         };
         *notes.then.lock().unwrap() = Some(("serve", Arc::new(call)));
         let c = connected();
-        take(&link.0, "laptop", &c.there);
+        take(&link.0, "laptop", "1", &c.there);
         // More than one, for the link has to let go of each of them, and not only of the newest.
         c.there.set_max_concurrent_bi_streams(3u32.into());
         let calls = [(); 3].map(|()| {
@@ -869,7 +923,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (link, notes) = link(dir.path());
         let c = connected();
-        take(&link.0, "laptop", &c.there);
+        take(&link.0, "laptop", "1", &c.there);
         c.here.close(wire::code(why::LEFT), b"");
         broke(&notes);
         assert_eq!(net::closed(&c.there), Some(why::LEFT));
@@ -889,7 +943,7 @@ mod tests {
             let c = connected();
             let (mut to, _from) = c.within(c.here.open_bi()).unwrap();
             c.within(to.write_all(b"{}\n")).unwrap();
-            take(&link.0, "laptop", &c.there);
+            take(&link.0, "laptop", "1", &c.there);
             assert_eq!(broke(&notes), ["answers", "connected", "broke"], "{when}");
             assert!(c.there.close_reason().is_some());
             // Before anybody has heard of the new role.
@@ -1073,7 +1127,7 @@ mod tests {
         let c = connected();
         let (mut to, _from) = c.within(c.here.open_bi()).unwrap();
         c.within(to.write_all(b"{}\n")).unwrap();
-        take(&link.0, "laptop", &c.there);
+        take(&link.0, "laptop", "1", &c.there);
         assert_eq!(broke(&notes), ["answers", "connected", "broke"]);
         // It holds the link, which holds it.
         *notes.then.lock().unwrap() = None;
