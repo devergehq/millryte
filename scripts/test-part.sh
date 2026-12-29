@@ -36,10 +36,25 @@ ALL="$(sed -n 's/^ *Executable \(unittests \)\{0,1\}\([^ ]*\)\.rs (\(.*\))$/\2 \
 [[ "$(grep -c '^ *Executable' target/part-build.txt)" == "$(wc -l <<< "$ALL" | tr -d ' ')" ]] || {
   echo "Not every test program of cargo's list is understood:"; grep '^ *Executable' target/part-build.txt; exit 1; }
 
+# A test that hangs must not take the whole job with it: GitHub ends that after 20 minutes, and then nobody may hear which test it was. The
+# longest program needs about 4 minutes there, and the longest part 12.
+ONE=600 TOGETHER=1020
+left() { local L=$((TOGETHER - SECONDS)); ((L < ONE)) || L=$ONE; ((L > 0)) || L=1; echo "$L"; }
+
 FAILED=""
 run() { # <name> <program> [<arguments>]
+  local LIMIT CODE=0 OUT=target/part-output.txt
   echo; echo "== $1 ${*:3}"
-  "$2" "${@:3}" < /dev/null || FAILED+=" $1"
+  LIMIT="$(left)"
+  # Not through a pipe: a program that a test leaves behind would keep it open, and this would wait for that one.
+  scripts/within.pl "$LIMIT" "$2" "${@:3}" < /dev/null > "$OUT" 2>&1 || CODE=$?
+  cat "$OUT"
+  [[ $CODE != 0 ]] || return 0
+  FAILED+=" $1"
+  [[ $CODE == 124 ]] || return 0
+  echo "== $1 was ended after $LIMIT seconds. These tests had not ended, or not begun:"
+  scripts/within.pl 20 "$2" --list "${@:3}" < /dev/null 2> /dev/null | sed -n 's/: test$//p' \
+    | grep -vxF -f <(sed -nE 's/^.*test ([^ ]+)( - should panic)? \.\.\. (ok|FAILED|ignored).*$/\1/p' "$OUT") || echo "(it names none)"
 }
 # A name that is gone would leave its part with nothing to do, and nobody would notice.
 for P in $PARTS; do
@@ -61,7 +76,7 @@ if [[ "$1" == rest ]]; then
     # With --exact: --skip would also leave out a test whose name only begins like this one.
     run "$NAME" "$PROGRAM" ${SKIP[@]+--exact "${SKIP[@]}"}
   done <<< "$ALL"
-  cargo test --locked --doc || FAILED+=" doc"
+  scripts/within.pl "$(left)" cargo test --locked --doc || FAILED+=" doc"
 else
   for F in $(tr ' ' '\n' <<< "$MINE" | sed 's/:.*//' | sort -u); do
     ONLY=()
