@@ -1,4 +1,4 @@
-//! What `scripts/trial.sh end` removes and stops, in a made-up home folder.
+//! What `scripts/trial.sh end` removes and stops, in a made-up home folder. And which app a tool of a trial asks for a sign-in.
 //!
 //! **A trial may be running on this Mac, and no test can touch it**: each runs a copy of the script with another identifier, folder and
 //! ports, and `launchctl` is a stand-in there. So nothing here can name the trial's own.
@@ -599,4 +599,93 @@ fn a_notice_that_is_given_twice_is_counted_by_the_stand_in() {
     // It goes with the folder.
     std::fs::remove_file(t.own.join("trial")).unwrap();
     assert!(stand_in.ends(), "the stand-in did not end");
+}
+
+/// Runs one function of the script, and says whether it ended well, and what it said.
+fn only(t: &Trial, function: &str, with: [&Path; 2]) -> (bool, String) {
+    let text = std::fs::read_to_string(t.dir.path().join("end.sh")).unwrap();
+    let last = "\nmain \"$@\"";
+    assert_eq!(text.matches(last).count(), 1);
+    let parts = t.dir.path().join("parts.sh");
+    std::fs::write(&parts, text.replace(last, "")).unwrap();
+    let done = Command::new("/bin/bash")
+        .args(["-c", ". \"$0\"; \"$@\""])
+        .arg(parts)
+        .arg(function)
+        .args(with)
+        .env("HOME", &t.home)
+        .output()
+        .unwrap();
+    let said = [done.stdout, done.stderr].concat();
+    (done.status.success(), String::from_utf8_lossy(&said).into())
+}
+
+const SERVICE: &str = "const SERVICE: &CStr = c\"au.com.deverge.millryte.links\";\n";
+const APP: &str =
+    "const APP: &str = \"anchor apple generic and identifier \\\"au.com.deverge.millryte\\\"\";\n";
+
+#[test]
+fn a_tool_of_a_trial_asks_the_app_of_the_trial_and_differs_in_nothing_else() {
+    let t = Trial::new();
+    let git = |at: &Path, what: &[&str]| {
+        let done = Command::new("git").arg("-C").arg(at).args(what).output();
+        assert!(done.unwrap().status.success(), "{what:?}");
+    };
+    let good = format!("{SERVICE}{APP}");
+    let no_app = "const APP: &str = \"another\";\n";
+    let elsewhere = "// It asks au.com.deverge.millryte.links.\n";
+    for (n, (link, main, changed, says)) in [
+        (good.clone(), "", "", ""),
+        (format!("{good}{SERVICE}"), "", "", "once each"),
+        (APP.to_owned(), "", "", "once each"),
+        (format!("{SERVICE}{no_app}"), "", "", "once each"),
+        (good.clone(), "", "// new\n", "more than two lines"),
+        (good.clone(), elsewhere, "", "in another place"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // The function takes the folder's name for the tool's, too.
+        let at = t.dir.path().join(format!("tool-{n}"));
+        std::fs::create_dir_all(at.join("src")).unwrap();
+        std::fs::write(at.join("src/link.rs"), &link).unwrap();
+        std::fs::write(at.join("src/main.rs"), main).unwrap();
+        git(&at, &["init", "-q", "--template="]);
+        git(&at, &["add", "."]);
+        if !changed.is_empty() {
+            std::fs::write(at.join("src/main.rs"), changed).unwrap();
+        }
+        let (well, said) = only(&t, "asks_this_one", [&at, &at]);
+        assert_eq!(well, says.is_empty(), "{n}: {said}");
+        assert!(said.contains(says), "{n}: {said}");
+        if well {
+            let now = std::fs::read_to_string(at.join("src/link.rs")).unwrap();
+            assert_eq!(now, link.replace("au.com.deverge.millryte", &t.id));
+        }
+    }
+}
+
+#[test]
+fn a_finished_tool_that_would_ask_another_app_is_noticed() {
+    let t = Trial::new();
+    let (real, id) = ("au.com.deverge.millryte", &t.id);
+    let wall = format!("(deny \"{real}.links\") {real}.links ");
+    let wall = &*wall;
+    let its = format!("{id}.links identifier \"{id}\" ");
+    let (tool, keeps) = (t.dir.path().join("tool"), t.dir.path().join("wall.o"));
+    for (program, in_wall, well) in [
+        (format!("{wall}{its}"), wall, true),
+        (format!("{wall}{its}{real}.links"), wall, false),
+        (format!("{wall}{its}identifier \"{real}\""), wall, false),
+        (format!("{wall}{id}.links"), wall, false),
+        (format!("{wall}identifier \"{id}\""), wall, false),
+        // Without what keeps it in.
+        (its.clone(), wall, false),
+        (its.clone(), "", false),
+    ] {
+        std::fs::write(&tool, &program).unwrap();
+        std::fs::write(&keeps, in_wall).unwrap();
+        let (is, said) = only(&t, "asks_no_other", [&tool, &keeps]);
+        assert_eq!(is, well, "{program}: {said}");
+    }
 }
