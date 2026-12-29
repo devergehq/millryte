@@ -4,6 +4,9 @@
 //! fails. Opened by hand, it only asks macOS to do that, and ends.
 
 mod ask;
+#[cfg(debug_assertions)]
+#[path = "../../click.rs"]
+mod click;
 mod icon;
 mod layout;
 mod macs;
@@ -56,8 +59,7 @@ fn click_by_file(
 ) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(200));
-        let agreed = std::fs::read_to_string(&file).unwrap_or_default();
-        if std::fs::remove_file(&file).is_ok() {
+        if let Some(agreed) = click::click_in(&file) {
             if let Some(o) = tools.status().offer {
                 offers.install(&o.version, agreed.lines().map(str::to_owned).collect());
             }
