@@ -59,6 +59,15 @@ pub enum Seen {
 pub struct Running {
     pub app: i32,
     pub tools: Tools,
+    /// When these were read, by the clock that stands still in a sleep. Before that, the look may have waited for the app for seconds, and
+    /// nobody knows whether they ran then.
+    pub read: Duration,
+}
+
+impl Running {
+    fn same(&self, other: &Running) -> bool {
+        self.app == other.app && self.tools == other.tools
+    }
 }
 
 /// The title and the process of each tool that has to be healthy.
@@ -80,11 +89,16 @@ pub fn look(
 ) -> Seen {
     let all = || {
         let before = tools()?;
+        let read = Time::now().awake;
         check()?;
         let now = tools()?;
         match changed(&before, &now) {
             Some(why) => Err(Seen::Bad(why)),
-            None => Ok(Running { app, tools: now }),
+            None => Ok(Running {
+                app,
+                tools: now,
+                read,
+            }),
         }
     };
     all().map_or_else(|other| other, Seen::Good)
@@ -129,13 +143,13 @@ impl Watch {
         }
     }
 
-    /// `from` and `to` are when this look began and ended. A run of good looks counts from the beginning of the first to the
+    /// `from` and `to` are when this look began and ended. A run of good looks counts from when the first one read the processes to the
     /// end of the last. It takes two at least: a single one that takes very long says nothing about the time in between.
     pub fn saw(&mut self, seen: Seen, from: Time, to: Time) -> Verdict {
         let so_far = to.awake.saturating_sub(self.began.awake);
         match &seen {
             Seen::Good(who) => match &mut self.good {
-                Some(g) if g.who == *who => g.looks += 1,
+                Some(g) if g.who.same(who) => g.looks += 1,
                 before => {
                     let why = before.as_ref().and_then(|g| {
                         if g.who.app != who.app {
@@ -148,7 +162,7 @@ impl Watch {
                     }
                     self.good = Some(Good {
                         who: who.clone(),
-                        since: from.awake,
+                        since: who.read.max(from.awake),
                         looks: 1,
                     });
                 }
@@ -214,7 +228,9 @@ mod tests {
 
     fn with(app: i32, floor: i32) -> Seen {
         let tools = tools(floor);
-        Seen::Good(Running { app, tools })
+        // As if they were read at once, when the look began.
+        let read = Duration::ZERO;
+        Seen::Good(Running { app, tools, read })
     }
 
     fn good(app: i32) -> Seen {
@@ -272,6 +288,63 @@ mod tests {
         assert_eq!(w.saw(with(7, 41), t(81), t(82)), Verdict::Healthy);
     }
 
+    /// A look waits for a busy app, and then finds a tool that was started just now. The next look comes before the tool crashes.
+    #[test]
+    fn the_wait_for_the_app_is_no_time_in_which_the_tools_ran() {
+        let t = |ms| Time {
+            awake: Duration::from_millis(ms),
+            all: Duration::from_millis(ms),
+        };
+        let seen = |read| {
+            let (app, tools) = (7, tools(40));
+            let read = Duration::from_millis(read);
+            Seen::Good(Running { app, tools, read })
+        };
+        let mut w = Watch::new(t(0), WHOLE, LIMIT);
+        assert_eq!(w.saw(seen(30_000), t(0), t(30_010)), Verdict::GoOn);
+        let next = w.saw(seen(31_010), t(31_010), t(31_020));
+        assert_eq!(next, Verdict::GoOn, "it is known for one second only");
+        // From when they were read, and not from the end of that look.
+        assert_eq!(w.saw(seen(59_000), t(59_000), t(59_999)), Verdict::GoOn);
+        let end = w.saw(seen(59_999), t(59_999), t(60_000));
+        assert_eq!(end, Verdict::Healthy);
+
+        // The Mac sleeps for an hour in the first good look. Only the time awake counts, also here.
+        let slept = |awake| Time {
+            awake: Duration::from_millis(awake),
+            all: Duration::from_millis(awake + 3_600_000),
+        };
+        let mut w = Watch::new(t(0), WHOLE, LIMIT);
+        assert_eq!(w.saw(seen(5000), t(0), slept(6000)), Verdict::GoOn);
+        let before = w.saw(seen(34_998), slept(34_998), slept(34_999));
+        assert_eq!(before, Verdict::GoOn);
+        let end = w.saw(seen(35_000), slept(35_000), slept(35_000));
+        assert_eq!(end, Verdict::Healthy);
+
+        // The longest wait, and a look that ends after the limit: one more is enough.
+        let mut w = Watch::new(t(0), WHOLE, LIMIT);
+        assert_eq!(w.saw(seen(10_000), t(0), t(130_000)), Verdict::GoOn);
+        let end = w.saw(seen(131_000), t(131_000), t(132_000));
+        assert_eq!(end, Verdict::Healthy);
+        // First seen less than 30 seconds before the limit is too late, as ever.
+        let mut w = Watch::new(t(0), WHOLE, LIMIT);
+        assert_eq!(w.saw(seen(95_000), t(85_000), t(96_000)), Verdict::GoOn);
+        let end = w.saw(seen(119_000), t(119_000), t(120_000));
+        assert!(matches!(end, Verdict::Bad(_)));
+
+        let slow = Duration::from_millis(30);
+        let before = Time::now().awake;
+        let wait = || {
+            std::thread::sleep(slow);
+            Ok(tools(40))
+        };
+        let Seen::Good(who) = look(7, wait, || Ok(())) else {
+            panic!("not good");
+        };
+        assert!(who.read >= before + slow, "read before the app answered");
+        assert!(who.read + slow <= Time::now().awake, "read too late");
+    }
+
     #[test]
     fn a_first_look_longer_than_the_limit_gets_one_more_and_no_third() {
         let t = |s| Time {
@@ -302,7 +375,10 @@ mod tests {
     fn a_tool_that_ends_during_a_look_is_seen() {
         let run = std::cell::Cell::new(1);
         let now = || Ok(tools(run.get()));
-        assert_eq!(look(7, now, || Ok(())), with(7, 1));
+        let Seen::Good(who) = look(7, now, || Ok(())) else {
+            panic!("not good");
+        };
+        assert_eq!((who.app, who.tools), (7, tools(1)));
         let crash = || {
             run.set(2);
             Ok(())

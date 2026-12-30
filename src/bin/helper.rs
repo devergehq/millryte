@@ -276,7 +276,8 @@ fn limits() -> Limits {
             term: ms(4000),
             quiet: ms(3000),
             whole: ms(1500),
-            healthy: ms(5000),
+            // On a busy Mac the new app can take five seconds to answer.
+            healthy: ms(8000),
             between: ms(200),
             again: ms(300),
             by_hand: ms(15_000),
