@@ -560,7 +560,6 @@ mod tests {
         assert!(who.key(&shown, std::slice::from_ref(&shown)).is_err());
     }
 
-    /// Whoever would come back with a ticket would not be asked for a key again. This one keeps tickets and would like to.
     /// As a Mac with a cable and Wi-Fi in one network, of which the other one knows the second address.
     #[tokio::test]
     async fn a_mac_that_is_asked_at_its_second_address_is_connected() {
@@ -614,6 +613,7 @@ mod tests {
         panic!("it keeps the port");
     }
 
+    /// Whoever would come back with a ticket would not be asked for a key again. This one keeps tickets and would like to.
     #[tokio::test]
     async fn no_connection_is_taken_up_again() {
         let a = Key::generate();
