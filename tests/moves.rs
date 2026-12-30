@@ -473,6 +473,15 @@ impl Two {
         text.contains("\"over\"")
     }
 
+    /// What New has written down that Old said with `over`. **It writes that before it deletes a copy**, so the copy alone does not show it.
+    fn new_was_told(&self) -> Option<bool> {
+        let text = std::fs::read_to_string(keep::file(self.new.home())).unwrap();
+        let all: Value = serde_json::from_str(&text).unwrap();
+        let told = all["told"].as_array().unwrap();
+        let over = told.iter().find(|t| t["said"] == "over").unwrap();
+        over.get("undone").map(|is| is.as_bool().unwrap())
+    }
+
     /// Until it is over on both. Then neither runs any more. True if New has the records.
     fn move_them(&mut self) -> bool {
         self.new.starts(false);
@@ -768,6 +777,7 @@ fn a_whole_copy_stays_if_old_knows_nothing_of_the_move() {
     two.between = |old, _| std::fs::remove_file(old.home().join("moves.json")).unwrap();
     assert!(!two.move_them());
     assert!(two.old.kinds().is_empty());
+    assert_eq!(two.new_was_told(), None);
     assert_eq!(two.old.rows("floor"), Some(of("Old", "floor")));
     let at = copy(&two.new, "incoming");
     assert_eq!(rows(&at.join("floor/store.db")), of("Old", "floor"));
@@ -804,6 +814,7 @@ fn records_that_come_back_are_compared_with_the_copy() {
                 assert!(!two.move_them());
                 assert_eq!(two.old.kinds(), ["gives", "undone"]);
                 assert!(!two.old.last_fits());
+                assert_eq!(two.new_was_told(), Some(false));
                 assert!(!two.old.home().join("outgoing").exists());
                 for t in TOOLS {
                     let want = (t != UNUSED).then(|| of("Old", t));
