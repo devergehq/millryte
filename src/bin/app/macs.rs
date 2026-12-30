@@ -15,6 +15,9 @@ pub enum Click {
     Approve(u64, Question),
     Refuse(u64),
     Remove(String, Question),
+    /// An approved Mac may sign off, or no longer.
+    LetSignOff(Entered, Question),
+    StopSignOff(Entered),
     /// Asks for the name, beginning with this one.
     Join(String),
     /// The number that was on the screen.
@@ -28,19 +31,32 @@ pub enum Click {
     AllowNetwork,
 }
 
+/// One entry of the list of approved Macs, as it was on the screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entered {
+    pub id: String,
+    /// Joined again, the same Mac has another entry.
+    pub approval: u64,
+    /// As the menu calls it.
+    pub name: String,
+}
+
 impl Click {
     /// What the user is asked before it does anything. Every click is named here, so that nobody forgets a new one.
     pub fn asks(&self) -> Option<&Question> {
         match self {
-            Click::Approve(_, q) | Click::Remove(_, q) | Click::Same(_, q) | Click::Leave(q) => {
-                Some(q)
-            }
+            Click::Approve(_, q)
+            | Click::Remove(_, q)
+            | Click::LetSignOff(_, q)
+            | Click::Same(_, q)
+            | Click::Leave(q) => Some(q),
             // This one asks for a name, and lets nobody in by itself.
             Click::Join(_) => None,
             // Say no, take something back, or only show something.
             Click::Refuse(_)
             | Click::NotSame(_)
             | Click::StopLetting
+            | Click::StopSignOff(_)
             | Click::StopJoining
             | Click::Seen
             | Click::AllowNetwork => None,
@@ -93,6 +109,11 @@ pub fn to_compare(name: &str, number: &str) -> Question {
         ),
         "Same Number",
     )
+}
+
+pub fn to_let_sign_off(name: &str) -> Question {
+    let (title, text) = words::to_let_sign_off(name);
+    question(title, &text, words::LETS_SIGN_OFF)
 }
 
 fn asking(a: &Asking) -> Entry {
@@ -246,7 +267,21 @@ fn approved(m: &Approved, all: &[Approved]) -> Entry {
         "Remove",
     );
     let remove = click("Remove…", Click::Remove(m.id.clone(), q));
-    under((name, words::approved(m)), mark, vec![remove]).id(&m.id)
+    let entered = Entered {
+        id: m.id.clone(),
+        approval: m.approval,
+        name: name.clone(),
+    };
+    // Off is quick, and can be taken back.
+    let switch = if m.sign_off {
+        click(words::STOP_SIGN_OFF, Click::StopSignOff(entered))
+    } else {
+        let q = to_let_sign_off(&name);
+        click(words::LET_SIGN_OFF, Click::LetSignOff(entered, q))
+    };
+    let mut can = rows(words::sign_off_means(m.sign_off));
+    can.extend([line(), switch.id("sign-off"), remove]);
+    under((name, words::approved(m)), mark, can).id(&m.id)
 }
 
 /// This Mac's own records are not all set aside.
@@ -423,6 +458,23 @@ pub fn examples() -> Vec<(&'static str, Option<LinkStatus>)> {
                     mac("Laptop", true, None),
                     mac("Mini", false, None),
                     mac("Old Mac", false, Some(Update::Other)),
+                ],
+                ..s()
+            }),
+        ),
+        (
+            "may-sign-off",
+            Some(LinkStatus {
+                listens: true,
+                macs: vec![
+                    Approved {
+                        sign_off: true,
+                        ..mac("Laptop", true, None)
+                    },
+                    Approved {
+                        sign_off: true,
+                        ..mac("Mini", false, None)
+                    },
                 ],
                 ..s()
             }),
@@ -612,6 +664,7 @@ mod tests {
                 let (what, yes) = match &c {
                     Click::Approve(..) => ("approve", Some("Approve")),
                     Click::Remove(..) => ("remove", Some("Remove")),
+                    Click::LetSignOff(..) => ("let sign off", Some("Let It Sign Off")),
                     Click::Same(..) => ("same", Some("Same Number")),
                     Click::Leave(_) => ("leave", Some("Leave")),
                     _ => ("else", None),
@@ -620,7 +673,7 @@ mod tests {
                 assert_eq!(c.asks().map(|q| q.yes), yes, "{name}: {c:?}");
             }
         }
-        assert_eq!(seen.len(), 5, "{seen:?}");
+        assert_eq!(seen.len(), 6, "{seen:?}");
     }
 
     #[test]
@@ -808,6 +861,66 @@ mod tests {
     }
 
     #[test]
+    fn each_mac_says_whether_it_may_sign_off_and_offers_the_other() {
+        let shown = |name: &str| {
+            let e = entries(of(name).as_ref()).unwrap();
+            let its = |e: &Entry| (e.label.clone(), e.below.clone(), e.children.clone());
+            e.children.iter().take(2).map(its).collect::<Vec<_>>()
+        };
+        let labels = |e: &[Entry]| e.iter().map(|e| e.label.clone()).collect::<Vec<_>>();
+        let off = shown("macs");
+        assert_eq!(off[0].1, "Connected. May not sign off");
+        assert_eq!(off[1].1, "Not connected. May not sign off");
+        assert!(labels(&off[0].2).contains(&words::LET_SIGN_OFF.to_owned()));
+        assert!(!labels(&off[0].2).contains(&words::STOP_SIGN_OFF.to_owned()));
+        let on = shown("may-sign-off");
+        assert_eq!(on[0].1, "Connected. May sign off");
+        // Easy to find for one that left while this Mac could not be reached.
+        assert_eq!(on[1].1, "Not connected. May sign off");
+        assert!(!labels(&on[0].2).contains(&words::LET_SIGN_OFF.to_owned()));
+        assert!(labels(&on[0].2).contains(&words::STOP_SIGN_OFF.to_owned()));
+        // Nothing of the longer texts is cut off, and `millryte status` says the same.
+        for (e, may) in [(&off[0], false), (&on[0], true)] {
+            let all = labels(&e.2).join(" ");
+            assert!(all.contains(words::sign_off_means(may)), "{all}");
+        }
+        let said = words::lines(&of("may-sign-off").unwrap()).join(" ");
+        assert!(said.contains("Laptop: Connected. May sign off"), "{said}");
+    }
+
+    #[test]
+    fn the_question_about_signing_off_names_the_one_mac_that_was_clicked() {
+        let mut l = of("macs").unwrap();
+        l.macs.truncate(2);
+        for (m, (id, approval)) in l
+            .macs
+            .iter_mut()
+            .zip([("3f9a11c25e", 3), ("80aa11c25e", 4)])
+        {
+            (m.id, m.approval, m.name) = (id.into(), approval, "Laptop".into());
+        }
+        let all: Vec<_> = clicks(Some(&l))
+            .into_iter()
+            .filter_map(|c| match c {
+                Click::LetSignOff(e, q) => Some((e, q)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!((all[0].0.approval, all[1].0.approval, all.len()), (3, 4, 2));
+        for (e, q) in all {
+            let name = format!("Laptop (key {})", &e.id[..8]);
+            assert_eq!(
+                (&e.name, &q.title),
+                (&name, &format!("Let {name} sign off?"))
+            );
+            assert!(q
+                .text
+                .contains(&format!("on the pages on {name} then counts")));
+            assert_eq!(q.buttons()[0], ("Not Now", crate::layout::RETURN));
+        }
+    }
+
+    #[test]
     fn with_the_port_taken_it_does_not_say_that_it_listens() {
         let mut l = of("letting").unwrap();
         l.port_taken = true;
@@ -839,6 +952,7 @@ mod tests {
             let says = match name {
                 "joined" => "Joined to Studio",
                 "adding" => "Adding Laptop",
+                "may-sign-off" => "Not connected. May sign off",
                 "waiting-for-approval" => "Waiting for approval on Studio",
                 "cannot-reach" => "Cannot reach Studio",
                 "removed" => "Studio has removed this Mac",

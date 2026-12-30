@@ -845,6 +845,25 @@ mod tests {
     }
 
     #[test]
+    fn the_switch_to_sign_off_stays_the_same_item_when_only_its_words_change() {
+        for may in [false, true] {
+            let mut old = example("macs").unwrap();
+            old.macs.truncate(1);
+            old.macs[0].sign_off = may;
+            let mut new = old.clone();
+            new.macs[0].sign_off = !may;
+            let id = old.macs[0].id.clone();
+            let (before, after) = changes(Some(old), Some(new));
+            let (a, b) = (with_id(&before, "sign-off"), with_id(&after, "sign-off"));
+            assert_ne!(a.shows.label, b.shows.label);
+            assert_eq!(a.number, b.number);
+            // And so does what stands below it.
+            let remove = |m: &[Item]| number(&with_id(m, &id).submenu, "Remove…").unwrap();
+            assert_eq!(remove(&before), remove(&after));
+        }
+    }
+
+    #[test]
     fn who_asks_keeps_the_item_when_another_request_goes() {
         let mut old = example("asking").unwrap();
         // Told apart by the ticket alone.

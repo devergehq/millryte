@@ -553,10 +553,11 @@ The joined Mac looks at its own copy of the list first, to save a trip and to gi
 
 **The object can only take rights away.** A tool must hold to this:
 
-- **`sign_off:true` gives nothing.** A page change still needs that page's own sign-in, and the rulebook its passphrase. No command and no agent
+- **`sign_off:true` gives nothing that an agent on the Mac with the records could not do.** A page change still needs that page's own sign-in, and the rulebook its passphrase. No command and no agent
   tool signs off, whatever the object says. To a command it is the right of the moment just before it starts, which can be some milliseconds old. Only a
-  change on a page is looked at in one step with its start. One command acts on it at all: `review-desk post`, which chooses by it whether a go-ahead gets the
-  weaker label, and never approves anything.
+  change on a page is looked at in one step with its start. Only posting a review acts on it at all, by `review-desk post` or by the tool `review_post`.
+  Without the right, a review of the user's own pull request does not go out without an approval. And the command chooses by it whether a go-ahead gets
+  the weaker label. Neither ever approves anything.
 - **`here:false` with `sign_off` false or missing refuses** every page change that is marked `sign-off`, with `403` and a text that says where
   the right is switched on. The tool refuses this too, not only Millryte. The page shows the same instead of its button.
 
@@ -567,12 +568,15 @@ make it. This is so, and it is acceptable:
 | Such a program could | Is that more than it can do without? |
 |---|---|
 | Leave the header out | No. It is then a program on this Mac, as today, and every change needs the sign-in |
-| Say `sign_off:true` | No. It gives nothing |
+| Say `sign_off:true` | No. It gives nothing that a program on this Mac could not do |
 | Say that it is another Mac | It can put that Mac's name on what it writes, and do what only the owner may: release a review that this Mac took. Today it can write under another session's name in the same way, by its folder or `FLOOR_AGENT` |
 
 A secret from Millryte at a tool's start would close it for the header only. Every agent runs as the user, so it could read or
 borrow what a command is given. **So the name of a Mac prevents mix-ups between programs that follow the agreement.** What protects the user's
 decisions is the sign-in and the passphrase. Over the link it is different: there the Mac is proved by its key.
+
+**Only the user gives the right to sign off**, in the menu of the Mac with the records, for one approval of one Mac. No command, no request to the app, no line over the link and no
+page changes it. Taken away, it is gone for everything that the tool has not got yet. A change that the tool already has runs to its end, and counts.
 
 *Example.* A changed Millryte on the laptop sends `floor serve`, which is not on the list. The answer is `not_allowed`, and no tool was started.
 
@@ -1473,7 +1477,7 @@ The 45 seconds for an agent tool are not among them. They come from [the MCP pro
 
 ## Limits
 
-- **Agents run as the user, on every Mac.** An agent on a joined Mac can do there what an agent on the Mac with the records can do with these commands, except sign off. It can
+- **Agents run as the user, on every Mac.** An agent on a joined Mac can do there what an agent on the Mac with the records can do with these commands, except sign off while that Mac may not. It can
   say a wrong project or session, as today. It cannot say a wrong Mac.
 - **A joined Mac that is lost or taken over** can use the lists until it is removed. Removing it holds from the next call on. A call that was already noted runs to its end.
 - **Joining means trusting the Mac with the records.** The texts of its introductions, the descriptions of its agent tools and all outputs reach the agents on the joined Mac as they are. Whoever controls that Mac can tell those agents

@@ -297,6 +297,9 @@ Its menu has one entry more, "Other Macs", to begin.
   list shows the first eight characters of the key behind each of the two names.
 - **Outside those minutes an unknown key gets nothing**, not even a question on the screen.
 - Nothing but the menu can change any of this. The app's socket and `millryte` only show it.
+- **An approved Mac may not sign off until the user allows it**, under Other Macs and its name. That asks first, and is for the one entry that was
+  clicked: joined again, the Mac has a new one, and may not. It counts once it is saved. "Stop Letting It Sign Off" asks nothing and counts at once.
+  If that cannot be saved, the app keeps trying and says so. The right stays over restarts and updates, and goes when the Mac leaves, is removed or joins again.
 - **A click that lets a Mac in or takes one away opens a window first**, which keeps the number it was opened for. The rows of an open menu
   change each second, so a click there could be meant for another Mac. If the request is over by the time of the answer, the window says so.
   If the other Mac was approved just before a "no", it says that instead, and where to take it off the list.
