@@ -813,6 +813,7 @@ mod tests {
         let start = |name: &'static str, port: u16| {
             let dir = tempfile::tempdir().unwrap();
             let link = Link::start(With {
+                moving: None,
                 own: None,
                 home: dir.path().into(),
                 real: false,
