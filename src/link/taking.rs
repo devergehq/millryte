@@ -317,7 +317,7 @@ impl Mover {
             let sha256 = line.sha256.clone().unwrap_or_default();
             let names: Vec<_> = places.iter().map(|p| p.tool.as_str()).collect();
             let list = List::read(&at.join("list.json"), (&line.id, &copy), &sha256, &names);
-            let list = list.map_err(|_| words::MOVE_COPY_GONE)?;
+            let list = list.map_err(|_| words::MOVE_LIST_GONE)?;
             let any_placed = ways.contains(&old::Arrives::Is);
             let calls = at.join(moving::CALLS).join("calls.db");
             // Once a folder is in its place, the calls are in, and their copy is of no use any more.

@@ -92,6 +92,13 @@ pub const MOVE_LIST_TOO_LONG: &str =
 pub const MOVE_UNSURE: &str =
     "It is not known yet whether the last step of the move is saved. Nobody uses the records now. Millryte looks again every second";
 pub const MOVE_NO_ANSWER: &str = "The other Mac did not answer in time";
+/// After an error on the way back, as long as somebody goes on with it.
+pub const MOVE_NOT_BACK: &str =
+    "The records could not be put back yet. Nobody uses them now. Millryte tries again by itself";
+pub const MOVE_NOT_CHECKED: &str = "The other Mac did not say in time that its copy is whole";
+/// The folders can be fetched again only with the list.
+pub const MOVE_LIST_GONE: &str =
+    "The list of the copy cannot be read on this Mac, so nothing is fetched again. The other Mac keeps the records in its archive until this is done. Delete nothing there";
 pub const MOVE_NO_COPY: &str = "The other Mac does not have the copy any more";
 pub const MOVE_CHANGED: &str = "Another program has written to the records meanwhile";
 pub const MOVE_COPY_GONE: &str =

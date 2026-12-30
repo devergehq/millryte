@@ -55,6 +55,8 @@ pub(super) struct Now {
     pub ended: bool,
     /// What the user has to know about a move that goes on.
     pub why: Option<String>,
+    /// Old: why a move did not go on, until the user has heard how it ended.
+    pub went_wrong: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +90,7 @@ impl Now {
             incomplete: false,
             ended: false,
             why: None,
+            went_wrong: None,
         }
     }
 
@@ -486,7 +489,16 @@ impl Mover {
             let writes = || keep::writing().once_more(&i.with.home).is_ok();
             let sure = none || self.sure.load(SeqCst) || writes();
             self.sure.store(sure, SeqCst);
-            let over = sure && self.once(&i);
+            let mut over = sure && self.once(&i);
+            {
+                let mut s = i.lock();
+                if s.steps.gives.is_none() && s.steps.went_wrong.is_some() {
+                    s.says_how_it_ended();
+                    i.settle(&mut s);
+                    // `mac.json` follows a moment later, and then it is said again.
+                    over &= s.steps.went_wrong.is_none();
+                }
+            }
             drop(i);
             if over {
                 return;
@@ -668,7 +680,8 @@ impl Mover {
                             return Next::Nothing;
                         }
                         Some(Word::Unknown) => {
-                            i.lock().phase(id, Phase::Ends(words::MOVE_NO_COPY.into()));
+                            i.lock()
+                                .phase(id, Phase::Ends(words::MOVE_NOT_CHECKED.into()));
                             return Next::Nothing;
                         }
                         Some(_) => {
@@ -1700,6 +1713,50 @@ mod tests {
             link.0.line(&mut s, l).unwrap();
         }
         assert!(matches!(says(&link), Word::Done(_)));
+        link.shut_down();
+    }
+
+    #[test]
+    fn the_user_hears_that_this_mac_has_the_records_only_once_it_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = moved(dir.path(), &["gives"]);
+        let m = Mover::new(&link.handle(), Box::new(Holds(dir.path().into())));
+        m.sure.store(true, SeqCst);
+        let says = |link: &Link| {
+            let mut s = link.0.lock();
+            s.says_how_it_ended();
+            s.wrong.clone().unwrap_or_default()
+        };
+        link.0.lock().steps.went_wrong = Some("The reason".into());
+        assert_eq!(says(&link), format!("{}.", words::MOVE_NOT_BACK));
+        {
+            let mut s = link.0.lock();
+            let l = s.moves.last().unwrap().clone();
+            s.steps.unsure = Some(l);
+            s.says_how_it_ended();
+            let wrong = s.wrong.clone();
+            assert_eq!(wrong, Some(format!("{}.", words::MOVE_UNSURE)));
+            s.steps.unsure = None;
+        }
+        m.starts();
+        let end = words::move_ended("The reason");
+        becomes("it is not said once they are back", || {
+            link.0.lock().wrong.as_ref() == Some(&end)
+        });
+        assert_eq!(link.0.lock().role(), Role::Records);
+        link.shut_down();
+        // The line is there after all, so the move goes on. What somebody else has said stays.
+        let dir = tempfile::tempdir().unwrap();
+        let link = moved(dir.path(), &["gives", "given"]);
+        for (was, is) in [
+            (format!("{}.", words::MOVE_UNSURE), ""),
+            ("Another thing.".into(), "Another thing."),
+        ] {
+            let mut s = link.0.lock();
+            (s.steps.went_wrong, s.wrong) = (Some("The reason".into()), Some(was));
+            drop(s);
+            assert_eq!(says(&link), is);
+        }
         link.shut_down();
     }
 

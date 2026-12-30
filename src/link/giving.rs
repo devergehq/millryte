@@ -115,6 +115,32 @@ impl State {
 }
 
 impl State {
+    /// For the user, after a move that did not go on. **"This Mac uses them as before" only once it does**: until then whoever goes on with it
+    /// says it again, whenever that has come further.
+    pub(super) fn says_how_it_ended(&mut self) {
+        let Some(why) = self.steps.went_wrong.clone() else {
+            return;
+        };
+        let last = self.moves.last().map(|l| l.kind);
+        let wait = [words::MOVE_UNSURE, words::MOVE_NOT_BACK].map(|w| format!("{w}."));
+        let [unsure, not_back] = wait.clone();
+        self.wrong = match last {
+            _ if self.steps.unsure.is_some() => Some(unsure),
+            Some(Kind::Gives) => Some(not_back),
+            // It goes on after all.
+            Some(Kind::Given | Kind::Done) => {
+                self.steps.went_wrong = None;
+                self.wrong.take().filter(|w| !wait.contains(w))
+            }
+            // The line is there, and `mac.json` does not say it yet.
+            _ if self.is_joined() => Some(not_back),
+            _ => {
+                self.steps.went_wrong = None;
+                Some(words::move_ended(&why))
+            }
+        };
+    }
+
     /// The line `gives`, if Old may go back from it now. **As long as it is not known whether `given` is there, it counts as there**: New can hear
     /// it a moment later.
     fn goes_back(&self) -> Result<Option<Line>, String> {
@@ -179,7 +205,8 @@ impl Mover {
         s.steps.gives = None;
         if let Err(why) = &done {
             crate::tell!("millryte: the records stay on this Mac: {why}");
-            s.wrong = Some(words::move_ended(why));
+            s.steps.went_wrong = Some(why.clone());
+            s.says_how_it_ended();
         }
         i.settle(&mut s);
         drop(s);
