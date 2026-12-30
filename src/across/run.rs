@@ -620,7 +620,9 @@ pub(super) fn room_for_files() {
         l.rlim_cur = FILES.min(l.rlim_max);
         if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) } != 0 {
             let e = std::io::Error::last_os_error();
-            crate::tell!("This app may not open more files: {e}. Few calls can run at once.");
+            crate::tell!(
+                "millryte: This app may not open more files: {e}. Few calls can run at once."
+            );
         }
     }
 }
@@ -629,7 +631,7 @@ pub(super) fn room_for_files() {
 fn end_what_is_left(tools: &BTreeMap<String, Tool>, calls: &Calls) -> Option<Vec<Process>> {
     let known = calls.left().inspect_err(|e| {
         crate::tell!(
-            "What was left running is not known: {e}. No command from another Mac can wait."
+            "millryte: What was left running is not known: {e}. No command from another Mac can wait."
         );
     });
     let all = known.ok()?;
@@ -647,12 +649,15 @@ fn end_what_is_left(tools: &BTreeMap<String, Tool>, calls: &Calls) -> Option<Vec
     let left = left::end(wait.map(|(p, _)| p).collect(), TO_END);
     for p in noted.iter().filter(|p| !p.runs()) {
         if let Err(e) = calls.gone(p) {
-            crate::tell!("The end of {} cannot be written down: {e}", p.program);
+            crate::tell!(
+                "millryte: The end of {} cannot be written down: {e}",
+                p.program
+            );
         }
     }
     for p in &left {
         crate::tell!(
-            "{} (pid {}) is from before this start, and cannot be ended. No command from another Mac can wait until it is gone.",
+            "millryte: {} (pid {}) is from before this start, and cannot be ended. No command from another Mac can wait until it is gone.",
             p.program, p.pid
         );
     }
