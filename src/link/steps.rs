@@ -1097,6 +1097,7 @@ impl Mover {
 
 #[cfg(test)]
 mod tests {
+    use super::super::clock;
     use super::super::keep::{Promised, Role};
     use super::super::tests::{has_moved, moved, quiet_link, quiet_link_with};
     use super::*;
@@ -1116,9 +1117,20 @@ mod tests {
         link
     }
 
-    fn silent(link: &Link) {
-        let mut s = link.0.lock();
-        s.steps.heard = super::super::now().saturating_sub(SILENT);
+    fn silent(_: &Link) {
+        clock::AHEAD.set(clock::AHEAD.get() + SILENT);
+    }
+
+    /// The clock of a Mac begins at 0 when it starts.
+    #[test]
+    fn the_silence_is_as_long_on_a_mac_that_has_just_started() {
+        clock::STARTED.set(Some(Duration::from_secs(5)));
+        let dir = tempfile::tempdir().unwrap();
+        let link = coming(dir.path());
+        assert!(!link.can_give_up());
+        silent(&link);
+        assert!(link.can_give_up());
+        link.shut_down();
     }
 
     fn promises(link: &Link) {

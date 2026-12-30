@@ -787,9 +787,26 @@ struct Inner {
 #[derive(Clone)]
 pub struct Link(Arc<Inner>);
 
-/// Goes on while the Mac sleeps.
+/// Goes on while the Mac sleeps. **It counts from the start of the Mac**, so it can be less than any limit here.
+#[cfg(not(test))]
 fn now() -> Duration {
     Time::now().all
+}
+#[cfg(test)]
+use clock::now;
+
+/// A test sets it forward, for its own thread. Setting back when something was is not the same: a Mac can have run for a minute only.
+#[cfg(test)]
+mod clock {
+    use super::{Duration, Time};
+    use std::cell::Cell;
+
+    thread_local!(pub static AHEAD: Cell<Duration> = const { Cell::new(Duration::ZERO) });
+    thread_local!(pub static STARTED: Cell<Option<Duration>> = const { Cell::new(None) });
+
+    pub fn now() -> Duration {
+        STARTED.get().unwrap_or_else(|| Time::now().all) + AHEAD.get()
+    }
 }
 
 impl Link {
