@@ -162,7 +162,17 @@ impl Inner {
         if let Some(line) = s.steps.unsure.clone() {
             let (home, known) = (&self.with.home, s.moves.clone());
             match self.on_disk(s, || keep::writing().make_sure(home, &known, &line)) {
-                Ok(Some(now)) => s.moves = now,
+                Ok(Some(now)) => {
+                    s.moves = now;
+                    // What came after the line when it was written, and was left out: the copy does not come any more.
+                    let ends = |c: &Copy| {
+                        let l = s.moves.of(&c.id);
+                        l.is_some_and(|l| matches!(l.kind, Kind::Takes | Kind::GaveUp))
+                    };
+                    if s.steps.comes.as_ref().is_some_and(ends) {
+                        (s.steps.comes, s.steps.lost) = (None, None);
+                    }
+                }
                 Ok(None) => {}
                 Err(_) => return false,
             }
@@ -478,10 +488,18 @@ impl Mover {
                 return;
             }
             let until = std::time::Instant::now() + RETRY;
+            let mut unsure = false;
             while std::time::Instant::now() < until && !self.now.swap(false, SeqCst) {
-                if self.inner().map_or(true, |i| i.quits.load(SeqCst)) {
+                let Ok(i) = self.inner() else { return };
+                if i.quits.load(SeqCst) {
                     return;
                 }
+                // At once when it is known, because nobody has the records until then.
+                let was = std::mem::replace(&mut unsure, i.lock().steps.unsure.is_some());
+                if was && !unsure {
+                    break;
+                }
+                drop(i);
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -496,6 +514,10 @@ impl Mover {
             let s = i.lock();
             if s.steps.gives.is_some() {
                 return true;
+            }
+            // Every second somebody looks whether the line is there. What follows from it is done here.
+            if s.steps.unsure.is_some() {
+                return false;
             }
             s.moves.last().cloned()
         };
@@ -701,6 +723,8 @@ impl Mover {
                 i.lock().steps.why = said_wrong(&there.tools);
                 if let Err(e) = self.done(i, &l.id) {
                     crate::tell!("millryte: the end of a move is not written yet: {e}");
+                    // It can be there all the same, and is known a second later.
+                    self.starts();
                     return Next::Nothing;
                 }
                 self.starts();
@@ -1246,6 +1270,7 @@ mod tests {
         drop(s);
         assert_eq!(last_kind(&link), Some(Kind::GaveUp));
         assert!(moves::is_there(dir.path()).unwrap());
+        link.leave().unwrap();
         link.shut_down();
     }
 
@@ -1556,6 +1581,63 @@ mod tests {
             assert_eq!(kinds(&link), ["gives", "given"], "{known}");
             link.shut_down();
         }
+    }
+
+    /// Without a new start of the app. Nobody has the records until then.
+    #[test]
+    fn somebody_goes_on_with_a_line_that_is_known_only_later() {
+        // Old goes back, New has to say that it takes them, and Old deletes what a move leaves.
+        for (kinds_before, kind) in [
+            (&["gives"][..], Kind::Undone),
+            (&["joined"], Kind::Gives),
+            (&["gives", "given"], Kind::Done),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let link = moved(dir.path(), kinds_before);
+            let sent = dir.path().join("outgoing/c1");
+            std::fs::create_dir_all(&sent).unwrap();
+            let m = Mover::new(&link.handle(), Box::new(Holds(dir.path().into())));
+            m.sure.store(true, SeqCst);
+            writes(&link, kind, true);
+            // What each of them does after an error.
+            m.starts();
+            becomes("nobody goes on with it", || !sent.exists());
+            let last = kinds(&link).pop().unwrap();
+            let want = match kind {
+                Kind::Done => "done",
+                _ => "undone",
+            };
+            assert_eq!(last, want);
+            link.shut_down();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let link = coming(dir.path());
+        let m = Mover::new(&link.handle(), Box::new(Holds(dir.path().into())));
+        m.sure.store(true, SeqCst);
+        {
+            let mut s = link.0.lock();
+            let mut l = s.moves.last().unwrap().clone();
+            (l.kind, l.id) = (Kind::Takes, "d".repeat(32));
+            keep::fails::NEXT.set(true);
+            assert!(link.0.line(&mut s, l).is_err());
+        }
+        m.starts();
+        // As far as these hands go.
+        becomes("New does not go on to take them", || {
+            let s = link.0.lock();
+            let named = s
+                .book()
+                .unwrap()
+                .line()
+                .unwrap()
+                .is_some_and(|l| l.kind == Kind::Takes);
+            named && s.steps.why.as_deref() == Some("not in this test")
+        });
+        assert!(
+            link.0.lock().steps.comes.is_none(),
+            "it holds this Mac until the next start"
+        );
+        link.shut_down();
     }
 
     #[test]
