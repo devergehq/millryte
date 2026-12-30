@@ -1621,7 +1621,7 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let link = moved(dir.path(), kinds_before);
-            let sent = dir.path().join("outgoing/c1");
+            let sent = dir.path().join("outgoing/another");
             std::fs::create_dir_all(&sent).unwrap();
             let m = Mover::new(&link.handle(), Box::new(Holds(dir.path().into())));
             m.sure.store(true, SeqCst);
