@@ -29,14 +29,14 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// The most that one exchange brings, of a file or of the list. Part 1 has the same limit.
-const PIECE: u64 = 64 << 20;
+/// The most that one exchange brings: of a file, of the list, or of what New found. Part 1 has the same limit.
+pub(crate) const PIECE: u64 = 64 << 20;
 /// More than any disk has. Below it, no sum of sizes runs over.
 const MOST: u64 = 1 << 60;
 /// Files and folders of one copy, together. **Chosen, not measured.** Old looks at it, too, before it offers a copy.
 const MANY: usize = 100_000;
 /// If nothing arrives for so long, New asks again.
-const STILL: Duration = Duration::from_secs(30);
+pub(crate) const STILL: Duration = Duration::from_secs(30);
 /// The folder in a copy for files that are not whole yet, each named by its SHA-256. No tool has this name, so whoever looks at the records
 /// in the copy never sees one.
 const PARTS: &str = ".parts";
@@ -92,7 +92,7 @@ fn too_large() -> Stop {
 }
 
 /// The link gives no stream. Only `Unavailable` can be over by itself: the other Mac sleeps, or too much is on its way.
-fn no_stream(no: Refused) -> Stop {
+pub(crate) fn no_stream(no: Refused) -> Stop {
     match no.code {
         Code::Unavailable => cut(no.text),
         code => Stop::Refused {
@@ -466,8 +466,118 @@ fn lock(folder: File, at: &Path) -> Result<Held> {
     }
 }
 
+/// The list of a copy on New, and beside it what was offered.
+const LIST: &str = "list.json";
+const OFFERED: &str = "offer.json";
+
+/// What New has written down about a copy that it was offered, in the folder of that copy. **It says nothing about what has arrived.**
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offered {
+    /// The move.
+    pub id: String,
+    pub copy: String,
+    pub trial: bool,
+    /// Of the list.
+    pub sha256: String,
+}
+
+impl Offered {
+    /// The list that belongs to it, from the disk.
+    pub fn list(&self, at: &Path, tools: &[&str]) -> Result<List> {
+        List::read(&at.join(LIST), (&self.id, &self.copy), &self.sha256, tools)
+    }
+}
+
+/// `None`: nothing is written there, or it is damaged. **Then the copy counts as the trial's**, and nobody takes over with it. That is never a
+/// reason to delete it: it can be the only one. An error means that it cannot be read just now, so nobody knows.
+pub fn offered(at: &Path) -> std::io::Result<Option<Offered>> {
+    let mut text = vec![];
+    let file = match open_plain(OpenOptions::new().read(true), &at.join(OFFERED)) {
+        Ok(file) => file,
+        Err(e) => {
+            return match e.raw_os_error() {
+                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => Ok(None),
+                _ => Err(e),
+            }
+        }
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    file.take(LINE as u64).read_to_end(&mut text)?;
+    let said = serde_json::from_slice::<Offered>(&text).ok();
+    // Not that of another copy, should somebody have moved the folder.
+    Ok(said.filter(|o| at.file_name().is_some_and(|name| name == o.copy.as_str())))
+}
+
+/// Writes down on New what was offered: the list first, and what it is last. Both are on the disk when this returns.
+///
+/// **The same offer can come again while its files are being fetched.** Then all of it is there already, and nothing is touched or waited for.
+pub fn note(home: &Path, list: &List, trial: bool) -> Result<()> {
+    let at = list.folder(home);
+    let new = Offered {
+        id: list.sent.id.clone(),
+        copy: list.sent.copy.clone(),
+        trial,
+        sha256: list.sha256().map_err(disk)?,
+    };
+    if let Some(was) = offered(&at).map_err(disk)? {
+        if was != new {
+            return Err(malformed("This copy was offered before as another one"));
+        }
+        if is_list(&at, &new.sha256) {
+            return Ok(());
+        }
+    }
+    for folder in [home.join("incoming"), at.clone()] {
+        if there(&folder).map_err(disk)?.is_some_and(|m| !m.is_dir()) {
+            let folder = shown(&folder.to_string_lossy());
+            return Err(disk(format!("{folder} is not a folder")));
+        }
+    }
+    store::folder(&at).map_err(disk)?;
+    let _held = hold(&at)?;
+    let text = serde_json::to_vec(&new).map_err(disk)?;
+    write_whole(&at, LIST, &list.text).map_err(disk)?;
+    write_whole(&at, OFFERED, &text).map_err(disk)
+}
+
+fn is_list(at: &Path, sum: &str) -> bool {
+    let at = at.join(LIST);
+    matches!(length(&at), Ok(Some(_))) && sha256(&at).is_ok_and(|s| s == sum)
+}
+
+/// All of it or nothing, and on the disk.
+fn write_whole(folder: &Path, name: &str, text: &[u8]) -> std::io::Result<()> {
+    let new = folder.join(format!("{name}.new"));
+    // Left by an app that was killed.
+    remove(&new)?;
+    let mut file = open_plain(OpenOptions::new().write(true).create_new(true), &new)?;
+    file.write_all(text)?;
+    file.sync_all()?;
+    std::fs::rename(&new, folder.join(name))?;
+    File::open(folder)?.sync_all()
+}
+
+/// The other copies of this move on New, for `Fetching::begin`. One that cannot be read is left out: its files are fetched again.
+pub fn earlier(home: &Path, of: &Offered) -> Vec<PathBuf> {
+    let all = std::fs::read_dir(home.join("incoming"));
+    let all = all.into_iter().flatten().flatten().map(|e| e.path());
+    all.filter(|at| {
+        let other = offered(at).ok().flatten();
+        other.is_some_and(|o| o.id == of.id && o.copy != of.copy)
+    })
+    .collect()
+}
+
+/// Whether a file of the list belongs to one of these tools. `None`: to all of the copy.
+fn wanted(only: Option<&[String]>, name: &str) -> bool {
+    let tool = name.split('/').next().unwrap_or_default();
+    only.is_none_or(|tools| tools.iter().any(|t| t == tool))
+}
+
 /// Asks the disk whether each name of the list is one of its own there: makes them all in `at`, empty, and deletes them again.
-fn different(list: &List, at: &Path) -> Result<()> {
+fn different(list: &List, only: Option<&[String]>, at: &Path) -> Result<()> {
     // From an app that was killed.
     remove(at).map_err(disk)?;
     // `List::new` has compared these as the disk does.
@@ -476,7 +586,7 @@ fn different(list: &List, at: &Path) -> Result<()> {
     }
     store::folder(at).map_err(disk)?;
     let mut folders = HashSet::new();
-    for (name, _) in &list.files {
+    for (name, _) in list.files.iter().filter(|(name, _)| wanted(only, name)) {
         let new = |made: std::io::Result<()>| match made {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(one_for_macos(name)),
             made => made.map_err(disk),
@@ -501,6 +611,8 @@ pub struct Fetching<'a> {
     list: &'a List,
     at: PathBuf,
     earlier: &'a [PathBuf],
+    /// Only the files of these tools.
+    only: Option<&'a [String]>,
     /// The files before this one are in their places.
     next: usize,
     /// Those files, by their numbers on the disk.
@@ -537,18 +649,33 @@ impl<'a> Fetching<'a> {
     ///
     /// From here on the copy does not count as checked. It is held until this ends, see `hold`.
     pub fn begin(home: &Path, list: &'a List, earlier: &'a [PathBuf]) -> Result<Fetching<'a>> {
-        Fetching::with(home, list, earlier, PIECE, &|_| Ok(()))
+        Fetching::with(home, list, (earlier, None), PIECE, &|_| Ok(()))
+    }
+
+    /// Fetches only the folders of these tools, or `CALLS`, again, once this Mac has taken the records. **The others are in their places already**, and what
+    /// lies in the copy instead of them is no part of it any more, so nothing there is looked at or changed.
+    ///
+    /// `ready.json` stays: it says what was checked before the records were taken, and `moving::check_arrived` does not fit any more. Whoever
+    /// asked for these looks at the files.
+    pub fn only(home: &Path, list: &'a List, tools: &'a [String]) -> Result<Fetching<'a>> {
+        // `calls.db` is no tool, and its rows can be the part that is missing.
+        let has = |t: &String| t == CALLS || list.sent.records.iter().any(|r| r.tool == *t);
+        if tools.is_empty() || !tools.iter().all(has) {
+            return Err(malformed("The list does not have these tools"));
+        }
+        Fetching::with(home, list, (&[], Some(tools)), PIECE, &|_| Ok(()))
     }
 
     fn with(
         home: &Path,
         list: &'a List,
-        earlier: &'a [PathBuf],
+        (earlier, only): (&'a [PathBuf], Option<&'a [String]>),
         piece: u64,
         step: Step<'a>,
     ) -> Result<Fetching<'a>> {
         let at = list.folder(home);
-        let names = list.files.iter().map(|(name, _)| name.as_str());
+        let files = || list.files.iter().filter(|(name, _)| wanted(only, name));
+        let names = files().map(|(name, _)| name.as_str());
         for name in names.chain([PARTS]) {
             let mut on_the_way = home.to_path_buf();
             for part in ["incoming", &list.sent.copy]
@@ -573,7 +700,7 @@ impl<'a> Fetching<'a> {
             }
         }
         let mut missing = 0;
-        for (name, seen) in &list.files {
+        for (name, seen) in files() {
             missing += to_come(&at, earlier, name, seen).map_err(disk)?;
         }
         if missing > 0 {
@@ -582,20 +709,24 @@ impl<'a> Fetching<'a> {
         store::folder(&at).map_err(disk)?;
         step("folder").map_err(disk)?;
         let held = hold(&at)?;
-        moving::not_ready(&at).map_err(disk)?;
-        step("not ready").map_err(disk)?;
+        if only.is_none() {
+            moving::not_ready(&at).map_err(disk)?;
+            step("not ready").map_err(disk)?;
+        }
         let parts = at.join(PARTS);
         store::folder(&parts).map_err(disk)?;
-        different(list, &parts.join(NAMES))?;
+        different(list, only, &parts.join(NAMES))?;
         step("names").map_err(disk)?;
         // Also for a tool without records: whoever looks at the copy opens the folder of each.
-        for r in list.sent.records.iter().chain([&list.sent.calls]) {
+        let all = list.sent.records.iter().chain([&list.sent.calls]);
+        for r in all.filter(|r| wanted(only, &r.tool)) {
             store::folder(&at.join(&r.tool)).map_err(disk)?;
         }
         Ok(Fetching {
             list,
             at,
             earlier,
+            only,
             next: 0,
             placed: HashSet::new(),
             piece,
@@ -609,8 +740,11 @@ impl<'a> Fetching<'a> {
     pub fn run(&mut self, open: Open) -> Result<()> {
         let list = self.list;
         while let Some((name, seen)) = list.files.get(self.next) {
-            let placed = self.one(name, seen, open)?;
-            self.placed.insert(placed);
+            // Its number stays the one in the list: Old knows no other.
+            if wanted(self.only, name) {
+                let placed = self.one(name, seen, open)?;
+                self.placed.insert(placed);
+            }
             self.next += 1;
         }
         remove(&self.at.join(PARTS)).map_err(disk)?;
@@ -1021,7 +1155,7 @@ mod tests {
 
     fn fetch(old: &Arc<Old>, home: &Path, earlier: &[PathBuf], step: Step) -> Result<()> {
         let mut open = to(old);
-        Fetching::with(home, &old.list, earlier, SMALL, step)?.run(&mut open)
+        Fetching::with(home, &old.list, (earlier, None), SMALL, step)?.run(&mut open)
     }
 
     /// Opens streams to it.
@@ -1352,10 +1486,10 @@ mod tests {
         let (_dir, home, old) = world();
         old.breaks_after(Some(400));
         let mut open = to(&old);
-        let mut f = Fetching::with(&home, &old.list, &[], SMALL, FINE).unwrap();
+        let mut f = Fetching::with(&home, &old.list, (&[], None), SMALL, FINE).unwrap();
         assert!(matches!(f.run(&mut open), Err(Stop::Cut(_))));
         // Another one, while this one could still be writing.
-        let second = Fetching::with(&home, &old.list, &[], SMALL, FINE);
+        let second = Fetching::with(&home, &old.list, (&[], None), SMALL, FINE);
         assert_eq!(second.err(), Some(Stop::Busy));
         let mut none = || Err(Refused::new(Code::Unavailable, "No link"));
         assert!(matches!(f.run(&mut none), Err(Stop::Cut(_))));
@@ -1365,10 +1499,10 @@ mod tests {
         assert_eq!(old.came(), all_bytes());
         // As when a program was just started: it has the locked folder open for a moment longer.
         drop(f);
-        let f = Fetching::with(&home, &old.list, &[], SMALL, FINE).unwrap();
+        let f = Fetching::with(&home, &old.list, (&[], None), SMALL, FINE).unwrap();
         let program = f._held.0.try_clone().unwrap();
         drop(f);
-        let f = Fetching::with(&home, &old.list, &[], SMALL, FINE);
+        let f = Fetching::with(&home, &old.list, (&[], None), SMALL, FINE);
         assert!(f.is_ok());
         drop(program);
     }
@@ -1419,7 +1553,7 @@ mod tests {
         // The letter without a dot is one of its own. What an app that was killed has left is in nobody's way.
         let (home, old) = with_names(dir.path(), &["\u{131}", "i", "\u{131}s/x", "is/x"]);
         for _ in 0..2 {
-            let f = Fetching::with(&home, &old.list, &[], SMALL, FINE);
+            let f = Fetching::with(&home, &old.list, (&[], None), SMALL, FINE);
             assert!(f.is_ok(), "{:?}", f.err());
             let parts = old.list.folder(&home).join(PARTS);
             assert!(!parts.join(NAMES).exists());
@@ -1472,7 +1606,7 @@ mod tests {
         name += &"n".repeat(left - name.len());
         for (more, fits) in [("", true), ("n", false)] {
             let (home, old) = with_names(&dir, &[&format!("{name}{more}/\u{fc}")]);
-            let f = Fetching::with(&home, &old.list, &[], SMALL, FINE);
+            let f = Fetching::with(&home, &old.list, (&[], None), SMALL, FINE);
             assert_eq!(f.is_ok(), fits, "{:?}", f.err());
         }
     }
@@ -1482,7 +1616,7 @@ mod tests {
         let (_dir, home, old) = world();
         let at = old.list.folder(&home);
         assert!(matches!(hold(&at).err(), Some(Stop::Disk(_))));
-        let mut f = Fetching::with(&home, &old.list, &[], SMALL, FINE).unwrap();
+        let mut f = Fetching::with(&home, &old.list, (&[], None), SMALL, FINE).unwrap();
         f.run(&mut to(&old)).unwrap();
         // Also after a good end, until it is dropped.
         assert_eq!(hold(&at).err(), Some(Stop::Busy));
@@ -1520,7 +1654,7 @@ mod tests {
     #[test]
     fn a_link_that_leads_nowhere_any_more_is_not_a_cut() {
         let (_dir, home, old) = world();
-        let mut f = Fetching::with(&home, &old.list, &[], SMALL, FINE).unwrap();
+        let mut f = Fetching::with(&home, &old.list, (&[], None), SMALL, FINE).unwrap();
         for (code, says) in [
             (Code::NotApproved, "not_approved"),
             (Code::OtherMac, "other_mac"),
@@ -1805,6 +1939,113 @@ mod tests {
         std::fs::write(&real, text).unwrap();
         symlink(real, &at).unwrap();
         assert!(matches!(read(), Err(Stop::Disk(_))));
+    }
+
+    // ------------------------------------------------------------ the note beside a copy
+
+    #[test]
+    fn what_was_offered_is_on_the_disk_and_the_same_offer_disturbs_no_fetch() {
+        let (_dir, home, old) = world();
+        let at = old.list.folder(&home);
+        assert_eq!(offered(&at).unwrap(), None);
+        note(&home, &old.list, false).unwrap();
+        let said = offered(&at).unwrap().unwrap();
+        assert_eq!((&*said.id, &*said.copy), (&*number(1), &*number(2)));
+        assert!(!said.trial);
+        assert_eq!(said.list(&at, &TOOLS).unwrap(), old.list);
+        // Somebody fetches it, and the same offer comes again.
+        let held = hold(&at).unwrap();
+        note(&home, &old.list, false).unwrap();
+        // The trial's is another one, and so is one whose list is gone while somebody holds it.
+        assert!(matches!(
+            note(&home, &old.list, true),
+            Err(Stop::Refused { .. })
+        ));
+        std::fs::remove_file(at.join(LIST)).unwrap();
+        assert_eq!(note(&home, &old.list, false), Err(Stop::Busy));
+        drop(held);
+        note(&home, &old.list, false).unwrap();
+        assert_eq!(said.list(&at, &TOOLS).unwrap(), old.list);
+    }
+
+    #[test]
+    fn a_damaged_note_is_none_and_one_that_cannot_be_read_now_is_an_error() {
+        let (_dir, home, old) = world();
+        let at = old.list.folder(&home);
+        note(&home, &old.list, false).unwrap();
+        let file = at.join(OFFERED);
+        let good = std::fs::read(&file).unwrap();
+        let mode = |m| std::fs::set_permissions(&file, Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        assert!(offered(&at).is_err());
+        mode(0o600);
+        let half = &good[..good.len() / 2];
+        let other = String::from_utf8(good.clone()).unwrap();
+        let other = other.replace(&number(2), &number(3));
+        for bad in [half, b"", b"{}", other.as_bytes()] {
+            std::fs::write(&file, bad).unwrap();
+            assert_eq!(offered(&at).unwrap(), None);
+        }
+        std::fs::remove_file(&file).unwrap();
+        symlink("nowhere", &file).unwrap();
+        assert_eq!(offered(&at).unwrap(), None);
+        // The next offer puts it right.
+        std::fs::remove_file(&file).unwrap();
+        note(&home, &old.list, false).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), good);
+    }
+
+    #[test]
+    fn only_other_copies_of_the_same_move_are_earlier_ones() {
+        let (dir, home, old) = world();
+        let second = Old::at(&dir.path().join("second"), 3, &records());
+        note(&home, &old.list, true).unwrap();
+        note(&home, &second.list, false).unwrap();
+        let mut foreign = sent(4, &records());
+        foreign.id = number(9);
+        note(&home, &List::new(foreign, &TOOLS).unwrap(), false).unwrap();
+        std::fs::create_dir(home.join("incoming").join(number(5))).unwrap();
+        let of = offered(&second.list.folder(&home)).unwrap().unwrap();
+        assert_eq!(earlier(&home, &of), [old.list.folder(&home)]);
+    }
+
+    #[test]
+    fn only_some_tools_leave_the_rest_and_what_was_checked_alone() {
+        let (_dir, home, old) = world();
+        let at = old.list.folder(&home);
+        fetch(&old, &home, &[], FINE).unwrap();
+        std::fs::write(at.join("ready.json"), "checked").unwrap();
+        std::fs::write(at.join("floor/store.db"), "damaged").unwrap();
+        std::fs::remove_dir_all(at.join("calls")).unwrap();
+        old.asked.lock().unwrap().clear();
+        let only = ["floor".to_owned()];
+        let mut f = Fetching::only(&home, &old.list, &only).unwrap();
+        f.run(&mut to(&old)).unwrap();
+        drop(f);
+        assert_eq!(
+            tree(&at)["floor/store.db"],
+            records()["floor/store.db"],
+            "it was not fetched again"
+        );
+        assert!(!at.join("calls").exists());
+        assert_eq!(tree(&at)["ready.json"], b"checked");
+        // Old gives by the number in the whole list.
+        assert!(!old.asked().is_empty());
+        for only in [vec![CALLS.to_owned()], vec![CALLS.into(), "floor".into()]] {
+            std::fs::remove_dir_all(at.join("floor")).unwrap();
+            let _ = std::fs::remove_dir_all(at.join(CALLS));
+            let mut f = Fetching::only(&home, &old.list, &only).unwrap();
+            f.run(&mut to(&old)).unwrap();
+            drop(f);
+            let has = tree(&at);
+            assert_eq!(has["calls/calls.db"], records()["calls/calls.db"]);
+            assert_eq!(has.contains_key("floor/store.db"), only.len() == 2);
+            assert_eq!(has["ready.json"], b"checked");
+            std::fs::create_dir_all(at.join("floor")).unwrap();
+        }
+        for no in [vec![], vec!["other".to_owned()]] {
+            assert!(Fetching::only(&home, &old.list, &no).is_err());
+        }
     }
 
     #[test]

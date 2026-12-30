@@ -222,6 +222,7 @@ fn with(
     desk: Option<Desk>,
 ) -> With {
     With {
+        moving: None,
         own: None,
         near,
         home: home.into(),
@@ -729,8 +730,13 @@ fn only_the_menu_and_the_program_for_tests_give_the_right() {
         (file.to_owned(), *calls, *writes)
     };
     let found: Vec<_> = found.iter().map(of).collect();
-    // The second is the function itself.
-    let known = [("/bin/headless.rs", 1, 0), ("/link/records.rs", 1, 1)];
+    // The last is the function itself.
+    let known = [
+        // On and off.
+        ("/bin/app/menu.rs", 2, 0),
+        ("/bin/headless.rs", 1, 0),
+        ("/link/records.rs", 1, 1),
+    ];
     assert_eq!(found, known.map(|(f, c, w)| (f.to_owned(), c, w)));
 }
 
@@ -2077,6 +2083,7 @@ fn a_mac_that_is_still_on_the_list_joins_again_and_is_there_once() {
     // Its name is asked for between the last look at the clock and saving.
     let slow = Arc::new(AtomicBool::new(false));
     let link = Link::start(With {
+        moving: None,
         own: None,
         near: find::at_home,
         home: dir.path().into(),

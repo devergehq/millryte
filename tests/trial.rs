@@ -18,8 +18,8 @@ use tempfile::TempDir;
 
 /// The lines of the script that say what is the trial's own.
 const ITS_OWN: [&str; 5] = [
-    "ID=test.millryte.trial2",
-    "NAME=millryte-trial2",
+    "ID=test.millryte.trial3",
+    "NAME=millryte-trial3",
     "PORTS=(28421 28422 28423 28424)",
     "LINK=47342 ",
     "PLACE=/Users/Shared ",

@@ -1,12 +1,12 @@
 //! The Mac that joins another one, and then stays connected to it.
 
 use super::keep::{Records, Role};
-use super::moves::Kind;
+use super::moves::{Kind, Peer};
 use super::net::{closed, last_words, Endpoint, Id, Key, Not};
 use super::wire::{self, code, hex, why, Cut, Line, Lines, SHORT};
 use super::{
-    find, keep, number, words, Answered, Inner, Joining, Link, LinkState, Mode, NotJoined, State,
-    Update,
+    aside, find, keep, number, words, Answered, Inner, Joining, Link, LinkState, Mode, NotJoined,
+    State, Update,
 };
 use quinn::Connection;
 use std::net::{SocketAddr, SocketAddrV4};
@@ -414,14 +414,14 @@ async fn join(
         crate::tell!("millryte: no link to other Macs: {e}");
         NotJoined::Cut
     })?;
-    let done = with(i, no, &ep, (id, at), &there, key, same).await;
+    let done = with(i, (no, began), &ep, (id, at), &there, key, same).await;
     ep.close().await;
     done
 }
 
 async fn with(
     i: &Arc<Inner>,
-    no: u64,
+    (no, began): (u64, Instant),
     ep: &Endpoint,
     (id, at): (Id, SocketAddr),
     there: &There,
@@ -430,6 +430,10 @@ async fn with(
 ) -> Result<(), NotJoined> {
     let line = i.with.pace.line;
     let conn = ep.connect(id, &[at], wire::JOIN, line).await;
+    match &conn {
+        Ok(_) => note(began, format_args!("link: made")),
+        Err(e) => note(began, format_args!("link: none, {e:?}")),
+    }
     let conn = conn.map_err(|e| match e {
         Not::NotNow => NotJoined::NotLetting,
         _ => NotJoined::Cut,
@@ -682,24 +686,32 @@ async fn steps(
     }
 }
 
-/// Keeps this Mac connected until `stop`.
-pub(super) async fn stay(i: Arc<Inner>, stop: Arc<Notify>) {
+/// The socket from which this Mac connects. `None`: it was stopped meanwhile. `cannot` runs after each try that failed.
+async fn socket(i: &Arc<Inner>, stop: &Notify, cannot: impl Fn()) -> Option<Endpoint> {
     let key = match &i.lock().mode {
         Mode::Known(_, k) => k.clone(),
-        _ => return,
+        _ => return None,
     };
-    let ep = loop {
+    loop {
         match i.endpoint(key.clone(), None) {
-            Ok(ep) => break ep,
+            Ok(ep) => return Some(ep),
             Err(e) => {
                 crate::tell!("millryte: no link to other Macs: {e}");
-                i.lock().link = LinkState::CannotReach;
+                cannot();
             }
         }
         tokio::select! {
-            () = stop.notified() => return,
+            () = stop.notified() => return None,
             () = sleep(i.with.pace.again_at_most) => {}
         }
+    }
+}
+
+/// Keeps this Mac connected until `stop`.
+pub(super) async fn stay(i: Arc<Inner>, stop: Arc<Notify>) {
+    let cannot = || i.lock().link = LinkState::CannotReach;
+    let Some(ep) = socket(&i, &stop, cannot).await else {
+        return;
     };
     tokio::select! {
         () = stop.notified() => {}
@@ -707,6 +719,110 @@ pub(super) async fn stay(i: Arc<Inner>, stop: Arc<Notify>) {
     }
     // Also sends what `leave` has said.
     ep.close().await;
+}
+
+/// Connects to a Mac that has to hear how a move ended, again and again until `stop`. **Nothing but that is said on this connection.**
+pub(super) async fn tell(i: Arc<Inner>, to: Peer, stop: Arc<Notify>) {
+    let Some(ep) = socket(&i, &stop, || {}).await else {
+        return;
+    };
+    tokio::select! {
+        () = stop.notified() => {}
+        () = tell_again_and_again(&i, &ep, &to, &stop) => {}
+    }
+    ep.close().await;
+}
+
+async fn tell_again_and_again(i: &Arc<Inner>, ep: &Endpoint, to: &Peer, stop: &Arc<Notify>) {
+    let pace = i.with.pace;
+    let mut wait = pace.again;
+    // False if another task tells that Mac now, or none does.
+    let is_now = |now: Option<(Connection, String)>| {
+        let mut s = i.lock();
+        let t = s.tells.get_mut(&to.id);
+        let mine = t.filter(|t| Arc::ptr_eq(&t.stop, stop));
+        mine.map(|t| t.conn = now).is_some()
+    };
+    loop {
+        let end = match connect(i, ep, (&to.id, &to.host, None), true).await {
+            Err(end) => end,
+            Ok((conn, hello)) => {
+                wait = pace.again;
+                if !is_now(Some((conn.clone(), hello.millryte.clone()))) {
+                    return;
+                }
+                super::streams::back::answer(i, (&to.id, &hello.millryte), true, &conn);
+                tokio::select! {
+                    _ = conn.closed() => {}
+                    () = i.woke.notified() => {
+                        conn.close(code(why::DONE), b"");
+                        ep.network_change();
+                    }
+                }
+                if !is_now(None) {
+                    return;
+                }
+                after(closed(&conn))
+            }
+        };
+        if end == LinkState::Removed {
+            aside(|| i.not_approved(&to.id));
+        }
+        tokio::select! {
+            () = sleep(wait) => wait = (wait * 2).min(pace.again_at_most),
+            () = i.woke.notified() => {
+                ep.network_change();
+                wait = pace.again;
+            }
+        }
+    }
+}
+
+/// Whether the Mac with this key can be reached under this name, before `end`. **Nothing is said to it.** It tries until then, because macOS may
+/// be asking the user here or there. Not on a thread of the link: it waits.
+pub(super) fn reaches(i: &Arc<Inner>, mac: &str, host: &str, end: Instant) -> bool {
+    let Some(r) = i.runtime.get() else {
+        return false;
+    };
+    let quits = async {
+        while !i.quits.load(SeqCst) {
+            sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let tries = async {
+        let Some(ep) = socket(i, &Notify::new(), || {}).await else {
+            return false;
+        };
+        let found = tokio::select! {
+            () = quits => false,
+            found = tokio::time::timeout_at(end.into(), try_to_reach(i, &ep, mac, host)) => {
+                found.unwrap_or(false)
+            }
+        };
+        ep.close().await;
+        found
+    };
+    // Counted like every other task with a socket, so that the end of the app waits for it.
+    i.running.fetch_add(1, SeqCst);
+    let found = r.block_on(tries);
+    i.running.fetch_sub(1, SeqCst);
+    found
+}
+
+async fn try_to_reach(i: &Arc<Inner>, ep: &Endpoint, mac: &str, host: &str) -> bool {
+    let id = wire::unhex(mac).map(Id::from_bytes);
+    let (Some(id), Ok(there)) = (id, i.there(host)) else {
+        return false;
+    };
+    loop {
+        if let Ok(at) = i.find(&there).await {
+            if let Ok(conn) = ep.connect(id, &at, wire::LINK, i.with.pace.line).await {
+                conn.close(code(why::DONE), b"");
+                return true;
+            }
+        }
+        sleep(i.with.pace.again).await;
+    }
 }
 
 /// Whether the task that `stop` ends is still the one that keeps this Mac connected. The user may have left the other Mac, joined another
@@ -730,12 +846,14 @@ async fn again_and_again(i: &Arc<Inner>, ep: &Endpoint, stop: &Arc<Notify>) {
             }
         };
         let mut end = LinkState::Removed;
+        let mut said_no = false;
         if !r.removed || given {
             let was;
             (was, end) = once(i, ep, &r, stop).await;
             if was {
                 wait = pace.again;
             }
+            said_no = end == LinkState::Removed;
         }
         // The other Mac has to hear that the records are its own, and this one that it has them. If the asking ended here, nobody would.
         if given && end == LinkState::Removed {
@@ -760,6 +878,9 @@ async fn again_and_again(i: &Arc<Inner>, ep: &Endpoint, stop: &Arc<Notify>) {
                 }
             }
         }
+        if said_no {
+            aside(|| i.not_approved(&r.id));
+        }
         if end == LinkState::Removed {
             // Only the user leads on from here. `stop` ends this.
             return std::future::pending().await;
@@ -775,46 +896,58 @@ async fn again_and_again(i: &Arc<Inner>, ep: &Endpoint, stop: &Arc<Notify>) {
     }
 }
 
-/// One connection, from finding the Mac to the end. Says whether it was connected, and what is so now.
-async fn once(i: &Arc<Inner>, ep: &Endpoint, r: &Records, stop: &Arc<Notify>) -> (bool, LinkState) {
-    let no = |s| (false, s);
-    let Some(id) = wire::unhex(&r.id).map(Id::from_bytes) else {
-        return no(LinkState::CannotReach);
-    };
-    let Ok(there) = i.there(&r.host) else {
-        return no(LinkState::CannotReach);
-    };
+/// From finding the Mac with this id to its hello. It is looked for under this name, and at the last address where it was. An error is what is so
+/// now. `only_moves`: see `Inner::hello`.
+async fn connect(
+    i: &Arc<Inner>,
+    ep: &Endpoint,
+    (id, host, last): (&str, &str, Option<SocketAddr>),
+    only_moves: bool,
+) -> Result<(Connection, wire::Hello), LinkState> {
+    let id = wire::unhex(id).map(Id::from_bytes);
+    let id = id.ok_or(LinkState::CannotReach)?;
+    let there = i.there(host).map_err(|_| LinkState::CannotReach)?;
     let mut at = match i.find(&there).await {
         Ok(at) => at,
-        Err(find::NotFound::NotAllowed) => return no(LinkState::NotAllowed),
+        Err(find::NotFound::NotAllowed) => return Err(LinkState::NotAllowed),
         Err(find::NotFound::Nobody(_)) => vec![],
     };
     // Its name may be another one now. Whoever answers there has to have its key.
-    if let Some(last) = r.last.filter(|l| !at.contains(l) && in_reach(l)) {
+    if let Some(last) = last.filter(|l| !at.contains(l) && in_reach(l)) {
         at.push(last);
     }
     if at.is_empty() {
-        return no(LinkState::CannotReach);
+        return Err(LinkState::CannotReach);
     }
     let conn = match ep.connect(id, &at, wire::LINK, i.with.pace.line).await {
         Ok(c) => c,
-        Err(Not::AnotherMac) => return no(LinkState::AnotherMac),
-        Err(Not::Nobody | Not::NotNow) => return no(LinkState::CannotReach),
+        Err(Not::AnotherMac) => return Err(LinkState::AnotherMac),
+        Err(Not::Nobody | Not::NotNow) => return Err(LinkState::CannotReach),
     };
-    let hello = match timeout(i.with.pace.line, say_hello(i, &conn)).await {
+    let hello = match timeout(i.with.pace.line, say_hello(i, &conn, only_moves)).await {
         Ok(Ok(h)) => h,
-        _ => return no(after(last_words(&conn).await)),
+        _ => return Err(after(last_words(&conn).await)),
     };
     if let Some(u) = Update::of(wire::fits(i.speaks(), hello.speaks)) {
         conn.close(code(why::VERSIONS), b"");
-        return no(LinkState::Versions(u));
+        return Err(LinkState::Versions(u));
     }
+    Ok((conn, hello))
+}
+
+/// One connection, from finding the Mac to the end. Says whether it was connected, and what is so now.
+async fn once(i: &Arc<Inner>, ep: &Endpoint, r: &Records, stop: &Arc<Notify>) -> (bool, LinkState) {
+    let (conn, hello) = match connect(i, ep, (&r.id, &r.host, r.last), false).await {
+        Ok(both) => both,
+        Err(end) => return (false, end),
+    };
     {
         let mut s = i.lock();
         if !current(&s, stop) {
-            return no(LinkState::Connecting);
+            return (false, LinkState::Connecting);
         }
         s.up = Some(conn.clone());
+        s.up_millryte.clone_from(&hello.millryte);
         s.link = LinkState::Connected;
         let host = hello
             .host
@@ -833,7 +966,7 @@ async fn once(i: &Arc<Inner>, ep: &Endpoint, r: &Records, stop: &Arc<Notify>) ->
             }
         }
     }
-    super::streams::back::answer(i, &r.id, &conn);
+    super::streams::back::answer(i, (&r.id, &hello.millryte), false, &conn);
     tokio::select! {
         _ = conn.closed() => {}
         () = i.woke.notified() => {
@@ -863,9 +996,9 @@ pub(super) fn after(said: Option<u32>) -> LinkState {
     }
 }
 
-async fn say_hello(i: &Inner, conn: &Connection) -> Result<wire::Hello, Cut> {
+async fn say_hello(i: &Inner, conn: &Connection, only_moves: bool) -> Result<wire::Hello, Cut> {
     let (mut to, from) = conn.open_bi().await.map_err(|_| Cut)?;
-    wire::send(&mut to, &Line::Hello(i.hello(None))).await?;
+    wire::send(&mut to, &Line::Hello(i.hello(None, only_moves))).await?;
     let _ = to.finish();
     match Lines::new(from, wire::HELLO).next().await? {
         Line::Hello(h) => Ok(h),
@@ -898,6 +1031,7 @@ mod tests {
     ) -> (Result<(), NotJoined>, u64, usize, Vec<NotJoined>) {
         let dir = tempfile::tempdir().unwrap();
         let link = Link::start(With {
+            moving: None,
             own: None,
             home: dir.path().into(),
             real: false,

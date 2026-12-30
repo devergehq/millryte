@@ -392,6 +392,7 @@ pub fn draw(folder: Option<String>) {
     for (name, q) in [
         ("approve", macs::to_approve("Laptop", "338 963", true)),
         ("compare", macs::to_compare("Studio", "338 963")),
+        ("sign-off", macs::to_let_sign_off("Laptop")),
     ] {
         let a = menu::question(&q, mtm);
         a.layout();

@@ -552,6 +552,7 @@ mod tests {
         let (list, _) = keep::begin(dir.path(), "Mac").unwrap();
         keep::save(dir.path(), &list).unwrap();
         s.on_link(Link::start(With {
+            moving: None,
             own: None,
             home: dir.path().into(),
             real: false,

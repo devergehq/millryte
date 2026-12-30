@@ -406,7 +406,7 @@ fn looked(p: &Place, folder: &Path, work: &Path) -> std::result::Result<Records,
 
 // ---------------------------------------------------------------- the check on the Mac that it has come to
 
-const FORMAT: u32 = 1;
+pub(crate) const FORMAT: u32 = 1;
 const READY: &str = "ready.json";
 
 /// What the Mac with the records says of a copy that it sends.
@@ -426,7 +426,7 @@ pub struct Sent {
 
 impl Sent {
     /// The SHA-256 of all of it, and so of every file of the copy, too.
-    fn sum(&self) -> std::io::Result<String> {
+    pub(crate) fn sum(&self) -> std::io::Result<String> {
         sha256_of(&*serde_json::to_vec(self)?)
     }
 }
@@ -579,6 +579,23 @@ pub fn ready(at: &Path, sent: &Sent) -> Result<Option<Ready>> {
 }
 
 // ---------------------------------------------------------------- the comparison
+
+/// What the other Mac has found in the copy and this one has not sent, a sentence each. For Old, once New has checked. **New has compared as
+/// well**, and each of them counted for itself.
+pub fn differs_from(sent: &Sent, found: &Ready) -> Vec<String> {
+    let mut all = differences(&sent.records, &found.records);
+    let one = std::slice::from_ref;
+    all.extend(differences(one(&sent.calls), one(&found.calls)));
+    // A tool that came without a store runs on none there, and so says nothing.
+    let runs = |t: &str| {
+        sent.records
+            .iter()
+            .any(|r| r.tool == t && r.version.is_some())
+    };
+    let says = sent.says.iter().filter(|(t, _)| runs(t)).cloned();
+    all.extend(differences_said(&says.collect::<Vec<_>>(), &found.says));
+    all
+}
 
 /// What differs between the copy as it was made and as it has arrived, a sentence each. **Only an empty list means that both are the
 /// same.**

@@ -273,6 +273,32 @@ impl Moves {
         Some(if approved { Says::Lines } else { Says::OnlyHow })
     }
 
+    /// The Macs that this one has to tell how a move ended although nothing else connects the two any more: the id of the move, and Old. Once for
+    /// each of them, and for its newest line. **Never the Mac that this one has joined**: that one hears it on the usual connection, and a second
+    /// one from here would end it.
+    pub fn to_tell(&self, b: &Book) -> Vec<(String, Peer)> {
+        let mut seen = vec![];
+        let mut all = vec![];
+        for l in self.lines.iter().rev() {
+            let old = l.other.id.as_str();
+            if old.is_empty() || seen.contains(&old) {
+                continue;
+            }
+            seen.push(old);
+            let joined = b.records.as_ref().is_some_and(|r| r.id == old);
+            let off = b.role == Role::Records && b.macs.iter().all(|m| m.id != old);
+            let tells = match l.kind {
+                Kind::GaveUp => true,
+                Kind::Takes => off,
+                _ => false,
+            };
+            if tells && !joined {
+                all.push((l.id.clone(), l.other.clone()));
+            }
+        }
+        all
+    }
+
     /// The Mac that this one gave its records to, if it has not had any since. Those in its archive are old.
     pub fn has_given(&self) -> Option<&Peer> {
         let last = self.last()?;

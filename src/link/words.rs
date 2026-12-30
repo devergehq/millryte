@@ -109,6 +109,47 @@ pub fn removed_not_saved(name: &str) -> String {
     format!("{name} is cut off, but that could not be saved. Millryte keeps trying. Do not quit it before this message is gone.")
 }
 
+// The right to sign off: every text about it is here.
+
+/// Follows the state of the connection.
+fn sign_off(may: bool) -> &'static str {
+    match may {
+        true => "May sign off",
+        false => "May not sign off",
+    }
+}
+
+/// What that means, in the menu of the Mac with the records.
+pub fn sign_off_means(may: bool) -> &'static str {
+    match may {
+        true => "What is decided on its pages counts as your decision.",
+        false => "It can read everything and write messages. It cannot confirm, choose, approve or decide about rules.",
+    }
+}
+
+/// It opens a question.
+pub const LET_SIGN_OFF: &str = "Let It Sign Off…";
+pub const STOP_SIGN_OFF: &str = "Stop Letting It Sign Off";
+/// The button that says yes.
+pub const LETS_SIGN_OFF: &str = "Let It Sign Off";
+
+/// The question before it: its title and its text.
+pub fn to_let_sign_off(name: &str) -> (String, String) {
+    (
+        format!("Let {name} sign off?"),
+        format!(
+            "What is confirmed, chosen, approved or decided on the pages on {name} then counts as your decision. Allow it only for a Mac \
+             that you sit at yourself. Programs and agents there run as you, so trust them as much as those on this Mac. You can switch \
+             it off here at any time."
+        ),
+    )
+}
+
+/// The click was for an entry of the list that is not there any more.
+pub fn sign_off_too_late(name: &str) -> String {
+    format!("{name} has left or joined again since you clicked. Nothing was changed.")
+}
+
 /// It was to be allowed to sign off.
 pub fn may_not_yet(name: &str, why: &str) -> String {
     format!("{name} may still not sign off, because that could not be saved. The reason: {why}.")
@@ -235,8 +276,8 @@ fn versions(u: Update, other: &str) -> String {
 pub fn approved(m: &Approved) -> String {
     match (m.versions, m.connected) {
         (Some(u), _) => versions(u, &m.name),
-        (None, true) => "Connected".into(),
-        (None, false) => "Not connected".into(),
+        (None, true) => format!("Connected. {}", sign_off(m.sign_off)),
+        (None, false) => format!("Not connected. {}", sign_off(m.sign_off)),
     }
 }
 

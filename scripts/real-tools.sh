@@ -48,7 +48,8 @@ step() { # <tool>
       change "$1" src/store.rs 's/^const SCHEMA: &str = "\n\K/$ENV{TABLE}\n/gm' ;;
     rulebook)
       change "$1" src/store.rs 's/^const VERSION: i64 = \K\d+/$& + 1/gme'
-      change "$1" src/store.rs 's/^ *\Ktx\.execute_batch\(SCHEMA\)\?;/if now < 1 { $& } tx.execute_batch("$ENV{TABLE}")?;/gm' ;;
+      # Its own last step runs for every older store, so that one must not run again.
+      change "$1" src/store.rs 's/^ *\Ktx\.execute_batch\(MACS\)\?;/if now < 2 { $& } tx.execute_batch("$ENV{TABLE}")?;/gm' ;;
     *) fail "nobody has written a step for $1" ;;
   esac
 }
