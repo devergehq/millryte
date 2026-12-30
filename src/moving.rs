@@ -129,6 +129,29 @@ pub fn copy_calls(home: &Path, to: &Path) -> Result<Records> {
     done.map_err(cannot)
 }
 
+/// Whether a copy of these records would be the one that was sent, file by file. **The stores themselves cannot be compared**: what SQLite has beside
+/// one can differ, and the rows be the same. It makes that copy in `to`, and deletes it again. The records are only read.
+pub fn is_still(places: &[Place], sent: &Sent, to: &Path) -> Result<bool> {
+    let work = beside(to, ".counting");
+    let clean = || remove(to).and_then(|()| remove(&work));
+    let all = || -> Result<bool> {
+        clean().map_err(|e| e.to_string())?;
+        store::folder(to).map_err(|e| e.to_string())?;
+        for p in places {
+            let now = one(p, &to.join(&p.tool), &work, &|_| {});
+            let now = now.map_err(|e| format!("{}: {e}", p.title))?;
+            let then = sent.records.iter().find(|r| r.tool == p.tool);
+            if then.is_none_or(|r| r.files != now.records.files) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    let done = all();
+    let _ = clean();
+    done
+}
+
 /// Makes a copy again from the archive that its records went into, with the code that made it the first time: so its files are the same. `calls` is
 /// the copy of `calls.db` in there. **The archive is only read.** Whether it is the same copy, the list says.
 pub fn copy_again(places: &[Place], archive: &Path, calls: &Path, to: &Path) -> Result<()> {

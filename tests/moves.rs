@@ -31,6 +31,9 @@ const UNUSED: &str = "rulebook";
 /// What a call has said on Old.
 const SAID: &str = "said-only-to-the-one-who-asked";
 
+/// Why the records stay if somebody has written to them.
+const CHANGED: &str = "written to the records";
+
 // ---------------------------------------------------------------- one Mac, in a process of its own
 
 struct Tools {
@@ -315,6 +318,14 @@ impl Mac {
             .collect()
     }
 
+    /// Whether its last line says that the records which came back are those of the copy.
+    fn last_fits(&self) -> bool {
+        let text = std::fs::read(self.home().join("moves.json")).unwrap_or_default();
+        let v: Value = serde_json::from_slice(&text).unwrap_or_default();
+        let all = v["lines"].as_array().cloned().unwrap_or_default();
+        all.last().is_some_and(|l| l["fits"] == true)
+    }
+
     fn rows(&self, tool: &str) -> Option<Vec<String>> {
         let p = self.places().into_iter().find(|p| p.tool == tool).unwrap();
         p.store().exists().then(|| rows(&p.store()))
@@ -456,6 +467,12 @@ impl Two {
         format!("Old: {}\nNew: {}", of(&self.old), of(&self.new))
     }
 
+    /// Whether New has written down that Old does not have this move any more.
+    fn new_has_heard(&self) -> bool {
+        let text = std::fs::read_to_string(keep::file(self.new.home())).unwrap();
+        text.contains("\"over\"")
+    }
+
     /// Until it is over on both. Then neither runs any more. True if New has the records.
     fn move_them(&mut self) -> bool {
         self.new.starts(false);
@@ -489,16 +506,20 @@ impl Two {
                 all.map_or(true, |mut a| a.next().is_none())
             };
             let clean = gone(&self.old, "outgoing");
-            if last(&self.old) == "done" && self.new.gives_out() && clean {
-                if gone(&self.new, "incoming") {
-                    break true;
-                }
+            let over = last(&self.old) == "done" && self.new.gives_out() && clean;
+            if over && gone(&self.new, "incoming") {
+                break true;
             }
             let begun = self.old.killed > 0 && !self.wrong || last(&self.old) == "undone";
             let promised = std::fs::read_to_string(keep::file(self.new.home()));
             let promised = promised.unwrap().contains("promised");
             let back = last(&self.old) != "given" && self.old.gives_out() && clean;
-            if begun && back && !promised && gone(&self.new, "incoming") {
+            // An Old that knows of no move, or cannot say that its records are those of the copy, does not let New delete it.
+            let knows = self.old.last_fits();
+            let copy = gone(&self.new, "incoming") || !knows && self.new_has_heard();
+            // It says why only after it has gone back.
+            let said = !self.wrong || self.old.killed > 0 || self.old.log().contains(CHANGED);
+            if begun && back && !promised && copy && said {
                 break false;
             }
             assert!(Instant::now() < end, "it does not end\n{}", self.log());
@@ -737,17 +758,81 @@ fn what_cannot_be_deleted_keeps_nobody_from_the_records() {
     two.all_is_there(false);
 }
 
+/// As one that was restored from a backup: it has its records, and no line. What New has can be newer.
+#[test]
+fn a_whole_copy_stays_if_old_knows_nothing_of_the_move() {
+    let mut two = Two::new();
+    two.old.kills = vec!["gives"];
+    two.between = |old, _| std::fs::remove_file(old.home().join("moves.json")).unwrap();
+    assert!(!two.move_them());
+    assert!(two.old.kinds().is_empty());
+    assert_eq!(two.old.rows("floor"), Some(of("Old", "floor")));
+    let at = copy(&two.new, "incoming");
+    assert_eq!(rows(&at.join("floor/store.db")), of("Old", "floor"));
+}
+
+/// Old's archive, while the records are in it.
+fn archive(old: &Mac) -> PathBuf {
+    let all = std::fs::read_dir(old.home().join("old-records")).unwrap();
+    all.map(|e| e.unwrap().path()).next().unwrap()
+}
+
+/// Something was damaged there. The records come back all the same, and New keeps what can be the only good copy.
+#[test]
+fn records_that_come_back_are_compared_with_the_copy() {
+    let harm: [fn(&Mac, &Mac); 2] = [
+        |old, _| {
+            let at = archive(old).join("floor/lessons.json");
+            assert_eq!(std::fs::read_to_string(&at).unwrap(), "[1]");
+            std::fs::write(at, "[2]").unwrap();
+        },
+        |old, _| {
+            std::fs::remove_file(archive(old).join("list.json")).unwrap();
+            std::fs::remove_file(copy(old, "outgoing").join("list.json")).unwrap();
+        },
+    ];
+    std::thread::scope(|s| {
+        for between in harm {
+            s.spawn(move || {
+                let mut two = Two::new();
+                two.old.kills = vec!["aside"];
+                two.between = between;
+                assert!(!two.move_them());
+                assert_eq!(two.old.kinds(), ["gives", "undone"]);
+                assert!(!two.old.last_fits());
+                for t in TOOLS {
+                    let want = (t != UNUSED).then(|| of("Old", t));
+                    assert_eq!(two.old.rows(t), want, "{t}");
+                }
+                let at = copy(&two.new, "incoming");
+                assert_eq!(rows(&at.join("floor/store.db")), of("Old", "floor"));
+                let lessons = std::fs::read_to_string(at.join("floor/lessons.json"));
+                assert_eq!(lessons.unwrap(), "[1]");
+            });
+        }
+        // And nothing: then the copy goes, also if Old is stopped again on the way.
+        for then in ["back", "unmarked", "undone"] {
+            s.spawn(move || stopped(&["aside", then], &[], false));
+        }
+    });
+}
+
+#[test]
+fn new_finishes_the_deleting_after_a_stop() {
+    std::thread::scope(|s| {
+        for stop in ["over", "deletes"] {
+            s.spawn(move || stopped(&["joined"], &[stop], false));
+        }
+    });
+}
+
 /// A program without the lock writes while New checks the copy.
 #[test]
 fn records_that_change_after_the_copy_stay_where_they_are() {
     let mut two = Two::new();
     two.wrong = true;
     assert!(!two.move_them());
-    assert!(
-        two.old.log().contains("written to the records"),
-        "{}",
-        two.log()
-    );
+    assert!(!two.old.last_fits());
     let mut want = of("Old", "floor");
     want.push("written meanwhile".into());
     want.sort();

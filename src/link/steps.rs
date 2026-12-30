@@ -7,7 +7,7 @@ use super::giving::{self, Phase};
 use super::moves::{Kind, Line, NotAdded, Peer};
 use super::streams::News;
 use super::wire::{self, why};
-use super::{keep, taking, words, Handle, Inner, Link, Mode, Role, State};
+use super::{keep, moves, taking, words, Handle, Inner, Link, Mode, Role, State};
 use crate::across::check::{Code, Refused};
 use crate::fetching::{List, Stop};
 use crate::move_lines::{
@@ -133,12 +133,8 @@ impl Inner {
     /// be written**: the tools, and whoever answers calls.
     pub(super) fn becomes(self: &Arc<Self>, s: &mut State, new: keep::Book) -> std::io::Result<()> {
         self.on_disk(s, || {
-            let files = keep::writing();
-            let saved = files.save(&self.with.home, &new);
-            saved.or_else(|e| match files.is_saved(&self.with.home, &new) {
-                true => Ok(()),
-                false => Err(e),
-            })
+            // The other Mac hears of it next.
+            keep::writing().save_surely(&self.with.home, &new)
         })?;
         let Mode::Known(b, _) = &mut s.mode else {
             return Err(keep::bad("this Mac's settings cannot be used"));
@@ -201,6 +197,14 @@ impl State {
 }
 
 impl Link {
+    /// Whether the last move went back, and the records that came back are not known to be those of the copy. **Then the copy on New stays.** The
+    /// menu of a move says so.
+    pub fn came_back_unlike_the_copy(&self) -> bool {
+        let s = self.0.lock();
+        let last = s.moves.last();
+        last.is_some_and(|l| l.kind == Kind::Undone && !l.fits)
+    }
+
     /// Whether New's user can give up the move that is open here. **Nothing offers it yet:** the question for the user comes with the menu of a
     /// move.
     pub fn can_give_up(&self) -> bool {
@@ -229,6 +233,7 @@ impl Link {
             sha256: None,
             macs: None,
             archive: None,
+            fits: false,
         };
         let id = line.id.clone();
         let done = i.line(s, line);
@@ -402,7 +407,12 @@ impl Mover {
                     was.map_or(At::OldUnsure, |l| At::OldDone(given(l)))
                 }
                 Kind::Undone if b.role != Role::Records => At::OldUnsure,
-                Kind::Undone => return Standing::NoSuch,
+                // What came back is not known to be what New has. As if this Mac had never heard of the move.
+                Kind::Undone if !l.fits => return Standing::NoSuch,
+                Kind::Undone => {
+                    let other = l.other.id.clone();
+                    return Standing::Undone { other };
+                }
                 Kind::Takes if s.moves.open_with(b).is_some() => At::NewTaking,
                 Kind::Takes => {
                     let tried = self.tried.lock().unwrap().clone();
@@ -446,6 +456,13 @@ impl Mover {
 
     /// Whatever a stop or a fault has left to do here, again and again until nothing is.
     fn goes_on(self: &Arc<Self>) {
+        if let Ok(i) = self.inner() {
+            // Old has said it, and the copy was not deleted: a stop, or an error.
+            let undone = i.lock().book().map(keep::Book::undone);
+            for id in undone.unwrap_or_default() {
+                self.forget_copies(&i, &id, true);
+            }
+        }
         loop {
             let Ok(i) = self.inner() else { return };
             if i.quits.load(SeqCst) {
@@ -742,18 +759,23 @@ impl Mover {
             (s.steps.checked, s.steps.comes.as_ref() == Some(c))
         };
         match self.how(&c.id, other) {
-            Some(Word::Over) => {
+            Some(Word::Over { undone }) => {
                 {
                     let mut s = i.lock();
                     s.steps.checked = false;
-                    // Old goes back only without `given`, so nothing holds this Mac any more. If it cannot be written, Old is asked again.
-                    if s.keep(i, |b| b.no_promise()).is_err() {
+                    // Old goes back only without `given`, so nothing holds this Mac any more, also after a start and with a copy that stays. If it
+                    // cannot be written, Old is asked again.
+                    let over = |b: &mut keep::Book| {
+                        b.no_promise();
+                        b.add_told(&c.id, keep::Said::Over, undone);
+                    };
+                    if s.keep(i, over).is_err() {
                         return Next::Nothing;
                     }
                     s.steps.comes = None;
                 }
-                // What calls have said on Old is in it.
-                self.forget_copies(i, &c.id);
+                crate::kill_here("move", "over", || {});
+                self.forget_copies(i, &c.id, undone);
                 return Next::Nothing;
             }
             Some(Word::Given(g)) if checked => {
@@ -783,28 +805,42 @@ impl Mover {
     /// New has something to tell a Mac that nothing else connects it to, until that one has confirmed it.
     fn tells_next(&self, i: &Arc<Inner>, id: &str, other: &dyn Other) {
         let word = self.how(id, other);
-        let mut s = i.lock();
-        let s = &mut *s;
+        let undone = word == Some(Word::Over { undone: true });
+        let mut guard = i.lock();
+        let s = &mut *guard;
         let Some(said) = s.book().and_then(|b| s.moves.still_to_say(b, id)) else {
             return;
         };
         let confirmed = match (said, word) {
-            (keep::Said::GaveUp, Some(Word::Over)) => true,
+            (keep::Said::GaveUp, Some(Word::Over { .. })) => true,
             (keep::Said::Done, Some(Word::Given(g))) => g.done,
             _ => false,
         };
-        if confirmed {
-            self.was_told(i, s, id, said);
+        if confirmed && self.was_told(i, s, id, said, undone) && undone {
+            drop(guard);
+            crate::kill_here("move", "over", || {});
+            // Old uses its records again. In the copy is what calls have said there.
+            self.forget_copies(i, id, true);
         }
     }
 
-    fn was_told(&self, i: &Arc<Inner>, s: &mut State, id: &str, said: keep::Said) {
-        if let Err(e) = s.keep(i, |b| b.add_told(id, said)) {
+    /// False if it is not on the disk.
+    fn was_told(
+        &self,
+        i: &Arc<Inner>,
+        s: &mut State,
+        id: &str,
+        said: keep::Said,
+        undone: bool,
+    ) -> bool {
+        let done = s.keep(i, |b| b.add_told(id, said, undone));
+        if let Err(e) = &done {
             crate::tell!(
                 "millryte: that the other Mac knows the end of a move is not saved yet: {e}"
             );
         }
         i.settle(s);
+        done.is_ok()
     }
 }
 
@@ -822,7 +858,9 @@ impl Steps for MoverRef {
             // The one of a move that is open: the promise says it, and before that only the disk.
             let all = taking::offered_here(&i.with.home);
             let mut s = i.lock();
-            let open = |c: &Copy| s.is_free_for(&c.id) && s.moves.of(&c.id).is_none();
+            let over = |id: &str| s.book().is_some_and(|b| b.has_told(id, keep::Said::Over));
+            let open =
+                |c: &Copy| s.is_free_for(&c.id) && s.moves.of(&c.id).is_none() && !over(&c.id);
             let joined = s.is_joined();
             let c = all.into_iter().rfind(open);
             s.steps.comes = c.filter(|_| joined);
@@ -893,7 +931,9 @@ impl Steps for MoverRef {
         let says = newest.as_ref().and_then(to_say);
         // Only a Mac that has its records in use says it. After `takes` that would be two, and this one goes on asking.
         if let (Some(id), Some(keep::Said::GaveUp)) = (newest, says) {
-            return self.0.was_told(&i, s, &id, keep::Said::GaveUp);
+            // It says nothing about the records there, so the copy stays.
+            self.0.was_told(&i, s, &id, keep::Said::GaveUp, false);
+            return;
         }
         let to = s.book().and_then(|b| b.records.as_ref()).map(|r| &r.id);
         if to.is_some_and(|to| to == mac) {
@@ -936,6 +976,15 @@ impl Mover {
             _ => None,
         };
         match (may, &line.what, whole) {
+            // Before the yes: later a line of this move would not fit in.
+            (May::Do(Todo::Listen | Todo::TakeOffer), ..)
+                if moves::has_room(&i.with.home).is_err() =>
+            {
+                May::No(Refused::new(
+                    Code::Unavailable,
+                    "The file with the moves of this Mac is too large, or cannot be read",
+                ))
+            }
             (May::Do(Todo::HashAnew), _, Some(w)) => self.still_has(&i, from, &line.id, &w),
             (May::Do(Todo::WriteTaking), What::Given(g), _) => self.takes(&i, from, &line.id, g),
             (may, ..) => may,
@@ -1047,7 +1096,6 @@ impl Mover {
 #[cfg(test)]
 mod tests {
     use super::super::keep::{Promised, Role};
-    use super::super::moves;
     use super::super::tests::{has_moved, moved, quiet_link, quiet_link_with};
     use super::*;
     use crate::across::link::{Answers, Calls};
@@ -1474,6 +1522,310 @@ mod tests {
         s.moves.still_to_say(s.book().unwrap(), "1").is_none()
     }
 
+    /// Puts a copy of the move "dd…" on New's disk, with its one file. `whole`: it was checked, too.
+    fn puts_copy(home: &std::path::Path, trial: bool, whole: bool) -> PathBuf {
+        use crate::moving::{Ready, Records, Seen, CALLS};
+        let (id, copy) = ("d".repeat(32), "0c".repeat(16));
+        let seen = Seen {
+            bytes: 1,
+            sha256: hex_of(b"1"),
+        };
+        let calls = Records {
+            tool: CALLS.into(),
+            title: "Calls".into(),
+            version: Some(1),
+            rows: Default::default(),
+            files: [("calls.db".to_owned(), seen)].into(),
+        };
+        let sent = Sent {
+            id: id.clone(),
+            copy: copy.clone(),
+            records: vec![],
+            calls: calls.clone(),
+            says: vec![],
+        };
+        let sum = sent.sum().unwrap();
+        let list = List::new(sent, &[]).unwrap();
+        crate::fetching::note(home, &list, trial).unwrap();
+        let at = taking::incoming(home, &copy);
+        if whole {
+            std::fs::create_dir(at.join(CALLS)).unwrap();
+            std::fs::write(at.join(CALLS).join("calls.db"), b"1").unwrap();
+            let ready = Ready {
+                format: 1,
+                id,
+                copy,
+                sent: sum,
+                records: vec![],
+                calls,
+                says: vec![],
+            };
+            std::fs::write(at.join("ready.json"), serde_json::to_vec(&ready).unwrap()).unwrap();
+        }
+        at
+    }
+
+    fn hex_of(text: &[u8]) -> String {
+        use sha2::Digest;
+        wire::hex(&sha2::Sha256::digest(text))
+    }
+
+    fn over(undone: bool) -> Always {
+        always(Answer::How(Word::Over { undone }))
+    }
+
+    /// An Old that was restored from a backup from before the move says `over`, too. Then New can have the only copy with the newest rows.
+    #[test]
+    fn a_whole_copy_goes_only_once_old_says_that_it_uses_its_records_again() {
+        for undone in [false, true] {
+            for state in ["gave up", "promised", "checked"] {
+                let dir = tempfile::tempdir().unwrap();
+                let link = coming(dir.path());
+                let at = puts_copy(dir.path(), false, true);
+                match state {
+                    "gave up" => {
+                        silent(&link);
+                        link.give_up().unwrap();
+                        assert!(at.exists(), "Old has not heard it yet");
+                    }
+                    "promised" => promises(&link),
+                    _ => {}
+                }
+                let says = format!("{state}, {undone}");
+                let old = over(undone);
+                MoverRef(mover(&link)).connected(&studio(), &old);
+                assert_eq!(old.1.load(SeqCst), 1, "{says}");
+                assert_eq!(at.exists(), !undone, "{says}");
+                assert!(!text(dir.path()).contains("promised"), "{says}");
+                link.shut_down();
+                // Nothing tidies it away, and it holds nobody.
+                let link = quiet_link(dir.path());
+                let steps = MoverRef(mover(&link));
+                steps.begin(Arc::new(|_| {}));
+                std::thread::sleep(Duration::from_millis(100));
+                steps.connected(&studio(), &old);
+                assert_eq!(old.1.load(SeqCst), 1, "{says}: it asks again");
+                assert_eq!(at.exists(), !undone, "{says}");
+                link.leave().unwrap();
+                assert_eq!(at.exists(), !undone, "{says}");
+                link.shut_down();
+            }
+        }
+    }
+
+    /// Whether it may be deleted is another question than whether it may be taken. Who does not know says no to both.
+    #[test]
+    fn a_copy_that_nobody_can_judge_stays_and_is_never_taken() {
+        type Harm = fn(&std::path::Path);
+        let kinds: [(&str, bool, bool, Harm, bool); 7] = [
+            ("the trial's", true, true, |_| {}, false),
+            ("unfinished", false, false, |_| {}, false),
+            (
+                "without its kind",
+                false,
+                true,
+                |at| {
+                    let file = at.join("offer.json");
+                    let mut o: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                    o.as_object_mut().unwrap().remove("trial").unwrap();
+                    std::fs::write(file, o.to_string()).unwrap();
+                },
+                true,
+            ),
+            (
+                "of no known kind",
+                false,
+                true,
+                |at| std::fs::write(at.join("offer.json"), "{").unwrap(),
+                true,
+            ),
+            (
+                "without a list",
+                false,
+                true,
+                |at| std::fs::write(at.join("list.json"), "{").unwrap(),
+                true,
+            ),
+            (
+                "with a damaged check",
+                false,
+                true,
+                |at| std::fs::write(at.join("ready.json"), "{").unwrap(),
+                true,
+            ),
+            (
+                "come, and not checked",
+                false,
+                true,
+                |at| std::fs::remove_file(at.join("ready.json")).unwrap(),
+                true,
+            ),
+        ];
+        for (kind, trial, whole, harm, stays) in kinds {
+            let dir = tempfile::tempdir().unwrap();
+            let link = coming(dir.path());
+            let at = puts_copy(dir.path(), trial, whole);
+            harm(&at);
+            let has = taking::whole(dir.path(), &"d".repeat(32), &[]);
+            assert!(!matches!(has, Ok(Some(_))), "{kind}");
+            MoverRef(mover(&link)).connected(&studio(), &over(false));
+            assert_eq!(at.exists(), stays, "{kind}");
+            link.shut_down();
+        }
+    }
+
+    #[test]
+    fn no_copy_goes_once_new_takes_the_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = coming(dir.path());
+        let at = puts_copy(dir.path(), false, true);
+        let m = mover(&link);
+        let mut s = link.0.lock();
+        let b = s.book().unwrap();
+        let line = Line {
+            mac: b.id.clone(),
+            kind: Kind::Takes,
+            id: "d".repeat(32),
+            other: Peer {
+                id: studio(),
+                name: "Studio".into(),
+                host: "localhost".into(),
+            },
+            copy: Some("0c".repeat(16)),
+            sha256: Some("5".repeat(64)),
+            macs: Some(vec![]),
+            archive: Some("a".into()),
+            fits: false,
+        };
+        link.0.line(&mut s, line).unwrap();
+        drop(s);
+        m.forget_copies(&link.0, &"d".repeat(32), true);
+        assert!(at.exists());
+        link.shut_down();
+    }
+
+    /// It cannot be deleted, or the app was stopped before it could.
+    #[test]
+    fn a_start_finishes_the_deleting() {
+        let locks = |at: &std::path::Path, how: &str| {
+            let done = std::process::Command::new("/usr/bin/chflags")
+                .arg(how)
+                .arg(at)
+                .status();
+            assert!(done.unwrap().success());
+        };
+        for gives_up in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let link = coming(dir.path());
+            let at = puts_copy(dir.path(), false, true);
+            if gives_up {
+                silent(&link);
+                link.give_up().unwrap();
+            }
+            let file = at.join("calls/calls.db");
+            locks(&file, "uchg");
+            MoverRef(mover(&link)).connected(&studio(), &over(true));
+            let stays = file.exists() && at.join("offer.json").exists();
+            locks(&file, "nouchg");
+            assert!(stays);
+            link.shut_down();
+            let link = quiet_link(dir.path());
+            MoverRef(mover(&link)).begin(Arc::new(|_| {}));
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while at.exists() {
+                assert!(std::time::Instant::now() < end, "it stays");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            link.shut_down();
+        }
+    }
+
+    /// The user can begin to leave while New hashes the copy.
+    #[test]
+    fn new_promises_nothing_once_its_user_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = coming(dir.path());
+        puts_copy(dir.path(), false, true);
+        let id = "d".repeat(32);
+        let w = taking::whole(dir.path(), &id, &[]).unwrap().unwrap();
+        link.0.lock().leaving = true;
+        assert!(!link.0.lock().is_free_for(&id));
+        let may = mover(&link).still_has(&link.0, &studio(), &id, &w);
+        assert!(matches!(may, May::No(r) if r.code == Code::Unavailable));
+        assert!(!text(dir.path()).contains("promised"));
+        link.0.lock().leaving = false;
+        assert!(link.0.lock().is_free_for(&id));
+        link.shut_down();
+    }
+
+    #[test]
+    fn old_writes_the_first_line_only_for_a_mac_on_its_list_that_can_read_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = has_records(dir.path());
+        let id = "d".repeat(32);
+        let first = |s: &State| s.first_line(&"ef".repeat(32), (&id, &id), "5", "a".into());
+        let mut s = link.0.lock();
+        assert_eq!(first(&s).unwrap_err(), words::MOVE_NO_LIST);
+        let mac: keep::Mac = serde_json::from_value(
+            serde_json::json!({ "id": "ef".repeat(32), "name": "Air", "sign_off": true }),
+        )
+        .unwrap();
+        s.keep(&link.0, |b| b.macs.push(mac.clone())).unwrap();
+        assert_eq!(first(&s).unwrap().macs.unwrap().len(), 2);
+        // New reads each Mac once, so it would not be the same list.
+        s.keep(&link.0, |b| b.macs.push(mac)).unwrap();
+        assert_eq!(first(&s).unwrap_err(), words::MOVE_LIST_TOO_LONG);
+        drop(s);
+        link.shut_down();
+    }
+
+    #[test]
+    fn new_says_no_at_once_if_its_file_has_no_room_for_a_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = coming(dir.path());
+        let m = mover(&link);
+        link.0.lock().steps.comes = None;
+        let open = line(What::Open);
+        let at = moves::file(dir.path());
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&at).unwrap()).unwrap();
+        let id = said::Line {
+            id: "d".repeat(32),
+            ..open
+        };
+        assert_eq!(m.heard(&studio(), &id), May::Do(Todo::Listen));
+        v["more"] = "x".repeat(keep::LIMIT - (1 << 20)).into();
+        std::fs::write(&at, v.to_string()).unwrap();
+        let may = m.heard(&studio(), &id);
+        assert!(matches!(may, May::No(r) if r.code == Code::Unavailable));
+        link.shut_down();
+    }
+
+    /// The new file is there, and an error came after it. **Then it can be in memory only**, and nothing may be said that needs it.
+    #[test]
+    fn a_file_that_can_be_read_is_not_yet_on_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = moved(dir.path(), &["gives"]);
+        let mut s = link.0.lock();
+        let mut line = s.moves.last().unwrap().clone();
+        line.kind = Kind::Given;
+        link.0.line(&mut s, line).unwrap();
+        // The first write fails after the rename, and the one after it at once.
+        keep::fails::NEXT.set(true);
+        keep::fails::ONLY.set(Some(2));
+        assert!(link.0.follow(&mut s).is_err());
+        assert!(text(dir.path()).contains("\"given\""), "it can be read");
+        assert_ne!(
+            s.book().unwrap().line().unwrap(),
+            Some(s.moves.last().unwrap().named())
+        );
+        keep::fails::NEXT.set(true);
+        assert!(link.0.follow(&mut s).is_ok(), "written once more");
+        drop(s);
+        link.shut_down();
+    }
+
     #[test]
     fn new_says_that_it_gave_up_until_old_has_confirmed_it() {
         let is_given = |done| {
@@ -1487,7 +1839,8 @@ mod tests {
             (Some(Answer::How(Word::Open)), false),
             (Some(is_given(false)), false),
             (Some(is_given(true)), false),
-            (Some(Answer::How(Word::Over)), true),
+            (Some(Answer::How(Word::Over { undone: false })), true),
+            (Some(Answer::How(Word::Over { undone: true })), true),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let link = moved(dir.path(), &["gave_up"]);

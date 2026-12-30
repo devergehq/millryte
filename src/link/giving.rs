@@ -78,6 +78,40 @@ impl State {
         let mac = b.macs.iter().find(|m| m.id == to);
         mac.cloned().ok_or_else(|| words::MOVE_NO_LIST.into())
     }
+
+    /// The line `gives`, if New is still on the list and will be able to read what Old says after it.
+    pub(super) fn first_line(
+        &self,
+        to: &str,
+        (id, copy): (&str, &str),
+        sha256: &str,
+        archive: String,
+    ) -> Result<Line, String> {
+        let other = self.still_gives(to)?;
+        let b = self.book().ok_or(words::MOVE_NO_LIST)?;
+        let given = Given {
+            copy: copy.into(),
+            macs: b.macs.clone(),
+        };
+        if !given.arrives(id) {
+            return Err(words::MOVE_LIST_TOO_LONG.into());
+        }
+        Ok(Line {
+            mac: b.id.clone(),
+            kind: Kind::Gives,
+            id: id.into(),
+            other: Peer {
+                id: other.id,
+                name: other.name,
+                host: self.steps.host.clone().unwrap_or_default(),
+            },
+            copy: Some(given.copy),
+            sha256: Some(sha256.into()),
+            macs: Some(given.macs),
+            archive: Some(archive),
+            fits: false,
+        })
+    }
 }
 
 impl Mover {
@@ -177,6 +211,7 @@ impl Mover {
         let places = hands.places()?;
         let stores: Vec<_> = places.iter().map(Place::store).collect();
         let quiet = hands.quiet(lock, &stores)?;
+        super::moves::has_room(home).map_err(|e| e.to_string())?;
         let copy = new_id();
         let at = copy_at(home, &copy);
         let text = |e: std::io::Error| e.to_string();
@@ -213,34 +248,11 @@ impl Mover {
             let mut s = i.lock();
             let s = &mut *s;
             // Under the same lock as the line: the user can have taken New off the list, or changed it, until now.
-            let other = s.still_gives(to)?;
-            let b = s.book().ok_or(words::MOVE_NO_LIST)?;
-            let macs = b.macs.clone();
-            let arrives = Given {
-                copy: copy.clone(),
-                macs: macs.clone(),
-            };
-            if !arrives.arrives(id) {
-                return Err(words::MOVE_LIST_TOO_LONG.into());
-            }
-            let line = Line {
-                mac: b.id.clone(),
-                kind: Kind::Gives,
-                id: id.into(),
-                other: Peer {
-                    id: other.id,
-                    name: other.name.clone(),
-                    host: s.steps.host.clone().unwrap_or_default(),
-                },
-                copy: Some(copy.clone()),
-                sha256: Some(sha256.clone()),
-                macs: Some(macs),
-                archive: Some(name),
-            };
+            let line = s.first_line(to, (id, &copy), &sha256, name)?;
             let mark = Moved {
                 mac: line.mac.clone(),
                 id: id.into(),
-                to: other.name,
+                to: line.other.name.clone(),
                 made_on: super::keep::made_on(&line.mac).map(MadeOn),
             };
             i.line(s, line).map_err(text)?;
@@ -258,6 +270,7 @@ impl Mover {
 
         let quiet = hands.quiet(lock, &old::stores(&places, &archive))?;
         old::put_aside(home, &places, &archive, &quiet)?;
+        crate::kill_here("move", "aside", || {});
         unchanged(&copied, &places, &archive)?;
         i.lock().phase(id, Phase::Asking);
         self.again(to);
@@ -316,9 +329,17 @@ impl Mover {
             let places = hands.places()?;
             let name = gives.archive.clone().unwrap_or_default();
             let archive = old::folder(home, &name)?;
+            let mut fits = false;
             // Without the folder nothing was moved: it is there before the line, and it is never deleted before `undone`.
             if old::there(&archive).map_err(|e| e.to_string())?.is_some() {
                 let quiet = hands.quiet(lock, &old::stores(&places, &archive))?;
+                // Before anything is moved: afterwards a tool could use them. **It never keeps the records away**, whatever comes of it.
+                fits = self
+                    .is_as_sent(i, &gives, &places, &archive)
+                    .unwrap_or_else(|e| {
+                        crate::tell!("millryte: the records that come back could not be compared with the copy: {e}");
+                        false
+                    });
                 old::put_back(&places, &archive, &quiet)?;
                 crate::kill_here("move", "back", || {});
                 // What calls have said goes before the line, so that a stop leaves none of it. **A file that cannot be deleted keeps nobody
@@ -333,8 +354,12 @@ impl Mover {
                 sha256: None,
                 macs: None,
                 archive: None,
+                fits,
                 ..gives
             };
+            if !fits {
+                crate::tell!("millryte: the records are back, and they are not known to be those of the copy that was sent");
+            }
             let mut s = i.lock();
             let s = &mut *s;
             i.line(s, undone).map_err(|e| e.to_string())?;
@@ -344,6 +369,28 @@ impl Mover {
         }
         self.clear(i);
         Ok(())
+    }
+
+    /// Whether the records here are still those of the copy, wherever a stop has left each folder. Without the list nobody knows.
+    fn is_as_sent(
+        &self,
+        i: &Inner,
+        gives: &Line,
+        places: &[Place],
+        archive: &Path,
+    ) -> Result<bool, String> {
+        let home = &i.with.home;
+        let (copy, sha256) = (gives.copy.as_deref(), gives.sha256.as_deref());
+        let (copy, sha256) = (copy.unwrap_or_default(), sha256.unwrap_or_default());
+        let tools = self.tool_names(i);
+        // The one in the archive goes before the line `undone`, and the other one after it.
+        let at = [old::list_of(archive), list_at(home, copy)];
+        let read = |at: &PathBuf| List::read(at, (&gives.id, copy), sha256, &tools).ok();
+        let list = at.iter().find_map(read).ok_or("the list is gone")?;
+        let out = outgoing(home);
+        crate::update::store::folder(&out).map_err(|e| e.to_string())?;
+        let now = old::now_in(places, archive)?;
+        moving::is_still(&now, list.sent(), &out.join("compared"))
     }
 
     /// The copies that nobody needs any more. **Last of all**, so a start that finds one does the rest again.

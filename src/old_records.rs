@@ -934,6 +934,20 @@ pub fn may_come_back(home: &Path, archive: &Path) -> Result<()> {
     }
 }
 
+/// Where the records of each tool are at this moment, before or after `put_back`, or in the middle of it.
+pub fn now_in(places: &[Place], archive: &Path) -> Result<Vec<Place>> {
+    let all = places.iter().zip(ways(places, archive)?);
+    let one = |(p, way): (&Place, Way)| Place {
+        folder: match way {
+            Way::Nothing => p.folder.clone(),
+            // One that had no folder has none there either.
+            Way::Exchange | Way::Remove => archive.join(&p.tool),
+        },
+        ..p.clone()
+    };
+    Ok(all.map(one).collect())
+}
+
 /// How each folder comes back, or why one of them cannot. Whether it may at all is up to `may_come_back`.
 fn ways(places: &[Place], archive: &Path) -> Result<Vec<Way>> {
     let a = about(archive);

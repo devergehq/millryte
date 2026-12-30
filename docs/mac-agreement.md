@@ -1277,7 +1277,7 @@ A move has one kind of exchange. Each line but `where` names the move by its `id
 - **While New is not free**, it refuses `open`, `offer`, `still` and `given` with `unavailable`: another move is open there, also one in which it gave its records away and has not heard `done`, or its user joins another Mac or leaves. **What New has already written about this move comes first**, also while it is not free: to `given` it says `{"given":true}` after the line `takes`, and `{"given":false}` after the line `gave_up`.
 - **A Mac that is in `macs` twice** counts once, and may sign off only if both entries say so. **What New refuses in the list of `given` it refuses each time, and then nobody gets the records.** So Old reads its own `given` as New will, before step 3, and the move does not go on if that line is too long, an id is none, or a Mac is there twice.
 - **While New's own old records are not all set aside**, it refuses the `offer` of the copy that decides, `still` and `given` with `unavailable`.
-- **The answer to `how` is one word with an object**, `{"how":{"<word>":{…}}}`. It is empty for `open`, `over`, `taken_back`, `taking`, `gave_up` and `unknown`. The others are `{"waiting":{"copy"}}`, `{"given":{"copy","macs":[{"id","name","sign_off"}],"done"}}`, `{"done":{"tools":[{"tool","wrong"}],"macs":["<id>"]}}` and `{"moved":{"id","name","host"}}`. `wrong` is `null` for a tool that runs as it should.
+- **The answer to `how` is one word with an object**, `{"how":{"<word>":{…}}}`. It is empty for `open`, `taken_back`, `taking`, `gave_up` and `unknown`. The others are `{"over":{"undone":true}}` or `{"over":{}}`, `{"waiting":{"copy"}}`, `{"given":{"copy","macs":[{"id","name","sign_off"}],"done"}}`, `{"done":{"tools":[{"tool","wrong"}],"macs":["<id>"]}}` and `{"moved":{"id","name","host"}}`. `wrong` is `null` for a tool that runs as it should.
 - **One Mac that is not approved gets a connection all the same:** the one that New took these records from, if the user on New has taken it off the list. It may ask `how` about this one move, and nothing else on that connection. For all else it is an unknown Mac, with the same limits on how often it may ask. It hears `done` with both lists empty. Otherwise it would wait for good.
 - **`fetch` gives out only the files of the list, by number, only to New, and only while the move is open or given.** Neither Mac sends a path that the other one opens. The names in the list follow [the rules for a `name`](#6-files), and New refuses the whole list over one that does not.
 - **A file larger than 64 MB is fetched in pieces**, so [the limit for one exchange](#1-a-call-and-its-answer) stays. After a break New goes on at the byte it has. It keeps a file only if its SHA-256 is the one in the list. If nothing arrives for 30 seconds, it asks again.
@@ -1311,17 +1311,20 @@ A move has one kind of exchange. Each line but `where` names the move by its `id
 | 9 | New writes `records`, with the list of Macs, itself taken off and Old added. **Old may not sign off there**, as any Mac that is new in a list, until the user allows it on New. It closes its connection to Old with the reason `moved`, number 10. **Not with `left`**, which would take it off Old's list | On |
 | 10 | New starts the tools and compares `/health`. Old connects to New, as a joined Mac does, and asks `how` until New says `done` | On |
 
-- **Back** means: Old puts its folders in their places, takes out the mark, deletes the list and the copy of `calls.db` beside them, writes `records` with its list, then the line `undone`, and takes calls again. That move is over and never goes on, also not after a restart.
+- **Back** means: Old compares its folders with the list of the copy, puts them in their places, takes out the mark, deletes the list and the copy of `calls.db` beside them, writes the line `undone`, then `records` with its list into `mac.json`, and takes calls again. That move is over and never goes on, also not after a restart. **A file that cannot be deleted keeps nobody from the records**: the rest goes on, and each start tries it again.
+- **The line `undone` has `"fits":true` if the records that came back are those of the copy, each file of them.** Otherwise the field is missing: something differs, there is no list, or it could not be compared. **The comparing never keeps the records away**, and the app says that they are not known to be those of the copy. After a stop the next start compares again, wherever each folder is by then.
+- **A move begins only if all its lines fit into `moves.json`**, which is read up to 4 MB. Old looks before `gives`, and New before it says yes to `open` or `offer`. Otherwise a line after `given` could fail for good.
 - **`done` means that New has written `records` and has tried to start the tools**, not that all are well. It has a result for each tool. Otherwise Third would wait for ever, and a repaired version could not be installed. **Old shows "done" only from New's own answer**, never because it hears nothing.
 - **Until `done` Old goes on listening**, and gives out the copy again if New asks for it. **Old keeps the list and a copy of `calls.db` in the archive, beside its four folders**, from step 3 on. So it can make the same copy again if both Macs have lost theirs. The copy of `calls.db` holds what calls have said. It is deleted together with those answers after `done`. Each start looks into the archive for it. After `done` the list stays: it has names, sizes, counts and what `/health` said, and no answers. If the move goes back, both go before the line `undone`.
    After it Old keeps listening for the Macs on its list, takes [what calls have said](#what-each-mac-knows-about-itself) out of its own `calls.db`, and leaves the numbers.
 - **From step 1 on every call is refused with `moving`**, from Third, from New, and from step 3 on also those of Old's own agents. After `done` Old passes its own on to New, as any joined Mac.
 - **What an app does as soon as it reads `joined`** looks at `moves.json` first: a Mac whose move is not over sets no folder aside, deletes no answer, and does not take new records for a fault.
-- **While a move is open, neither Mac leaves or joins another one**, and the user is told: "The records are being moved to or from this Mac. Wait until that is done." On Old that is from the line `gives` until `done`. Otherwise `given` would never be said again, and nobody would have the records. On New it is from the `offer` of the copy that decides until step 9. **That holds on New after a restart too**: a whole copy in `incoming` that is not the trial's, without the line `gave_up`, counts as an open move.
+- **While a move is open, neither Mac leaves or joins another one**, and the user is told: "The records are being moved to or from this Mac. Wait until that is done." On Old that is from the line `gives` until `done`. Otherwise `given` would never be said again, and nobody would have the records. On New it is from the `offer` of the copy that decides until step 9. **That holds on New after a restart too**: a whole copy in `incoming` that is not the trial's, without the line `gave_up`, counts as an open move, until Old has said `over`. New writes that down.
+- **New says yes to `still` only once it has written down that it does** (`promised` in `mac.json`). From then on it neither leaves nor joins another Mac, also after a restart and without the copy, until Old says `over`, the user gives the move up, or New takes the records.
 - **Before `takes` there is one way out**, for an Old that is broken: once it could not be reached for ten minutes,
   the user can leave after a question. New first writes the line `gave_up`, then it leaves. **`takes`, `gave_up` and each word about the move are written and said under one lock**, so only one of the two can ever be there, also if `given` arrives while the question is open. If Old comes back in just that moment and hears `{"given":false}`, it takes the records back at once and without a question, because New can never take them. After `takes` there is no way out: the records are New's.
   - **Once New has left, nothing connects the two, and Old hears nothing.** That is no "never", and neither is a New that is off or refuses Old. Then Old has the way with a question, ["Use the Copy on This Mac…"](#leaving-and-taking-the-records-back), after the same ten minutes. It never waits for New for good.
-  - **The copy stays on New, where it is.** The question before leaving names the place, and the menu goes on naming it: "A copy of Tower's records is in …. Keep it until Tower works with its records again." New has no connection to Old any more and cannot know when that is. So it does not delete the copy by itself, and the user can. If the user joins New to Old again, New asks `how`, and deletes it on `over` or `taken_back`.
+  - **The copy stays on New, where it is, until Old says that it uses its records again.** The question before leaving names the place, and the menu goes on naming it for as long as it is there: "A copy of Tower's records is in …. Keep it until Tower works with its records again." After `gave_up` New goes on connecting to Old, only to say so, until Old confirms it. When New deletes the copy is said [below](#how-a-move-stands). The user can always delete it.
 - **If the disk of New is full after step 6**, it waits, tries again and says so. The records are its own, and nothing is lost.
 
 ### How a move stands
@@ -1331,7 +1334,8 @@ To `how` there is one word. Old gives it under the same lock that step 6 needs, 
 | Old says | When | New |
 |---|---|---|
 | `open` | The move runs in this app and is not decided. Or `given` is not known to be on the disk yet | Keeps the copy and asks again |
-| `over` | Old has no such move any more | Deletes the copy |
+| `over`, with `"undone":true` | The line `undone` of this move is written with `"fits":true`, and Old has the role `records` | Deletes the copy, if it has not written `takes` |
+| `over` without it | Old has the role `records`, and no line about this move or an `undone` without `"fits":true`. It can have been restored from a backup from before the move, or its records were damaged while they were set aside | Is free, and keeps a whole copy |
 | `given`, with `copy` and `macs` | Step 6 is written. `given` has `"done":true` once Old has written the line `done`. If it is missing, Old has not | Writes `takes` |
 | `taken_back` | `taking_back` or `taken_back` is written | Deletes the copy, if it has not written `takes`. Otherwise [two Macs have records](#two-macs-have-records) |
 
@@ -1344,7 +1348,20 @@ To `how` there is one word. Old gives it under the same lock that step 6 needs, 
 | `waiting`, with `copy` | New has the whole, checked copy, and nothing else about this move | Says `given` again | The move is settled |
 | `unknown` | None of these: New has no copy, or an unfinished one | Says `given` again, and New fetches the copy anew | The move is settled |
 
-**New deletes a copy only on `over` or `taken_back`, and only as long as it has not written `takes`.** New asks when it starts, and at each new connection. It also asks if the link did not break and it has heard nothing for a minute.
+**New deletes a copy only on `over` or `taken_back`, and only as long as it has not written `takes`.** On `over` without `"undone":true` it can have the only copy with the newest rows, so then:
+
+| The copy on New | On `over` without `"undone":true` |
+|---|---|
+| Whole, and not the trial's | Stays. The menu names it, and only the user deletes it: no start, no new move and no tidying does |
+| The trial's, or files of its list are missing | Goes |
+| `offer.json`, the list or `ready.json` cannot be read, or `trial` is missing | Stays, because nobody knows. **It is never taken either**: for that it has to be known that the copy decides and is whole |
+
+- **New first writes down what Old has said, and then deletes.** A start that finds it written and the copy still there finishes the deleting. `offer.json` goes last, so what is left still says which move it belongs to. Without a readable `offer.json` nobody knows that, and the copy stays also on `"undone":true`.
+- **So a whole copy stays** if Old was restored from a backup from before the move, if what came back on Old is not known to be what was copied, and also if Old's app stopped after New had checked the copy and before the line `gives`. Then Old has written nothing about the move. A copy that has all its files and is not checked yet stays as well.
+- "Not approved", `unknown`, another answer and silence delete nothing.
+- A copy that `promised` names is never deleted as one of the trial.
+
+New asks when it starts, and at each new connection. It also asks if the link did not break and it has heard nothing for a minute.
 
 ### The others follow
 

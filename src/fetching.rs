@@ -468,7 +468,7 @@ fn lock(folder: File, at: &Path) -> Result<Held> {
 
 /// The list of a copy on New, and beside it what was offered.
 const LIST: &str = "list.json";
-const OFFERED: &str = "offer.json";
+pub(crate) const OFFERED: &str = "offer.json";
 
 /// What New has written down about a copy that it was offered, in the folder of that copy. **It says nothing about what has arrived.**
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

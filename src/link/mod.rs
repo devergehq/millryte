@@ -1071,13 +1071,18 @@ impl Inner {
         }
         b.no_promise();
         let home = &self.with.home;
+        // Written again every second, until that is no error.
+        let unsure = std::cell::Cell::new(false);
         let written = self.on_disk(s, || {
             let files = keep::writing();
             // An error can come after the file has changed, and then the next start would do what nobody was told. What is there counts.
             let save = |b: &Book| {
-                let saved = files.save(home, b);
+                let saved = files.save_surely(home, b);
                 saved.or_else(|e| match files.is_saved(home, b) {
-                    true => Ok(()),
+                    true => {
+                        unsure.set(true);
+                        Ok(())
+                    }
                     false => Err(e),
                 })
             };
@@ -1120,6 +1125,7 @@ impl Inner {
                 None => Err(Written::Unclear(e)),
             }
         });
+        s.unsure |= unsure.get();
         match written {
             Ok(Some(moves)) => s.moves = moves,
             Ok(None) => {}

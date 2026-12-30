@@ -111,6 +111,8 @@ pub struct Promised {
 pub enum Said {
     GaveUp,
     Done,
+    /// This one is no word to the other Mac: that one has said `over`, and nothing is written here about the move.
+    Over,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +120,9 @@ pub struct Told {
     #[serde(rename = "move")]
     pub id: String,
     pub said: Said,
+    /// It uses its records again, so the copy here goes. **Written before the copy is deleted**, so that a start can finish that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undone: bool,
 }
 
 impl Book {
@@ -198,14 +203,24 @@ impl Book {
         all.is_some_and(|all| all.iter().any(is))
     }
 
+    /// The moves that the other Mac has gone back from, and has said so.
+    pub(super) fn undone(&self) -> Vec<String> {
+        let all = self.more.get(TOLD).and_then(Value::as_array);
+        let all = all.into_iter().flatten();
+        let all = all.filter_map(|v| Told::deserialize(v).ok());
+        all.filter(|t| t.undone).map(|t| t.id).collect()
+    }
+
     /// **Added, and nothing taken out:** with one entry only, a Mac that gave up two moves would ask both other Macs in turn for ever.
-    pub(super) fn add_told(&mut self, id: &str, said: Said) {
+    /// `undone`: that came with `over`.
+    pub(super) fn add_told(&mut self, id: &str, said: Said, undone: bool) {
         if self.has_told(id, said) {
             return;
         }
         let new = json(&Told {
             id: id.into(),
             said,
+            undone,
         });
         match self.more.get_mut(TOLD) {
             Some(Value::Array(all)) => all.push(new),
@@ -315,6 +330,15 @@ pub(super) fn writing() -> Writing {
 impl Writing {
     pub fn save(&self, home: &Path, b: &Book) -> Result<()> {
         save_it(home, b)
+    }
+
+    /// The same, and sure of it. **After an error the new file can be there all the same, and only in memory**: then it is written once more, and
+    /// an error of that one is an error.
+    pub fn save_surely(&self, home: &Path, b: &Book) -> Result<()> {
+        self.save(home, b).or_else(|e| match says(home, b) {
+            true => self.save(home, b),
+            false => Err(e),
+        })
     }
 
     /// Whether the file says exactly this.
@@ -773,6 +797,10 @@ pub fn save(home: &Path, b: &Book) -> Result<()> {
 fn save_it(home: &Path, b: &Book) -> Result<()> {
     let mut text = serde_json::to_vec_pretty(b)?;
     text.push(b'\n');
+    // What cannot be read again must not take the place of what can.
+    if text.len() > LIMIT {
+        return Err(named(file(home))(bad("it would be too large")));
+    }
     write(&file(home), &text).map_err(named(file(home)))
 }
 
@@ -794,6 +822,17 @@ mod tests {
             Found::Good(b, k) => (*b, k),
             _ => panic!("not good"),
         }
+    }
+
+    #[test]
+    fn a_file_that_no_start_could_read_is_not_written() {
+        let d = home();
+        let (mut b, _) = begin(d.path(), "Mac").unwrap();
+        save(d.path(), &b).unwrap();
+        let before = std::fs::read(file(d.path())).unwrap();
+        b.name = "x".repeat(LIMIT);
+        assert!(save(d.path(), &b).is_err());
+        assert_eq!(std::fs::read(file(d.path())).unwrap(), before);
     }
 
     fn mac() -> Mac {

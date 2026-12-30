@@ -94,6 +94,41 @@ fn not_as_listed(at: &Path, list: &List, folders: &[&str]) -> Result<Vec<String>
     Ok(bad)
 }
 
+/// Whether this copy decides and is whole, or nobody can tell. **No question of whether it may be taken**: for that it has to be known, see
+/// `whole`. A copy that has come and was not checked yet has all its files, too.
+fn can_be_whole(at: &Path, o: &fetching::Offered, tools: &[&str]) -> bool {
+    if o.trial {
+        return false;
+    }
+    let Ok(list) = o.list(at, tools) else {
+        return true;
+    };
+    match moving::ready(at, list.sent()) {
+        Ok(None) => is_as_listed(at, &list).unwrap_or(true),
+        Ok(Some(_)) | Err(_) => true,
+    }
+}
+
+/// `offer.json` last: what is left after a stop still says which move it belongs to. With the lock on the copy.
+fn deletes(at: &Path) {
+    let all = || -> std::io::Result<()> {
+        for e in std::fs::read_dir(at)? {
+            let e = e?;
+            if e.file_name() != fetching::OFFERED {
+                match e.file_type()?.is_dir() {
+                    true => old::remove(&e.path())?,
+                    false => std::fs::remove_file(e.path())?,
+                }
+                crate::kill_here("move", "deletes", || {});
+            }
+        }
+        old::remove(at)
+    };
+    if let Err(e) = all() {
+        crate::tell!("millryte: the copy that came with the records stays: {e}");
+    }
+}
+
 impl State {
     /// Whether this Mac may take records from the one that it has joined: no other move is open, and the user is not on the way elsewhere.
     pub(super) fn is_free_for(&self, id: &str) -> bool {
@@ -243,6 +278,7 @@ impl Mover {
             sha256: Some(whole.sha256),
             macs: Some(macs),
             archive: Some(archive.into()),
+            fits: false,
         };
         i.line(s, line).map_err(|e| e.to_string())?;
         s.steps.comes = None;
@@ -348,16 +384,29 @@ impl Mover {
         let Ok(_held) = fetching::hold(&at) else {
             return;
         };
-        if let Err(e) = old::remove(&at) {
-            crate::tell!("millryte: the copy that came with the records stays: {e}");
-        }
+        deletes(&at);
     }
 
-    /// All copies of a move that Old has taken back.
-    pub(super) fn forget_copies(&self, i: &Inner, id: &str) {
-        for c in offered_here(&i.with.home) {
-            if c.id == id {
-                self.forget_copy(i, &c.copy);
+    /// The copies of a move that Old does not have any more. **One that can be the newest there is goes only if Old says that it is not**: see
+    /// `can_be_whole`. And none goes once this Mac takes them.
+    pub(super) fn forget_copies(&self, i: &Inner, id: &str, undone: bool) {
+        let all = std::fs::read_dir(i.with.home.join("incoming"));
+        for e in all.into_iter().flatten().flatten() {
+            let at = e.path();
+            // Whoever takes the records holds it as well, until the line is written.
+            let Ok(_held) = fetching::hold(&at) else {
+                continue;
+            };
+            // Nobody knows which move one without `offer.json` belongs to. It stays, whatever Old says.
+            let Ok(Some(o)) = fetching::offered(&at) else {
+                continue;
+            };
+            if o.id != id || !undone && can_be_whole(&at, &o, &self.tool_names(i)) {
+                continue;
+            }
+            let takes = |l: &Line| l.kind == Kind::Takes;
+            if !i.lock().moves.of(id).is_some_and(takes) {
+                deletes(&at);
             }
         }
     }

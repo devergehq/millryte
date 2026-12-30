@@ -73,6 +73,10 @@ pub struct Line {
     /// `gives`: where the records go. `takes`: where this Mac's own old ones are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive: Option<String>,
+    /// `undone`: the records that came back are those of the copy, each file of them. **Without it nobody has compared them, or they are not**, and
+    /// then the copy on New can be the only good one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fits: bool,
 }
 
 /// For a move, a copy, or a change of the role. Never used again.
@@ -178,6 +182,16 @@ impl Whole {
         })
     }
 
+    /// Whether all further lines of a move fit in, too. **Asked before the first one**: once the records are given, no line may fail for its size.
+    fn has_room(&self) -> Result<()> {
+        let lines = serde_json::to_vec(&self.lines)?.len();
+        let more = serde_json::to_vec(&self.more)?.len();
+        match lines + more + ROOM > keep::LIMIT {
+            true => Err(stop("it would be too large")),
+            false => Ok(()),
+        }
+    }
+
     fn write(mut self, home: &Path) -> Result<()> {
         self.more.insert("lines".into(), Value::Array(self.lines));
         let text = serde_json::to_vec(&self.more)?;
@@ -205,6 +219,14 @@ pub enum NotAdded {
     Unsure(Error),
 }
 
+/// One list of Macs, which is no longer than a line to the other Mac, and some short lines.
+const ROOM: usize = crate::across::asks::LINE + (64 << 10);
+
+/// Whether a move can begin here. New asks it before it says yes to anything.
+pub(super) fn has_room(home: &Path) -> Result<()> {
+    whole(home)?.map_or(Ok(()), |w| w.has_room())
+}
+
 /// Adds `line` after all that is there, and reads it back. `known`: the lines that this app knows of. **If the file does not have just these,
 /// nothing is written**: somebody has put another one there, and the new one would hide that.
 pub(super) fn add(home: &Path, known: &Moves, line: &Line) -> std::result::Result<Moves, NotAdded> {
@@ -230,6 +252,9 @@ pub(super) fn add(home: &Path, known: &Moves, line: &Line) -> std::result::Resul
         new["made_on"] = on.into();
     }
     there.lines.push(new);
+    if line.kind == Kind::Gives {
+        there.has_room().map_err(NotAdded::No)?;
+    }
     let written = there.write(home);
     let now = read(home, &line.mac).map(Option::unwrap_or_default);
     match (written, now) {
@@ -558,6 +583,7 @@ impl Line {
             sha256: None,
             macs: None,
             archive: b.archive().map(Into::into),
+            fits: false,
         })
     }
 
@@ -863,6 +889,27 @@ mod tests {
         assert!(!file(dir.path()).exists());
     }
 
+    /// The next line would fit in, and those after it would not. After `given` that would be too late.
+    #[test]
+    fn a_move_begins_only_if_all_its_lines_fit_in() {
+        let dir = with(&[]);
+        assert!(has_room(dir.path()).is_ok());
+        let more = "x".repeat(keep::LIMIT - ROOM);
+        let text = json!({ "format": 1, "lines": [], "more": more }).to_string();
+        write(dir.path(), &text);
+        assert!(has_room(dir.path()).is_err());
+        let none = Moves::default();
+        let gives = new(Kind::Gives, "1");
+        assert!(matches!(
+            add(dir.path(), &none, &gives),
+            Err(NotAdded::No(_))
+        ));
+        assert_eq!(std::fs::read(file(dir.path())).unwrap(), text.as_bytes());
+        assert!(add(dir.path(), &none, &new(Kind::Takes, "1")).is_ok());
+        // Without a file there is all the room.
+        assert!(has_room(tempfile::tempdir().unwrap().path()).is_ok());
+    }
+
     /// Before the new file is in its place nothing has happened. After it nobody can tell, until it was written through.
     #[test]
     fn after_an_error_it_is_known_whether_the_line_is_there() {
@@ -928,7 +975,7 @@ mod tests {
         // Joined to it still, or again: the usual connection says it.
         assert!(to_tell(&lines, &book("joined", "b", &[])).is_empty());
         assert_eq!(to_tell(&lines, &book("joined", "c", &[])), ["1"]);
-        b.add_told("1", Said::GaveUp);
+        b.add_told("1", Said::GaveUp, false);
         assert!(to_tell(&lines, &b).is_empty());
         assert_eq!(m.may_say(&b, &id("b")), None);
     }
@@ -939,14 +986,14 @@ mod tests {
         assert!(to_tell(&lines, &book("records", "", &["b"])).is_empty());
         assert_eq!(to_tell(&lines, &book("records", "", &["c"])), ["1"]);
         let mut b = book("records", "", &["c"]);
-        b.add_told("1", Said::Done);
+        b.add_told("1", Said::Done, false);
         assert!(to_tell(&lines, &b).is_empty());
     }
 
     #[test]
     fn a_word_that_was_confirmed_counts_only_while_this_mac_would_say_just_that() {
         let mut b = book("records", "", &[]);
-        b.add_told("1", Said::GaveUp);
+        b.add_told("1", Said::GaveUp, false);
         assert_eq!(to_tell(&[from("b", "takes", "1")], &b), ["1"]);
         // A word from a later version, and a field that is no list.
         for told in [
@@ -957,7 +1004,7 @@ mod tests {
             let mut b = book("records", "", &[]);
             b.more.insert("told".into(), told);
             assert_eq!(to_tell(&[from("b", "gave_up", "1")], &b), ["1"]);
-            b.add_told("1", Said::GaveUp);
+            b.add_told("1", Said::GaveUp, false);
             assert!(to_tell(&[from("b", "gave_up", "1")], &b).is_empty());
         }
     }
@@ -967,9 +1014,9 @@ mod tests {
         let lines = [from("b", "gave_up", "1"), from("c", "gave_up", "2")];
         let mut b = book("records", "", &[]);
         assert_eq!(to_tell(&lines, &b), ["2", "1"]);
-        b.add_told("2", Said::GaveUp);
+        b.add_told("2", Said::GaveUp, false);
         assert_eq!(to_tell(&lines, &b), ["1"]);
-        b.add_told("1", Said::GaveUp);
+        b.add_told("1", Said::GaveUp, false);
         assert!(to_tell(&lines, &b).is_empty());
         // Of one Mac only the newest move counts.
         let lines = [from("b", "gave_up", "1"), from("b", "gave_up", "2")];
