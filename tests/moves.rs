@@ -654,6 +654,29 @@ fn new_goes_on_after_a_stop_while_it_takes_them() {
     }
 }
 
+/// Once New has written that it takes them, it needs Old for nothing.
+#[test]
+fn new_takes_them_also_while_old_is_off() {
+    let mut two = Two::new();
+    two.new.kills = vec!["takes"];
+    two.new.starts(false);
+    two.old.starts(true);
+    let end = Instant::now() + LONG;
+    while two.new.killed == 0 || !two.new.gives_out() {
+        let Two { old, new, .. } = &mut two;
+        new.goes_on(|_| old.stops());
+        assert!(Instant::now() < end, "it does not end\n{}", two.log());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(two.old.runs.is_none());
+    two.new.stops();
+    for t in TOOLS {
+        let want = (t != UNUSED).then(|| of("Old", t));
+        assert_eq!(two.new.rows(t), want, "{t}\n{}", two.log());
+        assert_eq!(two.old.rows(t), None, "{t}\n{}", two.log());
+    }
+}
+
 #[test]
 fn new_goes_on_after_a_stop_between_the_folders() {
     for at in ["drafting-desk", "review-desk", "rulebook", "records"] {
