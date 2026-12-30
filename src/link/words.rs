@@ -89,6 +89,8 @@ pub const MOVE_NOT_NOW: &str = "The records cannot be moved now";
 pub const MOVE_NO_LIST: &str = "The other Mac is not on this Mac's list any more";
 pub const MOVE_LIST_TOO_LONG: &str =
     "The list of the approved Macs is too long, or has an entry that is damaged";
+pub const MOVE_UNSURE: &str =
+    "It is not known yet whether the last step of the move is saved. Nobody uses the records now. Millryte looks again every second";
 pub const MOVE_NO_ANSWER: &str = "The other Mac did not answer in time";
 pub const MOVE_NO_COPY: &str = "The other Mac does not have the copy any more";
 pub const MOVE_CHANGED: &str = "Another program has written to the records meanwhile";

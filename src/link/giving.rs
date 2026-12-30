@@ -114,6 +114,26 @@ impl State {
     }
 }
 
+impl State {
+    /// The line `gives`, if Old may go back from it now. **As long as it is not known whether `given` is there, it counts as there**: New can hear
+    /// it a moment later.
+    fn goes_back(&self) -> Result<Option<Line>, String> {
+        if self.steps.unsure.is_some() {
+            return Err(words::MOVE_UNSURE.into());
+        }
+        let last = self.moves.last();
+        Ok(last.filter(|l| l.kind == Kind::Gives).cloned())
+    }
+
+    /// The same once more, after something that takes its time.
+    fn still_goes_back(&self, from: &Line) -> Result<(), String> {
+        match self.goes_back()? {
+            Some(l) if l.id == from.id => Ok(()),
+            _ => Err(words::MOVE_NOT_NOW.into()),
+        }
+    }
+}
+
 impl Mover {
     /// Begins to give this Mac's records to `to`, which is on its list. Returns at once.
     ///
@@ -190,7 +210,13 @@ impl Mover {
             // An error can also come after the line: then it goes on, and not back.
             given = i.lock().moves.of(id).is_some_and(|l| l.kind == Kind::Given);
             match done {
-                Err(why) if !given => self.back(i, lock).and(Err(why)),
+                Err(why) if !given => {
+                    // Whoever goes on with it does it again.
+                    if let Err(e) = self.back(i, lock) {
+                        crate::tell!("millryte: the records are not back yet: {e}");
+                    }
+                    Err(why)
+                }
                 _ => Ok(()),
             }
         });
@@ -320,12 +346,12 @@ impl Mover {
         }
     }
 
-    /// Everything as it was, from wherever a stop has left it. **Never after the line `given`.** The folders first, and the line last: until then the
+    /// Everything as it was, from wherever a stop has left it. **Never after the line `given`, nor while nobody knows whether it is there.** The folders first, and the line last: until then the
     /// next start does the same again.
     pub(super) fn back(&self, i: &Arc<Inner>, lock: &Alone) -> Result<(), String> {
         let (home, hands) = (&i.with.home, &*self.hands);
-        let gives = i.lock().moves.last().cloned();
-        if let Some(gives) = gives.filter(|l| l.kind == Kind::Gives) {
+        let gives = i.lock().goes_back()?;
+        if let Some(gives) = gives {
             let places = hands.places()?;
             let name = gives.archive.clone().unwrap_or_default();
             let archive = old::folder(home, &name)?;
@@ -340,6 +366,7 @@ impl Mover {
                         crate::tell!("millryte: the records that come back could not be compared with the copy: {e}");
                         false
                     });
+                i.lock().still_goes_back(&gives)?;
                 old::put_back(&places, &archive, &quiet)?;
                 crate::kill_here("move", "back", || {});
                 // What calls have said goes before the line, so that a stop leaves none of it. **A file that cannot be deleted keeps nobody
@@ -355,13 +382,14 @@ impl Mover {
                 macs: None,
                 archive: None,
                 fits,
-                ..gives
+                ..gives.clone()
             };
             if !fits {
                 crate::tell!("millryte: the records are back, and they are not known to be those of the copy that was sent");
             }
             let mut s = i.lock();
             let s = &mut *s;
+            s.still_goes_back(&gives)?;
             i.line(s, undone).map_err(|e| e.to_string())?;
             crate::kill_here("move", "undone", || {});
             i.follow(s).map_err(|e| e.to_string())?;

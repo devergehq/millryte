@@ -1466,6 +1466,113 @@ mod tests {
         }
     }
 
+    /// `Holds`, and something happens while the way back looks where the folders are.
+    struct Meanwhile(PathBuf, Box<dyn Fn() + Send + Sync>);
+
+    impl Hands for Meanwhile {
+        fn places(&self) -> Result<Vec<Place>, String> {
+            (self.1)();
+            Ok(vec![])
+        }
+        fn says(&self) -> Result<Vec<(String, Says)>, String> {
+            NoHands.says()
+        }
+        fn held(&self, f: &mut dyn FnMut(&Alone) -> Result<(), String>) -> Result<(), String> {
+            Holds(self.0.clone()).held(f)
+        }
+        fn quiet<'a>(&self, lock: &'a Alone, all: &[PathBuf]) -> Result<Quiet<'a>, String> {
+            NoHands.quiet(lock, all)
+        }
+        fn tried(&self, _: Option<&Sent>) -> Option<Vec<Tried>> {
+            None
+        }
+    }
+
+    fn kinds(link: &Link) -> Vec<String> {
+        let text = std::fs::read(moves::file(&link.0.with.home)).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        let all = v["lines"].as_array().unwrap();
+        all.iter()
+            .map(|l| l["kind"].as_str().unwrap().into())
+            .collect()
+    }
+
+    /// Writes it as Old does. With `fails` the disk fails just after the new file is in its place, so nobody knows whether it stays.
+    fn writes(link: &Link, kind: Kind, fails: bool) {
+        let mut s = link.0.lock();
+        let mut l = s.moves.last().unwrap().clone();
+        l.kind = kind;
+        keep::fails::NEXT.set(fails);
+        assert_eq!(link.0.line(&mut s, l).is_err(), fails);
+        assert_eq!(s.steps.unsure.is_some(), fails);
+    }
+
+    /// Both Macs would have the records: New takes them as soon as Old says `given`.
+    #[test]
+    fn old_does_not_go_back_while_nobody_knows_whether_given_is_there() {
+        // It becomes known on the way back, a second later, or by the next start.
+        for known in ["meanwhile", "later", "after a start"] {
+            let dir = tempfile::tempdir().unwrap();
+            let link = moved(dir.path(), &["gives"]);
+            let l = link.clone();
+            let meanwhile = move || {
+                if known == "meanwhile" {
+                    assert!(l.0.make_sure(&mut l.0.lock()));
+                }
+            };
+            let hands = Meanwhile(dir.path().into(), Box::new(meanwhile));
+            let m = Mover::new(&link.handle(), Box::new(hands));
+            m.sure.store(true, SeqCst);
+            writes(&link, Kind::Given, true);
+            let back = |m: &Mover, link: &Link| {
+                let mut done = Ok(());
+                m.hands
+                    .held(&mut |lock| {
+                        done = m.back(&link.0, lock);
+                        Ok(())
+                    })
+                    .unwrap();
+                done
+            };
+            // The clock of the link can have been faster.
+            let known_already = link.0.lock().steps.unsure.is_none();
+            assert!(back(&m, &link).is_err() || known_already, "{known}");
+            assert_eq!(kinds(&link), ["gives", "given"], "{known}");
+            assert_eq!(link.0.lock().role(), Role::Joined, "{known}");
+            if known == "after a start" {
+                link.shut_down();
+                let link = quiet_link(dir.path());
+                let m = Mover::new(&link.handle(), Box::new(Holds(dir.path().into())));
+                m.sure.store(true, SeqCst);
+                assert!(m.once(&link.0), "there is nothing to do but to say it");
+                assert_eq!(kinds(&link), ["gives", "given"]);
+                link.shut_down();
+                continue;
+            }
+            becomes("nobody makes it sure", || {
+                link.0.lock().steps.unsure.is_none()
+            });
+            assert!(m.once(&link.0));
+            assert_eq!(kinds(&link), ["gives", "given"], "{known}");
+            link.shut_down();
+        }
+    }
+
+    #[test]
+    fn old_looks_again_before_it_writes_that_it_is_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = moved(dir.path(), &["gives"]);
+        let l = link.clone();
+        let hands = Meanwhile(
+            dir.path().into(),
+            Box::new(move || writes(&l, Kind::Given, false)),
+        );
+        let m = Mover::new(&link.handle(), Box::new(hands));
+        assert!(m.hands.held(&mut |lock| m.back(&link.0, lock)).is_err());
+        assert_eq!(kinds(&link), ["gives", "given"]);
+        link.shut_down();
+    }
+
     /// It has looked, and before the line is written the copy is gone.
     #[test]
     fn new_says_that_it_takes_them_only_once_the_line_is_written() {
