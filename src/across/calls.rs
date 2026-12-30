@@ -493,7 +493,7 @@ impl Calls {
     fn tell(&self, key: &Key, done: rusqlite::Result<()>) {
         if let Err(e) = done {
             crate::tell!(
-                "What calls have said cannot be taken out yet, after call {}: {e}",
+                "millryte: What calls have said cannot be taken out yet, after call {}: {e}",
                 key.1
             );
         }
@@ -665,7 +665,7 @@ impl Calls {
         let kept = done && matches!(&became, Became::Ended(e) if e.output == Output::Kept);
         if !done {
             crate::tell!(
-                "The end of call {} cannot be written down yet: {written:?}",
+                "millryte: The end of call {} cannot be written down yet: {written:?}",
                 call.number()
             );
             // Whoever asks hears of it all the same, and does not wait for an end that has been. But after a crash the store would not say
@@ -1039,7 +1039,7 @@ impl Inner {
             Ok(false) => return Err(Output::NoRoom),
             Err(e) => {
                 let e: rusqlite::Error = e;
-                crate::tell!("What call {} says cannot be kept: {e}", key.1);
+                crate::tell!("millryte: What call {} says cannot be kept: {e}", key.1);
                 return Err(Output::NoRoom);
             }
         }
