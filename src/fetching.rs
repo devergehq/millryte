@@ -652,13 +652,14 @@ impl<'a> Fetching<'a> {
         Fetching::with(home, list, (earlier, None), PIECE, &|_| Ok(()))
     }
 
-    /// Fetches only the folders of these tools again, once this Mac has taken the records. **The others are in their places already**, and what
+    /// Fetches only the folders of these tools, or `CALLS`, again, once this Mac has taken the records. **The others are in their places already**, and what
     /// lies in the copy instead of them is no part of it any more, so nothing there is looked at or changed.
     ///
     /// `ready.json` stays: it says what was checked before the records were taken, and `moving::check_arrived` does not fit any more. Whoever
     /// asked for these looks at the files.
     pub fn only(home: &Path, list: &'a List, tools: &'a [String]) -> Result<Fetching<'a>> {
-        let has = |t: &String| list.sent.records.iter().any(|r| r.tool == *t);
+        // `calls.db` is no tool, and its rows can be the part that is missing.
+        let has = |t: &String| t == CALLS || list.sent.records.iter().any(|r| r.tool == *t);
         if tools.is_empty() || !tools.iter().all(has) {
             return Err(malformed("The list does not have these tools"));
         }
@@ -2030,6 +2031,18 @@ mod tests {
         assert_eq!(tree(&at)["ready.json"], b"checked");
         // Old gives by the number in the whole list.
         assert!(!old.asked().is_empty());
+        for only in [vec![CALLS.to_owned()], vec![CALLS.into(), "floor".into()]] {
+            std::fs::remove_dir_all(at.join("floor")).unwrap();
+            let _ = std::fs::remove_dir_all(at.join(CALLS));
+            let mut f = Fetching::only(&home, &old.list, &only).unwrap();
+            f.run(&mut to(&old)).unwrap();
+            drop(f);
+            let has = tree(&at);
+            assert_eq!(has["calls/calls.db"], records()["calls/calls.db"]);
+            assert_eq!(has.contains_key("floor/store.db"), only.len() == 2);
+            assert_eq!(has["ready.json"], b"checked");
+            std::fs::create_dir_all(at.join("floor")).unwrap();
+        }
         for no in [vec![], vec!["other".to_owned()]] {
             assert!(Fetching::only(&home, &old.list, &no).is_err());
         }

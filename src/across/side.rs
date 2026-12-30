@@ -455,7 +455,8 @@ mod tests {
         fn until(&self, what: impl Fn() -> bool) {
             let start = Instant::now();
             while !what() {
-                assert!(start.elapsed() < LONG);
+                // Longer than `LONG`: every program that a test starts waits for the disk, and that can be busy.
+                assert!(start.elapsed() < 3 * LONG);
                 std::thread::sleep(Duration::from_millis(5));
             }
         }

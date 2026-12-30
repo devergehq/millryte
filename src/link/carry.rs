@@ -187,8 +187,11 @@ fn later(why: &str) -> Refused {
 }
 
 fn versions() -> Refused {
-    let why = "The records can only move between two Macs with the same version of Millryte";
-    Refused::new(Code::Versions, why)
+    let text = "The records can only move between two Macs with the same version of Millryte. Nothing was done. Update Millryte on both Macs, then try again.";
+    Refused {
+        code: Code::Versions,
+        text: text.into(),
+    }
 }
 
 impl State {
@@ -483,8 +486,11 @@ impl Other for To {
                 if !goes_on() {
                     return None;
                 }
-                let why = "The other Mac could not be reached from this one. macOS may have asked on either of them whether Millryte may use the network";
-                return Some(refused(later(why)));
+                let text = "The other Mac could not be reached from this one. Nothing was done. If macOS asks on either Mac whether Millryte may use the network, allow it, then try again.";
+                return Some(refused(Refused {
+                    code: Code::Unavailable,
+                    text: text.into(),
+                }));
             }
         }
         Some(answer)
@@ -1132,7 +1138,10 @@ mod tests {
             for mut s in silent {
                 s.limit(Some(SOON)).unwrap();
                 let mut all = vec![];
-                assert!(s.read_to_end(&mut all).is_err() && all.is_empty());
+                let end = s.read_to_end(&mut all).unwrap_err();
+                // Ended by the other side, and not only by the limit here.
+                assert_ne!(end.kind(), ErrorKind::WouldBlock);
+                assert!(all.is_empty());
             }
         }
     }
@@ -1185,13 +1194,16 @@ mod tests {
         );
         assert!(taken(new.port));
         // Whoever else comes is refused, with a key that nobody knows and with one of another Mac.
-        let s = new.link.0.lock();
-        assert_eq!(s.lets(&old.id), crate::link::Lets::In);
-        assert_ne!(s.lets(&"cd".repeat(32)), crate::link::Lets::In);
-        let until = s.awaited.as_ref().unwrap().1;
+        // Nothing is asserted with the lock held: the end of the test needs it.
+        let (its, others, until) = {
+            let s = new.link.0.lock();
+            let until = s.awaited.as_ref().unwrap().1;
+            (s.lets(&old.id), s.lets(&"cd".repeat(32)), until)
+        };
+        assert_eq!(its, crate::link::Lets::In);
+        assert_ne!(others, crate::link::Lets::In);
         let left = until.saturating_sub(crate::link::now());
         assert!(left <= AWAITS && left > AWAITS - SOON, "{left:?}");
-        drop(s);
         // Until the time is over.
         new.link.0.lock().awaited.as_mut().unwrap().1 = Duration::ZERO;
         becomes("it still listens", || !taken(new.port));
@@ -1400,7 +1412,92 @@ mod tests {
             let says = new.says(&old, &[text.as_bytes(), b"null"]);
             assert_eq!(code_of(&says), code, "{bytes}");
         }
+        // Whole, and of another copy or another list.
+        let list = makes_a_copy(&old, &[]);
+        let good = found(&old.home, list.sent());
+        type Changes = fn(&mut Ready);
+        let of: [Changes; 3] = [
+            |r| r.id = "f".repeat(32),
+            |r| r.copy = "f".repeat(32),
+            |r| r.sent = "f".repeat(64),
+        ];
+        for other in of {
+            let mut ready = good.clone();
+            other(&mut ready);
+            let ready = serde_json::to_vec(&ready).unwrap();
+            let what = What::Checked(Checked {
+                copy: COPY.into(),
+                wrong: vec![],
+                bytes: ready.len() as u64,
+            });
+            let id = ID.into();
+            let text = format!("{}\n", Line { id, what }.text());
+            let says = new.says(&old, &[text.as_bytes(), &ready]);
+            assert_eq!(code_of(&says), "malformed");
+        }
         assert!(old.steps.came().is_empty(), "nothing was compared");
+    }
+
+    #[test]
+    fn too_many_lines_at_once_are_refused_and_calls_go_on() {
+        let (old, new) = two(false, true);
+        let (go_on, waits) = mpsc::channel::<()>();
+        let waits = Mutex::new(waits);
+        old.steps.does(move |_| {
+            let _ = waits.lock().unwrap().recv_timeout(2 * SOON);
+            None
+        });
+        thread::scope(|s| {
+            let asks = || new.ask(&old, What::How, 2 * SOON);
+            let all: Vec<_> = (0..OF_ONE_MOVE).map(|_| s.spawn(asks)).collect();
+            becomes("they do not arrive", || {
+                old.steps.heard_of(is_how) == OF_ONE_MOVE
+            });
+            assert_eq!(new.no(&old, What::How), "unavailable");
+            assert_eq!(new.says(&old, &[b"a call"]), b"a call");
+            drop(go_on);
+            for a in all {
+                assert!(matches!(a.join().unwrap(), Some(Answer::How(_))));
+            }
+        });
+        assert!(new.ask(&old, What::How, SOON).is_some());
+    }
+
+    #[test]
+    fn only_one_fetch_runs_at_once() {
+        let (old, new) = two(true, true);
+        let runs = new.link.0.fetching.lock().unwrap();
+        for tools in [None, Some(vec!["floor".into()])] {
+            assert_eq!(new.carries(&old, &fetch(tools)), Err(Stop::Busy));
+        }
+        drop(runs);
+        let (copy, why) = (COPY.to_owned(), Stop::Busy);
+        assert_eq!(new.steps.came()[0], Came::Failed { copy, why });
+    }
+
+    /// A second connection to the Mac that this one has joined would end the first, again and again.
+    #[test]
+    fn only_a_mac_that_nothing_else_connects_is_told_by_a_connection_of_its_own() {
+        for (kind, on_list, joined, tells) in [
+            ("takes", false, false, true),
+            ("takes", true, false, false),
+            ("gave_up", false, false, true),
+            ("gave_up", false, true, false),
+            ("records", false, false, false),
+        ] {
+            let (old, mut new) = (New::mac("Studio"), New::mac("Laptop"));
+            if on_list {
+                new.approves(&old);
+            }
+            if joined {
+                new.has_joined(&old);
+            }
+            new.line(kind, &old, &[]);
+            let new = new.starts(true);
+            let to: Vec<_> = new.link.0.lock().tells.keys().cloned().collect();
+            let want = Vec::from_iter(tells.then(|| old.book.id.clone()));
+            assert_eq!(to, want, "{kind}, on the list: {on_list}, joined: {joined}");
+        }
     }
 
     #[test]
@@ -1465,6 +1562,17 @@ mod tests {
         let says = old.says(&new, &[b"{\"sessions\":{}}\n"]);
         assert_eq!(code_of(&says), "not_approved");
         assert_eq!(new.tools.load(SeqCst), 0, "it has said which tools it has");
+        let conn = old.link.0.lock().connected_to(&new.id).unwrap().0;
+        has_few_streams(&conn);
+    }
+
+    /// The other Mac there may only ask how a move stands, and gets no more streams than that needs. It can be two fewer for a while: QUIC tells
+    /// of those that are free again only once they are more than an eighth of all.
+    fn has_few_streams(conn: &Connection) {
+        let opens = |_| wait(Some(Duration::from_millis(500)), conn.open_bi());
+        let all: Vec<_> = (0..=OF_ONE_MOVE).map_while(opens).collect();
+        let most = OF_ONE_MOVE - OF_ONE_MOVE / 8..=OF_ONE_MOVE;
+        assert!(most.contains(&all.len()), "{} have opened", all.len());
     }
 
     /// New listens for another Mac, so Old gets through by itself.
@@ -1481,9 +1589,8 @@ mod tests {
             Some(Answer::How(_))
         ));
         assert_eq!(old.no(&new, still()), "not_allowed");
-        let s = old.link.0.lock();
-        let conn = s.up.clone().expect("Old has not connected");
-        drop(s);
+        let conn = old.link.0.lock().up.clone();
+        let conn = conn.expect("Old has not connected");
         let mut s = Quic::new(wait(Some(SOON), conn.open_bi()).unwrap().unwrap());
         s.write_all(b"{\"call\":{}}\n").unwrap();
         s.finish().unwrap();
@@ -1497,6 +1604,8 @@ mod tests {
             to,
             Err(crate::across::sessions::NoWay::NotApproved)
         ));
+        // The one that Old has made. New has made one, too.
+        has_few_streams(&conn);
     }
 
     #[test]

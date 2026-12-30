@@ -654,11 +654,16 @@ async fn hello(i: &Inner, id: &str, conn: &Connection) -> Result<(Fit, String), 
         return Err(Cut);
     };
     let fit = wire::fits(i.speaks(), h.speaks);
+    let only_moves = i.lock().only_moves(id);
     if matches!(fit, Fit::Fits(_)) && (i.with.calls.is_some() || i.can_move()) {
         // Before the answer, or the first call of the other Mac could come too early for it.
-        conn.set_max_concurrent_bi_streams((streams::OF_ONE as u32).into());
+        // One that may only ask how a move stands could hold up a third of all calls with silent streams otherwise.
+        let most = match only_moves {
+            true => super::carry::OF_ONE_MOVE,
+            false => streams::OF_ONE,
+        };
+        conn.set_max_concurrent_bi_streams((most as u32).into());
     }
-    let only_moves = i.lock().only_moves(id);
     let mine = i.hello(find::my_host(), only_moves);
     wire::send(&mut to, &Line::Hello(mine)).await?;
     let _ = to.finish();

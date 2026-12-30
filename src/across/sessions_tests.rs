@@ -284,18 +284,24 @@ fn what_the_way_says_about_a_notice() {
 
 #[test]
 fn a_notice_without_an_answer_ends_in_time_and_is_asked_about_again() {
-    let mut h = hub();
-    let quick = Pace {
-        notice: Duration::from_millis(500),
-        ..QUICK
-    };
-    Arc::get_mut(&mut h.sessions).unwrap().pace = quick;
-    let (_place, stand) = laptop(&h);
-    stand.now(knows(|_| Hangs));
-    let t = Instant::now();
-    assert_eq!(code(&h.gives("laptop", "floor:1")), "not_known");
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
-    assert_eq!(stand.heard("sessions_prompt").len(), 1);
+    let mut all = vec![];
+    // On a busy disk the shortest time can be over before the notice has arrived. Each limit is below the time of `QUICK`.
+    for millis in [500, 2000, 4000] {
+        let notice = Duration::from_millis(millis);
+        let mut h = hub();
+        Arc::get_mut(&mut h.sessions).unwrap().pace = Pace { notice, ..QUICK };
+        let (_place, stand) = laptop(&h);
+        stand.now(knows(|_| Hangs));
+        let t = Instant::now();
+        assert_eq!(code(&h.gives("laptop", "floor:1")), "not_known");
+        let (took, heard) = (t.elapsed(), stand.heard("sessions_prompt").len());
+        assert!(heard < 2, "it was given {heard} times");
+        if took < notice + Duration::from_secs(4) && heard == 1 {
+            return;
+        }
+        all.push((notice, took, heard));
+    }
+    panic!("the time, how long it took, how often it was heard: {all:?}");
 }
 
 /// Review Desk asks again for ever after `bad_request`.

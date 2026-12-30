@@ -130,9 +130,13 @@ pub(in crate::link) fn answer(
             ends.lock().unwrap().let_go();
         }
     };
+    let most = match only_moves {
+        true => crate::link::carry::OF_ONE_MOVE,
+        false => OF_ONE,
+    };
     match thread::Builder::new().name("questions".into()).spawn(takes) {
         // Only now, so that no question waits for a thread that is not there.
-        Ok(_) => conn.set_max_concurrent_bi_streams((OF_ONE as u32).into()),
+        Ok(_) => conn.set_max_concurrent_bi_streams((most as u32).into()),
         Err(e) => crate::tell!("millryte: no thread for questions of the other Mac: {e}"),
     }
 }
