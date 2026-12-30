@@ -121,6 +121,11 @@ impl Own for Aside {
     fn tidy(&self) {}
 }
 
+fn last_kind(home: &Path) -> Option<String> {
+    let v: Value = serde_json::from_slice(&std::fs::read(home.join("moves.json")).ok()?).ok()?;
+    Some(v["lines"].as_array()?.last()?["kind"].as_str()?.to_owned())
+}
+
 /// Takes the rows in, in one transaction. The real one is tested where it is.
 struct Answered(PathBuf);
 
@@ -128,7 +133,14 @@ impl Calls for Answered {
     fn answers(&self, _: &Handle) -> Result<Arc<dyn Answers>, String> {
         Err("not in this test".into())
     }
-    fn role_changed(&self, _: &Handle) {}
+    /// As the real one: on a Mac that has given its records away, nothing that a call has said stays.
+    fn role_changed(&self, _: &Handle) {
+        if last_kind(&self.0).as_deref() == Some("done") {
+            for f in ["calls.db", "calls.db-wal", "calls.db-shm"] {
+                let _ = std::fs::remove_file(self.0.join(f));
+            }
+        }
+    }
     fn before_joining(&self) -> Result<(), String> {
         Ok(())
     }
@@ -515,7 +527,8 @@ impl Two {
                 all.map_or(true, |mut a| a.next().is_none())
             };
             let clean = gone(&self.old, "outgoing");
-            let over = last(&self.old) == "done" && self.new.gives_out() && clean;
+            let said = self.old.home().join("calls.db").exists();
+            let over = last(&self.old) == "done" && self.new.gives_out() && clean && !said;
             if over && gone(&self.new, "incoming") {
                 break true;
             }
@@ -578,7 +591,8 @@ impl Two {
         let own = archives(&self.new);
         assert_eq!(own.len(), 1, "{own:?}");
         assert_eq!(rows(&own[0].join("floor/store.db")), of("New", "floor"));
-        // What calls have said is in no copy any more.
+        // What calls have said is in no copy any more, and only the Mac with the records has it.
+        let home = has.home();
         for m in [&self.old, &self.new] {
             let mut all = vec![];
             files(m.home(), &mut all);
@@ -586,7 +600,7 @@ impl Two {
                 let name = f.file_name().unwrap().to_string_lossy().into_owned();
                 let text = std::fs::read(&f).unwrap();
                 let has = text.windows(SAID.len()).any(|w| w == SAID.as_bytes());
-                let of_the_mac = f.parent() == Some(m.home()) && name.starts_with("calls.db");
+                let of_the_mac = f.parent() == Some(home) && name.starts_with("calls.db");
                 assert!(!has || of_the_mac, "{}", f.display());
             }
         }

@@ -545,7 +545,13 @@ impl Mover {
                 self.came_to(i, done);
                 over && self.tries(i, &l)
             }
-            Kind::Done | Kind::Undone => self.tidy(i, &l),
+            Kind::Done => {
+                // The role is the same as before the line, so nobody else says it: from here on this Mac is joined and no more, and what calls
+                // have said here goes, too.
+                i.news(News::Role);
+                self.tidy(i, &l)
+            }
+            Kind::Undone => self.tidy(i, &l),
             Kind::Given => true,
             Kind::Joined | Kind::Records | Kind::GaveUp => {
                 self.clear(i);
@@ -1638,6 +1644,24 @@ mod tests {
             link.0.lock().steps.comes.is_none(),
             "it holds this Mac until the next start"
         );
+        link.shut_down();
+    }
+
+    /// `Side` deletes what calls have said only when it is told to look.
+    #[test]
+    fn whoever_answers_calls_hears_that_the_records_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        has_moved(dir.path(), &["gives", "given"]);
+        let heard = Arc::new(Mutex::new(vec![]));
+        let link = quiet_link_with(dir.path(), Some(Box::new(Ears(heard.clone()))));
+        becomes("the start is not told", || {
+            !heard.lock().unwrap().is_empty()
+        });
+        let m = mover(&link);
+        writes(&link, Kind::Done, false);
+        heard.lock().unwrap().clear();
+        m.starts();
+        becomes("nobody is told", || heard.lock().unwrap().contains(&"role"));
         link.shut_down();
     }
 
