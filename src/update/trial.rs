@@ -196,10 +196,9 @@ fn all(a: &Attempt) -> Result<All, CalledOff> {
     let mut found = vec![];
     let mut bytes = 0;
     // On a Mac that has joined another one, no tool runs and no store is changed. Its own records are set aside, or are about to be, and no
-    // backup may ever be put into their old place.
-    let away = crate::link::keep::away(&a.now.home)
-        .map_err(|e| CalledOff::Later(sentence(&e.to_string())))?
-        .is_some();
+    // backup may ever be put into their old place. The same where nobody can tell whether the records are still this Mac's.
+    let away = crate::link::keep::leaves_stores_alone(&a.now.home)
+        .map_err(|e| CalledOff::Later(sentence(&e.to_string())))?;
     for new in &a.new.tools {
         let now = a.now.tools.iter().find(|t| t.name == new.name);
         let place = now.unwrap_or(new).store_path();

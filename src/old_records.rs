@@ -74,7 +74,21 @@ pub struct About {
     pub millryte: Option<String>,
     /// All of them are here, and were compared.
     pub finished: bool,
+    /// They were set aside to move to another Mac, and not because this one joined it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<Moved>,
     pub tools: Vec<Kept>,
+}
+
+/// The mark of a move. It decides nothing. **But records with it are never put back by a person:** then two Macs could have them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Moved {
+    /// This Mac's id. The mark counts also in a copy on another one: there the records are no better.
+    pub mac: String,
+    /// The id of the move.
+    pub id: String,
+    /// What the other Mac is called.
+    pub to: String,
 }
 
 impl About {
@@ -117,7 +131,7 @@ impl Old {
     }
 }
 
-fn all(home: &Path) -> PathBuf {
+pub(crate) fn all(home: &Path) -> PathBuf {
     home.join("old-records")
 }
 
@@ -304,6 +318,7 @@ pub fn prepare(
             made: made.clone(),
             millryte,
             finished: false,
+            moved: None,
             tools,
         };
         save(&archive, &a)?;
@@ -370,18 +385,80 @@ fn is_placeholder(at: &Path) -> std::io::Result<bool> {
     Ok(note)
 }
 
+/// The marks of all archives. One whose `about.json` cannot be read is left out: that is as it was before there were moves, and the mark decides
+/// nothing. `left_behind` and leaving look at such an archive themselves.
+pub fn marks(home: &Path) -> std::io::Result<Vec<Moved>> {
+    let all = match std::fs::read_dir(all(home)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+        other => other?.collect::<std::io::Result<Vec<_>>>()?,
+    };
+    Ok(all
+        .iter()
+        .filter_map(|e| about(&e.path()).ok()?.moved)
+        .collect())
+}
+
+/// What the records in the archives of this Mac are, as far as that can be read.
+enum Moves {
+    None,
+    To(String),
+    /// Nobody knows about one of them.
+    Unknown(String),
+}
+
+fn moves(archives: &[PathBuf]) -> Moves {
+    let mut found = Moves::None;
+    for a in archives {
+        match about(a) {
+            Ok(About { moved: Some(m), .. }) => return Moves::To(m.to),
+            Ok(_) => {}
+            Err(e) => found = Moves::Unknown(e),
+        }
+    }
+    found
+}
+
 /// For a tool that is about to start on this Mac's own records: why it cannot, if they are still set aside. `mac.json` was lost, or an older
 /// one was put in its place. Without this the tool would only say that it cannot open its store.
+///
+/// **It never says how to put records back that may have moved to another Mac**, and not either to delete the folder in their place: a tool
+/// would begin with none there.
 pub fn left_behind(home: &Path, tool: &ToolConfig) -> Option<String> {
     let (store, title) = (tool.store_path().ok()?, &tool.title);
     let folder = store.parent()?;
     if !is_placeholder(folder).unwrap_or(false) {
         return None;
     }
-    let found = std::fs::read_dir(all(home)).into_iter().flatten().flatten();
-    let kept = found.map(|e| e.path().join(&tool.name));
-    let has_records = |k: &PathBuf| k.is_dir() && !is_placeholder(k).unwrap_or(true);
     let place = folder.display();
+    let found =
+        std::fs::read_dir(all(home)).and_then(|all| all.collect::<std::io::Result<Vec<_>>>());
+    let archives: Vec<PathBuf> = match found {
+        Ok(all) => all.iter().map(|e| e.path()).filter(|a| a.is_dir()).collect(),
+        Err(e) if e.kind() == ErrorKind::NotFound => vec![],
+        Err(e) => {
+            return Some(format!(
+                "The records of {title} are not in {place}, and the folder with the old records cannot be read: {e}. Change nothing there"
+            ))
+        }
+    };
+    match moves(&archives) {
+        Moves::None => {}
+        Moves::To(name) => {
+            return Some(format!(
+                "The records of {title} have moved to {name}, or were about to, and mac.json does not say that any more. {title} does not \
+                 start here, so that no two Macs have them. What is still in {} is old: do not put it back",
+                all(home).display()
+            ))
+        }
+        Moves::Unknown(why) => {
+            return Some(format!(
+                "The records of {title} are not in {place}, and Millryte cannot tell whether they have moved to another Mac: {why}. \
+                 Change nothing there"
+            ))
+        }
+    }
+    let kept = archives.iter().map(|a| a.join(&tool.name));
+    let has_records = |k: &PathBuf| k.is_dir() && !is_placeholder(k).unwrap_or(true);
     Some(match kept.filter(has_records).max() {
         Some(kept) => format!(
             "This Mac's own records of {title} are in {}. They were set aside when this Mac joined another one, and mac.json does not say \
@@ -704,7 +781,27 @@ pub fn put_back(places: &[Place], archive: &Path, quiet: &Quiet) -> Result<()> {
     Ok(())
 }
 
-/// How each folder comes back, or why one of them cannot.
+/// Whether the records in this archive may be this Mac's again when it leaves. **Never with the mark of a move, of whatever id**: they are old. It
+/// also holds when no line of `moves.json` counts any more, as after a new key.
+///
+/// Where records have ever moved, an `about.json` that cannot be read is no "no mark".
+pub fn may_come_back(home: &Path, archive: &Path) -> Result<()> {
+    match about(archive) {
+        Ok(About { moved: Some(m), .. }) => Err(format!(
+            "The records have moved to {}, or were about to. Those in {} are old, so they are not put back",
+            m.to,
+            archive.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if crate::link::moves::is_there(home).map_err(|e| e.to_string())? => Err(format!(
+            "Millryte cannot tell whether the records in {} have moved to another Mac, so they are not put back: {e}",
+            archive.display()
+        )),
+        Err(_) => Ok(()),
+    }
+}
+
+/// How each folder comes back, or why one of them cannot. Whether it may at all is up to `may_come_back`.
 fn ways(places: &[Place], archive: &Path) -> Result<Vec<Way>> {
     let a = about(archive);
     // Without `about.json`, a folder that is missing counts as lost.
@@ -752,6 +849,7 @@ mod tests {
                 made: made.into(),
                 millryte: None,
                 finished: true,
+                moved: None,
                 tools: vec![],
             };
             a.set_aside()

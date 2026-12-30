@@ -33,7 +33,6 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -147,6 +146,8 @@ static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 static NEWS: Condvar = Condvar::new();
 /// Held while a server is started. On macOS, Rust makes a pipe first and only then says that no other program inherits it. A
 /// server started in between by another thread would keep this one's pipes open, and `spawn` would wait until that server ends.
+///
+/// Under it, the lock's file is also open to the next program for a moment. So nothing may be started here without it.
 static STARTS: Mutex<()> = Mutex::new(());
 
 fn with<T>(f: impl FnOnce(&mut Session) -> T) -> T {
@@ -990,15 +991,14 @@ impl Mcp {
                 Some(caller) => c.env(CALLER, caller),
                 None => c.env_remove(CALLER),
             };
-            unsafe {
-                c.pre_exec(move || {
-                    libc::fcntl(fd, libc::F_SETFD, 0);
-                    Ok(())
-                });
-            }
             let started = {
                 let _one = STARTS.lock().unwrap();
-                c.spawn()
+                // Not in `pre_exec`: with that, Rust starts a program with `fork`, and in a process with several threads macOS can end
+                // the new one before it has begun.
+                unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+                let started = c.spawn();
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+                started
             };
             match started {
                 Ok(mut child) => {

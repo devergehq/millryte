@@ -31,6 +31,8 @@ pub mod why {
     pub const LEFT: u32 = 8;
     /// It could not be saved there.
     pub const NOT_SAVED: u32 = 9;
+    /// The records have moved to the Mac that says it. It is not joined any more, and stays on the list: **not `LEFT`**.
+    pub const MOVED: u32 = 10;
 }
 
 pub fn code(n: u32) -> VarInt {

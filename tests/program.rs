@@ -239,6 +239,8 @@ enum Joined {
     Yes,
     /// Its records are still in their place, because a program has one of them open.
     NotAside,
+    /// DEV-2006. It has not joined, and by this rule of `link/moves.rs` nobody can tell whether it still has its records.
+    Unclear(u8),
 }
 
 impl World {
@@ -255,7 +257,7 @@ impl World {
 
     /// `state`: this Mac may have joined another one, which is not there. Each tool has a folder of its own then.
     fn made(words: &str, kill: &str, slow: u64, look: u64, state: Joined) -> World {
-        let joined = state != Joined::No;
+        let joined = matches!(state, Joined::Yes | Joined::NotAside);
         let dir = tempfile::Builder::new()
             .prefix("m")
             .tempdir_in(budget::short())
@@ -291,6 +293,9 @@ impl World {
         };
         if joined {
             w.has_joined(state == Joined::NotAside);
+        }
+        if let Joined::Unclear(rule) = state {
+            w.is_unclear(rule);
         }
         if state == Joined::NotAside {
             let c = rusqlite::Connection::open(w.root().join("floor/floor.db")).unwrap();
@@ -346,10 +351,10 @@ impl World {
             ],
         };
         w.jobs.add(&app).unwrap();
-        let up = if joined {
-            Tool::Elsewhere
-        } else {
-            Tool::Running
+        let up = match state {
+            Joined::No => Tool::Running,
+            Joined::Unclear(_) => Tool::Refused,
+            _ => Tool::Elsewhere,
         };
         w.soon("the app runs", S(30), || {
             w.all_are(up) == Some("1.2.0".into())
@@ -385,6 +390,33 @@ impl World {
                 .insert("old_records".into(), "20261229T101500.000Z".into());
         }
         keep::save(&home, &b).unwrap();
+    }
+
+    fn is_unclear(&self, rule: u8) {
+        use std::os::unix::fs::PermissionsExt;
+        for tool in ["floor", "rulebook"] {
+            let c = rusqlite::Connection::open(self.root().join(format!("{tool}.db"))).unwrap();
+            c.execute_batch(
+                "CREATE TABLE notes (text TEXT); INSERT INTO notes VALUES ('mine'); PRAGMA user_version = 1",
+            )
+            .unwrap();
+        }
+        let home = self.home();
+        std::fs::create_dir(&home).unwrap();
+        let (mut b, _) = keep::begin(&home, "Laptop").unwrap();
+        if rule > 1 {
+            let line = serde_json::json!({ "kind": "undone", "move": "1" });
+            b.more.insert("line".into(), line);
+        }
+        keep::save(&home, &b).unwrap();
+        let text = match rule {
+            1 => "{",
+            2 => return,
+            _ => r#"{ "format": 1, "lines": [] }"#,
+        };
+        let at = home.join("moves.json");
+        std::fs::write(&at, text).unwrap();
+        std::fs::set_permissions(at, PermissionsExt::from_mode(0o600)).unwrap();
     }
 
     fn root(&self) -> PathBuf {
@@ -1377,6 +1409,43 @@ fn an_update_of_a_mac_that_has_joined_looks_at_no_store_that_is_not_aside_yet() 
     assert_eq!(w.report().unwrap().outcome, Outcome::Worked, "{}", w.log());
     assert!(files() == before, "a store in the old place has changed");
     assert!(!w.home().join("backups").exists(), "a backup was made");
+}
+
+/// DEV-2006. The way out can be in the new version, so the update is made. But the stores may be old ones by now: none is tried, backed up or
+/// put back, also when the update fails.
+#[test]
+fn an_update_of_a_mac_that_cannot_tell_who_has_the_records_leaves_them_alone() {
+    let cases = [(1, true), (1, false), (2, false), (3, false)];
+    each(PLACES, &cases, |&(rule, good)| {
+        let w = World::made(GOOD, "", 0, 0, Joined::Unclear(rule));
+        if !good {
+            let app = begin::new_app(&w.home());
+            std::fs::write(app.join("Contents/Resources/test-refuses"), "1").unwrap();
+            sign(&app);
+        }
+        // With everything that SQLite could put beside them.
+        let all = || {
+            let all = std::fs::read_dir(w.root()).unwrap().map(|e| e.unwrap());
+            let all = all.filter(|e| e.file_name().to_string_lossy().contains(".db"));
+            let all = all.map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()));
+            all.collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = all();
+        assert_eq!(before.len(), 2);
+        w.go();
+        w.soon("a result", S(60), || w.report().is_some());
+        let version = if good { "1.3.0" } else { "1.2.0" };
+        w.soon("it is over", S(60), || {
+            let j = journal::read(&w.home());
+            j.is_ok_and(|j| j.state == State::None && j.owner == Owner::App)
+                && w.jobs.find(&helper_job(APP)) == Found::Gone
+                && w.all_are(Tool::Refused).as_deref() == Some(version)
+        });
+        let want = if good { Outcome::Worked } else { Outcome::Bad };
+        assert_eq!(w.report().unwrap().outcome, want, "{}", w.log());
+        assert!(all() == before, "rule {rule}: a store has changed");
+        assert!(!w.home().join("backups").exists(), "a backup was made");
+    });
 }
 
 /// The table is part of each app: with the new version comes the new one, and with the old version the old one.

@@ -222,6 +222,7 @@ fn with(
     desk: Option<Desk>,
 ) -> With {
     With {
+        moving: None,
         own: None,
         near,
         home: home.into(),
@@ -2082,6 +2083,7 @@ fn a_mac_that_is_still_on_the_list_joins_again_and_is_there_once() {
     // Its name is asked for between the last look at the clock and saving.
     let slow = Arc::new(AtomicBool::new(false));
     let link = Link::start(With {
+        moving: None,
         own: None,
         near: find::at_home,
         home: dir.path().into(),
@@ -2363,4 +2365,104 @@ fn a_mac_that_others_have_joined_does_not_join_one_itself() {
     // Once they are gone, it can.
     hub.link.remove(&hub.now().macs[0].id);
     hub.joins(&new);
+}
+
+/// DEV-2006. The home folder of a Mac whose records have moved away, copied to a new one: the likely way to a new Mac. With the lines that came
+/// along it joins again, and the mark of the old id does not stop it afterwards. Without them nobody can tell, and it does not.
+#[test]
+fn a_copy_of_a_mac_whose_records_have_moved_away_joins_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let hub = Mac::new("Studio");
+    let mut mac = Mac::new("Laptop");
+    mac.joins(&hub);
+    let (home, old, to) = (mac.dir.path().to_owned(), mac.id(), hub.id());
+    mac.link.shut_down();
+    let line = |kind: &str| {
+        serde_json::json!({ "mac": old, "kind": kind, "move": "1",
+            "other": { "id": to, "name": "Studio", "host": "localhost" }, "copy": "c1", "sha256": "5".repeat(64),
+            "macs": [], "archive": "20261229T000000.000Z" })
+    };
+    let lines =
+        serde_json::json!({ "format": 1, "lines": [line("gives"), line("given"), line("done")] });
+    let moves = home.join("moves.json");
+    std::fs::write(&moves, lines.to_string()).unwrap();
+    std::fs::set_permissions(&moves, PermissionsExt::from_mode(0o600)).unwrap();
+    let archive = home.join("old-records/20261229T000000.000Z");
+    std::fs::create_dir_all(&archive).unwrap();
+    let about = serde_json::json!({ "format": 1, "made": "x", "finished": true, "tools": [],
+        "moved": { "mac": old, "id": "1", "to": "Studio" } });
+    std::fs::write(archive.join("about.json"), about.to_string()).unwrap();
+    let mut k: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.join("mac.key")).unwrap()).unwrap();
+    k["hardware"] = "00".repeat(16).into();
+    std::fs::write(home.join("mac.key"), k.to_string()).unwrap();
+
+    // Without the lines first.
+    let away = home.join("elsewhere");
+    std::fs::rename(&moves, &away).unwrap();
+    mac.restart();
+    mac.state(LinkState::JoinAgain);
+    let e = mac.link.join(&hub.at()).unwrap_err();
+    assert!(e.contains("was not finished"), "{e}");
+    mac.link.shut_down();
+
+    std::fs::rename(&away, &moves).unwrap();
+    mac.restart();
+    mac.state(LinkState::JoinAgain);
+    mac.joins(&hub);
+    assert_ne!(mac.id(), old);
+    assert!(keep::this_mac(&home).unwrap().is_some());
+    mac.restart();
+    mac.state(LinkState::Connected);
+}
+
+/// DEV-2006. The other Mac has the records by the last line, and took this one off its list. If this one gave up asking, that line would never
+/// be said again, and nobody would have the records.
+#[test]
+fn a_mac_that_has_given_its_records_away_goes_on_asking_also_when_it_was_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut hub, mut mac) = (Mac::new("Studio"), Mac::new("Laptop"));
+    // With no Mac on its list the hub would not listen, and nobody would hear "not approved".
+    let third = Mac::new("Mini");
+    third.joins(&hub);
+    mac.joins(&hub);
+    let list = std::fs::read(keep::file(hub.dir.path())).unwrap();
+    mac.link.shut_down();
+    let home = mac.dir.path().to_owned();
+    let line = |kind: &str| {
+        serde_json::json!({ "mac": mac.id(), "kind": kind, "move": "1",
+            "other": { "id": hub.id(), "name": "Studio", "host": "localhost" }, "copy": "c1", "sha256": "5".repeat(64),
+            "macs": [], "archive": "20261229T000000.000Z" })
+    };
+    let write = |name: &str, all: serde_json::Value| {
+        let at = home.join(name);
+        std::fs::write(&at, all.to_string()).unwrap();
+        std::fs::set_permissions(at, PermissionsExt::from_mode(0o600)).unwrap();
+    };
+    write(
+        "moves.json",
+        serde_json::json!({ "format": 1, "lines": [line("gives"), line("given")] }),
+    );
+    let book = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(keep::file(&home)).unwrap()).unwrap()
+    };
+    let mut b = book();
+    b["line"] = serde_json::json!({ "kind": "given", "move": "1" });
+    // Also when an older version has noted it.
+    b["records"]["removed"] = true.into();
+    write("mac.json", b);
+    hub.link.remove(&mac.id());
+    mac.restart();
+    mac.state(LinkState::CannotReach);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_ne!(mac.now().joined.unwrap().state, LinkState::Removed);
+    // It really asks: once it is on the list again, it is connected without anybody doing anything here.
+    hub.link.shut_down();
+    std::fs::write(keep::file(hub.dir.path()), list).unwrap();
+    hub.restart();
+    mac.state(LinkState::Connected);
+    // "Connected" is shown while this is still being written.
+    becomes("it still counts as removed", || {
+        !book()["records"]["removed"].as_bool().unwrap_or(false)
+    });
 }

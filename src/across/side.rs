@@ -41,6 +41,9 @@ pub enum Is {
     /// With the id of this Mac.
     Records(String),
     Joined,
+    /// Joined, and the records are being moved from or to this Mac. No call is run and no answer given out, as when it has joined. **But nothing is
+    /// removed**: the answers move with the records, or this Mac gets them back.
+    Moving,
 }
 
 type Role = dyn Fn() -> Io<Is> + Send + Sync;
@@ -152,7 +155,7 @@ impl Side {
             Ok(()) => step("closed"),
             // Not on one that has joined a Mac before, and wants to join again.
             Err(_) => match (self.0.role)() {
-                Ok(Is::Joined) => self.0.shut(),
+                Ok(Is::Joined | Is::Moving) => self.0.shut(),
                 _ => self.0.open(),
             },
         }
@@ -162,6 +165,11 @@ impl Side {
     /// Look again: the role has changed, or a change was given up, or the app starts on a joined Mac.
     pub fn role_changed(&self) {
         self.0.look();
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_ending(&self) -> bool {
+        self.0.now().ending
     }
 
     /// The app ends. Returns within `TO_END`, and at once if no call runs.
@@ -252,7 +260,8 @@ impl Inner {
                 self.remove_answers();
                 step("removed");
             }
-            Ok(_) => self.open(),
+            Ok(Is::Moving) => self.shut(),
+            Ok(Is::Alone | Is::Records(_)) => self.open(),
             // Not taken for anything. What was closed stays so.
             Err(e) => crate::tell!("millryte: mac.json cannot be read: {e}"),
         }
@@ -434,7 +443,8 @@ mod tests {
         fn until(&self, what: impl Fn() -> bool) {
             let start = Instant::now();
             while !what() {
-                assert!(start.elapsed() < LONG);
+                // Longer than `LONG`: every program that a test starts waits for the disk, and that can be busy.
+                assert!(start.elapsed() < 3 * LONG);
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -738,5 +748,29 @@ mod tests {
             .calls
             .became(LAPTOP, &number_of(1), Some(1), Duration::ZERO);
         assert_ne!(became, Became::Running);
+    }
+
+    /// The answers move with the records, or this Mac gets them back.
+    #[test]
+    fn while_the_records_move_no_call_runs_and_no_answer_is_removed() {
+        let mac = Mac::new(records());
+        let app = mac.app();
+        let r = app.answers(macs()).unwrap();
+        assert_eq!(says(&r, cake()).1, "Kuchen\n");
+        app.before_joining().unwrap();
+        mac.becomes(Is::Moving);
+        app.role_changed();
+        let ran = mac.starts();
+        assert!(!says(&r, say(2, "echo x >> began")).0["refused"].is_null());
+        assert_eq!((mac.starts(), mac.has_answers()), (ran, true));
+        drop((app, r));
+        // Also after another start.
+        let app = mac.app();
+        app.role_changed();
+        assert!(app.answers(macs()).is_err() && mac.has_answers());
+        // They have moved, and this Mac has only joined the other one.
+        mac.becomes(Is::Joined);
+        app.role_changed();
+        assert!(!mac.has_answers());
     }
 }

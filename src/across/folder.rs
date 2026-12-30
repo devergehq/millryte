@@ -97,7 +97,7 @@ fn new_name() -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn is_name(s: &str) -> bool {
+pub(crate) fn is_name(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 

@@ -240,6 +240,38 @@ impl Calls {
         Err(rusqlite::Error::SqliteFailure(busy, Some(why.into())))
     }
 
+    /// Takes in the numbers and answers of the Mac that had the records before, from the copy `from`, when they move to this one. All of it or
+    /// nothing, and it can be done again after a stop. The copy is only read.
+    ///
+    /// Where both have a number, the row that says more stays: see `says_more`. So `never` never replaces one that says that something ran.
+    /// Nothing of that Mac runs here, and its processes and folders are not here either.
+    ///
+    /// **From now on the numbers count as whole, and not from before**: an old one that is in neither store may have run there.
+    pub fn take_in(&self, from: &Path) -> Result<(), String> {
+        let bad = |e: &dyn std::fmt::Display| format!("{} cannot be taken in: {e}", from.display());
+        // It would be left out without a word, because the copy is opened as a file that nobody writes to.
+        for part in ["-wal", "-journal"] {
+            let at = crate::old_records::beside(from, part);
+            match crate::old_records::there(&at) {
+                Ok(None) => {}
+                Ok(Some(_)) => return Err(bad(&format!("there is {} beside it", at.display()))),
+                Err(e) => return Err(bad(&e)),
+            }
+        }
+        let mut all = self.lock();
+        all.write_ends();
+        let now = (self.clock)();
+        all.db
+            .execute("ATTACH ?1 AS theirs", [read_only(from)?])
+            .map_err(|e| bad(&e))?;
+        let done = take_in(&mut all.db, now);
+        let let_go = all.db.execute_batch("DETACH theirs");
+        done.map_err(|e| bad(&e))?;
+        all.whole = now;
+        // The rows are in. Left attached, the next try would fail.
+        let_go.map_err(|e| bad(&e))
+    }
+
     /// Once a minute. Also takes out what is too old.
     pub fn tick(&self) -> rusqlite::Result<()> {
         // First: on a full disk this makes the room for the rest.
@@ -808,6 +840,70 @@ fn clean(db: &mut Connection, now: i64) -> rusqlite::Result<()> {
         [],
     )?;
     t.commit()
+}
+
+/// For SQLite: a file that nobody writes to. Without that it would make files beside it.
+fn read_only(at: &Path) -> Result<String, String> {
+    let path = at.to_str().ok_or("a path that cannot be read")?;
+    let mut uri = String::from("file:");
+    for b in path.bytes() {
+        match b {
+            b'/' | b'-' | b'_' | b'.' | b'~' => uri.push(b.into()),
+            _ if b.is_ascii_alphanumeric() => uri.push(b.into()),
+            _ => uri.push_str(&format!("%{b:02X}")),
+        }
+    }
+    Ok(uri + "?immutable=1")
+}
+
+/// How much a row of `table` says about its call, for [`Calls::take_in`]. One that still runs here is never replaced, and what had not ended on
+/// the other Mac is `unknown` or `never`, as after a crash.
+fn says_more(table: &str, here: bool) -> String {
+    let runs = if here {
+        "9"
+    } else {
+        "CASE state WHEN 'started' THEN 1 ELSE 0 END"
+    };
+    format!(
+        "(SELECT CASE WHEN kept THEN 3 WHEN state IN ('ended', 'stopped') THEN 2 WHEN state = 'unknown' THEN 1
+             WHEN state = 'never' THEN 0 ELSE {runs} END FROM {table} x WHERE x.mac = c.mac AND x.number = c.number)"
+    )
+}
+
+fn take_in(db: &mut Connection, now: i64) -> Result<(), Box<dyn std::error::Error>> {
+    let t = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let version: i64 = t.query_row("PRAGMA theirs.user_version", [], |r| r.get(0))?;
+    if version != VERSION {
+        return Err(format!("it is from another version of Millryte ({version})").into());
+    }
+    let (ours, theirs) = (
+        says_more("main.calls", true),
+        says_more("theirs.calls", false),
+    );
+    t.execute_batch(&format!(
+        "CREATE TEMP TABLE comes AS SELECT id, mac, number FROM theirs.calls c WHERE {theirs} > ifnull({ours}, -1);
+         DELETE FROM main.said WHERE call IN (SELECT o.id FROM main.calls o JOIN temp.comes USING (mac, number));
+         DELETE FROM main.calls WHERE id IN (SELECT o.id FROM main.calls o JOIN temp.comes USING (mac, number));"
+    ))?;
+    t.execute(
+        "INSERT INTO main.calls (mac, number, tool, command, sum, at, ended, state, why, agent, waits, reads, unwanted, got, exit,
+             out_size, err_size, lost, kept)
+         SELECT mac, number, tool, command, sum, at, CASE WHEN state IN ('arrived', 'started') THEN ?1 ELSE ended END,
+             CASE state WHEN 'arrived' THEN 'never' WHEN 'started' THEN 'unknown' ELSE state END,
+             why, agent, waits, reads, unwanted, got, exit, out_size, err_size, lost, kept
+         FROM theirs.calls WHERE id IN (SELECT id FROM temp.comes)",
+        [now],
+    )?;
+    t.execute_batch(
+        "INSERT INTO main.said (call, out, n, bytes)
+             SELECT o.id, s.out, s.n, s.bytes FROM temp.comes c JOIN main.calls o USING (mac, number)
+             JOIN theirs.said s ON s.call = c.id WHERE o.kept;
+         INSERT OR IGNORE INTO main.carried SELECT mac, number, lost FROM theirs.carried;
+         DROP TABLE temp.comes;",
+    )?;
+    t.execute("UPDATE main.whole SET since = ?1, alive = ?1", [now])?;
+    t.commit()?;
+    Ok(())
 }
 
 /// What was taken out is overwritten in the store, by `secure_delete`. The log beside it still has it, until it is emptied.
@@ -1847,6 +1943,110 @@ mod tests {
             );
         }
         assert_eq!(kept(&c, LAPTOP, [1, 2]), [false, false]);
+    }
+
+    /// The copy as it arrives: one file, and nothing beside it.
+    fn copy_of(p: &Place) -> PathBuf {
+        let to = p.home.path().join("a copy, 100%?#.db");
+        let _ = std::fs::remove_file(&to);
+        crate::update::store::copy(&p.home.path().join("calls.db"), &to).unwrap();
+        to
+    }
+
+    #[test]
+    fn the_calls_of_the_mac_before_are_taken_in_and_the_row_that_says_more_stays() {
+        let (old, new) = (Place::new(), Place::new());
+        let (o, n) = (old.open(), new.open());
+        let ended = |c: &Calls, i: u32, said: &[u8]| {
+            let a = send(c, LAPTOP, i, "a").unwrap();
+            c.started(&a, &no_tool()).unwrap();
+            ends(c, &a, 3, said, b"!");
+        };
+        // Only there: an answer longer than a piece, one that had arrived, and one that ran.
+        let long = b"Kuchen".repeat(PIECE / 3);
+        ended(&o, 1, &long);
+        send(&o, LAPTOP, 2, "a").unwrap();
+        let a = send(&o, LAPTOP, 3, "a").unwrap();
+        o.started(&a, &no_tool()).unwrap();
+        // On both. 4 and 5: only one of the two has run it. 6: only this Mac still has the answer.
+        ended(&o, 4, b"there");
+        assert_eq!(n.became(LAPTOP, &number(4), Some(0), NONE), Became::Unknown);
+        ended(&n, 5, b"here");
+        assert_eq!(o.became(LAPTOP, &number(5), Some(0), NONE), Became::Unknown);
+        ended(&o, 6, b"there");
+        o.take_out_all_answers().unwrap();
+        ended(&o, 1 + 6, b"there");
+        ended(&n, 6, b"here");
+        // Only here, and it still runs.
+        let runs = send(&n, LAPTOP, 8, "a").unwrap();
+        n.started(&runs, &no_tool()).unwrap();
+        send(&o, LAPTOP, 8, "a").unwrap();
+        ended(&o, 9, &long);
+
+        let copy = copy_of(&old);
+        let before = std::fs::read(&copy).unwrap();
+        let first = |c: &Calls, i: u32| c.piece(LAPTOP, &number(i), 0, 0).unwrap();
+        for again in [false, true] {
+            n.take_in(&copy).unwrap();
+            assert_eq!(output(&n, LAPTOP, 1), Output::Gone);
+            assert_eq!(ask(&n, 2, 0), Became::Never, "again: {again}");
+            assert_eq!(ask(&n, 3, 0), Became::Unknown);
+            assert!(matches!(ask(&n, 4, 0), Became::Ended(_)));
+            assert_eq!(first(&n, 5).as_deref(), Some(&b"here"[..]));
+            assert_eq!(first(&n, 6).as_deref(), Some(&b"here"[..]));
+            assert_eq!(first(&n, 7).as_deref(), Some(&b"there"[..]));
+            assert_eq!(ask(&n, 8, 0), Became::Running);
+            assert_eq!(first(&n, 9).as_deref(), Some(&long[..PIECE]));
+            // None of them runs a second time.
+            for i in 1..=9 {
+                assert!(
+                    matches!(send(&n, LAPTOP, i, "a"), Err(No::Known(..))),
+                    "{i}"
+                );
+            }
+            // Nothing of the other Mac's processes.
+            assert_eq!(n.left().unwrap().len(), 1);
+        }
+        assert_eq!(std::fs::read(&copy).unwrap(), before);
+        let beside = |part| crate::old_records::beside(&copy, part).exists();
+        assert!(!beside("-wal") && !beside("-shm"));
+    }
+
+    /// The other Mac may have run it before the move, and its number was not noted or is gone.
+    #[test]
+    fn an_old_number_that_neither_mac_knows_is_never_called_undone_after_a_move() {
+        let (old, new) = (Place::new(), Place::new());
+        let (o, n) = (old.open(), new.open());
+        new.run(&n, 10 * MINUTE);
+        assert_eq!(ask(&n, 1, 60), Became::Never);
+        drop(o);
+        n.take_in(&copy_of(&old)).unwrap();
+        assert_eq!(ask(&n, 2, 60), Became::Unknown);
+        drop(n);
+        let n = new.open();
+        assert_eq!(ask(&n, 3, 60), Became::Unknown, "after a restart");
+    }
+
+    #[test]
+    fn a_copy_that_is_not_whole_is_not_taken_in_and_can_be_later() {
+        let (old, new) = (Place::new(), Place::new());
+        let (o, n) = (old.open(), new.open());
+        send(&o, LAPTOP, 1, "a").unwrap();
+        let copy = copy_of(&old);
+        let log = crate::old_records::beside(&copy, "-wal");
+        std::fs::write(&log, "x").unwrap();
+        assert!(n.take_in(&copy).unwrap_err().contains("beside it"));
+        std::fs::remove_file(&log).unwrap();
+        let other = Connection::open(&copy).unwrap();
+        other
+            .execute_batch("PRAGMA journal_mode = DELETE; PRAGMA user_version = 2")
+            .unwrap();
+        assert!(n.take_in(&copy).unwrap_err().contains("another version"));
+        assert_eq!(n.knows(LAPTOP, &number(1)), None);
+        other.execute_batch("PRAGMA user_version = 1").unwrap();
+        drop(other);
+        n.take_in(&copy).unwrap();
+        assert_eq!(ask(&n, 1, 0), Became::Never);
     }
 
     #[test]

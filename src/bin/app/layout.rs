@@ -1025,6 +1025,7 @@ mod tests {
                 "removed",
                 "versions",
                 "join-again",
+                "not-told",
                 "wrong",
                 "own-records-wait",
                 "not-left",

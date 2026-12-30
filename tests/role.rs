@@ -1,6 +1,7 @@
 //! Holding everything still while `mac.json` is written, with four tools that run, and what each start line says of this Mac.
 
 mod budget;
+mod quit;
 
 use budget::Budget;
 use millryte::config::{Config, StorePlace, Timing, ToolConfig};
@@ -372,11 +373,12 @@ fn a_copied_list_has_its_new_id_before_any_tool_starts() {
     let tool = |name| serde_json::json!({ "name": name, "title": name, "port": free(), "program": env!("CARGO_BIN_EXE_stand-in") });
     let table = serde_json::json!({ "identifier": "test", "home": home, "tools": TOOLS.map(tool) });
     std::fs::write(dir.path().join("table.json"), table.to_string()).unwrap();
+    let log = dir.path().join("app.log");
     let mut app = std::process::Command::new(env!("CARGO_BIN_EXE_headless"))
         .arg(dir.path().join("table.json"))
         .env("MILLRYTE_LINK_PORT", free().to_string())
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
         .spawn()
         .unwrap();
     let lines = |t: &str| -> Vec<Value> {
@@ -392,8 +394,9 @@ fn a_copied_list_has_its_new_id_before_any_tool_starts() {
     }
     // Long enough for a second start, if there were one.
     std::thread::sleep(S(2));
-    unsafe { libc::kill(app.id() as i32, libc::SIGTERM) };
-    app.wait().unwrap();
+    quit::quits(&mut app, |_| {
+        std::fs::read_to_string(log).unwrap_or_default()
+    });
     let now = keep::this_mac(&home).unwrap().unwrap();
     assert_ne!(now.id, old.id);
     assert_eq!(now.name, find::my_name());

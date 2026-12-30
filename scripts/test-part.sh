@@ -45,21 +45,30 @@ ALL="$(sed -n 's/^ *Executable \(unittests \)\{0,1\}\([^ ]*\)\.rs (\(.*\))$/\2 \
 
 FAILED=""
 run() { # <name> <program> [<arguments>]
-  local LIMIT CODE=0 OUT=target/part-output.txt
+  local LIMIT BEGAN DATE CODE=0 OUT=target/part-output.txt
   echo; echo "== $1 ${*:3}"
   LIMIT="$(left)"
+  BEGAN=$SECONDS DATE="$(date +%s)"
   # Not through a pipe: a program that a test leaves behind would keep it open, and this would wait for that one.
   scripts/within.pl "$LIMIT" "$2" "${@:3}" < /dev/null > "$OUT" 2>&1 || CODE=$?
   cat "$OUT"
   if [[ $CODE == 0 ]]; then
+    # One that ends in the middle of its tests can still end with 0.
+    grep -q '^test result: ok' "$OUT" || { echo "== $1 ended before its tests were over."; FAILED+=" $1"; return 0; }
     # The second is how tests/settings.rs says it, which is not Rust's own kind of test.
     [[ "$EMPTY" == *" $1 "* ]] || grep -qE '^running [1-9][0-9]* tests?$|^test [^ ]+ \.\.\. ok$' "$OUT" || {
       echo "== $1 ran no test. If it has none, name it in EMPTY, at the top of $0."; FAILED+=" $1"; }
     return 0
   fi
   FAILED+=" $1"
-  [[ $CODE == 124 ]] || return 0
-  echo "== $1 was ended after $LIMIT seconds. These tests had not ended, or not begun:"
+  # With 101 it has said itself which tests failed.
+  if [[ $CODE == 124 ]]; then echo "== $1 was ended after $LIMIT seconds."
+  elif [[ $CODE -gt 128 && $CODE -lt 160 ]]; then echo "== $1 was ended by signal $((CODE - 128)) (SIG$(kill -l $((CODE - 128)))) after $((SECONDS - BEGAN)) seconds."
+  elif [[ $CODE != 101 ]] || ! grep -q '^test result: ' "$OUT"; then echo "== $1 ended with exit code $CODE after $((SECONDS - BEGAN)) seconds, without a result."
+  else return 0; fi
+  # On a developer's Mac only if it is asked for.
+  [[ $CODE -le 128 || $CODE -ge 160 || ( "${GITHUB_ACTIONS:-}" != true && -z "${CRASH_REPORT:-}" ) ]] || scripts/within.pl 45 scripts/crash.pl "$2" "$DATE" || true
+  echo "These tests had not ended, or not begun. They begin in this order, so it was at one of the first:"
   scripts/within.pl 20 "$2" --list "${@:3}" < /dev/null 2> /dev/null | sed -n 's/: test$//p' \
     | grep -vxF -f <(sed -nE 's/^.*test ([^ ]+)( - should panic)? \.\.\. (ok|FAILED|ignored).*$/\1/p' "$OUT") || echo "(it names none)"
 }

@@ -1,12 +1,14 @@
 //! Puts the link and [`Side`] together. The app gives one of these to its link.
 
+use super::allele;
 use super::check::{Code, Refused};
-use super::link::{Answers, Calls};
+use super::link::{Answers, Calls, Tells};
 use super::pages::{At, Site};
 use super::pass;
 use super::run::Tool;
 use super::side::{Is, Side};
 use super::sign_in::Secret;
+use super::waker::Waker;
 use crate::config::Config;
 use crate::link::keep::{self, Role};
 use crate::link::Handle;
@@ -23,6 +25,7 @@ pub struct Wired {
     home: PathBuf,
     side: Side,
     tools: Weak<Supervisor>,
+    waker: Arc<Waker>,
     /// This Mac's agents are answered at `calls.sock`. That stays once it has begun: after this Mac has left the other one, no launcher
     /// asks there, and whoever does hears that it has not joined one.
     passes: Arc<Mutex<bool>>,
@@ -75,6 +78,7 @@ impl Wired {
             Ok(match keep::role(&home)? {
                 None => Is::Alone,
                 Some((Role::Records, me)) => Is::Records(me),
+                Some((Role::Joined, _)) if keep::is_moving(&home)? => Is::Moving,
                 Some((Role::Joined, _)) => Is::Joined,
             })
         };
@@ -87,6 +91,7 @@ impl Wired {
                 Some(Arc::new(Pages(Arc::downgrade(tools)))),
             ),
             tools: Arc::downgrade(tools),
+            waker: Arc::new(Waker::new(config.home.clone(), allele::socket(config))),
             passes: Arc::default(),
         }
     }
@@ -130,20 +135,112 @@ impl Calls for Wired {
         if link.joined() {
             self.pass_on(link);
         }
+        self.records(link);
         self.side.role_changed();
+    }
+    fn records(&self, link: &Handle) {
+        let shows = link.clone();
+        let shows = move |what| shows.shows(what);
+        self.waker.look(Arc::new(link.clone()), Arc::new(shows));
+    }
+    fn sessions(&self) -> Result<Tells, String> {
+        self.waker.tells()
     }
     fn before_joining(&self) -> Result<(), String> {
         self.side.before_joining()
     }
     fn ending(&self) {
-        self.side.ending()
+        // The last answers to other Macs first: all of this has six seconds. A `sessions.sock` that stays goes at the next start.
+        self.side.ending();
+        self.waker.ending();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::link::Stream;
+    use super::super::sessions::{Named, NoWay, Others};
     use super::*;
     use serde_json::json;
+    use std::time::Instant;
+
+    struct Nobody;
+
+    impl Others for Nobody {
+        fn all(&self) -> Vec<Named> {
+            vec![]
+        }
+        fn open(&self, _: &str) -> Result<Box<dyn Stream>, NoWay> {
+            Err(NoWay::NotApproved)
+        }
+        fn may_sign_off(&self, _: &str) -> Option<bool> {
+            None
+        }
+    }
+
+    fn within_20_s(f: impl Fn() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !f() {
+            if Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// Otherwise calls that still run would have no time left, and their answers would not go out.
+    #[test]
+    fn at_the_end_the_answers_do_not_wait_for_a_store_that_another_program_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_owned();
+        let (book, _) = keep::begin(&home, "Tower").unwrap();
+        keep::save(&home, &book).unwrap();
+        let w = Wired {
+            side: Side::new(home.clone(), Default::default(), || Ok(Is::Alone), None),
+            tools: Weak::new(),
+            waker: Arc::new(Waker::new(home.clone(), home.join("a.sock"))),
+            passes: Arc::default(),
+            home: home.clone(),
+        };
+        w.waker.look(Arc::new(Nobody), Arc::new(|_| {}));
+        let other = rusqlite::Connection::open(home.join("notices.db")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // One notice fails, and from then on the store is tried.
+        let a = w.waker.allele().unwrap();
+        a.known.full(true);
+        assert!(a.known.note("floor:1").is_err());
+        assert!(within_20_s(|| w.waker.tries().0), "it is not tried");
+        // Longer than this test: only the end of the other program lets a try go on.
+        a.known.sql("PRAGMA busy_timeout = 120000");
+        a.known.full(false);
+        // The next one waits for the other program, and a try waits behind it.
+        let waits = {
+            let a = a.clone();
+            std::thread::spawn(move || a.known.note("floor:2"))
+        };
+        // A try that was refused at once can still hold it for a moment.
+        assert!(
+            within_20_s(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                (0..20).all(|_| {
+                    std::thread::sleep(Duration::from_millis(5));
+                    w.waker.tries().1
+                })
+            }),
+            "no try waits"
+        );
+        let first = std::thread::scope(|s| {
+            s.spawn(|| w.ending());
+            let first = within_20_s(|| w.side.is_ending());
+            // Before anything can fail, or this would wait for the two minutes.
+            other.execute_batch("ROLLBACK").unwrap();
+            first
+        });
+        assert!(first, "the answers wait for the store");
+        assert_eq!(waits.join().unwrap(), Ok(()));
+        assert!(!home.join("sessions.sock").exists());
+    }
 
     #[test]
     fn a_tool_is_asked_for_a_page_only_while_it_runs() {

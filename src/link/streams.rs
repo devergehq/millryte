@@ -20,6 +20,11 @@ use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+#[path = "back.rs"]
+pub(super) mod back;
+#[path = "carry.rs"]
+pub mod carry;
+
 /// Streams of one Mac at once, and of all together. A call takes its place until it has ended, also if nobody waits for it any more, and a
 /// new connection does not begin at zero. So it is more than one Mac may have running: `stop` needs room, too, and after a break each call
 /// can be there twice.
@@ -244,6 +249,12 @@ impl Handle {
         let i = self.0.upgrade();
         i.is_some_and(|i| i.look(State::is_joined, |b| b.road.joined))
     }
+    /// Something that does not work for now, in a sentence, or that it works again.
+    pub fn shows(&self, what: Option<String>) {
+        if let Some(i) = self.0.upgrade() {
+            i.lock().not_told = what;
+        }
+    }
 }
 
 /// How a call would get to the Mac with the records.
@@ -252,13 +263,17 @@ pub(super) struct Way {
     joined: bool,
     /// Between which Macs it leads. `None` if this one has joined none.
     between: Option<Between>,
-    to: Result<(Connection, String), Refused>,
+    pub(super) to: Result<(Connection, String), Refused>,
 }
 
 impl State {
     pub(super) fn way(&self) -> Way {
         let not = |code, why: String| Err(Refused::new(code, why));
         let to = match (self.joined(), &self.up) {
+            // Not under an old key: that does not pass by waiting.
+            _ if self.is_moving() && !self.moves.is_unfinished() => {
+                not(Code::Moving, words::MOVES_HERE.into())
+            }
             (Some(j), Some(c)) if j.state == LinkState::Connected => Ok((c.clone(), j.name)),
             (Some(j), _) => not(code(j.state), words::no_call(&j)),
             (None, _) => not(
@@ -339,6 +354,8 @@ impl check::Approved for Handle {
 pub(super) enum News {
     /// A Mac is on the list, so one could call soon.
     Wanted,
+    /// `mac.json` says that this Mac has the records: at the start, and since a Mac was approved.
+    Records,
     Role,
     Removed(String),
 }
@@ -386,6 +403,9 @@ impl Inner {
                 if let Err(e) = self.answers() {
                     crate::tell!("millryte: calls of other Macs are refused: {e}");
                 }
+            }
+            (News::Records, Some(calls)) if !self.quits.load(SeqCst) => {
+                calls.records(&Handle(Arc::downgrade(self)));
             }
             (News::Role, Some(calls)) if !self.quits.load(SeqCst) => {
                 // Held to the end, as in `ask_before_joining`: this must not open again what the next join has just had closed.
@@ -485,28 +505,100 @@ impl Inner {
     }
 }
 
-/// Takes the calls of an approved Mac whose version fits, until the connection ends.
-pub(super) fn take(i: &Arc<Inner>, mac: &str, conn: &Connection) {
+fn no(to: &mut dyn Stream, why: &Refused) {
+    let _ = to
+        .write_all(format!("{}\n", why.line()).as_bytes())
+        .and_then(|()| to.finish());
+}
+
+/// Takes the calls of an approved Mac whose version fits, until the connection ends. `millryte` is its version.
+pub(super) fn take(i: &Arc<Inner>, mac: &str, millryte: &str, conn: &Connection) {
     let (link, mac, c) = (Arc::downgrade(i), mac.to_owned(), conn.clone());
+    let (moves, millryte) = (i.can_move(), millryte.to_owned());
     let takes = move || {
         let Some(i) = link.upgrade() else { return };
         let (served, roles, sending) = (i.served.clone(), i.roles.clone(), i.sending.clone());
         // Before the answers are asked for. If the role changes in between, this number is the old one and nothing is served. The other way
         // round, answers for the old role would pass for those of the new one.
-        let role = roles.load(SeqCst);
-        let answers = i.answers();
-        let n = i.connections.fetch_add(1, SeqCst);
+        let mut role = roles.load(SeqCst);
+        let mut answers = i.answers();
+        let mut n = i.connections.fetch_add(1, SeqCst);
         drop(i);
-        let answers = answers.inspect(|a| a.connected(n));
+        answers = answers.inspect(|a| a.connected(n));
         let mut open: Vec<Weak<Mutex<Ends>>> = vec![];
         while let Some(Ok(both)) = wait(None, c.accept_bi()) {
             // Those that came before the end are still given out after it, also for a Mac that was removed.
             // And whoever answers them was made for the role that this Mac had, and does not begin anything once the app ends.
             let ended = link.upgrade().is_none_or(|i| i.ended.load(SeqCst));
-            if ended || c.close_reason().is_some() || roles.load(SeqCst) != role {
+            if ended || c.close_reason().is_some() {
                 break;
             }
+            // A Mac that gives its records away, or takes them back, still lets the same Macs in: this connection has to outlive that.
+            if roles.load(SeqCst) != role {
+                let Some(i) = link
+                    .upgrade()
+                    .filter(|i| i.lock().lets(&mac) == super::Lets::In)
+                else {
+                    break;
+                };
+                if let Ok(a) = &answers {
+                    a.broke(n);
+                }
+                role = roles.load(SeqCst);
+                answers = i.answers();
+                n = i.connections.fetch_add(1, SeqCst);
+                drop(i);
+                answers = answers.inspect(|a| a.connected(n));
+            }
             let stream = Quic::new(both);
+            if moves {
+                // Its first line has to be read before anybody can say no: while the records move, a line about that is the one that counts.
+                let Some(place) = served.place(mac.clone()) else {
+                    let why = "Too many calls of this Mac still run there. Try again later";
+                    stream.refuse(&Refused::new(Code::Unavailable, why));
+                    continue;
+                };
+                let (a, mac, link) = (answers.clone(), mac.clone(), link.clone());
+                let (sending, ends) = (Sending::new(&sending), stream.ends.clone());
+                let millryte = millryte.clone();
+                open.retain(|e| e.strong_count() > 0);
+                open.push(Arc::downgrade(&ends));
+                let _ = thread::Builder::new().spawn(move || {
+                    let _sending = sending;
+                    let Ok((is_move, mut stream)) = carry::look(stream) else {
+                        return;
+                    };
+                    let i = link.upgrade();
+                    let (moving, only_moves) = i.as_ref().map_or((false, false), |i| {
+                        let s = i.lock();
+                        (s.is_moving(), s.only_moves(&mac))
+                    });
+                    match (i, a) {
+                        (Some(i), _) if is_move => carry::hears(&i, &mac, &millryte, stream),
+                        _ if only_moves => {
+                            let why = "This Mac is not approved there";
+                            no(stream.as_mut(), &Refused::new(Code::NotApproved, why));
+                        }
+                        (_, Err(why)) if !moving => {
+                            no(stream.as_mut(), &Refused::new(Code::Unavailable, why));
+                        }
+                        (Some(i), Ok(a)) if !moving => {
+                            // A call can run for hours after the link has ended.
+                            drop(i);
+                            a.serve(&mac, n, stream);
+                        }
+                        _ => no(stream.as_mut(), &Refused::new(Code::Moving, words::MOVING)),
+                    }
+                    drop(place);
+                    let arrived = poll_fn(|cx| ends.lock().unwrap().stopped(cx));
+                    let _ = wait(Some(ARRIVES), arrived);
+                });
+                continue;
+            }
+            if link.upgrade().is_some_and(|i| i.lock().is_moving()) {
+                stream.refuse(&Refused::new(Code::Moving, words::MOVING));
+                continue;
+            }
             let refused = |why: &str| Refused::new(Code::Unavailable, why);
             match (&answers, served.place(mac.clone())) {
                 (Err(why), _) => stream.refuse(&refused(why)),
@@ -593,6 +685,9 @@ mod tests {
         fn role_changed(&self, _: &Handle) {
             self.hears("role");
         }
+        fn records(&self, _: &Handle) {
+            self.hears("records");
+        }
         fn before_joining(&self) -> Result<(), String> {
             self.hears("before_joining");
             Ok(())
@@ -613,20 +708,20 @@ mod tests {
         fn removed(&self, _: &str) {}
     }
 
-    struct Both {
-        rt: tokio::runtime::Runtime,
+    pub(super) struct Both {
+        pub(super) rt: tokio::runtime::Runtime,
         /// On the Mac with the records, and on the joined one.
-        there: Connection,
-        here: Connection,
+        pub(super) there: Connection,
+        pub(super) here: Connection,
         /// The one of the Mac with the records.
-        port: u16,
-        _ends: [Endpoint; 2],
+        pub(super) port: u16,
+        pub(super) _ends: [Endpoint; 2],
     }
 
     impl Both {
         /// A wait that goes on for ever would take the whole run with it, and nobody would hear which test it was.
         #[track_caller]
-        fn within<T>(&self, f: impl Future<Output = T>) -> T {
+        pub(super) fn within<T>(&self, f: impl Future<Output = T>) -> T {
             let limit = Duration::from_secs(30);
             match self
                 .rt
@@ -639,7 +734,7 @@ mod tests {
     }
 
     /// A connection between two Macs, and nothing that looks after it.
-    fn connected() -> Both {
+    pub(super) fn connected() -> Both {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (there, here, port, ends) = rt.block_on(async {
             let (key, s) = (Key::generate(), Duration::from_secs(15));
@@ -668,6 +763,7 @@ mod tests {
     fn link(home: &std::path::Path) -> (Link, Arc<Notes>) {
         let notes = Arc::new(Notes::default());
         let link = Link::start(With {
+            moving: None,
             own: None,
             home: home.into(),
             real: false,
@@ -696,6 +792,36 @@ mod tests {
         n.heard.lock().unwrap().clone()
     }
 
+    /// Also after the last Mac was removed. The tools ask for the sessions of this one there too.
+    #[test]
+    fn a_mac_that_has_the_records_says_so_at_its_start_also_with_no_other_mac() {
+        for has in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            if has {
+                let (b, _) = keep::begin(dir.path(), "Mac").unwrap();
+                keep::save(dir.path(), &b).unwrap();
+            }
+            let (link, notes) = link(dir.path());
+            let end = Instant::now() + Duration::from_secs(if has { 10 } else { 1 });
+            while notes.heard.lock().unwrap().is_empty() && Instant::now() < end {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let want: &[&str] = if has { &["records"] } else { &[] };
+            assert_eq!(*notes.heard.lock().unwrap(), want);
+            // And what it says does not work is shown, for as long as it is so.
+            if has {
+                link.handle().shows(Some("Not now.".into()));
+                let s = link.status().unwrap();
+                assert_eq!((s.wrong.as_deref(), s.stays), (Some("Not now."), true));
+                link.seen();
+                assert!(link.status().unwrap().needs_attention());
+                link.handle().shows(None);
+                assert!(link.status().is_none_or(|s| s.wrong.is_none()));
+            }
+            link.shut_down();
+        }
+    }
+
     /// `quinn` still gives out what came before the end.
     #[test]
     fn a_stream_from_before_the_end_is_not_served_after_it() {
@@ -709,7 +835,7 @@ mod tests {
             if ended {
                 c.there.close(wire::code(why::REMOVED), b"");
             }
-            take(&link.0, "laptop", &c.there);
+            take(&link.0, "laptop", "1", &c.there);
             if !ended {
                 thread::sleep(Duration::from_millis(300));
                 c.there.close(wire::code(why::REMOVED), b"");
@@ -731,7 +857,7 @@ mod tests {
         };
         *notes.then.lock().unwrap() = Some(("serve", Arc::new(call)));
         let c = connected();
-        take(&link.0, "laptop", &c.there);
+        take(&link.0, "laptop", "1", &c.there);
         // More than one, for the link has to let go of each of them, and not only of the newest.
         c.there.set_max_concurrent_bi_streams(3u32.into());
         let calls = [(); 3].map(|()| {
@@ -797,7 +923,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (link, notes) = link(dir.path());
         let c = connected();
-        take(&link.0, "laptop", &c.there);
+        take(&link.0, "laptop", "1", &c.there);
         c.here.close(wire::code(why::LEFT), b"");
         broke(&notes);
         assert_eq!(net::closed(&c.there), Some(why::LEFT));
@@ -817,7 +943,7 @@ mod tests {
             let c = connected();
             let (mut to, _from) = c.within(c.here.open_bi()).unwrap();
             c.within(to.write_all(b"{}\n")).unwrap();
-            take(&link.0, "laptop", &c.there);
+            take(&link.0, "laptop", "1", &c.there);
             assert_eq!(broke(&notes), ["answers", "connected", "broke"], "{when}");
             assert!(c.there.close_reason().is_some());
             // Before anybody has heard of the new role.
@@ -1001,7 +1127,7 @@ mod tests {
         let c = connected();
         let (mut to, _from) = c.within(c.here.open_bi()).unwrap();
         c.within(to.write_all(b"{}\n")).unwrap();
-        take(&link.0, "laptop", &c.there);
+        take(&link.0, "laptop", "1", &c.there);
         assert_eq!(broke(&notes), ["answers", "connected", "broke"]);
         // It holds the link, which holds it.
         *notes.then.lock().unwrap() = None;

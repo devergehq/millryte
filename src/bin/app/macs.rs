@@ -585,6 +585,14 @@ pub fn examples() -> Vec<(&'static str, Option<LinkStatus>)> {
         ("versions", joined(LinkState::Versions(Update::This))),
         ("join-again", joined(LinkState::JoinAgain)),
         (
+            "not-told",
+            Some(LinkStatus {
+                wrong: Some(words::not_told("notices.db", true)),
+                stays: true,
+                ..s()
+            }),
+        ),
+        (
             "wrong",
             Some(LinkStatus {
                 wrong: Some(words::TOO_MANY.into()),

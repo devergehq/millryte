@@ -1,6 +1,7 @@
 //! Two whole apps without their menu, as two Macs, each with a folder and ports of its own.
 
 mod budget;
+mod quit;
 
 use budget::Budget;
 use millryte::link::keep;
@@ -8,7 +9,7 @@ use serde_json::Value;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 fn free() -> u16 {
@@ -61,6 +62,18 @@ impl Mac {
 
     fn signal(&self, n: i32) {
         assert_eq!(unsafe { libc::kill(self.child.id() as i32, n) }, 0);
+    }
+
+    fn asked_to_end(&mut self) -> Result<ExitStatus, String> {
+        let log = self.dir.path().join("app.log");
+        quit::ask(&mut self.child, |_| {
+            std::fs::read_to_string(log).unwrap_or_default()
+        })
+    }
+
+    #[track_caller]
+    fn ends(&mut self) {
+        quit::fails(self.asked_to_end());
     }
 
     fn command(&self, args: &[&str]) -> (i32, String) {
@@ -182,26 +195,28 @@ fn run(dir: &std::path::Path, link: u16) -> Child {
 }
 
 fn run_with(dir: &std::path::Path, link: u16, env: &[(&str, &str)]) -> Child {
+    // Of all apps that this Mac had.
+    let mut log = std::fs::OpenOptions::new();
+    let log = log.create(true).append(true).open(dir.join("app.log"));
     Command::new(env!("CARGO_BIN_EXE_headless"))
         .arg(dir.join("table.json"))
         .env("MILLRYTE_LINK_PORT", link.to_string())
         .envs(env.iter().copied())
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(log.unwrap())
         .spawn()
         .unwrap()
 }
 
 impl Drop for Mac {
     fn drop(&mut self) {
-        self.signal(libc::SIGCONT);
-        self.signal(libc::SIGTERM);
-        let _ = self.child.wait();
+        let asked = self.asked_to_end();
         // Or the folder could not be deleted.
         for t in TOOLS {
             let _ =
                 std::fs::set_permissions(self.dir.path().join(t), PermissionsExt::from_mode(0o700));
         }
+        quit::fails(asked);
     }
 }
 
@@ -329,8 +344,7 @@ fn killed_at_any_step_of_the_first_approval_the_tools_run_with_what_the_file_say
         assert!(mark.exists(), "{step}");
         assert_eq!(!hub.file("mac.json").is_null(), written, "{step}");
         // Quicker than waiting until it notices.
-        mac.signal(libc::SIGTERM);
-        let _ = mac.child.wait();
+        mac.ends();
         mac.child = run(mac.dir.path(), mac.link);
         mac.all_run();
         hub.child = run(hub.dir.path(), hub.link);
@@ -363,8 +377,7 @@ fn while_a_copied_list_cannot_get_a_new_id_no_tool_starts_and_the_menu_says_why(
     // Before the new key is made, and after it.
     for stuck in ["mac.json.from-another-mac.new", "mac.json.new"] {
         let mut m = Mac::with(&TOOLS, &[]);
-        m.signal(libc::SIGTERM);
-        let _ = m.child.wait();
+        m.ends();
         let home = m.dir.path().join("home");
         let (b, _) = keep::begin(&home, "Old").unwrap();
         keep::save(&home, &b).unwrap();
@@ -386,8 +399,7 @@ fn while_a_copied_list_cannot_get_a_new_id_no_tool_starts_and_the_menu_says_why(
         for t in TOOLS {
             assert_eq!(m.ids(t), [Value::Null], "{stuck}: {t} has started");
         }
-        m.signal(libc::SIGTERM);
-        let _ = m.child.wait();
+        m.ends();
         std::fs::remove_dir(home.join(stuck)).unwrap();
         m.child = run(m.dir.path(), m.link);
         m.all_run();
@@ -466,11 +478,6 @@ impl Mac {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(mark.exists(), "{step}");
-    }
-
-    fn ends(&mut self) {
-        self.signal(libc::SIGTERM);
-        let _ = self.child.wait();
     }
 
     fn port_says(&self) -> String {

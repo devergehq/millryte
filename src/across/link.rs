@@ -52,6 +52,9 @@ pub trait Answers: Send + Sync {
     fn removed(&self, mac: &str);
 }
 
+/// Answers one stream of the Mac with the records, of which nothing was read yet, on a thread of its own.
+pub type Tells = Arc<dyn Fn(Box<dyn Stream>) + Send + Sync>;
+
 /// What the link tells whoever sends calls and answers them. **None of it is called with a lock of the link held or on one of its threads,
 /// and none on a Mac that never joined another one or let one in, but for `before_joining`.** Each can wait, but nothing else is said meanwhile.
 pub trait Calls: Send + Sync {
@@ -61,6 +64,8 @@ pub trait Calls: Send + Sync {
     /// Look again at `link.joined()`. At the start of a joined Mac, after it has joined or left, and when `before_joining` came to nothing
     /// although it had said yes, or had said nothing in time.
     fn role_changed(&self, link: &Handle);
+    /// `mac.json` says that this Mac has the records: at its start, also when no Mac is approved any more, and each time one was approved.
+    fn records(&self, _link: &Handle) {}
     /// This Mac is about to join another one, and after that nothing may run on its own records. With an error it does not join, and the
     /// user sees the text. **Whoever gives the error goes on answering calls by itself:** no `role_changed` follows. Said also
     /// if nobody has asked for `answers` since the app began. The other Mac waits for this one, so it has seven seconds. After them this Mac does not join, whatever is said then,
@@ -71,6 +76,11 @@ pub trait Calls: Send + Sync {
     /// Nothing else is asked for any more, but it can still run, and `removed` can still come. **Whoever hears this stays closed, whatever
     /// comes after it:** something else can have been on its way at that moment.
     fn ending(&self);
+    /// On a joined Mac: whoever answers for its sessions. Asked for with each question, on a thread of its own. With an error that one is
+    /// refused with this text, and nothing was done.
+    fn sessions(&self) -> std::result::Result<Tells, String> {
+        Err("Millryte does not answer for the sessions there".into())
+    }
 }
 
 impl Stream for Socket<UnixStream> {
