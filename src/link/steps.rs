@@ -407,11 +407,10 @@ impl Mover {
                     was.map_or(At::OldUnsure, |l| At::OldDone(given(l)))
                 }
                 Kind::Undone if b.role != Role::Records => At::OldUnsure,
-                // What came back is not known to be what New has. As if this Mac had never heard of the move.
-                Kind::Undone if !l.fits => return Standing::NoSuch,
                 Kind::Undone => {
                     let other = l.other.id.clone();
-                    return Standing::Undone { other };
+                    let fits = l.fits;
+                    return Standing::Undone { other, fits };
                 }
                 Kind::Takes if s.moves.open_with(b).is_some() => At::NewTaking,
                 Kind::Takes => {
@@ -775,7 +774,7 @@ impl Mover {
                     s.steps.comes = None;
                 }
                 crate::kill_here("move", "over", || {});
-                self.forget_copies(i, &c.id, undone);
+                self.forget_copies(i, &c.id, undone == Some(true));
                 return Next::Nothing;
             }
             Some(Word::Given(g)) if checked => {
@@ -805,7 +804,10 @@ impl Mover {
     /// New has something to tell a Mac that nothing else connects it to, until that one has confirmed it.
     fn tells_next(&self, i: &Arc<Inner>, id: &str, other: &dyn Other) {
         let word = self.how(id, other);
-        let undone = word == Some(Word::Over { undone: true });
+        let undone = match word {
+            Some(Word::Over { undone }) => undone,
+            _ => None,
+        };
         let mut guard = i.lock();
         let s = &mut *guard;
         let Some(said) = s.book().and_then(|b| s.moves.still_to_say(b, id)) else {
@@ -816,7 +818,7 @@ impl Mover {
             (keep::Said::Done, Some(Word::Given(g))) => g.done,
             _ => false,
         };
-        if confirmed && self.was_told(i, s, id, said, undone) && undone {
+        if confirmed && self.was_told(i, s, id, said, undone) && undone == Some(true) {
             drop(guard);
             crate::kill_here("move", "over", || {});
             // Old uses its records again. In the copy is what calls have said there.
@@ -831,7 +833,7 @@ impl Mover {
         s: &mut State,
         id: &str,
         said: keep::Said,
-        undone: bool,
+        undone: Option<bool>,
     ) -> bool {
         let done = s.keep(i, |b| b.add_told(id, said, undone));
         if let Err(e) = &done {
@@ -932,7 +934,7 @@ impl Steps for MoverRef {
         // Only a Mac that has its records in use says it. After `takes` that would be two, and this one goes on asking.
         if let (Some(id), Some(keep::Said::GaveUp)) = (newest, says) {
             // It says nothing about the records there, so the copy stays.
-            self.0.was_told(&i, s, &id, keep::Said::GaveUp, false);
+            self.0.was_told(&i, s, &id, keep::Said::GaveUp, None);
             return;
         }
         let to = s.book().and_then(|b| b.records.as_ref()).map(|r| &r.id);
@@ -1570,14 +1572,14 @@ mod tests {
         wire::hex(&sha2::Sha256::digest(text))
     }
 
-    fn over(undone: bool) -> Always {
+    fn over(undone: Option<bool>) -> Always {
         always(Answer::How(Word::Over { undone }))
     }
 
     /// An Old that was restored from a backup from before the move says `over`, too. Then New can have the only copy with the newest rows.
     #[test]
     fn a_whole_copy_goes_only_once_old_says_that_it_uses_its_records_again() {
-        for undone in [false, true] {
+        for undone in [None, Some(false), Some(true)] {
             for state in ["gave up", "promised", "checked"] {
                 let dir = tempfile::tempdir().unwrap();
                 let link = coming(dir.path());
@@ -1591,12 +1593,19 @@ mod tests {
                     "promised" => promises(&link),
                     _ => {}
                 }
-                let says = format!("{state}, {undone}");
+                let says = format!("{state}, {undone:?}");
                 let old = over(undone);
                 MoverRef(mover(&link)).connected(&studio(), &old);
                 assert_eq!(old.1.load(SeqCst), 1, "{says}");
-                assert_eq!(at.exists(), !undone, "{says}");
+                assert_eq!(at.exists(), undone != Some(true), "{says}");
                 assert!(!text(dir.path()).contains("promised"), "{says}");
+                // It is kept which one it was.
+                let kept = undone.map(|is| format!("\"undone\":{is}"));
+                let file: String = text(dir.path()).split_whitespace().collect();
+                match kept {
+                    Some(kept) => assert!(file.contains(&kept), "{says}: {file}"),
+                    None => assert!(!file.contains("undone"), "{says}: {file}"),
+                }
                 link.shut_down();
                 // Nothing tidies it away, and it holds nobody.
                 let link = quiet_link(dir.path());
@@ -1605,9 +1614,9 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(100));
                 steps.connected(&studio(), &old);
                 assert_eq!(old.1.load(SeqCst), 1, "{says}: it asks again");
-                assert_eq!(at.exists(), !undone, "{says}");
+                assert_eq!(at.exists(), undone != Some(true), "{says}");
                 link.leave().unwrap();
-                assert_eq!(at.exists(), !undone, "{says}");
+                assert_eq!(at.exists(), undone != Some(true), "{says}");
                 link.shut_down();
             }
         }
@@ -1669,7 +1678,7 @@ mod tests {
             harm(&at);
             let has = taking::whole(dir.path(), &"d".repeat(32), &[]);
             assert!(!matches!(has, Ok(Some(_))), "{kind}");
-            MoverRef(mover(&link)).connected(&studio(), &over(false));
+            MoverRef(mover(&link)).connected(&studio(), &over(None));
             assert_eq!(at.exists(), stays, "{kind}");
             link.shut_down();
         }
@@ -1725,7 +1734,7 @@ mod tests {
             }
             let file = at.join("calls/calls.db");
             locks(&file, "uchg");
-            MoverRef(mover(&link)).connected(&studio(), &over(true));
+            MoverRef(mover(&link)).connected(&studio(), &over(Some(true)));
             let stays = file.exists() && at.join("offer.json").exists();
             locks(&file, "nouchg");
             assert!(stays);
@@ -1839,8 +1848,14 @@ mod tests {
             (Some(Answer::How(Word::Open)), false),
             (Some(is_given(false)), false),
             (Some(is_given(true)), false),
-            (Some(Answer::How(Word::Over { undone: false })), true),
-            (Some(Answer::How(Word::Over { undone: true })), true),
+            (Some(Answer::How(Word::Over { undone: None })), true),
+            (
+                Some(Answer::How(Word::Over {
+                    undone: Some(false),
+                })),
+                true,
+            ),
+            (Some(Answer::How(Word::Over { undone: Some(true) })), true),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let link = moved(dir.path(), &["gave_up"]);

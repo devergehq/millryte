@@ -120,9 +120,10 @@ pub struct Told {
     #[serde(rename = "move")]
     pub id: String,
     pub said: Said,
-    /// It uses its records again, so the copy here goes. **Written before the copy is deleted**, so that a start can finish that.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub undone: bool,
+    /// What came with `over`, see `Word::Over`. With `true` the copy here goes. **Written before it is deleted**, so that a start can finish
+    /// that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undone: Option<bool>,
 }
 
 impl Book {
@@ -203,17 +204,19 @@ impl Book {
         all.is_some_and(|all| all.iter().any(is))
     }
 
-    /// The moves that the other Mac has gone back from, and has said so.
+    /// The moves that the other Mac has gone back from with the records of the copy, and has said so.
     pub(super) fn undone(&self) -> Vec<String> {
         let all = self.more.get(TOLD).and_then(Value::as_array);
         let all = all.into_iter().flatten();
         let all = all.filter_map(|v| Told::deserialize(v).ok());
-        all.filter(|t| t.undone).map(|t| t.id).collect()
+        all.filter(|t| t.undone == Some(true))
+            .map(|t| t.id)
+            .collect()
     }
 
     /// **Added, and nothing taken out:** with one entry only, a Mac that gave up two moves would ask both other Macs in turn for ever.
     /// `undone`: that came with `over`.
-    pub(super) fn add_told(&mut self, id: &str, said: Said, undone: bool) {
+    pub(super) fn add_told(&mut self, id: &str, said: Said, undone: Option<bool>) {
         if self.has_told(id, said) {
             return;
         }

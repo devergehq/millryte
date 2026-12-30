@@ -605,6 +605,8 @@ fn with(old: &[&'static str], new: &[&'static str], moves: bool, between: fn(&Ma
     let moved = two.move_them();
     assert_eq!(moved, moves, "{old:?} {new:?}\n{}", two.log());
     two.all_is_there(moved);
+    // What was made only for comparing is gone, also after a stop in the middle of it.
+    assert!(!two.old.home().join("outgoing/compared").exists());
 }
 
 #[test]
@@ -780,7 +782,7 @@ fn archive(old: &Mac) -> PathBuf {
 /// Something was damaged there. The records come back all the same, and New keeps what can be the only good copy.
 #[test]
 fn records_that_come_back_are_compared_with_the_copy() {
-    let harm: [fn(&Mac, &Mac); 2] = [
+    let harm: [fn(&Mac, &Mac); 3] = [
         |old, _| {
             let at = archive(old).join("floor/lessons.json");
             assert_eq!(std::fs::read_to_string(&at).unwrap(), "[1]");
@@ -790,6 +792,8 @@ fn records_that_come_back_are_compared_with_the_copy() {
             std::fs::remove_file(archive(old).join("list.json")).unwrap();
             std::fs::remove_file(copy(old, "outgoing").join("list.json")).unwrap();
         },
+        // The copy for the comparing cannot be made, as on a full disk.
+        |old, _| std::fs::write(old.home().join("outgoing/compared"), "x").unwrap(),
     ];
     std::thread::scope(|s| {
         for between in harm {
@@ -800,6 +804,7 @@ fn records_that_come_back_are_compared_with_the_copy() {
                 assert!(!two.move_them());
                 assert_eq!(two.old.kinds(), ["gives", "undone"]);
                 assert!(!two.old.last_fits());
+                assert!(!two.old.home().join("outgoing").exists());
                 for t in TOOLS {
                     let want = (t != UNUSED).then(|| of("Old", t));
                     assert_eq!(two.old.rows(t), want, "{t}");
@@ -811,8 +816,52 @@ fn records_that_come_back_are_compared_with_the_copy() {
             });
         }
         // And nothing: then the copy goes, also if Old is stopped again on the way.
-        for then in ["back", "unmarked", "undone"] {
+        for then in ["compares", "back", "unmarked", "undone"] {
             s.spawn(move || stopped(&["aside", then], &[], false));
+        }
+    });
+}
+
+/// New has taken the records, and then its own files are lost. It gives out nothing and moves nothing, and every row is still there.
+#[test]
+fn new_does_nothing_by_itself_once_its_files_are_lost() {
+    std::thread::scope(|s| {
+        for stop in ["calls", "drafting-desk"] {
+            for file in ["moves.json", "mac.key"] {
+                s.spawn(move || {
+                    let mut two = Two::new();
+                    two.new.kills = vec![stop];
+                    two.new.starts(false);
+                    two.old.starts(true);
+                    let end = Instant::now() + LONG;
+                    while two.new.killed == 0 {
+                        two.new.goes_on(|new| {
+                            std::fs::remove_file(new.home().join(file)).unwrap();
+                        });
+                        assert!(Instant::now() < end, "no stop\n{}", two.log());
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let placed = |two: &Two| TOOLS.map(|t| two.new.rows(t));
+                    let before = placed(&two);
+                    let end = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < end {
+                        for m in [&two.old, &two.new] {
+                            assert!(!m.gives_out(), "{stop} {file}\n{}", two.log());
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    two.old.stops();
+                    two.new.stops();
+                    assert_eq!(placed(&two), before, "{stop} {file}");
+                    let copy = copy(&two.new, "incoming");
+                    for (t, here) in TOOLS.iter().zip(before) {
+                        let want = (*t != UNUSED).then(|| of("Old", t));
+                        let there = copy.join(t).join("store.db");
+                        let there = there.exists().then(|| rows(&there));
+                        assert_eq!(here.or(there), want, "{stop} {file} {t}");
+                    }
+                });
+            }
         }
     });
 }

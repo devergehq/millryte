@@ -114,9 +114,10 @@ pub enum Answer {
 pub enum Word {
     /// Old: not decided, or not surely on the disk yet.
     Open,
-    /// Old: there is no such move any more. `undone`: it has gone back from it and uses its records again, and that is on its disk. **Without
-    /// it, Old may never have heard of the move**, because it was restored from an older backup. Then the copy on New can be the newest one.
-    Over { undone: bool },
+    /// Old: there is no such move any more. `Some`: it has gone back from it and uses its records again, and that is on its disk. `true`: they
+    /// are those of the copy. `false`: that is not known. **`None`: Old may never have heard of the move**, because it was restored from an
+    /// older backup. **Only `true` lets the copy on New go**: otherwise that can be the newest one.
+    Over { undone: Option<bool> },
     /// Old: the records are New's.
     Given(IsGiven),
     /// New: they are, and it is not finished yet.
@@ -300,8 +301,8 @@ impl Word {
     fn value(&self) -> Value {
         match self {
             Word::Open => json!({ "open": {} }),
-            Word::Over { undone: false } => json!({ "over": {} }),
-            Word::Over { undone: true } => json!({ "over": { "undone": true } }),
+            Word::Over { undone: None } => json!({ "over": {} }),
+            Word::Over { undone: Some(is) } => json!({ "over": { "undone": is } }),
             Word::Given(g) => {
                 let mut with = given(&g.given);
                 if g.done {
@@ -551,8 +552,7 @@ impl Word {
             "over" => {
                 #[derive(Deserialize)]
                 struct Is {
-                    #[serde(default)]
-                    undone: bool,
+                    undone: Option<bool>,
                 }
                 let Is { undone } = with(text)?;
                 Some(Word::Over { undone })
@@ -600,6 +600,8 @@ pub enum Standing {
     Undone {
         /// As in `Of`. Only this one hears that there was a move.
         other: String,
+        /// The records that came back are those of the copy. False: that is not known.
+        fits: bool,
     },
     Of {
         /// The id of the one other Mac of this move, which is the key of its connection. On a joined Mac that has not heard of the move, it
@@ -718,7 +720,10 @@ pub fn may(line: &Line, from: &str, standing: &Standing) -> May {
     let at = match standing {
         Standing::Unclear => return unsure(),
         Standing::NoSuch | Standing::Undone { .. } => {
-            let undone = matches!(standing, Standing::Undone { other } if other == from);
+            let undone = match standing {
+                Standing::Undone { other, fits } if other == from => Some(*fits),
+                _ => None,
+            };
             return match line.what {
                 What::How => how(Word::Over { undone }),
                 What::Open
@@ -943,18 +948,18 @@ mod tests {
 
     /// As in the plan. `no` is `not_allowed`, `?` is `unavailable`. The line names the copy that this Mac has, or that was given.
     #[rustfmt::skip]
-    const COLUMNS: [&str; 20] =
-        ["unclear", "none", "undone", "old, no copy", "old", "old given", "old done", "old unsure", "busy", "busy, whole", "own there", "own there, whole", "joined", "joined, whole", "new unsure", "taking", "finished", "done", "old removed", "gave up"];
+    const COLUMNS: [&str; 21] =
+        ["unclear", "none", "undone", "undone, differs", "old, no copy", "old", "old given", "old done", "old unsure", "busy", "busy, whole", "own there", "own there, whole", "joined", "joined, whole", "new unsure", "taking", "finished", "done", "old removed", "gave up"];
     #[rustfmt::skip]
-    const ROWS: [(&str, [&str; 20]); 8] = [
-        ("open",    ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "listen"  , "listen"  , "listen"  , "listen"  , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
-        ("trial",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "take"    , "take"    , "take"    , "take"    , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
-        ("offer",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "?"       , "?"       , "take"    , "take"    , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
-        ("still",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "?"       , "?"       , "false"   , "hash"    , "?"       , "no"      , "no"      , "no"      , "no"      , "false"   ]),
-        ("given",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "?"       , "?"       , "no_copy" , "write"   , "?"       , "true"    , "no"      , "no"      , "no"      , "false"   ]),
-        ("fetch",   ["?"       , "no"      , "no"      , "no"      , "give"    , "again"   , "no_copy" , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
-        ("checked", ["?"       , "no"      , "no"      , "no"      , "decides" , "compares", "no"      , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
-        ("how",     ["?"       , "over"    , "undone"  , "open"    , "open"    , "given"   , "given"   , "open"    , "unknown" , "waiting" , "unknown" , "waiting" , "unknown" , "waiting" , "taking"  , "taking"  , "taking"  , "done"    , "bare"    , "gave_up" ]),
+    const ROWS: [(&str, [&str; 21]); 8] = [
+        ("open",    ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "listen"  , "listen"  , "listen"  , "listen"  , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
+        ("trial",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "take"    , "take"    , "take"    , "take"    , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
+        ("offer",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "?"       , "?"       , "take"    , "take"    , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
+        ("still",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "?"       , "?"       , "false"   , "hash"    , "?"       , "no"      , "no"      , "no"      , "no"      , "false"   ]),
+        ("given",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "?"       , "?"       , "no_copy" , "write"   , "?"       , "true"    , "no"      , "no"      , "no"      , "false"   ]),
+        ("fetch",   ["?"       , "no"      , "no"      , "no"      , "no"      , "give"    , "again"   , "no_copy" , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
+        ("checked", ["?"       , "no"      , "no"      , "no"      , "no"      , "decides" , "compares", "no"      , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
+        ("how",     ["?"       , "over"    , "undone"  , "differs" , "open"    , "open"    , "given"   , "given"   , "open"    , "unknown" , "waiting" , "unknown" , "waiting" , "unknown" , "waiting" , "taking"  , "taking"  , "taking"  , "done"    , "bare"    , "gave_up" ]),
     ];
 
     /// **A new standing does not compile here.**
@@ -962,7 +967,8 @@ mod tests {
         let at = match s {
             Standing::Unclear => return "unclear",
             Standing::NoSuch => return "none",
-            Standing::Undone { .. } => return "undone",
+            Standing::Undone { fits: true, .. } => return "undone",
+            Standing::Undone { fits: false, .. } => return "undone, differs",
             Standing::Of { at, .. } => at,
         };
         match at {
@@ -1001,7 +1007,14 @@ mod tests {
         let all = vec![
             Standing::Unclear,
             Standing::NoSuch,
-            Standing::Undone { other: key("c") },
+            Standing::Undone {
+                other: key("c"),
+                fits: true,
+            },
+            Standing::Undone {
+                other: key("c"),
+                fits: false,
+            },
             of(At::OldOpen { copy: None }),
             of(At::OldOpen { copy: Some(n("2")) }),
             of(At::OldGiven(given_of("2"))),
@@ -1053,7 +1066,10 @@ mod tests {
                 match a {
                     Answer::Still(yes) | Answer::Given(yes) => yes.to_string(),
                     Answer::How(Word::Done(d)) if d == Done::default() => "bare".into(),
-                    Answer::How(Word::Over { undone: true }) => "undone".into(),
+                    Answer::How(Word::Over { undone: Some(true) }) => "undone".into(),
+                    Answer::How(Word::Over {
+                        undone: Some(false),
+                    }) => "differs".into(),
                     Answer::How(word) => {
                         if let Word::Given(g) = &word {
                             assert_eq!(g.given, given_of("2"));
@@ -1430,8 +1446,11 @@ mod tests {
     fn every_word() -> Vec<Word> {
         let all = vec![
             Word::Open,
-            Word::Over { undone: false },
-            Word::Over { undone: true },
+            Word::Over { undone: None },
+            Word::Over {
+                undone: Some(false),
+            },
+            Word::Over { undone: Some(true) },
             Word::Given(is_given(false)),
             Word::Given(is_given(true)),
             Word::Taking,
@@ -1586,7 +1605,16 @@ mod tests {
         }
         // What a newer Millryte says besides is passed over.
         let more = Answer::read(&how, br#"{"how":{"over":{"later":1}}}"#);
-        assert_eq!(more, Some(Answer::How(Word::Over { undone: false })));
+        assert_eq!(more, Some(Answer::How(Word::Over { undone: None })));
+        for (undone, text) in [
+            (None, r#"{"how":{"over":{}}}"#),
+            (Some(false), r#"{"how":{"over":{"undone":false}}}"#),
+            (Some(true), r#"{"how":{"over":{"undone":true}}}"#),
+        ] {
+            let over = Answer::How(Word::Over { undone });
+            assert_eq!(over.text(), text);
+            assert_eq!(Answer::read(&how, text.as_bytes()), Some(over));
+        }
         // Nothing that a terminal obeys.
         let no = Answer::read(&how, br#"{"refused":{"code":"x\u001b","text":"a\nb"}}"#);
         let is = |code: &str, text: &str| Answer::Refused {

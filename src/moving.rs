@@ -140,6 +140,7 @@ pub fn is_still(places: &[Place], sent: &Sent, to: &Path) -> Result<bool> {
         for p in places {
             let now = one(p, &to.join(&p.tool), &work, &|_| {});
             let now = now.map_err(|e| format!("{}: {e}", p.title))?;
+            crate::kill_here("move", "compares", || {});
             let then = sent.records.iter().find(|r| r.tool == p.tool);
             if then.is_none_or(|r| r.files != now.records.files) {
                 return Ok(false);

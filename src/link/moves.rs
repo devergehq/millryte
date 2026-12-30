@@ -975,7 +975,7 @@ mod tests {
         // Joined to it still, or again: the usual connection says it.
         assert!(to_tell(&lines, &book("joined", "b", &[])).is_empty());
         assert_eq!(to_tell(&lines, &book("joined", "c", &[])), ["1"]);
-        b.add_told("1", Said::GaveUp, false);
+        b.add_told("1", Said::GaveUp, None);
         assert!(to_tell(&lines, &b).is_empty());
         assert_eq!(m.may_say(&b, &id("b")), None);
     }
@@ -986,14 +986,14 @@ mod tests {
         assert!(to_tell(&lines, &book("records", "", &["b"])).is_empty());
         assert_eq!(to_tell(&lines, &book("records", "", &["c"])), ["1"]);
         let mut b = book("records", "", &["c"]);
-        b.add_told("1", Said::Done, false);
+        b.add_told("1", Said::Done, None);
         assert!(to_tell(&lines, &b).is_empty());
     }
 
     #[test]
     fn a_word_that_was_confirmed_counts_only_while_this_mac_would_say_just_that() {
         let mut b = book("records", "", &[]);
-        b.add_told("1", Said::GaveUp, false);
+        b.add_told("1", Said::GaveUp, None);
         assert_eq!(to_tell(&[from("b", "takes", "1")], &b), ["1"]);
         // A word from a later version, and a field that is no list.
         for told in [
@@ -1004,7 +1004,7 @@ mod tests {
             let mut b = book("records", "", &[]);
             b.more.insert("told".into(), told);
             assert_eq!(to_tell(&[from("b", "gave_up", "1")], &b), ["1"]);
-            b.add_told("1", Said::GaveUp, false);
+            b.add_told("1", Said::GaveUp, None);
             assert!(to_tell(&[from("b", "gave_up", "1")], &b).is_empty());
         }
     }
@@ -1014,9 +1014,9 @@ mod tests {
         let lines = [from("b", "gave_up", "1"), from("c", "gave_up", "2")];
         let mut b = book("records", "", &[]);
         assert_eq!(to_tell(&lines, &b), ["2", "1"]);
-        b.add_told("2", Said::GaveUp, false);
+        b.add_told("2", Said::GaveUp, None);
         assert_eq!(to_tell(&lines, &b), ["1"]);
-        b.add_told("1", Said::GaveUp, false);
+        b.add_told("1", Said::GaveUp, None);
         assert!(to_tell(&lines, &b).is_empty());
         // Of one Mac only the newest move counts.
         let lines = [from("b", "gave_up", "1"), from("b", "gave_up", "2")];
