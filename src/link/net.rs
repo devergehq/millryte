@@ -4,9 +4,13 @@
 //! signature. What is ours is only which key may be there: `Who`. Nothing is resumed from an earlier connection, because that would go
 //! past this check.
 
+use super::asked;
 use super::wire::{self, hex};
 use quinn::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig};
-use quinn::{Connection, ConnectionError, Incoming, TransportConfig, TransportErrorCode};
+use quinn::{
+    Connection, ConnectionError, EndpointConfig, Incoming, TokioRuntime, TransportConfig,
+    TransportErrorCode,
+};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{ring, verify_tls13_signature_with_raw_key, CryptoProvider};
 use rustls::pki_types::{
@@ -290,8 +294,8 @@ impl Endpoint {
         #[allow(deprecated)]
         let with = Arc::new(ring::default_provider());
         let at = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
-        let ep = match lets {
-            None => quinn::Endpoint::client(at),
+        let server = match lets {
+            None => None,
             Some((protocols, may)) => {
                 let who = Arc::new(Who {
                     may,
@@ -310,10 +314,16 @@ impl Endpoint {
                 let mut server = quinn::ServerConfig::with_crypto(Arc::new(tls));
                 // A connection stays with the address that it was made from. A Mac whose address changes connects anew.
                 server.migration(false).transport_config(quic.clone());
-                quinn::Endpoint::server(server, at)
+                Some(server)
             }
         };
-        let ep = ep.map_err(|e| text(&e))?;
+        let ep = std::net::UdpSocket::bind(at)
+            .and_then(asked::socket)
+            .and_then(|s| {
+                let (with, runtime) = (EndpointConfig::default(), Arc::new(TokioRuntime));
+                quinn::Endpoint::new_with_abstract_socket(with, server, s, runtime)
+            })
+            .map_err(|e| text(&e))?;
         Ok(Endpoint {
             ep,
             key,
@@ -391,7 +401,7 @@ impl Endpoint {
     /// After the Mac has slept: its addresses can be others now.
     pub fn network_change(&self) {
         let new = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0));
-        if let Err(e) = new.and_then(|s| self.ep.rebind(s)) {
+        if let Err(e) = new.and_then(|s| self.ep.rebind_abstract(asked::socket(s)?)) {
             crate::tell!("millryte: the link has no new socket: {e}");
         }
     }
@@ -551,6 +561,59 @@ mod tests {
     }
 
     /// Whoever would come back with a ticket would not be asked for a key again. This one keeps tickets and would like to.
+    /// As a Mac with a cable and Wi-Fi in one network, of which the other one knows the second address.
+    #[tokio::test]
+    async fn a_mac_that_is_asked_at_its_second_address_is_connected() {
+        let Some(second) = asked::tests::second() else {
+            return;
+        };
+        let a = Key::generate();
+        let server = Endpoint::new(a.clone(), 0, SILENCE, Some((&[b"p"], all()))).unwrap();
+        let client = Endpoint::new(Key::generate(), 0, SILENCE, None).unwrap();
+        // Otherwise macOS would give it the address that it asks.
+        let own = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        client.ep.rebind(own).unwrap();
+        for again in [false, true] {
+            if again {
+                // On a new socket, as after a sleep. The port is another one then.
+                server.network_change();
+            }
+            let at = [SocketAddr::from((second, server.port()))];
+            let take = async {
+                let c = tokio::time::timeout(Duration::from_secs(5), server.accept()).await;
+                let c = c.ok()??.accept().ok()?.await.ok()?;
+                let (mut to, mut from) = c.accept_bi().await.ok()?;
+                let all = from.read_to_end(1 << 20).await.ok()?;
+                to.write_all(&all).await.ok()?;
+                to.finish().ok()?;
+                c.closed().await;
+                Some(())
+            };
+            let ask = async {
+                let c = client.connect(a.public(), &at, b"p", Duration::from_secs(3));
+                let c = c.await.expect("no connection");
+                let (mut to, mut from) = c.open_bi().await.unwrap();
+                let all = vec![5; 300_000];
+                to.write_all(&all).await.unwrap();
+                to.finish().unwrap();
+                assert!(from.read_to_end(1 << 20).await.unwrap() == all);
+                c.close(0u32.into(), b"");
+            };
+            tokio::join!(take, ask);
+        }
+        let port = server.port();
+        server.close().await;
+        drop(server);
+        let free = || std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok();
+        for _ in 0..200 {
+            if free() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("it keeps the port");
+    }
+
     #[tokio::test]
     async fn no_connection_is_taken_up_again() {
         let a = Key::generate();
