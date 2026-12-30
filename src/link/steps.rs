@@ -399,6 +399,8 @@ impl Mover {
         };
         let named = |l: &Line| b.line().ok().flatten() == Some(l.named());
         if let Some(l) = s.moves.of(id) {
+            // Another move came after it, so what this one did here is long over.
+            let later = s.moves.last().is_some_and(|last| last.id != l.id);
             let given = |l: &Line| Given {
                 copy: l.copy.clone().unwrap_or_default(),
                 macs: l.macs.clone().unwrap_or_default(),
@@ -422,9 +424,11 @@ impl Mover {
                     let fits = l.fits;
                     return Standing::Undone { other, fits };
                 }
-                Kind::Takes if s.moves.open_with(b).is_some() => At::NewTaking,
+                Kind::Takes if !later && s.moves.open_with(b).is_some() => At::NewTaking,
                 Kind::Takes => {
                     let tried = self.tried.lock().unwrap().clone();
+                    // After a start only the tools of the last move are tried.
+                    let tried = tried.or_else(|| later.then(Vec::new));
                     let done = tried.map(|tools| said::Done {
                         tools,
                         macs: s.open.keys().cloned().collect(),
@@ -1662,6 +1666,40 @@ mod tests {
         heard.lock().unwrap().clear();
         m.starts();
         becomes("nobody is told", || heard.lock().unwrap().contains(&"role"));
+        link.shut_down();
+    }
+
+    /// Old was away when New said it, and meanwhile the records have moved on. It would hear `taking` for ever.
+    #[test]
+    fn old_hears_that_it_is_done_also_after_a_later_move_and_a_start() {
+        let dir = tempfile::tempdir().unwrap();
+        has_moved(dir.path(), &["takes"]);
+        let how = said::Line {
+            id: "1".into(),
+            what: What::How,
+        };
+        let says = |link: &Link| match mover(link).heard(&studio(), &how) {
+            May::Say(Answer::How(word)) => word,
+            may => panic!("{may:?}"),
+        };
+        let link = quiet_link(dir.path());
+        assert_eq!(says(&link), Word::Taking);
+        {
+            let mut s = link.0.lock();
+            let mut b = s.book().unwrap().clone();
+            b.has_records(vec![]);
+            let named = s.moves.last().unwrap().named();
+            b.set_line(&named);
+            link.0.becomes(&mut s, b).unwrap();
+        }
+        assert_eq!(says(&link), Word::Taking, "its tools are being tried");
+        {
+            let mut s = link.0.lock();
+            let mut l = s.moves.last().unwrap().clone();
+            (l.kind, l.id) = (Kind::Gives, "e".repeat(32));
+            link.0.line(&mut s, l).unwrap();
+        }
+        assert!(matches!(says(&link), Word::Done(_)));
         link.shut_down();
     }
 
