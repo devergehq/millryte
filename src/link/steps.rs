@@ -1780,6 +1780,37 @@ mod tests {
         link.shut_down();
     }
 
+    /// With a new key the lines count for nothing, and both files can be lost. The copy can be the only good set all the same.
+    #[test]
+    fn a_kept_copy_stays_also_when_no_line_names_it_any_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = moved(dir.path(), &["gives", "undone"]);
+        let sent = dir.path().join("outgoing/c1");
+        for f in ["calls", "floor"] {
+            std::fs::create_dir_all(sent.join(f)).unwrap();
+            std::fs::write(sent.join(f).join("x"), "1").unwrap();
+        }
+        std::fs::create_dir_all(dir.path().join("outgoing/another")).unwrap();
+        let kept = dir.path().join("kept-copies/c1");
+        let is_kept = || {
+            assert!(!dir.path().join("outgoing").exists());
+            assert_eq!(std::fs::read_to_string(kept.join("floor/x")).unwrap(), "1");
+            assert!(!kept.join("calls").exists());
+        };
+        mover(&link).clear(&link.0);
+        is_kept();
+        link.shut_down();
+        for f in [moves::file(dir.path()), keep::file(dir.path())] {
+            std::fs::remove_file(f).unwrap();
+        }
+        let link = quiet_link(dir.path());
+        assert!(link.0.lock().moves.last().is_none());
+        std::fs::create_dir_all(&sent).unwrap();
+        mover(&link).clear(&link.0);
+        is_kept();
+        link.shut_down();
+    }
+
     #[test]
     fn nobody_holds_the_list_and_waits_for_the_state() {
         let dir = tempfile::tempdir().unwrap();

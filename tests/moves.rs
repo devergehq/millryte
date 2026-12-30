@@ -538,11 +538,11 @@ impl Two {
             // One that the records which came back are not known to be like stays, without what calls have said.
             let unlike = last(&self.old) == "undone" && !self.old.last_fits();
             let one_without_calls = || {
-                let all = std::fs::read_dir(self.old.home().join("outgoing"));
+                let all = std::fs::read_dir(self.old.home().join("kept-copies"));
                 let all: Vec<_> = all.into_iter().flatten().flatten().collect();
                 all.len() == 1 && !all[0].path().join("calls").exists()
             };
-            let clean = gone(&self.old, "outgoing") || unlike && one_without_calls();
+            let clean = gone(&self.old, "outgoing") && (!unlike || one_without_calls());
             let said = self.old.home().join("calls.db").exists();
             let over = last(&self.old) == "done" && self.new.gives_out() && clean && !said;
             if over && gone(&self.new, "incoming") {
@@ -872,7 +872,7 @@ fn records_that_come_back_are_compared_with_the_copy() {
                 two.old.starts(false);
                 std::thread::sleep(Duration::from_secs(1));
                 two.old.stops();
-                let sent = copy(&two.old, "outgoing");
+                let sent = copy(&two.old, "kept-copies");
                 assert_eq!(rows(&sent.join("floor/store.db")), of("Old", "floor"));
                 let lessons = std::fs::read_to_string(sent.join("floor/lessons.json"));
                 assert_eq!(lessons.unwrap(), "[1]");

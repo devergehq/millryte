@@ -450,36 +450,33 @@ impl Mover {
 
     /// The copies that nobody needs any more. **Last of all**, so a start that finds one does the rest again.
     ///
-    /// **One stays if the records that came back are not known to be the same**: it can be the only good set on this Mac. Only what calls have
-    /// said goes from it, because this Mac has that itself.
+    /// **One is kept if the records that came back are not known to be the same**: it can be the only good set on this Mac. It goes to a folder of
+    /// its own, where nothing deletes it, so it stays also when no line names it any more. Only what calls have said goes from it, because this
+    /// Mac has that itself.
     pub(super) fn clear(&self, i: &Inner) {
-        let stays: Vec<_> = {
+        let unlike: Vec<_> = {
             let s = i.lock();
-            if matches!(
-                s.moves.last().map(|l| l.kind),
-                Some(Kind::Gives | Kind::Given)
-            ) {
+            let last = s.moves.last().map(|l| l.kind);
+            if matches!(last, Some(Kind::Gives | Kind::Given)) {
                 return;
             }
             let all = s.moves.unlike();
             all.into_iter().map(str::to_owned).collect()
         };
-        let out = outgoing(&i.with.home);
+        let home = &i.with.home;
         let all = || -> std::io::Result<()> {
-            if !stays.iter().any(|c| out.join(c).is_dir()) {
-                return old::remove(&out);
-            }
-            for e in std::fs::read_dir(&out)? {
-                let e = e?;
-                if stays.iter().any(|c| *c.as_str() == *e.file_name()) {
-                    old::remove(&e.path().join(moving::CALLS))?;
-                } else if e.file_type()?.is_dir() {
-                    old::remove(&e.path())?;
-                } else {
-                    std::fs::remove_file(e.path())?;
+            for copy in &unlike {
+                let at = copy_at(home, copy);
+                if at.is_dir() {
+                    let kept = home.join("kept-copies");
+                    old::remove(&at.join(moving::CALLS))?;
+                    crate::update::store::folder(&kept)?;
+                    std::fs::rename(&at, kept.join(copy))?;
+                    std::fs::File::open(&kept)?.sync_all()?;
                 }
             }
-            Ok(())
+            // Not after an error above: the copy is still in there.
+            old::remove(&outgoing(home))
         };
         if let Err(e) = all() {
             crate::tell!("millryte: the copy that was sent stays: {e}");
