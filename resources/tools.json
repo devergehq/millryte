@@ -1,14 +1,14 @@
 {
   "tools": [
-    { "name": "drafting-desk", "version": "0.24.1", "commit": "d8543fea6c43d6cbaae29716036ba7ab6980eaba",
+    { "name": "drafting-desk", "version": "0.24.0", "commit": "b13b01f7aad64f0ebdc11822fbda9a906c7890fb",
       "repository": "https://github.com/devergehq/drafting-desk.git",
       "web": { "node": "24.22.3", "pnpm": "10.17.1" } },
-    { "name": "review-desk", "version": "0.4.13", "commit": "8d6426ea32ac844554ede1950f69296778630acd",
+    { "name": "review-desk", "version": "0.4.14", "commit": "b6aa6dca2840d9561333a9e0859a5e5ccb365579",
       "repository": "https://github.com/devergehq/review-desk.git",
       "web": { "node": "24.22.3", "pnpm": "11.9.0" } },
-    { "name": "floor", "version": "0.8.0", "commit": "d9dacafd2bd69ce9188f75076488a736fc4ab876",
+    { "name": "floor", "version": "0.8.0", "commit": "00238937262b63daf51dc88a94c96f856adb54b4",
       "repository": "https://github.com/devergehq/floor.git" },
-    { "name": "rulebook", "version": "0.2.6", "commit": "5aac1e268935c1eb3a2b63fb2f4d4e031e4c4f47",
+    { "name": "rulebook", "version": "0.2.6", "commit": "577fd226d8a463176b63ecb3cc374193228dd0a7",
       "repository": "https://github.com/devergehq/rulebook.git" }
   ]
 }
