@@ -52,6 +52,20 @@ One connection gives an agent the tools' own MCP tools. For Claude Code:
 claude mcp add --scope user millryte -- ~/.local/bin/millryte mcp
 ```
 
+### Several Macs
+
+Agents on several Macs can work on the same records. One Mac keeps them, here called Studio, and the others join it, such as a MacBook.
+All need Millryte and have to be in the same home network.
+
+1. On the Studio, choose **Other Macs**, **Let Another Mac Join**. The menu then shows the name to enter, for 10 minutes.
+2. On the MacBook, choose **Other Macs**, **Join Another Mac…**, and enter that name. If macOS asks about the local network, allow it.
+3. Both show six digits. Only if they are the same, choose **Same Number…** on the MacBook and **Approve…** on the Studio.
+
+The commands, the agent tools and the four pages on the MacBook then use the Studio's records. **The MacBook's own are set aside, unchanged,
+and come back when it leaves.** It may not sign off until you allow it on the Studio: **Other Macs**, its name, **Let It Sign Off…**.
+
+While the Studio sleeps or is off, the MacBook cannot use the tools, and its menu says "Cannot reach Studio". It connects again by itself.
+
 ### Where your data is
 
 Your data is kept on your Mac. Review Desk works with GitHub, and posts a review there only after you have approved it. Millryte itself only
