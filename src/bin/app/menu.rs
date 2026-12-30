@@ -331,6 +331,12 @@ fn carry_out(c: Click, link: &Link) -> After {
             link.remove(&id);
             return After::Nothing;
         }
+        Click::LetSignOff(e, _) => {
+            return switched(link.set_sign_off(&e.id, e.approval, true), &e.name)
+        }
+        Click::StopSignOff(e) => {
+            return switched(link.set_sign_off(&e.id, e.approval, false), &e.name)
+        }
         Click::Seen => {
             link.seen();
             return After::Nothing;
@@ -348,6 +354,14 @@ fn carry_out(c: Click, link: &Link) -> After {
             };
             After::Note(says, more)
         }
+    }
+}
+
+/// Whether the entry that was clicked was still there.
+fn switched(done: bool, name: &str) -> After {
+    match done {
+        true => After::Nothing,
+        false => After::Note("Too late.".into(), words::sign_off_too_late(name)),
     }
 }
 
@@ -776,9 +790,131 @@ mod tests {
         ] {
             assert_eq!(carry_out(c.clone(), &link), late, "{c:?}");
         }
+        let gone = || crate::macs::Entered {
+            id: "a".repeat(64),
+            approval: 1,
+            name: "Laptop".into(),
+        };
+        let says = "Laptop has left or joined again since you clicked. Nothing was changed.";
+        let late = After::Note("Too late.".into(), says.into());
+        for c in [Click::LetSignOff(gone(), q()), Click::StopSignOff(gone())] {
+            assert_eq!(carry_out(c.clone(), &link), late, "{c:?}");
+        }
         let again = carry_out(Click::Join("my mac".into()), &link);
         assert!(matches!(again, After::AskAgain(n, _) if n == "my mac"));
         assert_eq!(carry_out(Click::Seen, &link), After::Nothing);
+    }
+
+    /// The menu or its question was open when the Mac left and joined again. What was on the screen then is for the entry before.
+    #[test]
+    fn a_click_from_before_gives_no_right_to_a_mac_that_has_joined_again() {
+        use millryte::link::{Joining, LinkStatus, Pace, With};
+        use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+        let start = |name: &'static str, port: u16| {
+            let dir = tempfile::tempdir().unwrap();
+            let link = Link::start(With {
+                moving: None,
+                own: None,
+                home: dir.path().into(),
+                real: false,
+                port,
+                pace: Pace::default(),
+                near: |a| a.is_loopback(),
+                name: Box::new(move || name.into()),
+                tools: Box::new(Default::default),
+                calls: None,
+                still: Box::new(|write| {
+                    write();
+                    Ok(())
+                }),
+            });
+            (link, dir)
+        };
+        fn until<T>(what: &str, l: &Link, f: impl Fn(&LinkStatus) -> Option<T>) -> T {
+            let end = Instant::now() + Duration::from_secs(45);
+            loop {
+                let now = l.status().unwrap_or_default();
+                if let Some(t) = f(&now) {
+                    return t;
+                }
+                assert!(Instant::now() < end, "{what}: {now:#?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // Below those that the other test programs take, and that macOS gives to a connection.
+        let from = 9000 + (std::process::id() % 900) as u16;
+        // The link takes both. A program that listens on this one address only would get what is meant for the test.
+        let is_free = |p: &u16| {
+            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, *p)).is_ok()
+                && TcpListener::bind((Ipv4Addr::UNSPECIFIED, *p)).is_ok()
+                && TcpStream::connect((Ipv4Addr::LOCALHOST, *p)).is_err()
+        };
+        let port = (from..from + 50).find(is_free).expect("a port");
+        let ((hub, _a), (mac, _b)) = (start("Studio", port), start("Laptop", port));
+        let joins = || {
+            assert_eq!(carry_out(Click::LetJoin, &hub), After::Nothing);
+            mac.join(&format!("localhost:{port}")).unwrap();
+            let ticket = until("no question", &hub, |s| Some(s.asking.first()?.ticket));
+            let number = until("no number", &mac, |s| match &s.joining {
+                Some(Joining::Compare { number, .. }) => Some(number.clone()),
+                _ => None,
+            });
+            hub.answer(ticket, true);
+            mac.same_number(&number, true);
+            until("not on the list", &hub, |s| {
+                s.macs.first().filter(|m| m.connected).map(|_| ())
+            });
+            until("not joined", &mac, |s| s.joined.as_ref().map(|_| ()));
+        };
+        // What the menu offers now.
+        let switch = || {
+            fn all(e: &Entry) -> Vec<Click> {
+                let own = match &e.action {
+                    Some(Action::Macs(c @ (Click::LetSignOff(..) | Click::StopSignOff(_)))) => {
+                        Some(c.clone())
+                    }
+                    _ => None,
+                };
+                let below = e.children.iter().flat_map(all);
+                own.into_iter().chain(below).collect()
+            }
+            let found = all(&crate::macs::entries(hub.status().as_ref()).unwrap());
+            assert_eq!(found.len(), 1);
+            found[0].clone()
+        };
+        let may = || hub.status().unwrap().macs[0].sign_off;
+
+        joins();
+        let on = switch();
+        assert!(matches!(on, Click::LetSignOff(..)) && !may());
+        assert_eq!(carry_out(on.clone(), &hub), After::Nothing);
+        assert!(may());
+        let off = switch();
+        assert!(matches!(off, Click::StopSignOff(_)));
+        assert_eq!(carry_out(off.clone(), &hub), After::Nothing);
+        assert!(!may());
+        assert_eq!(switch(), on);
+
+        mac.leave().unwrap();
+        until("still there", &hub, |s| s.macs.is_empty().then_some(()));
+        let late = After::Note("Too late.".into(), words::sign_off_too_late("Laptop"));
+        assert_eq!(carry_out(on.clone(), &hub), late, "it has left");
+        until("not left", &mac, |s| {
+            (s.joined.is_none() && !s.leaving).then_some(())
+        });
+        joins();
+        assert_eq!(carry_out(on.clone(), &hub), late);
+        assert!(!may());
+        // The menu offers it anew, and that is another click.
+        let again = switch();
+        assert_ne!(again, on);
+        assert_eq!(carry_out(again, &hub), After::Nothing);
+        assert!(may());
+        // An old "off" does not count for the new entry either.
+        assert_eq!(carry_out(off, &hub), late);
+        assert!(may());
+        mac.shut_down();
+        hub.shut_down();
     }
 
     /// Not a test: pictures of what the menu holds about other Macs, for a person to look at. Nothing is shown on the screen, so macOS's
