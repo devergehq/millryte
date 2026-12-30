@@ -37,9 +37,11 @@ sub choices {
   my @words = $text =~ /[()]|[^\s()]+/g;
   my ($any, $all, $one);
   $one = sub {
-    my $w = shift @words // die "it ends too early\n";
-    if ($w eq "(") { my $r = $any->(); (shift @words // "") eq ")" or die "no end\n"; return $r }
-    $w =~ /^[\w.+-]+$/ && $w !~ /^(AND|OR|WITH)$/ or die "no licence: $w\n";
+    my $name = sub { my $w = shift @words // die "it ends too early\n"; $w =~ /^[\w.+-]+$/ && $w !~ /^(AND|OR|WITH)$/ or die "no licence: $w\n"; $w };
+    if (@words && $words[0] eq "(") { shift @words; my $r = $any->(); (shift @words // "") eq ")" or die "no end\n"; return $r }
+    my $w = $name->();
+    # With an exception it is another licence, and none of those fits.
+    if (@words && $words[0] eq "WITH") { shift @words; $name->(); return [] }
     return $FITS{$w} || $w eq $also ? [[$w]] : [];
   };
   $all = sub {
