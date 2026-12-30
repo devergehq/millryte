@@ -791,7 +791,7 @@ argument, also inside others, and the values of one that takes only certain ones
 The part in `--lib` compares the commands of the four, by their `--help`, with `resources/mac-commands.txt`. A new command or argument
 fails it until it is on that list, or left off by name in the test. So does an argument whose value `--help` calls a path, such as `<PATH>` or `<BODY_FILE>`, until it has a mark for files. **It does not see what a tool
 hides from its `--help`.** Such a command is refused, because it is not on the list. The part also compares what the agent tools say of their arguments with the check: an object, a list or a plain value. And it gives each tool a `MILLRYTE_CALLER` that cannot be read, which the
-tool has to refuse. **The versions up to Drafting Desk 0.24.0, Review Desk 0.4.13, Floor 0.8.0 and rulebook 0.2.6 do not, so this part fails
+tool has to refuse. **The versions up to Drafting Desk 0.24.1, Review Desk 0.4.13, Floor 0.8.0 and rulebook 0.2.6 do not, so this part fails
 with them.** The list must not be given out with such a tool.
 
 All four go to a newer version whose stores have a higher number, once to stay there, and once to be taken back because another
