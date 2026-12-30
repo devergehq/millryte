@@ -68,8 +68,8 @@ While the Studio sleeps or is off, the MacBook cannot use the tools, and its men
 
 ### Where your data is
 
-Your data is kept on your Mac. Review Desk works with GitHub, and posts a review there only after you have approved it. Millryte itself only
-asks GitHub for new versions, and [says nothing about you](docs/app.md#finding-a-new-version).
+Your data is kept on your Mac, or on the one that it has joined. Review Desk works with GitHub, and posts a review there only after you have
+approved it. Millryte itself only asks GitHub for new versions, and [says nothing about you](docs/app.md#finding-a-new-version).
 
 | Folder | What is in it |
 |---|---|
