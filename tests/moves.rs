@@ -585,6 +585,13 @@ impl Two {
         };
         assert!(has.gives_out(), "{}", log());
         assert!(!has_not.gives_out(), "{}", log());
+        // The one that joins cannot sign off until the user allows it, also if the other one could. Without a move New keeps its right.
+        let text = std::fs::read(has.home().join("mac.json")).unwrap();
+        let book: Value = serde_json::from_slice(&text).unwrap();
+        let mut macs = book["macs"].as_array().unwrap().iter();
+        let other = macs.find(|m| m["id"] == *has_not.id);
+        let signs_off = other.map(|m| m["sign_off"] == true);
+        assert_eq!(signs_off, Some(!moved), "{}", log());
         for t in TOOLS {
             let want = (t != UNUSED).then(|| of("Old", t));
             assert_eq!(has.rows(t), want, "{t}\n{}", log());

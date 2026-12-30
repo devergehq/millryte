@@ -1589,9 +1589,10 @@ mod tests {
                     .unwrap();
                 done
             };
-            // The clock of the link can have been faster.
-            let known_already = link.0.lock().steps.unsure.is_none();
-            assert!(back(&m, &link).is_err() || known_already, "{known}");
+            // The clock of the link can have been faster, also while it was on its way in.
+            let refused = back(&m, &link).is_err();
+            let known_by_now = link.0.lock().steps.unsure.is_none();
+            assert!(refused || known_by_now, "{known}");
             // The first thing on the way back. After it the folders would be moved, whatever becomes of the line.
             assert!(!looked.load(SeqCst), "{known}: it has begun to go back");
             assert_eq!(kinds(&link), ["gives", "given"], "{known}");
@@ -1613,6 +1614,26 @@ mod tests {
             assert_eq!(kinds(&link), ["gives", "given"], "{known}");
             link.shut_down();
         }
+    }
+
+    /// It becomes known just before Old goes back, so there is no way back, and New still fetches the records from here.
+    #[test]
+    fn the_copy_stays_while_new_needs_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = moved(dir.path(), &["gives"]);
+        let sent = dir.path().join("outgoing/c1/floor");
+        std::fs::create_dir_all(&sent).unwrap();
+        let m = Mover::new(&link.handle(), Box::new(Holds(dir.path().into())));
+        m.clear(&link.0);
+        assert!(sent.is_dir(), "gives");
+        writes(&link, Kind::Given, true);
+        becomes("nobody makes it sure", || {
+            link.0.lock().steps.unsure.is_none()
+        });
+        m.hands.held(&mut |lock| m.back(&link.0, lock)).unwrap();
+        assert!(sent.is_dir(), "given");
+        assert_eq!(kinds(&link), ["gives", "given"]);
+        link.shut_down();
     }
 
     /// Without a new start of the app. Nobody has the records until then.
