@@ -1098,11 +1098,12 @@ impl Mover {
         }
     }
 
+    /// **Never the state with the lock on `list` held:** `came` takes them the other way round, and both would wait for ever.
     pub(super) fn list_of(&self, id: &str, copy: &str) -> Option<Arc<List>> {
-        let mut has = self.list.lock().unwrap();
-        let is = |l: &&Arc<List>| l.sent().id == id && l.sent().copy == copy;
-        if let Some(l) = has.as_ref().filter(is) {
-            return Some(l.clone());
+        let is = |l: &Arc<List>| l.sent().id == id && l.sent().copy == copy;
+        let has = self.list.lock().unwrap().clone();
+        if let Some(l) = has.filter(is) {
+            return Some(l);
         }
         let i = self.inner().ok()?;
         let line = i.lock().moves.of(id).cloned()?;
@@ -1114,7 +1115,7 @@ impl Mover {
         let sha256 = line.sha256?;
         let list = List::read(&at, (id, copy), &sha256, &self.tool_names(&i)).ok()?;
         let list = Arc::new(list);
-        *has = Some(list.clone());
+        self.remember(&list);
         Some(list)
     }
 }
@@ -1637,6 +1638,28 @@ mod tests {
             link.0.lock().steps.comes.is_none(),
             "it holds this Mac until the next start"
         );
+        link.shut_down();
+    }
+
+    #[test]
+    fn nobody_holds_the_list_and_waits_for_the_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = moved(dir.path(), &["gives", "given"]);
+        let m = mover(&link);
+        let s = link.0.lock();
+        let (tx, begins) = std::sync::mpsc::channel();
+        let asks = {
+            let m = m.clone();
+            std::thread::spawn(move || {
+                tx.send(()).unwrap();
+                m.list_of("1", "c1")
+            })
+        };
+        begins.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(m.list.try_lock().is_ok());
+        drop(s);
+        assert!(asks.join().unwrap().is_none());
         link.shut_down();
     }
 
