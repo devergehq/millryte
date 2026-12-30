@@ -280,6 +280,7 @@ mod tests {
         fn is_connected(&self, said_hello: bool, fits: Option<Update>) {
             let conn = self.c.there.clone();
             let open = Open {
+                only_moves: false,
                 conn,
                 millryte: "1".into(),
                 fits,

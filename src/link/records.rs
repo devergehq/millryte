@@ -584,20 +584,22 @@ async fn link(i: &Arc<Inner>, conn: Connection, stranger: Place<Ipv4Addr>) {
             Lets::NotApproved => return conn.close(code(why::NOT_APPROVED), b"not approved"),
             Lets::NotNow => return conn.close(code(why::DONE), b""),
         }
+        let only_moves = s.only_moves(&id);
         let open = Open {
             conn: conn.clone(),
             millryte: String::new(),
             fits: None,
             said_hello: false,
+            only_moves,
         };
         if let Some(old) = s.open.insert(id.clone(), open) {
             old.conn.close(code(why::REPLACED), b"");
         }
-        s.only_moves(&id)
+        only_moves
     };
     // One that is here only because of a move counts as a stranger until it goes.
     let _stranger = only_moves.then_some(stranger);
-    let said = timeout(i.with.pace.line, hello(i, &id, &conn)).await;
+    let said = timeout(i.with.pace.line, hello(i, only_moves, &conn)).await;
     let (fit, millryte) = match said {
         Ok(Ok(f)) => f,
         _ => {
@@ -648,13 +650,12 @@ fn forget(i: &Inner, id: &str, conn: &Connection) {
 }
 
 /// Whether its version fits, and which Millryte it has.
-async fn hello(i: &Inner, id: &str, conn: &Connection) -> Result<(Fit, String), Cut> {
+async fn hello(i: &Inner, only_moves: bool, conn: &Connection) -> Result<(Fit, String), Cut> {
     let (mut to, from) = conn.accept_bi().await.map_err(|_| Cut)?;
     let Line::Hello(h) = Lines::new(from, wire::HELLO).next().await? else {
         return Err(Cut);
     };
     let fit = wire::fits(i.speaks(), h.speaks);
-    let only_moves = i.lock().only_moves(id);
     if matches!(fit, Fit::Fits(_)) && (i.with.calls.is_some() || i.can_move()) {
         // Before the answer, or the first call of the other Mac could come too early for it.
         // One that may only ask how a move stands could hold up a third of all calls with silent streams otherwise.

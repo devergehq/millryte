@@ -1608,6 +1608,75 @@ mod tests {
         has_few_streams(&conn);
     }
 
+    /// It came while New took the records, or after it was taken off the list. Now it is a Mac as any other one, with all its calls.
+    #[test]
+    fn a_mac_that_is_approved_after_it_has_come_for_a_move_comes_again() {
+        for moves in [true, false] {
+            let (old, new) = if moves {
+                let (mut old, mut new) = (New::mac("Old"), New::mac("New"));
+                old.has_joined(&new);
+                old.line("gives", &new, &[&new]);
+                old.line("given", &new, &[&new]);
+                new.has_joined(&old);
+                new.line("takes", &old, &[]);
+                let (old, new) = (old.starts(true), new.starts(true));
+                // It still listens for Old, as after `open`.
+                assert!(new.link.0.awaits(&old.id).is_ok());
+                (old, new)
+            } else {
+                off_the_list(true)
+            };
+            let came = || {
+                let s = new.link.0.lock();
+                let o = s.open.get(&old.id).filter(|o| o.said_hello);
+                o.map(|o| (o.conn.clone(), o.only_moves))
+            };
+            becomes("Old does not get in", || came().is_some());
+            let (first, only_moves) = came().unwrap();
+            assert!(only_moves);
+            let conn = || old.link.0.lock().up.clone();
+            becomes("Old has not connected", || conn().is_some());
+            has_few_streams(&conn().unwrap());
+            let named = new.tools.load(SeqCst);
+
+            let i = &new.link.0;
+            let mut s = i.lock();
+            let mut b = s.book().unwrap().clone();
+            let mac = Mac {
+                id: old.id.clone(),
+                name: "Old".into(),
+                sign_off: false,
+                more: Default::default(),
+            };
+            match moves {
+                true => {
+                    b.has_records(vec![mac]);
+                    let line = s.moves.last().unwrap().named();
+                    b.set_line(&line);
+                }
+                false => b.macs.push(mac),
+            }
+            i.becomes(&mut s, b).unwrap();
+            i.settle(&mut s);
+            drop(s);
+            becomes("the old one stays", || first.close_reason().is_some());
+            becomes("Old does not come again", || {
+                came().is_some_and(|(_, only_moves)| !only_moves)
+                    && conn().is_some_and(|c| c.close_reason().is_none())
+            });
+            assert!(
+                new.tools.load(SeqCst) > named,
+                "it hears which tools there are"
+            );
+            let conn = conn().unwrap();
+            let opens = |_| wait(Some(SOON), conn.open_bi());
+            let all: Vec<_> = (0..OF_ONE_MOVE * 2).map_while(opens).collect();
+            assert_eq!(all.len(), OF_ONE_MOVE * 2);
+            let says = old.says(&new, &[b"{\"call\":{}}\n"]);
+            assert!(!String::from_utf8_lossy(&says).contains("not_approved"));
+        }
+    }
+
     #[test]
     fn a_mac_that_says_not_approved_is_reported() {
         let (old, new) = two(false, true);

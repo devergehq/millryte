@@ -370,6 +370,8 @@ struct Open {
     millryte: String,
     fits: Option<Update>,
     said_hello: bool,
+    /// What `State::only_moves` said when it came. Its streams, what it hears in the hello and its place all follow from that.
+    only_moves: bool,
 }
 
 /// A Mac that has to hear how a move ended, and that nothing else connects to this one. See `Moves::to_tell`.
@@ -1303,6 +1305,12 @@ impl Inner {
                 s.stop_link = None;
             }
             _ => {}
+        }
+        // One that was here only because of a move is approved now. It comes again, as any other one, instead of keeping 16 streams for all its calls.
+        for (id, o) in &s.open {
+            if o.only_moves && !s.only_moves(id) {
+                o.conn.close(wire::code(wire::why::DONE), b"");
+            }
         }
         let to_tell = match &s.mode {
             Mode::Known(b, _) if self.can_move() && !self.quits.load(SeqCst) => s.moves.to_tell(b),
