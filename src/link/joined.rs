@@ -414,14 +414,14 @@ async fn join(
         crate::tell!("millryte: no link to other Macs: {e}");
         NotJoined::Cut
     })?;
-    let done = with(i, no, &ep, (id, at), &there, key, same).await;
+    let done = with(i, (no, began), &ep, (id, at), &there, key, same).await;
     ep.close().await;
     done
 }
 
 async fn with(
     i: &Arc<Inner>,
-    no: u64,
+    (no, began): (u64, Instant),
     ep: &Endpoint,
     (id, at): (Id, SocketAddr),
     there: &There,
@@ -430,6 +430,10 @@ async fn with(
 ) -> Result<(), NotJoined> {
     let line = i.with.pace.line;
     let conn = ep.connect(id, &[at], wire::JOIN, line).await;
+    match &conn {
+        Ok(_) => note(began, format_args!("link: made")),
+        Err(e) => note(began, format_args!("link: none, {e:?}")),
+    }
     let conn = conn.map_err(|e| match e {
         Not::NotNow => NotJoined::NotLetting,
         _ => NotJoined::Cut,

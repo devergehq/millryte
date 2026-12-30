@@ -26,8 +26,8 @@
 # `end` takes the logs away as well. It leaves what macOS itself has kept: the answer about the local network, and the firewall's.
 # For another trial raise the number in ID and NAME, so that macOS takes it for an app that it does not know yet.
 set -uo pipefail
-ID=test.millryte.trial2
-NAME=millryte-trial2
+ID=test.millryte.trial3
+NAME=millryte-trial3
 PORTS=(28421 28422 28423 28424)
 LINK=47342 # What a test copy takes when nothing is set.
 PLACE=/Users/Shared # The same path on every Mac, whatever its user is called. The table and the tools have it built in.
@@ -41,7 +41,7 @@ TITLES=("Drafting Desk" "Review Desk" "Floor" "Rulebook")
 STORES=(.drafting-desk/desk.db .review-desk/review-desk.db .floor/floor.db .rulebook/rulebook.db)
 VARIABLES=(DRAFTING_DESK_DB REVIEW_DESK_DB FLOOR_DB RULEBOOK_DB)
 # The real tools of this trial, from their shared branches.
-COMMITS=(b13b01f7aad64f0ebdc11822fbda9a906c7890fb a294a736c894853bb097dd734f6d4cc39a51197d
+COMMITS=(76ecba288390e8bbaf62017681f65e16914f5e1a af6182f69060fe8b7ec4cc1bf215de8a7108fc8a
   00238937262b63daf51dc88a94c96f856adb54b4 577fd226d8a463176b63ecb3cc374193228dd0a7)
 PACKAGES=(drafting-desk-cli review-desk floor rulebook)
 BRANCHES=(several-macs several-macs several-macs work/several-macs)
