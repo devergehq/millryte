@@ -147,7 +147,10 @@ impl Inner {
         **b = new;
         if changed {
             if let Some(c) = s.up.take() {
-                c.close(wire::code(why::DONE), b"");
+                // New: the other Mac stays on the list. See `why::MOVED`.
+                let takes = s.moves.last().is_some_and(|l| l.kind == Kind::Takes);
+                let why = if takes { why::MOVED } else { why::DONE };
+                c.close(wire::code(why), b"");
             }
             s.joined_by = None;
             s.old = None;

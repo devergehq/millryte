@@ -449,12 +449,39 @@ impl Mover {
     }
 
     /// The copies that nobody needs any more. **Last of all**, so a start that finds one does the rest again.
+    ///
+    /// **One stays if the records that came back are not known to be the same**: it can be the only good set on this Mac. Only what calls have
+    /// said goes from it, because this Mac has that itself.
     pub(super) fn clear(&self, i: &Inner) {
-        let last = i.lock().moves.last().map(|l| l.kind);
-        if matches!(last, Some(Kind::Gives | Kind::Given)) {
-            return;
-        }
-        if let Err(e) = old::remove(&outgoing(&i.with.home)) {
+        let stays: Vec<_> = {
+            let s = i.lock();
+            if matches!(
+                s.moves.last().map(|l| l.kind),
+                Some(Kind::Gives | Kind::Given)
+            ) {
+                return;
+            }
+            let all = s.moves.unlike();
+            all.into_iter().map(str::to_owned).collect()
+        };
+        let out = outgoing(&i.with.home);
+        let all = || -> std::io::Result<()> {
+            if !stays.iter().any(|c| out.join(c).is_dir()) {
+                return old::remove(&out);
+            }
+            for e in std::fs::read_dir(&out)? {
+                let e = e?;
+                if stays.iter().any(|c| *c.as_str() == *e.file_name()) {
+                    old::remove(&e.path().join(moving::CALLS))?;
+                } else if e.file_type()?.is_dir() {
+                    old::remove(&e.path())?;
+                } else {
+                    std::fs::remove_file(e.path())?;
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = all() {
             crate::tell!("millryte: the copy that was sent stays: {e}");
         }
     }

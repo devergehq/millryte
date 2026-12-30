@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -420,9 +421,17 @@ struct Two {
     _budget: budget::Budget,
 }
 
+/// Not one that macOS picks: it gives those out again at once, also to the connections of these Macs. They begin at 49152.
 fn free() -> u16 {
-    let any = UdpSocket::bind("0.0.0.0:0").unwrap();
-    any.local_addr().unwrap().port()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let is_free = |p: &u16| UdpSocket::bind(("0.0.0.0", *p)).is_ok();
+    let mut all = (0..1000).map(|_| {
+        let n = std::process::id()
+            .wrapping_mul(64)
+            .wrapping_add(NEXT.fetch_add(1, SeqCst));
+        20_000 + (n % 28_000) as u16
+    });
+    all.find(is_free).expect("no port is free")
 }
 
 impl Two {
@@ -526,7 +535,14 @@ impl Two {
                 let all = std::fs::read_dir(m.home().join(what));
                 all.map_or(true, |mut a| a.next().is_none())
             };
-            let clean = gone(&self.old, "outgoing");
+            // One that the records which came back are not known to be like stays, without what calls have said.
+            let unlike = last(&self.old) == "undone" && !self.old.last_fits();
+            let one_without_calls = || {
+                let all = std::fs::read_dir(self.old.home().join("outgoing"));
+                let all: Vec<_> = all.into_iter().flatten().flatten().collect();
+                all.len() == 1 && !all[0].path().join("calls").exists()
+            };
+            let clean = gone(&self.old, "outgoing") || unlike && one_without_calls();
             let said = self.old.home().join("calls.db").exists();
             let over = last(&self.old) == "done" && self.new.gives_out() && clean && !said;
             if over && gone(&self.new, "incoming") {
@@ -640,7 +656,7 @@ fn the_records_move_with_every_row() {
 /// Before the line `given`, a stop on Old leads back.
 #[test]
 fn old_goes_back_after_a_stop_before_it_has_given_them_away() {
-    for at in ["copied", "gives", "marked", "joined"] {
+    for at in ["copied", "gives", "beside", "marked", "joined"] {
         stopped(&[at], &[], false);
     }
 }
@@ -852,7 +868,15 @@ fn records_that_come_back_are_compared_with_the_copy() {
                 assert_eq!(two.old.kinds(), ["gives", "undone"]);
                 assert!(!two.old.last_fits());
                 assert_eq!(two.new_was_told(), Some(false));
-                assert!(!two.old.home().join("outgoing").exists());
+                // It can be the only good set on Old, too. A later start does not take it away.
+                two.old.starts(false);
+                std::thread::sleep(Duration::from_secs(1));
+                two.old.stops();
+                let sent = copy(&two.old, "outgoing");
+                assert_eq!(rows(&sent.join("floor/store.db")), of("Old", "floor"));
+                let lessons = std::fs::read_to_string(sent.join("floor/lessons.json"));
+                assert_eq!(lessons.unwrap(), "[1]");
+                assert!(!sent.join("calls").exists());
                 for t in TOOLS {
                     let want = (t != UNUSED).then(|| of("Old", t));
                     assert_eq!(two.old.rows(t), want, "{t}");

@@ -352,6 +352,18 @@ impl Moves {
         self.lines.iter().find(is)?.archive.as_deref()
     }
 
+    /// The copies of moves that went back without it being known whether the records are still those of the copy. See `Line::fits`.
+    pub fn unlike(&self) -> Vec<&str> {
+        let back = |l: &&Line| l.kind == Kind::Undone && !l.fits;
+        let gives = |id: &str| {
+            let mut all = self.lines.iter();
+            let l = all.find(|l| l.id == id && l.kind == Kind::Gives)?;
+            l.copy.as_deref()
+        };
+        let all = self.lines.iter().filter(back);
+        all.filter_map(|l| gives(&l.id)).collect()
+    }
+
     /// The newest line in which that Mac was to give its records to this one.
     pub fn newest_with(&self, mac: &str) -> Option<&Line> {
         let came = |l: &&Line| matches!(l.kind, Kind::GaveUp | Kind::Takes) && l.other.id == mac;
