@@ -1105,6 +1105,8 @@ mod tests {
             ("drafting-desk", "mcp"),
             ("review-desk", "db path"),
             ("review-desk", "db version"),
+            // It copies files that are on the Mac with the records, beside its store.
+            ("review-desk", "evidence gather"),
         ];
         let arguments_left_off = [
             ("review-desk", "harvest", "--from=<"),

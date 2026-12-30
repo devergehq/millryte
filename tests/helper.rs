@@ -371,6 +371,7 @@ impl World {
                 Seen::Good(Running {
                     app: pid,
                     tools: vec![],
+                    read: Duration::ZERO,
                 })
             } else {
                 Seen::Bad("Floor does not answer".into())

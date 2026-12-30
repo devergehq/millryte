@@ -25,6 +25,7 @@
 //! **Only the menu may change anything here**: let a Mac join, approve, remove, join, leave. The `millryte` command and the socket
 //! (src/control.rs) can only read the state, because any program and any agent can use them.
 
+mod asked;
 pub mod find;
 mod giving;
 mod joined;

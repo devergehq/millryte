@@ -271,7 +271,7 @@ Its menu has one entry more, "Other Macs", to begin.
 
 | What | How |
 |---|---|
-| The link | QUIC with the library `quinn`: encrypted with TLS 1.3, and each end proves its Ed25519 key. There are no certificates. It goes straight from Mac to Mac, and no server outside is asked for anything. IPv4, and it lets in only addresses of the home network. A connection stays with the address that it was made from |
+| The link | QUIC with the library `quinn`: encrypted with TLS 1.3, and each end proves its Ed25519 key. There are no certificates. It goes straight from Mac to Mac, and no server outside is asked for anything. IPv4, and it lets in only addresses of the home network. A connection stays with the address that it was made from, and a Mac with two addresses in one network answers from the one that was asked (`src/link/asked.rs`) |
 | The port | 47341, for UDP. A test copy takes another, from `MILLRYTE_LINK_PORT` |
 | When it listens | While the user lets a Mac join, which ends after 10 minutes, and as long as one is approved. At most 64 connections that nobody has approved can be open, and 16 of them from one address |
 | Finding the other Mac | By its name on the network, such as `studio.local`, through macOS, which asks only the home network and no DNS server, and at the address where it was last. **The key decides, not the name**: another Mac with the same name is not connected to |
@@ -791,8 +791,8 @@ argument, also inside others, and the values of one that takes only certain ones
 The part in `--lib` compares the commands of the four, by their `--help`, with `resources/mac-commands.txt`. A new command or argument
 fails it until it is on that list, or left off by name in the test. So does an argument whose value `--help` calls a path, such as `<PATH>` or `<BODY_FILE>`, until it has a mark for files. **It does not see what a tool
 hides from its `--help`.** Such a command is refused, because it is not on the list. The part also compares what the agent tools say of their arguments with the check: an object, a list or a plain value. And it gives each tool a `MILLRYTE_CALLER` that cannot be read, which the
-tool has to refuse. **The versions up to Drafting Desk 0.24.0, Review Desk 0.4.13, Floor 0.8.0 and rulebook 0.2.6 do not, so this part fails
-with them.** The list must not be given out with such a tool.
+tool has to refuse. **The list must not be given out with a tool
+that does not.**
 
 All four go to a newer version whose stores have a higher number, once to stay there, and once to be taken back because another
 tool crashes. Meanwhile an agent writes to all four through the launcher. The stores are made up, and hold confirmed designs, an
