@@ -432,17 +432,17 @@ impl Mover {
 mod tests {
     use super::*;
 
-    /// The disk decides in which order it names what is in a folder, so with one name this can pass by chance.
+    /// The disk decides in which order it names what is in a folder. It names `offer.json` after each tool of today, and before some of these.
     #[test]
     fn what_says_which_move_a_copy_belongs_to_is_deleted_last() {
         let flags = |how: &str, at: &Path| {
             let mut c = std::process::Command::new("/usr/bin/chflags");
             assert!(c.arg(how).arg(at).status().unwrap().success());
         };
-        for tool in 0..12 {
+        for tool in ["a", "b", "c", "d", "e", "f", "g", "h"] {
             let dir = tempfile::tempdir().unwrap();
             let at = dir.path().join("copy");
-            let file = at.join(format!("tool-{tool}")).join("store.db");
+            let file = at.join(tool).join("store.db");
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, "x").unwrap();
             std::fs::write(at.join(fetching::OFFERED), "{}").unwrap();
