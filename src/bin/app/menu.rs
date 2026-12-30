@@ -2,12 +2,14 @@
 
 use crate::ask as window;
 use crate::icon;
-use crate::layout::{self, Action, Entry, Mark, Question};
+use crate::layout::{self, Action, Entry, Mark, Question, Step};
+use crate::macs::Click;
 use crate::notify;
 use crate::settings;
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchTime};
+use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained, DispatchTime};
 use millryte::config::Config;
+use millryte::link::{words, Answered, Link};
 use millryte::links::Links;
 use millryte::supervisor::{Act, Supervisor};
 use millryte::update::helper::{Answer, Told};
@@ -28,7 +30,7 @@ use objc2_foundation::{
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 struct Inside {
@@ -47,8 +49,10 @@ struct Inside {
     shown: RefCell<Vec<Entry>>,
     /// What the icon says now: its description and the word beside it.
     icon: RefCell<(String, &'static str)>,
-    /// An item's tag is a place in this list.
+    /// What a click on an item does. The item's tag is `first` and its place in this list.
     actions: RefCell<Vec<Action>>,
+    /// Higher for each new list, so that no tag is used twice: a click made for an older list finds nothing.
+    first: Cell<isize>,
     /// Tools to open once they run, and until when that is still wanted.
     waiting: RefCell<Vec<layout::Waiting>>,
 }
@@ -77,7 +81,8 @@ define_class!(
         #[unsafe(method(clicked:))]
         fn clicked(&self, sender: &NSMenuItem) {
             let i = self.ivars();
-            let a = i.actions.borrow().get(sender.tag() as usize).cloned();
+            let place = usize::try_from(sender.tag() - i.first.get()).ok();
+            let a = place.and_then(|n| i.actions.borrow().get(n).cloned());
             match a {
                 Some(Action::OpenWhenUp { tool, start }) => {
                     let until = Instant::now() + Duration::from_secs(60);
@@ -95,6 +100,10 @@ define_class!(
 
 /// Privacy & Security, App Management.
 const ALLOW: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles";
+
+/// Privacy & Security, Local Network.
+const LOCAL_NETWORK: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork";
 
 /// Notifications, at this app.
 const NOTIFICATIONS: &str = "x-apple.systempreferences:com.apple.Notifications-Settings.extension";
@@ -169,17 +178,24 @@ fn open() {
 
 /// Two buttons. Return means no.
 fn ask(q: &Question, mtm: MainThreadMarker) -> bool {
-    let text = NSString::from_str;
-    let a = NSAlert::new(mtm);
-    a.setMessageText(&text(&q.title));
-    a.setInformativeText(&text(&q.text));
-    let no = a.addButtonWithTitle(&text("Not Now"));
-    no.setKeyEquivalent(&text("\r"));
-    a.addButtonWithTitle(&text(q.yes));
+    let a = question(q, mtm);
     // The app has no window, and another app is in front.
     #[allow(deprecated)]
     NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     a.runModal() == NSAlertSecondButtonReturn
+}
+
+/// Not on the screen yet.
+pub fn question(q: &Question, mtm: MainThreadMarker) -> Retained<NSAlert> {
+    let text = NSString::from_str;
+    let a = NSAlert::new(mtm);
+    a.setMessageText(&text(&q.title));
+    a.setInformativeText(&text(&q.text));
+    for (title, key) in q.buttons() {
+        a.addButtonWithTitle(&text(title))
+            .setKeyEquivalent(&text(key));
+    }
+    a
 }
 
 /// The helper looks for it. If it does not ask any more, the menu says by now how it went on.
@@ -233,6 +249,122 @@ fn check(tools: Arc<Supervisor>, offers: Arc<Offers>, again: Option<String>) {
     });
 }
 
+/// What the user hears about a click on another Mac's entry.
+#[derive(Debug, PartialEq)]
+enum After {
+    Nothing,
+    Note(String, String),
+    /// For the name of the Mac again: what was typed, and why it was not taken.
+    AskAgain(String, String),
+}
+
+/// Asks where a click needs it. What the click then does runs beside the menu, one after the other: it may have to wait for the disk.
+fn about_macs(c: Click, wrong: Option<String>, tools: Arc<Supervisor>, mtm: MainThreadMarker) {
+    static ONE_BY_ONE: OnceLock<DispatchRetained<DispatchQueue>> = OnceLock::new();
+    if c.asks().is_some_and(|q| !ask(q, mtm)) {
+        return;
+    }
+    let c = match c {
+        Click::Join(host) => match window::name_of_mac(&host, wrong.as_deref(), mtm) {
+            Some(name) => Click::Join(name),
+            None => return,
+        },
+        Click::AllowNetwork => return open_in_browser(LOCAL_NETWORK),
+        c => c,
+    };
+    let queue = ONE_BY_ONE.get_or_init(|| DispatchQueue::new("macs", DispatchQueueAttr::SERIAL));
+    queue.exec_async(move || {
+        let after = tools.link().map_or_else(
+            || {
+                let more =
+                    "Millryte is still checking a new version. Try again when it is finished.";
+                After::Note("Not now.".into(), more.into())
+            },
+            |l| carry_out(c, l),
+        );
+        if after == After::Nothing {
+            return;
+        }
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main thread");
+            match after {
+                After::Nothing => {}
+                After::Note(says, more) => window::note(&says, &more, mtm),
+                After::AskAgain(typed, why) => {
+                    about_macs(Click::Join(typed), Some(why), tools, mtm)
+                }
+            }
+        });
+    });
+}
+
+fn carry_out(c: Click, link: &Link) -> After {
+    // On this Mac, or on the one with the records.
+    let joins = matches!(c, Click::Same(..) | Click::NotSame(_) | Click::StopJoining);
+    let answered = match c {
+        Click::Approve(ticket, _) => link.answer(ticket, true),
+        Click::Refuse(ticket) => link.answer(ticket, false),
+        Click::Same(number, _) => link.same_number(&number, true),
+        Click::NotSame(number) => link.same_number(&number, false),
+        Click::StopJoining => link.stop_joining(),
+        Click::Join(name) => {
+            return match link.join(&name) {
+                Ok(()) => After::Nothing,
+                Err(e) => After::AskAgain(name, e),
+            }
+        }
+        Click::Leave(_) => {
+            return match link.leave() {
+                Ok(()) => After::Nothing,
+                Err(e) => After::Note("This Mac could not leave.".into(), e),
+            }
+        }
+        Click::LetJoin => {
+            link.let_join();
+            return After::Nothing;
+        }
+        Click::StopLetting => {
+            link.stop_letting();
+            return After::Nothing;
+        }
+        Click::Remove(id, _) => {
+            link.remove(&id);
+            return After::Nothing;
+        }
+        Click::LetSignOff(e, _) => {
+            return switched(link.set_sign_off(&e.id, e.approval, true), &e.name)
+        }
+        Click::StopSignOff(e) => {
+            return switched(link.set_sign_off(&e.id, e.approval, false), &e.name)
+        }
+        Click::Seen => {
+            link.seen();
+            return After::Nothing;
+        }
+        Click::AllowNetwork => return After::Nothing,
+    };
+    match answered {
+        Answered::InTime => After::Nothing,
+        Answered::Over => After::Note("Too late.".into(), words::GONE.into()),
+        Answered::Already(name) => {
+            let (says, more) = if joins {
+                words::joined_already(&name)
+            } else {
+                words::approved_already(&name)
+            };
+            After::Note(says, more)
+        }
+    }
+}
+
+/// Whether the entry that was clicked was still there.
+fn switched(done: bool, name: &str) -> After {
+    match done {
+        true => After::Nothing,
+        false => After::Note("Too late.".into(), words::sign_off_too_late(name)),
+    }
+}
+
 fn act(a: Action, i: &Inside) {
     let tools = i.tools.clone();
     match a {
@@ -244,6 +376,17 @@ fn act(a: Action, i: &Inside) {
             // As for `Decide`.
             DispatchQueue::main().exec_async(move || {
                 settings::open(tools, MainThreadMarker::new().expect("main thread"));
+            });
+        }
+        Action::Macs(c) => {
+            // As for `Decide`.
+            DispatchQueue::main().exec_async(move || {
+                about_macs(
+                    c,
+                    None,
+                    tools,
+                    MainThreadMarker::new().expect("main thread"),
+                );
             });
         }
         Action::Licences => {
@@ -332,6 +475,7 @@ impl Menu {
             shown: RefCell::default(),
             icon: RefCell::default(),
             actions: RefCell::default(),
+            first: Cell::new(0),
             waiting: RefCell::default(),
         };
         let this = Self::alloc(mtm).set_ivars(inside);
@@ -390,39 +534,59 @@ impl Menu {
         let want = layout::menu(&now);
         if *i.shown.borrow() != want {
             let mut actions = Vec::new();
-            self.show(&i.menu, &want, &mut actions, mtm);
+            let used = i.actions.borrow().len() as isize;
+            i.first.set(i.first.get() + used);
+            self.show(&i.menu, &i.shown.borrow(), &want, &mut actions, mtm);
             i.actions.replace(actions);
             i.shown.replace(want);
         }
     }
 
-    /// Make a menu show these entries. Items are changed in place, so that an open menu stays open and still.
-    fn show(&self, m: &NSMenu, want: &[Entry], actions: &mut Vec<Action>, mtm: MainThreadMarker) {
-        for (n, e) in want.iter().enumerate() {
-            let n = n as isize;
-            let line = e.label.is_empty();
-            // Asking for an item that is not there ends the app.
-            let old = (n < m.numberOfItems()).then(|| m.itemAtIndex(n)).flatten();
-            let old = old.filter(|o| o.isSeparatorItem() == line);
-            let it = old.unwrap_or_else(|| {
-                let new = if line {
-                    NSMenuItem::separatorItem(mtm)
-                } else {
-                    NSMenuItem::new(mtm)
-                };
-                m.insertItem_atIndex(&new, n);
-                new
-            });
-            if line {
+    /// Make a menu that shows `old` show `want`. What stays is changed in place, so that an open menu stays open and still.
+    fn show(
+        &self,
+        m: &NSMenu,
+        old: &[Entry],
+        want: &[Entry],
+        actions: &mut Vec<Action>,
+        mtm: MainThreadMarker,
+    ) {
+        // Which old entry each item stands for.
+        let mut stand: Vec<Option<&Entry>> = old.iter().map(Some).collect();
+        for step in layout::steps(old, want) {
+            match step {
+                Step::Remove(n) => {
+                    if let Some(it) = m.itemAtIndex(n as isize) {
+                        let_go(&it);
+                    }
+                    m.removeItemAtIndex(n as isize);
+                    stand.remove(n);
+                }
+                Step::Insert(n) => {
+                    let new = if want[n].label.is_empty() {
+                        NSMenuItem::separatorItem(mtm)
+                    } else {
+                        NSMenuItem::new(mtm)
+                    };
+                    m.insertItem_atIndex(&new, n as isize);
+                    stand.insert(n, None);
+                }
+            }
+        }
+        for (n, (e, was)) in want.iter().zip(stand).enumerate() {
+            if e.label.is_empty() {
                 continue;
             }
+            let Some(it) = m.itemAtIndex(n as isize) else {
+                continue;
+            };
             words(&it, &e.label, &e.below);
             it.setImage(e.mark.and_then(symbol).as_deref());
             it.setKeyEquivalent(&NSString::from_str(e.key));
             it.setEnabled(e.action.is_some() || !e.children.is_empty());
             match &e.action {
                 Some(a) => unsafe {
-                    it.setTag(actions.len() as isize);
+                    it.setTag(self.ivars().first.get() + actions.len() as isize);
                     actions.push(a.clone());
                     let me: &AnyObject = self;
                     it.setTarget(Some(me));
@@ -431,6 +595,7 @@ impl Menu {
                 None => unsafe { it.setAction(None) },
             }
             if e.children.is_empty() {
+                let_go_below(&it);
                 it.setSubmenu(None);
             } else {
                 let sub = it.submenu().unwrap_or_else(|| {
@@ -439,11 +604,32 @@ impl Menu {
                     it.setSubmenu(Some(&s));
                     s
                 });
-                self.show(&sub, &e.children, actions, mtm);
+                let was = was.map_or(&[][..], |w| &w.children);
+                self.show(&sub, was, &e.children, actions, mtm);
             }
         }
-        while m.numberOfItems() > want.len() as isize {
-            m.removeItemAtIndex(want.len() as isize);
+    }
+}
+
+/// Before an item goes. A click that still arrives from it does nothing.
+fn let_go(it: &NSMenuItem) {
+    let_go_below(it);
+    // SAFETY: without an action, nothing is called.
+    unsafe { it.setAction(None) };
+}
+
+/// Before an item loses its submenu. If that may be open, it would stay on the screen, and nothing would change its old text any more.
+/// macOS then closes the whole menu.
+fn let_go_below(it: &NSMenuItem) {
+    let Some(sub) = it.submenu() else {
+        return;
+    };
+    if it.isHighlighted() {
+        sub.cancelTracking();
+    }
+    for n in 0..sub.numberOfItems() {
+        if let Some(i) = sub.itemAtIndex(n) {
+            let_go(&i);
         }
     }
 }
@@ -572,5 +758,229 @@ mod tests {
         assert_eq!(it.title().to_string(), format!("Floor\n{long}"));
         assert_eq!(height(""), alone);
         assert_eq!(it.title().to_string(), "Floor");
+    }
+
+    #[test]
+    fn a_click_that_comes_late_says_so_and_a_name_that_is_wrong_is_asked_for_again() {
+        use millryte::link::{Pace, With};
+        let dir = tempfile::tempdir().unwrap();
+        let link = Link::start(With {
+            moving: None,
+            own: None,
+            home: dir.path().into(),
+            real: false,
+            port: 0,
+            pace: Pace::default(),
+            near: |_| false,
+            name: Box::new(|| "Mac".into()),
+            tools: Box::new(Default::default),
+            calls: None,
+            still: Box::new(|write| {
+                write();
+                Ok(())
+            }),
+        });
+        let q = || crate::macs::to_approve("Laptop", "338 963", false);
+        let late = After::Note("Too late.".into(), words::GONE.into());
+        for c in [
+            Click::Approve(7, q()),
+            Click::Refuse(7),
+            Click::Same("338 963".into(), q()),
+            Click::NotSame("338 963".into()),
+        ] {
+            assert_eq!(carry_out(c.clone(), &link), late, "{c:?}");
+        }
+        let gone = || crate::macs::Entered {
+            id: "a".repeat(64),
+            approval: 1,
+            name: "Laptop".into(),
+        };
+        let says = "Laptop has left or joined again since you clicked. Nothing was changed.";
+        let late = After::Note("Too late.".into(), says.into());
+        for c in [Click::LetSignOff(gone(), q()), Click::StopSignOff(gone())] {
+            assert_eq!(carry_out(c.clone(), &link), late, "{c:?}");
+        }
+        let again = carry_out(Click::Join("my mac".into()), &link);
+        assert!(matches!(again, After::AskAgain(n, _) if n == "my mac"));
+        assert_eq!(carry_out(Click::Seen, &link), After::Nothing);
+    }
+
+    /// The menu or its question was open when the Mac left and joined again. What was on the screen then is for the entry before.
+    #[test]
+    fn a_click_from_before_gives_no_right_to_a_mac_that_has_joined_again() {
+        use millryte::link::{Joining, LinkStatus, Pace, With};
+        use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+        let start = |name: &'static str, port: u16| {
+            let dir = tempfile::tempdir().unwrap();
+            let link = Link::start(With {
+                moving: None,
+                own: None,
+                home: dir.path().into(),
+                real: false,
+                port,
+                pace: Pace::default(),
+                near: |a| a.is_loopback(),
+                name: Box::new(move || name.into()),
+                tools: Box::new(Default::default),
+                calls: None,
+                still: Box::new(|write| {
+                    write();
+                    Ok(())
+                }),
+            });
+            (link, dir)
+        };
+        fn until<T>(what: &str, l: &Link, f: impl Fn(&LinkStatus) -> Option<T>) -> T {
+            let end = Instant::now() + Duration::from_secs(45);
+            loop {
+                let now = l.status().unwrap_or_default();
+                if let Some(t) = f(&now) {
+                    return t;
+                }
+                assert!(Instant::now() < end, "{what}: {now:#?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // Below those that the other test programs take, and that macOS gives to a connection.
+        let from = 9000 + (std::process::id() % 900) as u16;
+        // The link takes both. A program that listens on this one address only would get what is meant for the test.
+        let is_free = |p: &u16| {
+            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, *p)).is_ok()
+                && TcpListener::bind((Ipv4Addr::UNSPECIFIED, *p)).is_ok()
+                && TcpStream::connect((Ipv4Addr::LOCALHOST, *p)).is_err()
+        };
+        let port = (from..from + 50).find(is_free).expect("a port");
+        let ((hub, _a), (mac, _b)) = (start("Studio", port), start("Laptop", port));
+        let joins = || {
+            assert_eq!(carry_out(Click::LetJoin, &hub), After::Nothing);
+            mac.join(&format!("localhost:{port}")).unwrap();
+            let ticket = until("no question", &hub, |s| Some(s.asking.first()?.ticket));
+            let number = until("no number", &mac, |s| match &s.joining {
+                Some(Joining::Compare { number, .. }) => Some(number.clone()),
+                _ => None,
+            });
+            hub.answer(ticket, true);
+            mac.same_number(&number, true);
+            until("not on the list", &hub, |s| {
+                s.macs.first().filter(|m| m.connected).map(|_| ())
+            });
+            until("not joined", &mac, |s| s.joined.as_ref().map(|_| ()));
+        };
+        // What the menu offers now.
+        let switch = || {
+            fn all(e: &Entry) -> Vec<Click> {
+                let own = match &e.action {
+                    Some(Action::Macs(c @ (Click::LetSignOff(..) | Click::StopSignOff(_)))) => {
+                        Some(c.clone())
+                    }
+                    _ => None,
+                };
+                let below = e.children.iter().flat_map(all);
+                own.into_iter().chain(below).collect()
+            }
+            let found = all(&crate::macs::entries(hub.status().as_ref()).unwrap());
+            assert_eq!(found.len(), 1);
+            found[0].clone()
+        };
+        let may = || hub.status().unwrap().macs[0].sign_off;
+
+        joins();
+        let on = switch();
+        assert!(matches!(on, Click::LetSignOff(..)) && !may());
+        assert_eq!(carry_out(on.clone(), &hub), After::Nothing);
+        assert!(may());
+        let off = switch();
+        assert!(matches!(off, Click::StopSignOff(_)));
+        assert_eq!(carry_out(off.clone(), &hub), After::Nothing);
+        assert!(!may());
+        assert_eq!(switch(), on);
+
+        mac.leave().unwrap();
+        until("still there", &hub, |s| s.macs.is_empty().then_some(()));
+        let late = After::Note("Too late.".into(), words::sign_off_too_late("Laptop"));
+        assert_eq!(carry_out(on.clone(), &hub), late, "it has left");
+        until("not left", &mac, |s| {
+            (s.joined.is_none() && !s.leaving).then_some(())
+        });
+        joins();
+        assert_eq!(carry_out(on.clone(), &hub), late);
+        assert!(!may());
+        // The menu offers it anew, and that is another click.
+        let again = switch();
+        assert_ne!(again, on);
+        assert_eq!(carry_out(again, &hub), After::Nothing);
+        assert!(may());
+        // An old "off" does not count for the new entry either.
+        assert_eq!(carry_out(off, &hub), late);
+        assert!(may());
+        mac.shut_down();
+        hub.shut_down();
+    }
+
+    /// Not a test: pictures of what the menu holds about other Macs, for a person to look at. Nothing is shown on the screen, so macOS's
+    /// own frame, symbols and arrows are missing: a dot stands for a symbol. What opens to the side stands below, further in.
+    /// `MILLRYTE_PICTURES=<folder> cargo test --bin millryte-app -- --ignored pictures`
+    #[test]
+    #[ignore = "makes pictures"]
+    fn pictures() {
+        use crate::macs;
+        use objc2_app_kit::NSTextField;
+        // SAFETY: nothing of it is ever shown, and only this thread knows it.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let folder = std::env::var("MILLRYTE_PICTURES").unwrap();
+        fn add(all: &[Entry], deep: usize, to: &NSMutableAttributedString) {
+            let put = |text: &str, size: f64, colour: &NSColor| {
+                let part = NSMutableAttributedString::from_nsstring(&NSString::from_str(text));
+                let whole = NSRange::new(0, part.length());
+                // SAFETY: a font and a colour are what these two names stand for.
+                unsafe {
+                    let font = NSFont::menuFontOfSize(size);
+                    part.addAttribute_value_range(NSFontAttributeName, &font, whole);
+                    part.addAttribute_value_range(NSForegroundColorAttributeName, colour, whole);
+                }
+                to.appendAttributedString(&part);
+            };
+            let grey = NSColor::grayColor();
+            for e in all {
+                let far = "          ".repeat(deep);
+                if e.label.is_empty() {
+                    put(&format!("{far}————————————\n"), 9.0, &grey);
+                    continue;
+                }
+                let dot = match e.mark {
+                    Some(Mark::Good) => NSColor::systemGreenColor(),
+                    Some(Mark::Bad) => NSColor::systemOrangeColor(),
+                    Some(_) => NSColor::grayColor(),
+                    None => NSColor::clearColor(),
+                };
+                put(&format!("{far} ● "), 13.0, &dot);
+                let off = e.action.is_none() && e.children.is_empty();
+                let black = NSColor::blackColor();
+                put(&e.label, 13.0, if off { &grey } else { &black });
+                let more = if e.children.is_empty() {
+                    "\n"
+                } else {
+                    "  ›\n"
+                };
+                put(more, 13.0, &grey);
+                if !e.below.is_empty() {
+                    put(&format!("{far}       {}\n", e.below), 11.0, &grey);
+                }
+                add(&e.children, deep + 1, to);
+            }
+        }
+        for (name, l) in macs::examples() {
+            let mut top = Vec::from_iter(macs::entries(l.as_ref()));
+            top.extend(l.as_ref().map(macs::first).unwrap_or_default());
+            let all = NSMutableAttributedString::new();
+            add(&top, 0, &all);
+            let t = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+            t.setAttributedStringValue(&all);
+            t.setDrawsBackground(true);
+            t.setBackgroundColor(Some(&NSColor::whiteColor()));
+            t.sizeToFit();
+            let png = window::png(&t).unwrap();
+            std::fs::write(format!("{folder}/menu-{name}.png"), png).unwrap();
+        }
     }
 }

@@ -3,15 +3,19 @@
 //! The app gives a tool a ticket on its standard input. The tool says hello with it to the app's named service, the
 //! app asks for the link, and only the reply to that holds it. macOS has checked the app for the tool by then.
 //!
-//! A link signs whoever opens it in. It goes to `Opener` and nowhere else: not to a log, a status or an error.
+//! A link signs whoever opens it in. It goes to `Opener`, or what stands after its `#` to the joined Mac whose user clicked
+//! (part 1 of docs/mac-agreement.md). Nowhere else: not to a log, a status or an error.
 
+use crate::across::sign_in::{No, Secret};
+use crate::status::{State, ToolStatus};
 use crate::supervisor::Supervisor;
 use crate::xpc::*;
 use block2::RcBlock;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::ptr::null_mut;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 /// Opens an address in the browser.
@@ -19,6 +23,10 @@ pub type Opener = Box<dyn Fn(&str) + Send + Sync>;
 
 /// How long after a click the link may come. Then the page is opened without it.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// The same for a click on a joined Mac. Shorter, so that the answer is there before that one stops waiting.
+const PATIENCE_FAR: Duration = Duration::from_secs(8);
+/// A tool is asked no more often than this for one joined Mac.
+const PAUSE: Duration = Duration::from_secs(1);
 /// The menu shows this then, because the page cannot say why nothing can be changed on it.
 const UNSIGNED: &str = "Opened without signing in. Click again to retry";
 
@@ -29,7 +37,7 @@ fn now() -> Duration {
     Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
 
-fn new_ticket() -> std::io::Result<String> {
+pub(crate) fn new_ticket() -> std::io::Result<String> {
     let mut b = [0u8; 16];
     if unsafe { libc::getentropy(b.as_mut_ptr().cast(), b.len()) } != 0 {
         return Err(std::io::Error::last_os_error());
@@ -73,6 +81,80 @@ impl Tickets {
     }
 }
 
+/// A joined Mac's question that waits for its link.
+struct Waits {
+    ticket: String,
+    since: Duration,
+    /// Dropped without a word, it ends the wait.
+    gives: SyncSender<Option<Secret>>,
+}
+
+/// Those questions, **at most one for each tool and Mac**. A newer one ends the older at once. They are apart from [`Tickets`], so that a click
+/// there and one here don't get in each other's way.
+#[derive(Default)]
+struct Far(HashMap<(String, String), Place>);
+
+#[derive(Default)]
+struct Place {
+    waits: Option<Waits>,
+    /// When the tool was last asked for this Mac.
+    asked: Option<Duration>,
+}
+
+impl Far {
+    fn give(&mut self, mac: &str, tool: &str, waits: Waits) {
+        let place = self.0.entry((mac.into(), tool.into())).or_default();
+        place.waits = Some(waits);
+    }
+
+    fn place(&mut self, mac: &str, tool: &str, ticket: &str) -> Option<&mut Place> {
+        let place = self.0.get_mut(&(mac.to_string(), tool.to_string()))?;
+        let its = place.waits.as_ref().is_some_and(|w| w.ticket == ticket);
+        its.then_some(place)
+    }
+
+    /// Whether the tool may be asked now, which then counts as done. Otherwise how long that has to wait. `None`: a newer question
+    /// has taken the place.
+    fn asks(&mut self, mac: &str, tool: &str, ticket: &str, now: Duration) -> Option<Duration> {
+        let place = self.place(mac, tool, ticket)?;
+        let since = place.asked.map(|at| now.saturating_sub(at));
+        let left = since.map_or(Duration::ZERO, |s| PAUSE.saturating_sub(s));
+        if left.is_zero() {
+            place.asked = Some(now);
+        }
+        Some(left)
+    }
+
+    fn good(&self, tool: &str, ticket: &str, now: Duration) -> bool {
+        let of_tool = self.0.iter().filter(|((_, t), _)| t == tool);
+        let mut waits = of_tool.filter_map(|(_, p)| p.waits.as_ref());
+        waits.any(|w| w.ticket == ticket && now.saturating_sub(w.since) <= PATIENCE_FAR)
+    }
+
+    /// Who waits for it. It cannot be used again.
+    fn spend(
+        &mut self,
+        tool: &str,
+        ticket: &str,
+        now: Duration,
+    ) -> Option<SyncSender<Option<Secret>>> {
+        if !self.good(tool, ticket, now) {
+            return None;
+        }
+        let of_tool = self.0.iter_mut().filter(|((_, t), _)| t == tool);
+        let mut places = of_tool.map(|(_, p)| &mut p.waits);
+        let its = places.find(|w| w.as_ref().is_some_and(|w| w.ticket == ticket))?;
+        its.take().map(|w| w.gives)
+    }
+
+    /// Nobody waits for it any more.
+    fn give_up(&mut self, mac: &str, tool: &str, ticket: &str) {
+        if let Some(place) = self.place(mac, tool, ticket) {
+            place.waits = None;
+        }
+    }
+}
+
 /// Only the tool's own address, `/`, and a short fragment. Otherwise a tool could have any page opened.
 fn is_own(link: &str, address: &str) -> bool {
     let Some(rest) = link.strip_prefix(address).and_then(|r| r.strip_prefix('/')) else {
@@ -91,22 +173,98 @@ fn is_own(link: &str, address: &str) -> bool {
 struct Inside {
     tools: Arc<Supervisor>,
     tickets: Mutex<Tickets>,
+    far: Mutex<Far>,
+    /// The clicks that wait for another Mac now: the tool, and the joining.
+    asks: Mutex<HashSet<(String, String)>>,
     open: Opener,
 }
 
 #[derive(Clone)]
 pub struct Links(Arc<Inside>);
 
+/// What the [`Supervisor`] keeps of it. The one holds the other, so this must not hold it back.
+pub(crate) struct Known(Weak<Inside>);
+
+impl Known {
+    pub(crate) fn links(&self) -> Option<Links> {
+        self.0.upgrade().map(Links)
+    }
+}
+
 impl Links {
     /// Listen on the named service, which macOS gives only to the job that names it.
     pub fn listen(service: &str, tools: Arc<Supervisor>, open: Opener) -> Links {
+        let links = Links::of(tools, open);
+        listen(service, links.clone());
+        links
+    }
+
+    /// For tests without launchd: `headless` brings the links itself, with [`Links::brought`]. The app never calls this.
+    #[doc(hidden)]
+    pub fn without_macos(tools: Arc<Supervisor>, open: Opener) -> Links {
+        Links::of(tools, open)
+    }
+
+    #[doc(hidden)]
+    pub fn brought(&self, tool: &str, ticket: &str, link: &str) {
+        if self.expects(tool, ticket) {
+            self.arrived(tool, ticket, link);
+        }
+    }
+
+    /// From here on the tools' links are asked for through this one.
+    fn of(tools: Arc<Supervisor>, open: Opener) -> Links {
         let links = Links(Arc::new(Inside {
             tools,
             tickets: Mutex::default(),
+            far: Mutex::default(),
+            asks: Mutex::default(),
             open,
         }));
-        listen(service, links.clone());
+        links.0.tools.links_are(Known(Arc::downgrade(&links.0)));
         links
+    }
+
+    /// A sign-in for a click on this joined Mac. It waits for the tool. `None`: the tool has a page that needs none. An error is in our own
+    /// words and holds nothing of a link. **Whether that Mac may have one is for the caller to look at**, before this and after it.
+    pub(crate) fn for_mac(&self, mac: &str, tool: &str) -> Result<Option<Secret>, &'static str> {
+        const NEWER: &str = "a newer click took its place";
+        const NONE: &str = "the tool sent none in time";
+        let runs = |t: ToolStatus| t.state == State::Running;
+        if !self.0.tools.tool(tool).is_some_and(runs) {
+            return Err("the tool does not run");
+        }
+        let ticket = new_ticket().map_err(|_| "no ticket could be made")?;
+        let since = now();
+        let left = || PATIENCE_FAR.saturating_sub(now().saturating_sub(since));
+        // Room for one, so that whoever gives it never waits.
+        let (gives, given) = sync_channel(1);
+        let far = || self.0.far.lock().unwrap();
+        let waits = Waits {
+            ticket: ticket.clone(),
+            since,
+            gives,
+        };
+        far().give(mac, tool, waits);
+        loop {
+            let pause = far().asks(mac, tool, &ticket, now()).ok_or(NEWER)?;
+            if pause.is_zero() {
+                break;
+            }
+            if given.recv_timeout(pause) == Err(RecvTimeoutError::Disconnected) {
+                return Err(NEWER);
+            }
+        }
+        let got = if self.0.tools.ask_for_link(tool, &ticket) {
+            given.recv_timeout(left()).map_err(|e| match e {
+                RecvTimeoutError::Timeout => NONE,
+                RecvTimeoutError::Disconnected => "it was no sign-in, or a newer click came",
+            })
+        } else {
+            Err("the tool could not be asked")
+        };
+        far().give_up(mac, tool, &ticket);
+        got
     }
 
     /// Open a tool's page, signed in if the tool sends a link. Returns at once.
@@ -118,14 +276,20 @@ impl Links {
     fn order(&self, tool: &str) {
         // Asked again after the wait: the user may have set another host name by then.
         let page = || self.0.tools.tool(tool).map(|t| t.page());
+        // `false`: the page has become another Mac's meanwhile, and this click says nothing about that one.
+        let unsigned = || self.0.tools.note(tool, None, Some(UNSIGNED));
         let Some(now_at) = page() else {
             return;
         };
+        // No tool runs here that could send a link.
+        if let Some(joining) = self.0.tools.joining(tool) {
+            return self.far(tool, &joining);
+        }
         let ticket = match new_ticket() {
             Ok(t) => t,
             Err(e) => {
                 crate::tell!("millryte: {tool}: no ticket for a sign-in link: {e}");
-                self.0.tools.note(tool, Some(UNSIGNED));
+                unsigned();
                 return (self.0.open)(&now_at);
             }
         };
@@ -139,13 +303,48 @@ impl Links {
             crate::tell!(
                 "millryte: {tool}: no sign-in link {why}, so its page was opened without one"
             );
-            self.0.tools.note(tool, Some(UNSIGNED));
+            unsigned();
             (self.0.open)(&page().unwrap_or(now_at));
+        }
+    }
+
+    /// A click for the page of the Mac that this one has joined.
+    fn far(&self, tool: &str, joining: &str) {
+        let tools = &self.0.tools;
+        // A second click joins the first, and one page opens for both. Two questions could arrive there in the other order, and the wrong one
+        // would be ended.
+        let click = (tool.to_string(), joining.to_string());
+        if !self.0.asks.lock().unwrap().insert(click.clone()) {
+            return;
+        }
+        // One from before this Mac has joined opens nothing any more.
+        self.0.tickets.lock().unwrap().0.remove(tool);
+        let start = now();
+        let left = || PATIENCE.saturating_sub(now().saturating_sub(start));
+        let got = tools.far_sign_in(tool, joining, left);
+        self.0.asks.lock().unwrap().remove(&click);
+        let Some(page) = tools.tool(tool).map(|t| t.page()) else {
+            return;
+        };
+        let (secret, note) = match got {
+            Ok(secret) => (secret, None),
+            // The page is another one by now, and nothing is said about it.
+            Err(No::Changed) => return (self.0.open)(&page),
+            Err(No::Why(why)) => {
+                crate::tell!("millryte: {tool}: no sign-in from the other Mac, so its page was opened without one: {why}");
+                (None, Some(UNSIGNED))
+            }
+        };
+        let same = tools.still(joining) && tools.note(tool, Some(joining), note);
+        match secret.filter(|_| same) {
+            Some(secret) => (self.0.open)(&secret.behind(&page)),
+            None => (self.0.open)(&page),
         }
     }
 
     fn expects(&self, tool: &str, ticket: &str) -> bool {
         self.0.tickets.lock().unwrap().good(tool, ticket, now())
+            || self.0.far.lock().unwrap().good(tool, ticket, now())
     }
 
     fn arrived(&self, tool: &str, ticket: &str, link: &str) {
@@ -158,9 +357,32 @@ impl Links {
             // `order` opens the plain page once it has waited long enough.
             crate::tell!("millryte: {tool}: it sent a link that is not to its own page, which was not opened");
         } else if self.0.tickets.lock().unwrap().spend(tool, ticket, now()) {
-            self.0.tools.note(tool, None);
-            (self.0.open)(link);
+            if self.0.tools.note(tool, None, None) {
+                (self.0.open)(link);
+            } else if let Some(t) = self.0.tools.tool(tool) {
+                // This Mac has joined another one since the click. The link is to the tool that ran here.
+                (self.0.open)(&t.page());
+            }
+        } else {
+            self.give_far(tool, ticket, link);
         }
+    }
+
+    /// To the joined Mac that waits for it, without the address, which is this Mac's.
+    fn give_far(&self, tool: &str, ticket: &str, link: &str) {
+        let Some(gives) = self.0.far.lock().unwrap().spend(tool, ticket, now()) else {
+            return;
+        };
+        let secret = match link.split_once('#') {
+            None => None,
+            Some((_, f)) => match Secret::of(tool, f) {
+                // `gives` is dropped here, which ends the wait.
+                None => return crate::tell!("millryte: {tool}: it sent a link without a sign-in of its own, which was given to no other Mac"),
+                some => some,
+            },
+        };
+        // Nobody waits any more: the secret ends here, and in the tool after a minute.
+        let _ = gives.try_send(secret);
     }
 }
 
@@ -227,6 +449,7 @@ fn talk(peer: Obj, links: Links) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::{Receiver, TryRecvError};
 
     const S: Duration = Duration::from_secs(1);
 
@@ -254,6 +477,55 @@ mod tests {
         assert!(t.spend("floor", "b", S));
     }
 
+    /// A question of a joined Mac, and where its answer comes.
+    fn asks(f: &mut Far, mac: &str, ticket: &str) -> Receiver<Option<Secret>> {
+        let (gives, given) = sync_channel(1);
+        let waits = Waits {
+            ticket: ticket.into(),
+            since: S,
+            gives,
+        };
+        f.give(mac, "floor", waits);
+        given
+    }
+
+    #[test]
+    fn a_joined_mac_has_one_open_question_for_each_tool_and_a_newer_one_ends_it() {
+        let mut f = Far::default();
+        let first = asks(&mut f, "laptop", "a");
+        let other = asks(&mut f, "studio", "b");
+        assert_eq!(first.try_recv(), Err(TryRecvError::Empty));
+        let second = asks(&mut f, "laptop", "c");
+        assert_eq!(first.try_recv(), Err(TryRecvError::Disconnected), "at once");
+        assert!(!f.good("floor", "a", S) && f.spend("floor", "a", S).is_none());
+        assert_eq!(f.asks("laptop", "floor", "a", S), None);
+        f.give_up("laptop", "floor", "a");
+        assert_eq!(second.try_recv(), Err(TryRecvError::Empty), "it stays");
+        assert_eq!(other.try_recv(), Err(TryRecvError::Empty), "another Mac's");
+        assert_eq!(f.0.len(), 2);
+
+        assert!(!f.good("rulebook", "c", S), "another tool's");
+        assert!(f.good("floor", "c", 9 * S) && !f.good("floor", "c", 10 * S));
+        assert!(f.spend("floor", "c", 10 * S).is_none(), "too old");
+        f.spend("floor", "c", S).unwrap().send(None).unwrap();
+        assert_eq!(second.try_recv(), Ok(None));
+        assert!(f.spend("floor", "c", S).is_none(), "once");
+        assert!(f.good("floor", "b", S));
+    }
+
+    #[test]
+    fn a_tool_is_asked_once_a_second_for_each_mac() {
+        let mut f = Far::default();
+        let _all = [asks(&mut f, "laptop", "a"), asks(&mut f, "studio", "b")];
+        assert_eq!(f.asks("laptop", "floor", "a", S), Some(Duration::ZERO));
+        let _newer = asks(&mut f, "laptop", "c");
+        assert_eq!(f.asks("laptop", "floor", "c", S), Some(S));
+        assert_eq!(f.asks("laptop", "floor", "c", S * 3 / 2), Some(S / 2));
+        assert_eq!(f.asks("studio", "floor", "b", S), Some(Duration::ZERO));
+        assert_eq!(f.asks("laptop", "floor", "c", 2 * S), Some(Duration::ZERO));
+        assert_eq!(f.asks("laptop", "floor", "c", 2 * S), Some(S), "it counts");
+    }
+
     #[test]
     fn the_menu_says_when_a_page_was_opened_without_a_link_until_one_works() {
         let d = tempfile::tempdir().unwrap();
@@ -268,11 +540,8 @@ mod tests {
         let config = crate::config::Config::load(&file).unwrap();
         let tools = Arc::new(Supervisor::start(&config, Default::default()).unwrap());
         let (tx, opened) = std::sync::mpsc::channel();
-        let links = Links(Arc::new(Inside {
-            tools: tools.clone(),
-            tickets: Mutex::default(),
-            open: Box::new(move |a| tx.send(a.to_string()).unwrap()),
-        }));
+        let open = Box::new(move |a: &str| tx.send(a.to_string()).unwrap());
+        let links = Links::of(tools.clone(), open);
         let note = || tools.status().tools[0].note.clone();
         assert_eq!(note(), None);
 
@@ -290,6 +559,90 @@ mod tests {
         links.arrived("floor", "a", &link);
         assert_eq!(opened.try_recv().unwrap(), link);
         assert_eq!(note(), None);
+
+        // The same link for a joined Mac: nothing opens here, and it gets what stands after the `#`. A click here goes on.
+        links.0.tickets.lock().unwrap().give("floor", "b", now());
+        let far = |ticket: &str, link: &str| {
+            let (gives, given) = sync_channel(1);
+            let waits = Waits {
+                ticket: ticket.into(),
+                since: now(),
+                gives,
+            };
+            links.0.far.lock().unwrap().give("laptop", "floor", waits);
+            links.arrived("floor", ticket, link);
+            given.try_recv()
+        };
+        let secret = Secret::of("floor", "sign-in=THE-SECRET");
+        assert_eq!(far("c", &link), Ok(secret));
+        assert_eq!(far("d", &format!("{address}/")), Ok(None));
+        let gone = Err(TryRecvError::Disconnected);
+        assert_eq!(far("e", &format!("{address}/#auth=THE-SECRET")), gone);
+        let elsewhere = "http://example.com/#sign-in=THE-SECRET";
+        // As for a click here: it goes on waiting for the right one.
+        assert_eq!(far("f", elsewhere), Err(TryRecvError::Empty));
+        assert!(opened.try_recv().is_err());
+        assert!(links.expects("floor", "b"));
+        assert_eq!(
+            links.for_mac("laptop", "floor"),
+            Err("the tool does not run")
+        );
+        tools.quit();
+    }
+
+    #[test]
+    fn on_a_joined_mac_without_the_other_one_a_click_opens_the_page_at_once_and_says_so() {
+        let d = tempfile::tempdir().unwrap();
+        crate::link::keep::has_joined(d.path(), "one");
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let table = serde_json::json!({ "identifier": "test", "home": d.path(), "tools": [
+            { "name": "floor", "title": "Floor", "port": port, "program": "no-such-tool" }] });
+        let file = d.path().join("table.json");
+        std::fs::write(&file, table.to_string()).unwrap();
+        let config = crate::config::Config::load(&file).unwrap();
+        let tools = Arc::new(Supervisor::start(&config, Default::default()).unwrap());
+        let end = std::time::Instant::now() + 20 * S;
+        while tools.tool("floor").unwrap().state != State::Elsewhere {
+            assert!(std::time::Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (tx, opened) = std::sync::mpsc::channel();
+        let open = Box::new(move |a: &str| tx.send(a.to_string()).unwrap());
+        let links = Links::of(tools.clone(), open);
+        links.order("floor");
+        let own = format!("http://floor.localhost:{port}");
+        assert_eq!(
+            opened.try_iter().collect::<Vec<_>>(),
+            std::slice::from_ref(&own)
+        );
+        let note = || tools.tool("floor").unwrap().note;
+        assert_eq!(note().as_deref(), Some(UNSIGNED));
+        // A click from just before it joined, whose link comes now: that is to the tool that ran here.
+        let before = |ticket: &str| links.0.tickets.lock().unwrap().give("floor", ticket, now());
+        before("a");
+        links.arrived("floor", "a", &format!("{own}/#sign-in=THE-SECRET"));
+        assert_eq!(
+            opened.try_iter().collect::<Vec<_>>(),
+            std::slice::from_ref(&own)
+        );
+        assert_eq!(note().as_deref(), Some(UNSIGNED), "it says nothing of it");
+        // And one whose link has not come. A click made since ends it, or it would open a second page.
+        before("b");
+        links.order("floor");
+        assert!(!links.expects("floor", "b"));
+        assert_eq!(
+            opened.try_iter().collect::<Vec<_>>(),
+            std::slice::from_ref(&own)
+        );
+        // Its file says already that it has joined again, and the tool has not heard of that yet.
+        tools.note("floor", tools.joining("floor").as_deref(), None);
+        crate::link::keep::has_joined(d.path(), "two");
+        links.order("floor");
+        assert_eq!(opened.try_iter().collect::<Vec<_>>(), [own]);
+        assert_eq!(note(), None, "nothing about the new one");
         tools.quit();
     }
 
@@ -319,11 +672,8 @@ mod tests {
         };
         let tools = Arc::new(Supervisor::start(&config, timing).unwrap());
         let (tx, opened) = std::sync::mpsc::channel();
-        let links = Links(Arc::new(Inside {
-            tools: tools.clone(),
-            tickets: Mutex::default(),
-            open: Box::new(move |a| tx.send(a.to_string()).unwrap()),
-        }));
+        let open = Box::new(move |a: &str| tx.send(a.to_string()).unwrap());
+        let links = Links::of(tools.clone(), open);
         let at_name = "https://my.test-copy.localhost/#sign-in=A".to_string();
         let own = format!("http://floor.localhost:{port}/#sign-in=A");
         let is_opened = |link: &String| {

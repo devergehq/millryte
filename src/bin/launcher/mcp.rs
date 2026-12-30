@@ -14,16 +14,25 @@
 //!
 //! **The thread that has a server never waits for a pipe to take something.** A session that was stopped does not read,
 //! and neither does a server that hangs. Each has a thread that writes to it, so the limits hold in any case.
+//!
+//! **On a Mac that has joined another one** a request is answered from there, and no server is started here. All of that is in
+//! `ask_there`. The queues, the limits, and what is kept for a time without an answer are the same.
 
+use super::far::{self, Call, End, Far, Tries};
+use super::files::Files;
 use super::journal::{self, Commands};
+use super::list::{Lists, READS};
 use super::lock::{self, Lock};
-use super::{app, cannot_be_started, lock_cannot_be_opened, never_opened, patience, waited, OURS};
+use super::mac::{self, Other, Role};
+use super::theirs;
+use super::{
+    app, cannot_be_started, lock_cannot_be_opened, never_opened, patience, waited, CALLER, OURS,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -137,6 +146,8 @@ static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 static NEWS: Condvar = Condvar::new();
 /// Held while a server is started. On macOS, Rust makes a pipe first and only then says that no other program inherits it. A
 /// server started in between by another thread would keep this one's pipes open, and `spawn` would wait until that server ends.
+///
+/// Under it, the lock's file is also open to the next program for a moment. So nothing may be started here without it.
 static STARTS: Mutex<()> = Mutex::new(());
 
 fn with<T>(f: impl FnOnce(&mut Session) -> T) -> T {
@@ -353,6 +364,16 @@ fn tell_all(r: &Request, parts: &BTreeMap<&'static str, Value>) {
     tell(json!({ "jsonrpc": "2.0", "id": r.id, "result": result }));
 }
 
+/// Of the file with what a tool said. One from another Mac has a number of its own, because a version from before the link would take it for
+/// what the tool of this Mac said.
+fn kept_format(mac: Option<&str>) -> u32 {
+    if mac.is_some() {
+        2
+    } else {
+        1
+    }
+}
+
 /// Can be shown to a client.
 fn sound(list: &Value) -> bool {
     let tool = |t: &Value| t["name"].is_string() && t["inputSchema"].is_object();
@@ -372,6 +393,23 @@ struct Answer {
     hello: Option<Value>,
     result: Option<Value>,
     swaps: u64,
+    /// It came from the Mac with the records.
+    there: Option<There>,
+}
+
+struct There {
+    far: Far,
+    /// The id of that Mac.
+    mac: String,
+    /// The number of the call, if that Mac has to hear that its answer has arrived.
+    got: Option<String>,
+}
+
+/// Who answers.
+enum Asked {
+    Here(Server),
+    /// The Mac with the records, and how often this app had been swapped then.
+    There(Other, u64),
 }
 
 struct Server {
@@ -389,6 +427,8 @@ struct Mcp {
     /// One of several behind `millryte mcp`.
     among: bool,
     look_again: Instant,
+    /// Those that tell the other Mac that an answer has arrived.
+    telling: Vec<std::thread::JoinHandle<()>>,
 }
 
 pub fn serve(name: &'static str, home: PathBuf) -> ! {
@@ -406,6 +446,7 @@ pub fn serve(name: &'static str, home: PathBuf) -> ! {
             home: home.clone(),
             among: tools.len() > 1,
             look_again: Instant::now(),
+            telling: vec![],
         };
         std::thread::spawn(|| me.work())
     });
@@ -421,7 +462,11 @@ impl Mcp {
         loop {
             match self.next() {
                 Some(r) => self.answer(r),
-                None if with(|s| s.closed.is_some()) => return,
+                None if with(|s| s.closed.is_some()) => {
+                    // Not sent, those messages would come twice.
+                    self.telling.into_iter().for_each(|t| drop(t.join()));
+                    return;
+                }
                 None => self.look_for_new_tools(),
             }
         }
@@ -445,7 +490,7 @@ impl Mcp {
         s.as_mut()?.queues.get_mut(self.name)?.take()
     }
 
-    fn answer(&self, r: Request) {
+    fn answer(&mut self, r: Request) {
         if self.among && r.opens() {
             return self.take_part(r);
         }
@@ -459,6 +504,7 @@ impl Mcp {
             Ok(a) => {
                 if wanted {
                     say(&a.line);
+                    self.tell_that_it_arrived(&a);
                 }
                 self.keep(&r, &a);
             }
@@ -468,6 +514,29 @@ impl Mcp {
         if let Some(s) = server {
             self.stop(s);
         }
+    }
+
+    /// Once the session has it. What it marked as read is given out again otherwise, and a large one takes up room there.
+    fn tell_that_it_arrived(&mut self, a: &Answer) {
+        let Some(There {
+            far, got: Some(n), ..
+        }) = &a.there
+        else {
+            return;
+        };
+        let (far, n) = (far.clone(), n.clone());
+        let (tx, written) = channel();
+        if !OUT.get().is_some_and(|o| o.send(Out::Done(tx)).is_ok()) {
+            return;
+        }
+        let tell = move || {
+            if written.recv_timeout(limit()).is_ok() {
+                far.got(&n, true);
+            }
+        };
+        self.telling.retain(|t| !t.is_finished());
+        let new = std::thread::Builder::new().spawn(tell);
+        self.telling.extend(new.ok());
     }
 
     /// Its part of `initialize` or `tools/list`. Both need the same from a server, so one server gives both.
@@ -528,7 +597,11 @@ impl Mcp {
             return Err(No::Because(format!("{} gave no list", self.title())));
         };
         self.keep(&r, &a);
-        let list = self.only_allowed(list.clone());
+        // The other Mac has left out by its own list what agents may not see. It can know more tools than this one.
+        let list = match a.there {
+            Some(_) => list.clone(),
+            None => self.only_allowed(list.clone()),
+        };
         Ok((a.hello.unwrap_or_default(), list, a.swaps))
     }
 
@@ -545,7 +618,10 @@ impl Mcp {
 
     /// Starts a server and asks it. The server stays with the caller, who answers the session before it waits for its end.
     fn ask(&self, r: &Request, server: &mut Option<Server>) -> Result<Answer, No> {
-        let s = server.insert(self.start(r)?);
+        let s = match self.start(r)? {
+            Asked::Here(s) => server.insert(s),
+            Asked::There(there, swaps) => return self.ask_there(r, &there, swaps),
+        };
         let who = self.title();
         let not_yet = |what| No::Because(format!("{who} {what}. Nothing was done. Try again."));
         // The most likely reason is its store. The tool says so on standard error, which an agent does not see.
@@ -592,13 +668,8 @@ impl Mcp {
         }
         let ended = || {
             No::Because(format!(
-                "{who} ended during this call. It may have been done. {} before you repeat it.",
-                match self.name {
-                    "floor" => "Look for it with floor_search",
-                    "rulebook" => "Look for it with rulebook_list and rulebook_show",
-                    "drafting-desk" => "Look for it with drafting_read",
-                    _ => "Look for it with review_read",
-                }
+                "{who} ended during this call. It may have been done. {}",
+                self.look()
             ))
         };
         s.send(&r.line);
@@ -611,6 +682,7 @@ impl Mcp {
                             hello,
                             result: m.get_mut("result").map(Value::take),
                             swaps: s.swaps,
+                            there: None,
                         });
                     }
                 }
@@ -624,6 +696,175 @@ impl Mcp {
                 Heard::Line(line, _) => say(&line),
                 Heard::Late | Heard::Ended | Heard::Unwanted => return Err(ended()),
             }
+        }
+    }
+
+    fn look(&self) -> String {
+        let with = match self.name {
+            "floor" => "floor_search",
+            "rulebook" => "rulebook_list and rulebook_show",
+            "drafting-desk" => "drafting_read",
+            _ => "review_read",
+        };
+        format!("Look for it with {with} before you repeat it.")
+    }
+
+    /// Asks the Mac with the records, which starts a server there for a call. It is passed on once there, too.
+    fn ask_there(&self, r: &Request, mac: &Other, swaps: u64) -> Result<Answer, No> {
+        let far = Far::new(&self.home, mac);
+        let there = |got| {
+            let (far, mac) = (far.clone(), mac.id.clone());
+            Some(There { far, mac, got })
+        };
+        let asked: Value = serde_json::from_slice(&r.line).unwrap_or_default();
+        if r.opens() {
+            let list = far.list(r.until()).map_err(|s| No::Because(s.text))?;
+            let mine = &list["agents"][self.name];
+            let said = theirs::hello(&mine["initialize"]).zip(theirs::tools(&mine["tools"]));
+            let Some((mut hello, tools)) = said else {
+                let why = format!("{} on {} gave no list", self.title(), mac.name);
+                return Err(No::Because(why));
+            };
+            let result = if r.method == "initialize" {
+                hello["protocolVersion"] = asked["params"]["protocolVersion"].clone();
+                hello.clone()
+            } else {
+                tools
+            };
+            let line = json!({ "jsonrpc": "2.0", "id": r.id, "result": result });
+            return Ok(Answer {
+                line: line.to_string().into(),
+                hello: Some(hello),
+                result: Some(result),
+                swaps,
+                there: there(None),
+            });
+        }
+        if r.method != "tools/call" {
+            let why = format!("no method {}", r.method);
+            let line = json!({ "jsonrpc": "2.0", "id": r.id, "error": { "code": -32601, "message": why } });
+            return Ok(Answer {
+                line: line.to_string().into(),
+                hello: None,
+                result: None,
+                swaps,
+                there: there(None),
+            });
+        }
+        // As before a server gets it.
+        if self.queue(|q| q.cancelled.is_some()) {
+            return Err(No::Unwanted);
+        }
+        let name = asked["params"]["name"].as_str().unwrap_or_default();
+        let mut arguments = asked["params"]["arguments"].clone();
+        if arguments.is_null() {
+            arguments = json!({});
+        }
+        let files = Files::of_a_tool(name, &mut arguments, &mac.name).map_err(No::Because)?;
+        let (places, export) = (files.places, files.export);
+        let call = Call {
+            number: far::new_number(),
+            made: far::steady(),
+            what: json!({
+                "kind": "tool",
+                "tool": self.name,
+                "command": name,
+                "arguments": arguments,
+                "stdin": null,
+                "from": mac::from(),
+                "files": files.list,
+            }),
+            files: files.contents,
+            start_by: r.until(),
+            tries: Tries::Until(r.until()),
+            waits: false,
+            takes_files: export.is_some(),
+            look: self.look(),
+        };
+        let reads = READS.iter().any(|m| (m.0, m.1) == (self.name, name));
+        let (number, made) = (call.number.clone(), call.made);
+        let (tx, ended) = channel();
+        let other = far.clone();
+        let sends = std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(other.call(&call));
+        });
+        if sends.is_err() {
+            let why = "This Mac has no thread for this call. Nothing was done. Try again.";
+            return Err(No::Because(why.into()));
+        }
+        let nobody_knows = || {
+            let there = &mac.name;
+            let why = format!("There is no answer from {there}. The call may have been done.");
+            No::Because(format!("{why} {}", self.look()))
+        };
+        let mut stopped = false;
+        let end = loop {
+            self.expire();
+            let (cancelled, closed) = (self.queue(|q| q.cancelled), with(|s| s.closed));
+            if cancelled.is_some() && !stopped {
+                stopped = true;
+                let (far, number) = (far.clone(), number.clone());
+                // It can overtake its call, which then never runs.
+                let _ = std::thread::Builder::new().spawn(move || far.stop(&number, made));
+            }
+            // As for a server here: it gets time to finish, and does not hold up later calls for good.
+            let gone = cancelled.or(closed);
+            if gone.is_some_and(|g| g.elapsed() >= limit()) {
+                return Err(nobody_knows());
+            }
+            match ended.recv_timeout(Duration::from_millis(50)) {
+                Ok(end) => break end,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(nobody_knows()),
+            }
+        };
+        let mut left = None;
+        let (out, folder, got) = match end {
+            End::Ran {
+                exit,
+                out,
+                confirm,
+                folder,
+                export: came,
+                ..
+            } => {
+                // A tool that said no has written nothing. Its own words say why.
+                if let Some(place) = export.filter(|_| exit == 0) {
+                    left = place.keep(came, &mac.name).map_err(No::Because)?;
+                }
+                (out, folder, (reads || confirm).then_some(number))
+            }
+            End::Said(s) => return Err(No::Because(s.text)),
+        };
+        // A whole answer of the server there, with the number of the call in place of the session's id.
+        let mut said: Option<Value> = serde_json::from_slice(&out).ok();
+        // First, so that only what is named there gets on, whatever this makes of it. An error can name a file, too.
+        if let (Some(said), Some(folder)) = (&mut said, folder) {
+            for what in ["result", "error"] {
+                if let Some(v) = said.get_mut(what) {
+                    places.put_back_in(&folder, v);
+                }
+            }
+        }
+        if let Some(left) = left {
+            let content = said.as_mut().and_then(|a| a.pointer_mut("/result/content"));
+            if let Some(content) = content.and_then(Value::as_array_mut) {
+                content.push(json!({ "type": "text", "text": left }));
+            }
+        }
+        match said.and_then(|a| theirs::answer(&r.id, &a)) {
+            Some(line) => Ok(Answer {
+                line: line.to_string().into(),
+                hello: None,
+                result: None,
+                swaps,
+                there: there(got),
+            }),
+            None => Err(No::Because(format!(
+                "The answer from {} cannot be read. It may have been done. {}",
+                mac.name,
+                self.look()
+            ))),
         }
     }
 
@@ -658,7 +899,7 @@ impl Mcp {
     }
 
     /// Steps 2 to 5 of the launcher, with a server in place of itself.
-    fn start(&self, r: &Request) -> Result<Server, No> {
+    fn start(&self, r: &Request) -> Result<Asked, No> {
         let because = |why| Err(No::Because(why));
         loop {
             if app(&self.home).is_err() {
@@ -672,7 +913,17 @@ impl Mcp {
                 if lock.try_shared() {
                     // Read under the lock. Before it, the answer could be out of date by now.
                     if let Commands::Run(swaps) = journal::commands(&self.home) {
-                        return self.spawn(r, lock, swaps).map_err(No::Because);
+                        let caller = match mac::role(&self.home, self.name) {
+                            Ok(Role::Normal) => None,
+                            Ok(Role::Records(this)) => Some(this.caller()),
+                            // It looks at a folder of this Mac, and needs no store. Nothing of it is sent.
+                            Ok(Role::Joined(_)) if self.is_for_this_mac(r) => None,
+                            // The lock is let go here. No store is opened on this Mac.
+                            Ok(Role::Joined(there)) => return Ok(Asked::There(there, swaps)),
+                            Err(why) => return because(why),
+                        };
+                        let server = self.spawn(r, lock, swaps, caller);
+                        return server.map(Asked::Here).map_err(No::Because);
                     }
                 }
             } else if r.opens() && self.kept().is_some() {
@@ -689,6 +940,15 @@ impl Mcp {
         }
     }
 
+    /// By this app's own list.
+    fn is_for_this_mac(&self, r: &Request) -> bool {
+        let asked: Value = serde_json::from_slice(&r.line).unwrap_or_default();
+        let name = asked["params"]["name"].as_str().unwrap_or_default();
+        r.method == "tools/call"
+            && name.starts_with(prefix(self.name))
+            && Lists::built_in().is_here(name, &asked["params"]["arguments"])
+    }
+
     fn waited(&self) -> String {
         let why = waited(&self.home);
         match journal::read(&self.home) {
@@ -701,7 +961,13 @@ impl Mcp {
 
     /// **The server alone has the lock from here on.** This process closes its own copy and never unlocks it, so the lock
     /// is free when the server has ended, and not before.
-    fn spawn(&self, r: &Request, lock: Lock, swaps: u64) -> Result<Server, String> {
+    fn spawn(
+        &self,
+        r: &Request,
+        lock: Lock,
+        swaps: u64,
+        caller: Option<String>,
+    ) -> Result<Server, String> {
         let fd = lock.as_fd().as_raw_fd();
         let start = Instant::now();
         loop {
@@ -721,15 +987,18 @@ impl Mcp {
                 .env("MILLRYTE_SWAPS", swaps.to_string())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped());
-            unsafe {
-                c.pre_exec(move || {
-                    libc::fcntl(fd, libc::F_SETFD, 0);
-                    Ok(())
-                });
-            }
+            match &caller {
+                Some(caller) => c.env(CALLER, caller),
+                None => c.env_remove(CALLER),
+            };
             let started = {
                 let _one = STARTS.lock().unwrap();
-                c.spawn()
+                // Not in `pre_exec`: with that, Rust starts a program with `fork`, and in a process with several threads macOS can end
+                // the new one before it has begun.
+                unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+                let started = c.spawn();
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+                started
             };
             match started {
                 Ok(mut child) => {
@@ -842,11 +1111,22 @@ impl Mcp {
         self.home.join("mcp").join(format!("{}.json", self.name))
     }
 
-    /// What the last version answered to `initialize` and to `tools/list`. A damaged file counts as none.
+    /// What the last version answered to `initialize` and to `tools/list`, on the Mac that has the records now. A damaged file counts as
+    /// none, and so does one from any other Mac.
     fn kept(&self) -> Option<(Value, Value)> {
+        // Not asked for this tool: a variable that names its store says nothing about whose words these are.
+        match mac::role(&self.home, OURS).ok()? {
+            Role::Joined(there) => self.kept_from(Some(&there.id)),
+            Role::Normal | Role::Records(_) => self.kept_from(None),
+        }
+    }
+
+    /// `None`: from the tool of this Mac.
+    fn kept_from(&self, mac: Option<&str>) -> Option<(Value, Value)> {
         let mut v: Value = serde_json::from_slice(&std::fs::read(self.file()).ok()?).ok()?;
         let (hello, list) = (v["initialize"].take(), v["tools/list"].take());
-        let good = v["format"] == 1
+        let good = v["format"] == kept_format(mac)
+            && v["mac"] == json!(mac)
             && hello["serverInfo"]["name"].is_string()
             && hello["capabilities"]["tools"].is_object()
             && sound(&list);
@@ -882,8 +1162,13 @@ impl Mcp {
         }
         // The next session may speak another one.
         hello.as_object_mut().map(|h| h.remove("protocolVersion"));
-        if self.kept().as_ref() != Some(&(hello.clone(), list.clone())) {
-            let all = json!({ "format": 1, "initialize": hello, "tools/list": list });
+        let mac = a.there.as_ref().map(|t| t.mac.as_str());
+        if self.kept_from(mac).as_ref() != Some(&(hello.clone(), list.clone())) {
+            let mut all =
+                json!({ "format": kept_format(mac), "initialize": hello, "tools/list": list });
+            if let Some(mac) = mac {
+                all["mac"] = json!(mac);
+            }
             // In a sandbox it cannot be written, and nothing is lost but this.
             let _ = write_whole(&self.file(), all.to_string().as_bytes());
         }
@@ -937,7 +1222,7 @@ impl Server {
 }
 
 /// Whole or not at all: other sessions read it, and may write it at the same moment.
-fn write_whole(at: &Path, text: &[u8]) -> std::io::Result<()> {
+pub fn write_whole(at: &Path, text: &[u8]) -> std::io::Result<()> {
     let folder = at.parent().expect("it is in a folder");
     let mut make = std::fs::DirBuilder::new();
     make.recursive(true).mode(0o700).create(folder)?;

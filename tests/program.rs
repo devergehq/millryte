@@ -9,6 +9,7 @@ mod service;
 use budget::Budget;
 use millryte::config::Config;
 use millryte::control::{ask, Ask};
+use millryte::link::keep;
 use millryte::status::State as Tool;
 use millryte::update::helper::{self, Outcome, Report};
 use millryte::update::jobs::{Found, Job, Jobs};
@@ -227,16 +228,36 @@ struct World {
     table: String,
     /// Free again after everything above has ended.
     _place: Place,
+    /// A program that has a store open.
+    _open: Mutex<Option<rusqlite::Connection>>,
+}
+
+/// What this Mac is to others.
+#[derive(Clone, Copy, PartialEq)]
+enum Joined {
+    No,
+    Yes,
+    /// Its records are still in their place, because a program has one of them open.
+    NotAside,
+    /// DEV-2006. It has not joined, and by this rule of `link/moves.rs` nobody can tell whether it still has its records.
+    Unclear(u8),
 }
 
 impl World {
     /// `words` are the stand-in's, for `floor` in the new version. `kill` is where a program is killed.
     fn new(words: &str, kill: &str) -> World {
-        World::with(words, kill, 0)
+        World::with(words, kill, 0, 0)
     }
 
-    /// The new app takes `slow` milliseconds before it does anything. If it does, every wait is as in a release.
-    fn with(words: &str, kill: &str, slow: u64) -> World {
+    /// The new app takes `slow` milliseconds before it does anything. If it does, every wait is as in a release. A look of the
+    /// helper that finds everything well takes `look` milliseconds longer.
+    fn with(words: &str, kill: &str, slow: u64, look: u64) -> World {
+        World::made(words, kill, slow, look, Joined::No)
+    }
+
+    /// `state`: this Mac may have joined another one, which is not there. Each tool has a folder of its own then.
+    fn made(words: &str, kill: &str, slow: u64, look: u64, state: Joined) -> World {
+        let joined = matches!(state, Joined::Yes | Joined::NotAside);
         let dir = tempfile::Builder::new()
             .prefix("m")
             .tempdir_in(budget::short())
@@ -249,11 +270,15 @@ impl World {
             port,
             dir,
             _place: place,
+            _open: Mutex::default(),
         };
         // Nothing in it belongs to one test only: `~` is the folder of the test.
         let table = |words: &str| {
             let tool = |name: &str, port: u16, words: &str| {
-                let store = format!("~/{name}.db");
+                let store = match joined {
+                    true => format!("~/{name}/{name}.db"),
+                    false => format!("~/{name}.db"),
+                };
                 serde_json::json!({
                     "name": name, "title": name, "port": port, "program": "Helpers/stand-in",
                     "store": { "variable": "STAND_IN_DB", "path": store },
@@ -266,6 +291,18 @@ impl World {
             ];
             serde_json::json!({ "identifier": APP, "home": "~/h", "tools": tools }).to_string()
         };
+        if joined {
+            w.has_joined(state == Joined::NotAside);
+        }
+        if let Joined::Unclear(rule) = state {
+            w.is_unclear(rule);
+        }
+        if state == Joined::NotAside {
+            let c = rusqlite::Connection::open(w.root().join("floor/floor.db")).unwrap();
+            c.query_row("SELECT count(*) FROM notes", [], |_| Ok(()))
+                .unwrap();
+            w._open = Mutex::new(Some(c));
+        }
         let (old, new) = (table("store=1"), table(words));
         known_bundle(&w.place(), "1.2.0", &old);
         known_bundle(&begin::new_app(&w.home()), "1.3.0", &new);
@@ -285,8 +322,10 @@ impl World {
         script("pmset", text, &pmset);
         w.table = old;
         let (user, killed) = (w.root(), w.root().join("killed"));
+        let look = look.to_string();
         let env = [
             ("MILLRYTE_TEST_FAST", "1"),
+            ("MILLRYTE_TEST_SLOW_LOOK", look.as_str()),
             ("MILLRYTE_TEST_KILL", kill),
             ("MILLRYTE_TEST_KILLED", killed.to_str().unwrap()),
             ("MILLRYTE_TEST_PMSET", pmset.to_str().unwrap()),
@@ -312,8 +351,72 @@ impl World {
             ],
         };
         w.jobs.add(&app).unwrap();
-        w.soon("the app runs", S(30), || w.runs() == Some("1.2.0".into()));
+        let up = match state {
+            Joined::No => Tool::Running,
+            Joined::Unclear(_) => Tool::Refused,
+            _ => Tool::Elsewhere,
+        };
+        w.soon("the app runs", S(30), || {
+            w.all_are(up) == Some("1.2.0".into())
+        });
         w
+    }
+
+    /// As a version before this one could leave it: joined, and its own records still in their place. `named`: as after a kill right after
+    /// joining, `mac.json` names a folder for them. With that, a store that is open is found before anything is held.
+    fn has_joined(&self, named: bool) {
+        for tool in ["floor", "rulebook"] {
+            let folder = self.root().join(tool);
+            std::fs::create_dir(&folder).unwrap();
+            let c = rusqlite::Connection::open(folder.join(format!("{tool}.db"))).unwrap();
+            c.execute_batch(
+                "CREATE TABLE notes (text TEXT); INSERT INTO notes VALUES ('mine'); PRAGMA user_version = 1",
+            )
+            .unwrap();
+        }
+        let home = self.home();
+        std::fs::create_dir(&home).unwrap();
+        let (mut b, _) = keep::begin(&home, "Laptop").unwrap();
+        b.role = keep::Role::Joined;
+        // Nobody is there.
+        b.records = Some(
+            serde_json::from_value(serde_json::json!({
+                "id": "ab".repeat(32), "name": "Studio", "host": "localhost", "port": free(),
+            }))
+            .unwrap(),
+        );
+        if named {
+            b.more
+                .insert("old_records".into(), "20261229T101500.000Z".into());
+        }
+        keep::save(&home, &b).unwrap();
+    }
+
+    fn is_unclear(&self, rule: u8) {
+        use std::os::unix::fs::PermissionsExt;
+        for tool in ["floor", "rulebook"] {
+            let c = rusqlite::Connection::open(self.root().join(format!("{tool}.db"))).unwrap();
+            c.execute_batch(
+                "CREATE TABLE notes (text TEXT); INSERT INTO notes VALUES ('mine'); PRAGMA user_version = 1",
+            )
+            .unwrap();
+        }
+        let home = self.home();
+        std::fs::create_dir(&home).unwrap();
+        let (mut b, _) = keep::begin(&home, "Laptop").unwrap();
+        if rule > 1 {
+            let line = serde_json::json!({ "kind": "undone", "move": "1" });
+            b.more.insert("line".into(), line);
+        }
+        keep::save(&home, &b).unwrap();
+        let text = match rule {
+            1 => "{",
+            2 => return,
+            _ => r#"{ "format": 1, "lines": [] }"#,
+        };
+        let at = home.join("moves.json");
+        std::fs::write(&at, text).unwrap();
+        std::fs::set_permissions(at, PermissionsExt::from_mode(0o600)).unwrap();
     }
 
     fn root(&self) -> PathBuf {
@@ -352,8 +455,12 @@ impl World {
 
     /// The version that runs, if all its tools do.
     fn runs(&self) -> Option<String> {
+        self.all_are(Tool::Running)
+    }
+
+    fn all_are(&self, state: Tool) -> Option<String> {
         let s = ask(&self.home(), &Ask::Status).ok()?;
-        let all = s.notice.is_none() && s.tools.iter().all(|t| t.state == Tool::Running);
+        let all = s.notice.is_none() && s.tools.iter().all(|t| t.state == state);
         all.then_some(s.version)
     }
 
@@ -526,6 +633,42 @@ fn a_good_version_stays_and_a_bad_one_is_taken_back_while_an_agent_writes() {
             });
         }
     });
+}
+
+/// Between two looks that are more than a second apart, a tool can crash and be started again. These times are chosen so that a
+/// look always finds it running.
+#[test]
+fn a_version_that_keeps_crashing_is_taken_back_also_when_the_looks_are_slow() {
+    let words = [BAD, "store=1,outside,crash=300"];
+    let all: Vec<_> = [1100, 1600]
+        .into_iter()
+        .flat_map(|look| words.map(|w| (look, w)))
+        .collect();
+    each(PLACES, &all, |&(look, words)| {
+        let w = World::with(words, "", 0, look);
+        let written = w.while_an_agent_writes(|| {
+            w.go();
+            w.soon("a result", S(60), || w.report().is_some());
+            w.soon("it is over", S(60), || over(&w));
+        });
+        let what = format!("{words}, {look} ms");
+        w.is_whole("1.2.0", 1, written, &what);
+        let outcome = w.report().unwrap().outcome;
+        assert_eq!(outcome, Outcome::Bad, "{what}\n{}", w.log());
+    });
+}
+
+/// Two slow looks at the same processes are enough.
+#[test]
+fn a_good_version_stays_also_when_the_looks_are_slow() {
+    let w = World::with(GOOD, "", 0, 1600);
+    let written = w.while_an_agent_writes(|| {
+        w.go();
+        w.soon("a result", S(60), || w.report().is_some());
+        w.soon("it is over", S(60), || over(&w));
+    });
+    w.is_whole("1.3.0", 2, written, "slow looks");
+    assert_eq!(w.report().unwrap().outcome, Outcome::Worked, "{}", w.log());
 }
 
 #[test]
@@ -774,7 +917,7 @@ fn without_a_helper(words: &str, step: &str, lost: Lost) {
 
 #[test]
 fn an_app_that_needs_half_a_minute_to_start_is_not_a_bad_one() {
-    let w = World::with(GOOD, "", 30_000);
+    let w = World::with(GOOD, "", 30_000, 0);
     let begun = Instant::now();
     let written = w.while_an_agent_writes(|| {
         w.go();
@@ -944,6 +1087,7 @@ fn real_tools_go_forward_and_back_and_everything_signed_off_stays() {
             port: free(),
             dir,
             _place: Place::take(),
+            _open: Mutex::default(),
         };
         let (user, root) = (w.root().join("user"), w.root());
         std::fs::create_dir_all(&user).unwrap();
@@ -1192,6 +1336,115 @@ fn a_new_app_that_refuses_to_start_is_taken_back() {
             w.log()
         );
         w.is_whole("1.2.0", 1, written, how);
+    });
+}
+
+/// No tool runs there, so only the app itself can be bad. Whatever comes of it, no store is touched and none is made in the old place.
+#[test]
+fn an_update_of_a_mac_that_has_joined_leaves_its_own_records_alone() {
+    each(PLACES, &[true, false], |&good| {
+        let w = World::made(GOOD, "", 0, 0, Joined::Yes);
+        if !good {
+            let app = begin::new_app(&w.home());
+            std::fs::write(app.join("Contents/Resources/test-refuses"), "1").unwrap();
+            sign(&app);
+        }
+        let archive = || keep::away(&w.home()).unwrap().unwrap().archive;
+        w.soon("a folder is named", S(30), || archive().is_some());
+        let at = w.home().join("old-records").join(archive().unwrap());
+        let about = || std::fs::read_to_string(at.join("about.json")).unwrap_or_default();
+        w.soon("they are set aside", S(30), || {
+            about().contains(r#""finished": true"#)
+        });
+        // It had joined before anything was set aside, and can have been updated since. So leaving makes a backup.
+        assert!(about().contains(r#""millryte": null"#), "{}", about());
+        let stores = || {
+            ["floor", "rulebook"]
+                .map(|t| std::fs::read(at.join(t).join(format!("{t}.db"))).unwrap())
+        };
+        let before = (stores(), about());
+        w.go();
+        w.soon("a result", S(60), || w.report().is_some());
+        let version = if good { "1.3.0" } else { "1.2.0" };
+        w.soon("it is over", S(60), || {
+            let j = journal::read(&w.home());
+            j.is_ok_and(|j| j.state == State::None && j.owner == Owner::App)
+                && w.jobs.find(&helper_job(APP)) == Found::Gone
+                && w.all_are(Tool::Elsewhere).as_deref() == Some(version)
+        });
+        let want = if good { Outcome::Worked } else { Outcome::Bad };
+        assert_eq!(w.report().unwrap().outcome, want, "{}", w.log());
+        assert_eq!((stores(), about()), before);
+        for t in ["floor", "rulebook"] {
+            assert!(!w.root().join(t).join(format!("{t}.db")).exists(), "{t}");
+        }
+        let backups = std::fs::read_dir(w.home().join("backups"));
+        assert_eq!(backups.map_or(0, Iterator::count), 0, "a backup was made");
+        // Or the folder of the test could not be deleted.
+        for t in ["floor", "rulebook"] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(w.root().join(t), PermissionsExt::from_mode(0o700)).unwrap();
+        }
+    });
+}
+
+/// DEV-2128. They are about to be set aside, so no copy of them may be tried, held or backed up: a backup would be put back into a place that
+/// is no store's any more.
+#[test]
+fn an_update_of_a_mac_that_has_joined_looks_at_no_store_that_is_not_aside_yet() {
+    let w = World::made(GOOD, "", 0, 0, Joined::NotAside);
+    let files = || {
+        ["floor", "rulebook"]
+            .map(|t| std::fs::read(w.root().join(t).join(format!("{t}.db"))).unwrap())
+    };
+    let before = files();
+    w.go();
+    w.soon("a result", S(60), || w.report().is_some());
+    w.soon("it is over", S(60), || {
+        let j = journal::read(&w.home());
+        j.is_ok_and(|j| j.state == State::None && j.owner == Owner::App)
+            && w.jobs.find(&helper_job(APP)) == Found::Gone
+            && w.all_are(Tool::Elsewhere).as_deref() == Some("1.3.0")
+    });
+    assert_eq!(w.report().unwrap().outcome, Outcome::Worked, "{}", w.log());
+    assert!(files() == before, "a store in the old place has changed");
+    assert!(!w.home().join("backups").exists(), "a backup was made");
+}
+
+/// DEV-2006. The way out can be in the new version, so the update is made. But the stores may be old ones by now: none is tried, backed up or
+/// put back, also when the update fails.
+#[test]
+fn an_update_of_a_mac_that_cannot_tell_who_has_the_records_leaves_them_alone() {
+    let cases = [(1, true), (1, false), (2, false), (3, false)];
+    each(PLACES, &cases, |&(rule, good)| {
+        let w = World::made(GOOD, "", 0, 0, Joined::Unclear(rule));
+        if !good {
+            let app = begin::new_app(&w.home());
+            std::fs::write(app.join("Contents/Resources/test-refuses"), "1").unwrap();
+            sign(&app);
+        }
+        // With everything that SQLite could put beside them.
+        let all = || {
+            let all = std::fs::read_dir(w.root()).unwrap().map(|e| e.unwrap());
+            let all = all.filter(|e| e.file_name().to_string_lossy().contains(".db"));
+            let all = all.map(|e| (e.file_name(), std::fs::read(e.path()).unwrap()));
+            all.collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = all();
+        assert_eq!(before.len(), 2);
+        w.go();
+        w.soon("a result", S(60), || w.report().is_some());
+        let version = if good { "1.3.0" } else { "1.2.0" };
+        w.soon("it is over", S(60), || {
+            let j = journal::read(&w.home());
+            j.is_ok_and(|j| j.state == State::None && j.owner == Owner::App)
+                && w.jobs.find(&helper_job(APP)) == Found::Gone
+                && w.all_are(Tool::Refused).as_deref() == Some(version)
+        });
+        let want = if good { Outcome::Worked } else { Outcome::Bad };
+        assert_eq!(w.report().unwrap().outcome, want, "{}", w.log());
+        assert!(all() == before, "rule {rule}: a store has changed");
+        assert!(!w.home().join("backups").exists(), "a backup was made");
     });
 }
 

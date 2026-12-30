@@ -1,19 +1,27 @@
 //! The part of Millryte that has no menu: it holds the ports, runs the tools, watches them, and answers the
 //! `millryte` command. How it treats a tool is written in docs/tool-agreement.md; "part 1" and so on point there.
 
+pub mod across;
 pub mod app;
 pub mod commands;
 pub mod config;
 pub mod control;
 pub mod env;
+pub mod fetching;
 pub mod health;
 pub mod hosts;
 pub mod http;
+pub mod link;
 pub mod links;
+pub mod move_lines;
+pub mod moving;
 pub mod offer;
+pub mod old_records;
+pub mod own;
 pub mod place;
 pub mod ports;
 pub mod refuse;
+pub mod role;
 mod say;
 pub mod seal;
 pub mod signals;

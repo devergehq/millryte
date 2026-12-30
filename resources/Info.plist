@@ -20,6 +20,8 @@
 	<string>14.4</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Millryte connects your Macs to each other over your home network.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © 2026 Deverge Consulting Pty Ltd and contributors</string>
 </dict>

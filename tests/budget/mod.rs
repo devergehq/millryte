@@ -12,7 +12,8 @@ const ALL: usize = 30;
 
 /// Where tests put their folders: on the disk that `scripts/test.sh` names, or in TMPDIR, or in /tmp if that is not set.
 ///
-/// macOS allows 103 bytes for the path of a socket. The longest here is `<this>/t/.tmpXXXXXX/app-home/app.sock`.
+/// macOS allows 103 bytes for the path of a socket. The longest here is `<this>/.tmpXXXXXX/.millryte/test-allele.sock`, and `scripts/test.sh`
+/// makes a folder of 64 in the TMPDIR of macOS.
 #[allow(dead_code)]
 pub fn short() -> PathBuf {
     let set = |name| std::env::var_os(name).filter(|v| !v.is_empty());
@@ -20,8 +21,8 @@ pub fn short() -> PathBuf {
     let at = at.map_or("/tmp".into(), PathBuf::from);
     let long = at.as_os_str().len();
     assert!(
-        long <= 72,
-        "{} has {long} bytes, and the sockets of the tests allow 72. Set TMPDIR to a shorter folder.",
+        long <= 65,
+        "{} has {long} bytes, and the sockets of the tests allow 65. Set TMPDIR to a shorter folder.",
         at.display()
     );
     at
@@ -88,6 +89,55 @@ impl Drop for Budget {
     fn drop(&mut self) {
         if !self.files.is_empty() {
             HAS.set(false);
+        }
+    }
+}
+
+/// The homes whose `GoesOn` is gone. A test can fail before its other thread is at the pipe, and then none may be made any more: that
+/// thread would wait for ever, and the test with it.
+#[allow(dead_code)]
+static GONE_ON: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// From here on whoever writes the journal waits, until a `GoesOn` is dropped. For a look at what is so just before that: opening a pipe
+/// to write waits until somebody reads it.
+#[allow(dead_code)]
+pub fn the_journal_waits(home: &std::path::Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let gone_on = GONE_ON.lock().unwrap_or_else(|e| e.into_inner());
+    if gone_on.iter().any(|h| h == home) {
+        return;
+    }
+    let at = home.join("journal.new");
+    let at = std::ffi::CString::new(at.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(at.as_ptr(), 0o600) }, 0);
+}
+
+/// Whether the pipe is there. An ordinary `journal.new` is there for a moment at each write.
+#[allow(dead_code)]
+pub fn the_journal_is_stuck(home: &std::path::Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let at = std::fs::symlink_metadata(home.join("journal.new"));
+    at.is_ok_and(|m| m.file_type().is_fifo())
+}
+
+#[allow(dead_code)]
+pub struct GoesOn<'a>(pub &'a std::path::Path);
+
+impl Drop for GoesOn<'_> {
+    /// Also when a test fails, or that thread would wait for ever. The write that has waited fails, and the next one works.
+    fn drop(&mut self) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut gone_on = GONE_ON.lock().unwrap_or_else(|e| e.into_inner());
+        gone_on.push(self.0.into());
+        // Away first: a pipe must never take the journal's place.
+        let away = self.0.join("journal.pipe");
+        if the_journal_is_stuck(self.0)
+            && std::fs::rename(self.0.join("journal.new"), &away).is_ok()
+        {
+            let mut read = std::fs::File::options();
+            let pipe = read.read(true).custom_flags(libc::O_NONBLOCK).open(&away);
+            // Open for good: closed again, it could be missed by a thread that wakes late.
+            std::mem::forget(pipe);
         }
     }
 }

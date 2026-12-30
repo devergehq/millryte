@@ -1,6 +1,7 @@
 //! What the menu shows and what `millryte status` prints: one value, made in one place, so that the two cannot
 //! say different things.
 
+use crate::link::{words as macs, LinkStatus};
 use crate::update::helper::Told;
 use crate::update::offers::{Look, Offer};
 use crate::update::words::{self, Said};
@@ -30,6 +31,9 @@ pub struct Status {
     /// Not there in an app that does not update itself.
     #[serde(default)]
     pub look: Option<Look>,
+    /// About other Macs. Not there in normal mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<LinkStatus>,
     pub tools: Vec<ToolStatus>,
 }
 
@@ -117,6 +121,8 @@ pub enum State {
     PortTaken,
     /// Its program is not in the app.
     Missing,
+    /// This Mac has joined another one and uses the records there, so the tool does not run here.
+    Elsewhere,
 }
 
 impl State {
@@ -150,6 +156,7 @@ impl Status {
     pub fn needs_attention(&self) -> bool {
         self.notice.as_ref().is_some_and(|n| n.wrong)
             || !self.commands.is_empty()
+            || self.link.as_ref().is_some_and(LinkStatus::needs_attention)
             || self.tools.iter().any(|t| t.needs_attention)
     }
 
@@ -184,6 +191,9 @@ impl Status {
         }
         for c in &self.commands {
             s += &format!("  {c}\n");
+        }
+        for l in self.link.iter().flat_map(macs::lines) {
+            s += &format!("  {l}\n");
         }
         if let Some(o) = &self.offer {
             s += &format!("  {}\n", words::offer(o).0);

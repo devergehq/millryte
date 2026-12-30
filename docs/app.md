@@ -83,7 +83,7 @@ the app, its helper and the tools is in [part 4 of the agreement](tool-agreement
 | Hold, only if a store changes version | Commands wait, the tools stop, the app takes the lock, and looks until nobody has these stores open. 30 seconds in all | Lets everything go, starts the tools again, and names the program that was in the way |
 | Hand over | The helper says that it is ready, the app signs the journal over and quits | As above, and the helper's job is removed |
 | Back up, swap | The helper copies each store that changes, and exchanges the two apps in one step | The old app is started again |
-| Check | The new app and its tools must be healthy for 30 seconds without a break, within two minutes. Time asleep does not count. The tools refuse changes until then | Goes back: the old app, and the backup of each store that changed |
+| Check | The new app and its tools must be healthy for 30 seconds without a break, within two minutes, each with the same process all the time. Time asleep does not count, and a look that fails while the Mac sleeps is taken again, up to four minutes awake in all. The tools refuse changes until then | Goes back: the old app, and the backup of each store that changed |
 | Done | The old app is deleted, and the helper removes itself | It is done again at the next start of the helper |
 
 A crash at any step, of the app, the helper or the Mac, leads on from that step. `tests/program.rs` kills them at each
@@ -129,7 +129,8 @@ one, and loses the helper for good at each one, while an agent writes.
 - In a trial, a new program gets two minutes for its first answer. macOS checks it at its first start, which has taken
   tens of seconds.
 - Before anything is copied, and again before anything is held, the disk must have room for twice the copies and 100 MB.
-- The copies and the backups can be read by the user only. The last five backups are kept, in `~/.millryte/backups`.
+- The copies and the backups can be read by the user only. The last five backups are kept, in `~/.millryte/backups`. One from leaving
+  another Mac also stays until each tool in it has run: see "Old records".
 - A trial's tools are not among the app's tools, so the menu and `millryte status` cannot show one. If what such a tool says
   holds an address, it is left out.
 - A wrong answer counts once it has lasted 10 seconds. A tool may answer before its store is open.
@@ -193,10 +194,55 @@ the link to the app, and notices a command that was replaced. Nothing puts the c
 - One start costs about 2 ms more. A new launcher file costs more than 100 ms once, because macOS checks it at its first
   start. So the app writes it only when it has changed.
 
+**On a Mac that has joined another one** it sends the command there and shows the answer as if it had run here. The rules are in
+[the agreement between two Macs](mac-agreement.md). On every other Mac all that is new is one look for `mac.json`.
+
+| In `src/bin/launcher/` | What |
+|---|---|
+| `mac.rs` | What this Mac is to others, and who calls |
+| `joined.rs` | One command: from its words to its exit code. Also `millryte call <number>` |
+| `words.rs` | Takes the words apart by the fixed list. It decides nothing |
+| `files.rs` | Reads the files that the list marks, before anything is sent, and puts the agent's paths back into the outputs |
+| `export.rs` | Writes on this Mac the folder that an export has written on the other one, whole or not at all |
+| `figures.rs` | Which pictures an agent tool may send. Drafting Desk has the same rule, and both are tested with `tests/figures/cases.json` |
+| `far.rs` | One call, sent once, with its files. After a break it asks for the number |
+
+- The words are read by the list that the other Mac sent the last time, in `~/.millryte/mcp/commands.json`, or by that of this app. Only if a command is not in it, or is
+  refused there, is the list asked for, and the command tried once more. A refusal means that nothing was done.
+- After Ctrl-C it says that the command may go on over there, if it was sent and does not wait for anything.
+- If the app hangs after it has taken a call, that looks the same as a command that runs long, and the launcher waits on.
+- It takes in `asks.rs`, `list.rs`, `socket.rs` and `speaks.rs` of the library as files, too, so that each rule is written once. By `asks.rs` it refuses a
+  call that is too long, leaves out a name that the other Mac would refuse, and looks at the names in an export.
+- `tests/far.rs` has both Macs in two folders, and a link between them that breaks where a test wants it to. `tests/across.rs` has two whole apps
+  and the real link, and kills an app at each step.
+
+**What the app does for it** is in `src/across/`. `wired.rs` gives it to the link, and on a Mac without `mac.json` it makes no file, no socket and no thread.
+
+| When | What |
+|---|---|
+| This Mac keeps records, and another one is on its list or connects | It opens `calls.db`, ends what an app before it has left waiting, and answers |
+| This Mac has joined another one | It answers its own agents at `calls.sock`, and passes on what they say |
+| This Mac is about to join another one | No call runs any more, also none that an app before this one had started and that went on when that one was killed. If one goes on after five seconds, it does not join. Nothing is removed |
+| `mac.json` says that this Mac has the records | `sessions.sock` is there, also when no other Mac is approved any more, and goes with the role. It needs `notices.db` |
+| The new role is in `mac.json` | The kept answers are removed, now and at each start, until it has worked. The numbers of the calls stay |
+| The app ends | No new call is taken. What waits is ended, and the others get five seconds. Their answers go out, for a second at most, and only then the connections are closed. The tools stop at the same time |
+
+**What one approved Mac can make this one hold** is limited in `serve.rs`, also for a Mac that keeps to no agreement: 512 streams, each
+with a line of 64 KB, 8 of them with one of 1 MB, 32 MB for calls once they are read, and 64 KB of an answer for each stream. A call is
+weighed before anything is made of it, and one that cannot be weighed is refused. An answer is in `calls.db` in pieces of that size, from the
+moment it is said, and is never here as a whole: of each output of a command that runs only the last piece is. `tests/memory.rs` measures it.
+
+Files go from the stream straight to the disk, into the folder of their call: 64 MB for a call and 512 MB for a Mac, taken before the first byte
+is read. `folder.rs` makes the folder, and deletes it when the tool has ended.
+
+This comes on top. The link holds up to 64 MB for each connection that has arrived and that nobody has read yet (`UNREAD_IN_ALL` in
+`src/link/net.rs`), and about 10 MB that is sent and not confirmed yet, which is what `quinn` allows by itself. A Mac has one connection: a
+new one closes the one before.
+
 ### An agent's connection
 
 `src/bin/launcher/mcp.rs` is what `floor mcp` and `rulebook mcp` start: a process that stays with an agent's session, and
-starts the tool in the app anew for each request. See [part 4 of the agreement](tool-agreement.md#the-mcp-process).
+starts the tool in the app anew for each request. On a joined Mac it sends the request to the other one: `ask_there`. See [part 4 of the agreement](tool-agreement.md#the-mcp-process).
 
 What Claude Code did in headless sessions (2.1.357), which decided the design:
 
@@ -217,6 +263,203 @@ What Claude Code did in headless sessions (2.1.357), which decided the design:
 of a test copy. After a change to a drawing, `scripts/draw-icons.sh` makes the `.icns` files, which are in the repository so
 that a build needs no other tool.
 
+## Other Macs
+
+In `src/link/`. One Mac can hold the records, and others join it. **A Mac that never joins another and lets none in opens nothing on the
+network and writes no file for this**, and `millryte status` says nothing about it. Tests show both.
+Its menu has one entry more, "Other Macs", to begin.
+
+| What | How |
+|---|---|
+| The link | QUIC with the library `quinn`: encrypted with TLS 1.3, and each end proves its Ed25519 key. There are no certificates. It goes straight from Mac to Mac, and no server outside is asked for anything. IPv4, and it lets in only addresses of the home network. A connection stays with the address that it was made from, and a Mac with two addresses in one network answers from the one that was asked (`src/link/asked.rs`) |
+| The port | 47341, for UDP. A test copy takes another, from `MILLRYTE_LINK_PORT` |
+| When it listens | While the user lets a Mac join, which ends after 10 minutes, and as long as one is approved. At most 64 connections that nobody has approved can be open, and 16 of them from one address |
+| Finding the other Mac | By its name on the network, such as `studio.local`, through macOS, which asks only the home network and no DNS server, and at the address where it was last. **The key decides, not the name**: another Mac with the same name is not connected to |
+| After sleep | It drops the old connection and connects again at once. Otherwise after 1 second, then 2, 4 and so on, up to 30 |
+
+### Joining
+
+1. On the Mac with the records, the user lets another Mac join. On the other, the user enters its name. **If that Mac is not found or
+   does not answer, this one tries again for 2 minutes**, and the menu says why that can be: the first look makes macOS ask the user about
+   the local network. Until the answer, macOS can say nothing, or say no already, and it can hold back the search or the connection. After a yes, joining goes on by itself.
+2. The joining Mac asks for the other's key over TCP, at the same port. This part is not protected. Another key leads to another number, so step 4 finds it.
+3. Both Macs work out six digits from both keys and one random value of each: the numeric comparison of Bluetooth's Secure Simple
+   Pairing (Core Specification, Vol 2, Part H, 7.2.1). The joining Mac commits to its value before it sees the other one.
+4. **Both users say yes**: one that the numbers are the same, the other to approve. Only then is the Mac on the list.
+
+- **Somebody in the middle has one guess in a million for each attempt, and there are ten.** An attempt counts before this Mac sends
+  its value. Otherwise somebody could begin again until the number suits, and hang up before anything is on the screen. At the eleventh,
+  the Mac stops letting others join, and says so.
+- What the other Mac calls itself is shown in letters only until it is approved, and the joining Mac shows the name that its user typed.
+- Whoever was refused cannot ask again until the user lets Macs join anew. At most three can ask at once, each with a number of its
+  own, and a click answers the one question that it was made for.
+- One that is called like an approved Mac is pointed out. The names are compared as they look on the screen. If both are approved, the
+  list shows the first eight characters of the key behind each of the two names.
+- **Outside those minutes an unknown key gets nothing**, not even a question on the screen.
+- Nothing but the menu can change any of this. The app's socket and `millryte` only show it.
+- **An approved Mac may not sign off until the user allows it**, under Other Macs and its name. That asks first, and is for the one entry that was
+  clicked: joined again, the Mac has a new one, and may not. It counts once it is saved. "Stop Letting It Sign Off" asks nothing and counts at once.
+  If that cannot be saved, the app keeps trying and says so. The right stays over restarts and updates, and goes when the Mac leaves, is removed or joins again.
+- **A click that lets a Mac in or takes one away opens a window first**, which keeps the number it was opened for. The rows of an open menu
+  change each second, so a click there could be meant for another Mac. If the request is over by the time of the answer, the window says so.
+  If the other Mac was approved just before a "no", it says that instead, and where to take it off the list.
+
+- **A join that comes to nothing after the approval leaves no entry on the other Mac.** The joining Mac says so when it closes the connection,
+  and the other one waits 120 seconds for that. The joining Mac gives itself 100 until its new role is written: 7 of them for calls of other
+  Macs on it to end, and the rest to stop the tools and to count its own records. After that it does not join, and says why.
+- **Only that word removes the entry, and only the one of this approval.** After a lost connection the other Mac cannot know what came of it. A
+  Mac that joined and was taken off the list would be locked out.
+- **So an entry can be left** for a Mac that has not joined: the app was killed between the approval and the new role, or the network was gone
+  when it wanted to say so. That Mac goes on with its own records and does not connect. The user can remove the entry, or join again:
+  that works as the first time, with a number and both yeses, and the new entry takes the place of the old one, because the key is the same.
+- **A Mac that others have joined cannot join one itself.** Its records are the ones that they use.
+
+What the menu shows is in `src/bin/app/macs.rs`, and its texts are in `src/link/words.rs`, which `millryte status` uses, too. For pictures of every
+state, without showing anything on the screen:
+
+```
+MILLRYTE_PICTURES=<folder> cargo test --bin millryte-app -- --ignored pictures
+```
+
+### Removing
+
+The Mac goes off the list, and its open connection ends, in one step. If the list cannot be written, it is cut off all the same. The app then
+keeps trying to write it, and says that the Mac would be back after a restart until that is done.
+
+The removed Mac hears it, also later when it comes back. **But if it was the only one and away at that moment, it cannot hear it**, because
+nothing listens any more. So "Cannot reach" names both reasons, and the user can join again from there.
+
+### Changing the role
+
+**A tool learns from its start line which Mac it is on.** The app reads `mac.json` anew just before each start, and keeps no id from earlier. If
+the file is wrong, or its id does not belong to this Mac's key, no tool starts, and the menu says why. An error that can pass, such as too many
+open files, is tried again like any start that failed. In normal mode the start line says nothing about it.
+
+`role::change` in `src/role.rs` holds everything still while the file is written:
+
+| Step | What is on the disk | If the app is killed here |
+|---|---|---|
+| Commands wait, and `swaps` goes up | The journal says `holding`, without the id of an update | The next start clears the journal. `mac.json` is as before |
+| All four tools stop, and the lock is held alone | The same | The same |
+| `mac.json` is written | The new one | The next start clears the journal, and the tools start with the new one |
+| The tools are let go. Then the journal is cleared, and commands go on | Nothing is left | Nothing to do |
+
+- **An update and a change of the role never happen at once.** Whichever is first in the journal goes on, and the other one is refused. An update that is only being tried counts.
+- **The tools are let go before the journal is clear**, here and when an update is called off. After it, whoever comes next can hold them, and would lose them again.
+- Whoever has to try again to clear the journal clears only what it has begun itself.
+- If a tool does not stop in 15 seconds, or a command runs for 30 seconds more, nothing is changed and the menu says why.
+- The link goes on meanwhile. Until the file is written, both users can still say no.
+
+**The first Mac that is approved** is such a change, because `mac.json` begins to be there with it. The next ones are only added to the list,
+and no tool stops. **A list that was copied from another Mac** gets its new id before the first tool starts. If that fails, as on a full
+disk, no tool starts: a row with another Mac's id would keep it for ever.
+
+`take_role` in `src/link/mod.rs` changes the role for joining and for leaving. It runs inside the same hold (`role::held`), and this Mac's own records
+are moved in it: see "Old records".
+
+**"Removed" comes only from the other Mac's own word**, on a connection where its key was checked, and only a Mac that knows its list says it.
+After quitting, a crash, a lost connection or an unknown reason, the joined Mac stays joined and tries again.
+
+**While something is saved, the state of the link stays locked**, so that checking and writing are one step. What the menu shows does not wait
+for that: it is what was so when saving began. A click waits, and so does another Mac that connects at that moment. On a very busy disk
+that can be seconds. A call of another Mac is written down without that lock, so only removing a Mac waits for it.
+
+### Old records
+
+A Mac that joins another one uses the records there. **Its own are set aside, untouched, and come back when it leaves.** No tool runs on it
+meanwhile: the menu says "Uses the records on Studio", and at a tool's port Millryte itself shows the pages of that Mac (`src/across/front.rs`).
+
+They are in `~/.millryte/old-records/<time>/`, a folder for each tool, with everything that was in it. `about.json` beside them has how many rows
+each table had, and the size and checksum of each store. `mac.json` names the folder.
+
+| Step of joining | If the app is killed here |
+|---|---|
+| All is held still, no program has a store open, and each store is counted. An empty small folder is made for each tool | This Mac has not joined. The next start clears up |
+| **`mac.json` says `joined`, and names the folder** | The next start does the rest |
+| Each tool's folder is exchanged with the small one, in one step of the disk | The next start does the rest |
+| `about.json` says that it is finished | Nothing to do |
+
+Leaving goes the other way round: the folders come back first, and then `mac.json` says `records`. **A stop in between means that this Mac is
+still joined**, so the next start sets aside again what had come back, and the user can leave once more. If leaving stops halfway without a
+stop of the app, the menu says so, and the app sets the rest aside again at once.
+
+Before this Mac leaves, the question says from which day its own records are, by this Mac's clock. It names no day if
+`about.json` does not say, if that day cannot be, if the records changed after they were counted, or if not all are set aside.
+
+**If Millryte has changed since the records were set aside, it backs them up before the first folder comes back**, because each tool may
+bring its store up to date at its next start. `about.json` says which version set them aside. If it does not say, they are backed up, too.
+
+- The backup is `~/.millryte/backups/<time>-before-leaving-<name of the folder>`, with a file for each tool that has a store. It is made from
+  clones, so the records stay as they are, byte for byte.
+- **Without a backup, this Mac does not leave.** Nothing has been moved then, and the text says why and what to do: make room on the disk, or
+  replace the folder of a tool whose store is damaged. The whole folder, because a `-wal` file that stays beside another store spoils it.
+- Leaving again, after a stop or an error, replaces the backup of the same folder.
+- `<tool>.not-started` beside a copy means that the tool has not run with these records yet. It goes when the tool is healthy for the first
+  time, but not while a new version is being checked, which can still be taken back. Until then the backup is not deleted, and if the tool does not start, the menu and `millryte status` say where it is.
+
+To put a backup back, choose Stop in the menu if the tool still runs, and then:
+`rm -f <the store>-wal <the store>-shm <the store>-journal`, `cp <the backup> <the store>`. Do this only once a version of Millryte is
+installed that can bring the store up to date, or the tool fails in the same way. Then start the tool from the menu.
+
+- **What stays in the old place can only be read**, and has a note that says where the records are. So a tool that is started by hand makes no
+  new store there.
+- **Before joining, this is refused and named:** a store that is damaged, one that a program has open, one in a place that a variable names
+  (also one that only the login shell sets), and one on another disk.
+- **After joining, nothing is refused.** If a program has a store open at the next start, this Mac stays joined and works. The menu names the
+  program, and the app tries again every 30 seconds. It ends no program.
+- **If a store was changed between counting and moving**, it is kept as it is, and the menu and `about.json` say so.
+- New records in the old place are never moved or deleted. Leaving is refused, and names them.
+- **An update on a joined Mac touches no store** and makes no copy of one. A store that was set aside is brought up to date by its tool, at the
+  first start after leaving, and is backed up before that.
+- **A tool starts on what `mac.json` says at that moment**, read once for the role and the id. If it cannot be read, no tool starts.
+- **If `mac.json` is lost while this Mac is joined**, the next start takes it for a Mac that never joined one. Then no tool starts whose place
+  still has the small folder, and the menu says where its records are. To use them, for example for the Floor:
+  `chmod u+w <the small folder>`, `rm -r <the small folder>`, and `mv <the records> <the place of the small folder>`.
+  For a tool that had no records, the first two are enough. The Finder may refuse, because the small folder can only be read.
+  **Not if the menu says that the records have moved to another Mac**, or that Millryte cannot tell. Those here are then old, or may be. With
+  them in their place, two Macs would have records.
+- `~/.millryte/calls.db` stays where it is. It is about this Mac, not about its records.
+- The folder is deleted when this Mac has left and nothing but the small folders is in it. One with records in it is never deleted.
+
+**When records move to another Mac**, the last line of `moves.json` says who has them, and `mac.json` follows. `src/link/moves.rs` reads it. Nothing
+starts a move yet. This is what the app does already when it finds such a file:
+
+| What it finds | What it does |
+|---|---|
+| The two files do not fit together, or `moves.json` cannot be read | No tool starts, no page opens and there is no link. The menu says why. **Commands and agents look only at `mac.json`, so they can go on** |
+| A move that is not over | Joining, leaving and approving another Mac are refused, and so is an update. Calls are refused with `moving`. Nothing is set aside, and no answer is removed |
+| The records have moved away | "Leave" is refused, because the records that are still here are old. The mark in `about.json` says the same, also after a new key |
+| A joined Mac has lost its key in the middle of a move | Joining again, leaving and setting aside are refused: its folders can be half moved |
+
+- **An update is made also where the two files do not fit together**, because the newer version may know more. It tries, backs up and puts back
+  no store then.
+- **A key that cannot be read is not a missing one.** With a missing one, or one of another Mac, the old lines give this Mac nothing. With one
+  that cannot be read nothing is given out, and nothing is changed.
+
+`src/own.rs` has the order of the steps, and `src/old_records.rs` moves the folders.
+
+### What is kept
+
+All in `~/.millryte`, for this user only (0600):
+
+| File | What |
+|---|---|
+| `mac.json` | The role of this Mac, its id and name, the approved Macs, or the one it has joined. An id is always 64 lower-case hexadecimal digits. The name follows the one in System Settings, at each start and each time a Mac may join. It is first written when a Mac is approved or this one joins another, and never deleted. One that cannot be read means that nothing listens and nothing connects |
+| `mac.key` | This Mac's key, with the id of its hardware |
+| `moves.json` | Each step of a move of the records from or to this Mac. There is none on a Mac whose records have never moved. No version writes it yet |
+| `notices.db` | Which notices this Mac's Allele was given, so that none is typed twice, and which sessions it has named |
+
+**If the menu says that Millryte cannot use its file `notices.db`**, also after it has worked for a while, look at the reason in `app.log`. A full disk, missing rights and a file of a
+newer version go away without it, and then it works again by itself. Only if the reason is that the file is malformed or not a database: quit
+Millryte, move `notices.db`, `notices.db-wal` and `notices.db-shm` into another folder, keep them, and open Millryte again. **The price:** a
+notice whose answer was lost just before can be typed a second time, and a session whose workspace is closed at that moment counts as ended
+until Allele names it again. Millryte never does this by itself.
+
+If the hardware is another, such as after moving to a new Mac, the key is not used: the new Mac gets its own, and approves nobody. **This is
+against a copy made by accident. It does not stop an attacker** who can read the files of this user: they can change the id as well.
+The key is not in the keychain: a program that can read these files can already change the tools' data and the list itself, so it
+would add little, and macOS asks questions about it when an app is signed in another way.
+
 ## Opening a tool signed in
 
 A click on a running tool asks it for a one-time link, and the app opens that through macOS. `src/links.rs` is the app's half
@@ -224,6 +467,8 @@ of [part 7 of the agreement](tool-agreement.md#7-the-sign-in-link).
 
 - **Only the menu can ask.** The `millryte` command and the app's socket have no way to, and no log, status or error holds a
   link.
+- **On a joined Mac** the click goes to the Mac with the records, whose tool makes the link, and only what stands after its `#` comes back:
+  [part 1 of the agreement between two Macs](mac-agreement.md#1-a-call-and-its-answer). A note about a click ends when this Mac leaves or joins another one.
 - **One page for each click.** A second click takes the place of the first, and a second link for one click is ignored.
 - **No link within 10 seconds:** the plain page is opened, and the menu says "Opened without signing in. Click again to retry"
   under the tool until a link works.
@@ -318,6 +563,8 @@ scripts/check-release.sh
 scripts/check-waits.sh
 cargo test --test links -- --ignored --test-threads 4
 cargo test --test full -- --ignored
+cargo test --test far a_full_disk -- --ignored
+DRAFTING_DESK=<a build of it> cargo test --test far a_real_drafting_desk -- --ignored
 scripts/check-launchd.sh
 ```
 
@@ -337,8 +584,13 @@ looks for scripts and tests that mount in another way.
 
 **On GitHub, the same tests are divided over three Macs** by `scripts/test-part.sh`, because most of their time is waiting. In each part one
 file runs after the other. A new file or test is in the part "rest" by itself. If that part gets too slow, name the file in another one, at
-the top of the script. A name that is gone stops the run. A fourth Mac checks the release scripts, and the lint runs on Linux. All our repositories share the few
-Macs that GitHub gives us, so a fifth would mostly wait. There is no cache: it would save about ten seconds in a build of 40.
+the top of the script. A name that is gone stops the run. A test program that takes more than ten minutes is ended, and the log names the
+tests that had not ended by then. One that runs no test fails, unless the script names it as one that has none. A
+fourth Mac checks the release scripts, and the lint runs on Linux. All our repositories share the few Macs that GitHub gives us, so a fifth
+would mostly wait. There is no cache: it would save about ten seconds in a build of 40.
+If a program ends without a result, the script names the signal or the exit code and the tests without an answer. On GitHub it also shows what
+macOS wrote about the crash (`scripts/crash.pl`): the reason and the functions, never the whole report, which names the computer. On your own Mac
+only with `CRASH_REPORT=1`.
 
 While you work, `scripts/test.sh --changed` runs only what your changes can affect, and says what it left out.
 
@@ -528,13 +780,19 @@ four programs of the release. It needs no certificate, and never opens a store o
 ```
 SIGN_ID=- scripts/bundle-mac.sh --release <folder>
 scripts/real-tools.sh <folder>/Millryte.app <new folder>
-MILLRYTE_TEST_REAL=<new folder> cargo test --test program --test mcp --test hosts -- --ignored --nocapture real_tools
+MILLRYTE_TEST_REAL=<new folder> cargo test --no-fail-fast --lib --test program --test mcp --test hosts -- --ignored --nocapture real_tools
 ```
 
 The part in `--test hosts` gives each of the four a custom host. Both addresses then have to work, and no other.
 
 The part in `--test mcp` compares what the MCP servers of the four offer with `resources/agent-tools.txt`: each tool, and each
 argument, also inside others, and the values of one that takes only certain ones. If it finds a new one, the maintainer decides whether agents get it, and only then it goes on the list.
+
+The part in `--lib` compares the commands of the four, by their `--help`, with `resources/mac-commands.txt`. A new command or argument
+fails it until it is on that list, or left off by name in the test. So does an argument whose value `--help` calls a path, such as `<PATH>` or `<BODY_FILE>`, until it has a mark for files. **It does not see what a tool
+hides from its `--help`.** Such a command is refused, because it is not on the list. The part also compares what the agent tools say of their arguments with the check: an object, a list or a plain value. And it gives each tool a `MILLRYTE_CALLER` that cannot be read, which the
+tool has to refuse. **The list must not be given out with a tool
+that does not.**
 
 All four go to a newer version whose stores have a higher number, once to stay there, and once to be taken back because another
 tool crashes. Meanwhile an agent writes to all four through the launcher. The stores are made up, and hold confirmed designs, an
@@ -565,3 +823,6 @@ The tests in `together::` are about `millryte mcp`, which a launcher up to 0.13.
 ## Not built yet
 
 Putting the commands on PATH.
+
+Using the tools of another Mac, as [mac-agreement.md](mac-agreement.md) describes it. What passes calls on and answers them is in `src/across/`, and the
+link carries it. The Mac with the records gives out the tools' pages to read (`pages.rs`) and makes changes on them (`change.rs`), and a joined Mac shows them at the usual addresses (`front.rs`). A click in its menu opens them signed in (`sign_in.rs`). Notices and the states of sessions go through `sessions.rs`, `allele.rs` and `notices.rs`: `waker.rs` has `sessions.sock` there while this Mac has the records, and a test copy asks a stand-in for Allele in its own folder. A trial between two Macs is still to come.

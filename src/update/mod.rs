@@ -172,8 +172,8 @@ pub fn try_again(home: &Path, version: &str) -> std::io::Result<()> {
 }
 
 /// Clear the journal, however long that takes: while it says `holding`, commands wait.
-fn clear(pen: &Pen) {
-    while let Err(e) = pen.clear() {
+pub(crate) fn clear(pen: &Pen) {
+    while let Err(e) = pen.clear_mine() {
         // It belongs to the helper now, or cannot be read. Then it is not ours to clear.
         if matches!(
             e.kind(),
@@ -358,7 +358,7 @@ pub fn ended(home: &Path) {
     if !journal::read(home).is_ok_and(|j| j.owner == Owner::App) {
         return;
     }
-    // macOS gives the app 15 seconds in all, and stopping the tools can take 7.
+    // macOS gives the app 15 seconds in all, and what comes before can take 9: the calls of other Macs, and the second above.
     if let Err(e) = store::remove(&trial::folder(home), Duration::from_secs(3)) {
         crate::tell!("millryte: the copies of a trial could not be deleted: {e}");
     }

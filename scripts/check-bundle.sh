@@ -30,6 +30,7 @@ built_in() { perl -0777 -e 'local (@ARGV) = @ARGV; my ($t, $p) = map { open my $
 that "that table is built into the app" built_in "$DIR/out/Millryte.app/Contents/MacOS/Millryte"
 that "and into the command" built_in "$DIR/out/Millryte.app/Contents/Helpers/millryte"
 that "the list of tools for agents is in it" cmp -s "$ROOT/resources/agent-tools.txt" "$DIR/out/Millryte.app/Contents/Resources/agent-tools.txt"
+that "and the list of commands for other Macs" cmp -s "$ROOT/resources/mac-commands.txt" "$DIR/out/Millryte.app/Contents/Resources/mac-commands.txt"
 L="$DIR/out/Millryte.app/Contents/Helpers/launcher"
 SAYS="$(codesign -dv "$L" 2>&1)"
 that "the launcher has an identifier of its own" grep -q "^Identifier=au.com.deverge.millryte.launcher$" <<<"$SAYS"
@@ -64,14 +65,16 @@ SAYS="$("$DIR/test/Millryte.app/Contents/MacOS/Millryte" --draw-windows "$DIR/pi
 that "and its windows find the icon in the bundle" grep -q "^icon: yes$" <<<"$SAYS"
 # The hooks for tests can shorten the updater's limits and replace launchctl.
 hooks() { LC_ALL=C grep -aq "$1" "$DIR/out/Millryte.app/Contents/MacOS/Millryte"; }
-that "a debug build has the hooks for tests, so the next check can fail" eval 'hooks MILLRYTE_TEST_FAST && hooks test-github && hooks test-click'
+that "a debug build has the hooks for tests, so the next check can fail" eval 'hooks MILLRYTE_TEST_FAST && hooks test-github && hooks test-click && hooks "the click in"'
+that "the app for tests can be brought a sign-in link by hand, under this name" grep -q '"MILLRYTE_TEST_LINKS"' "$ROOT/src/bin/headless.rs"
+that "and this one cannot" eval '! hooks MILLRYTE_TEST_LINKS'
 updates() { test "$("$DIR/out/Millryte.app/Contents/MacOS/Millryte" --updates-itself)" = "$1"; }
 that "an app never updates itself unless that was asked for" updates false
 that "UPDATES=1 is refused: only --release makes one that updates itself" eval '! UPDATES=1 bundle && grep -q "UPDATES is no longer used" "$DIR/said"'
 that "programs from a folder are never signed as a release" eval '! SIGN_ID="Developer ID Application" bundle && grep -q "is not signed as one" "$DIR/said"'
 that "a release build of one's own is made" eval 'PROFILE=release bundle'
 that "and does not update itself, whatever the environment says" eval 'MILLRYTE_UPDATES=1 PROFILE=release bundle && updates false'
-that "and has no hooks for tests" eval '! hooks MILLRYTE_TEST && ! hooks test-github && ! hooks test-click'
+that "and has no hooks for tests" eval '! hooks MILLRYTE_TEST && ! hooks test-github && ! hooks test-click && ! hooks "the click in"'
 
 printf '#!/bin/sh\necho floor 98.7.6\n' > "$DIR/tools/floor"; chmod +x "$DIR/tools/floor"
 that "a bundle with another version of a tool is made" bundle

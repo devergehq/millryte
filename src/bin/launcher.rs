@@ -2,23 +2,53 @@
 //! is in the app now, and keeps it out of an update's way until then. See "The launcher" in docs/tool-agreement.md.
 //!
 //! It lives outside the app, so it may be one version older or newer than the app. It starts with every command, so it
-//! takes in only the two files it needs, and neither SQLite nor AppKit.
+//! takes in only the few files it needs, and neither SQLite nor AppKit.
 //!
 //! Behind `millryte` it is an agent's connection to all of them, or becomes the app's own command.
+//!
+//! On a Mac that has joined another one it sends the command there: `launcher/joined.rs`, and docs/mac-agreement.md. On every other Mac all
+//! that is new is one look for `mac.json`.
 
+#[path = "../across/asks.rs"]
+mod asks;
+#[path = "launcher/export.rs"]
+mod export;
+#[path = "launcher/far.rs"]
+mod far;
+#[path = "launcher/figures.rs"]
+mod figures;
+#[path = "launcher/files.rs"]
+mod files;
+#[path = "launcher/joined.rs"]
+mod joined;
 #[allow(dead_code)]
 #[path = "../update/journal.rs"]
 mod journal;
 #[allow(dead_code)]
+#[path = "../across/list.rs"]
+mod list;
+#[allow(dead_code)]
 #[path = "../update/lock.rs"]
 mod lock;
+#[path = "launcher/mac.rs"]
+mod mac;
 #[path = "launcher/mcp.rs"]
 mod mcp;
 #[path = "../say.rs"]
 mod say;
+#[path = "../across/socket.rs"]
+mod socket;
+#[allow(dead_code)]
+#[path = "../link/speaks.rs"]
+mod speaks;
+#[path = "launcher/theirs.rs"]
+mod theirs;
+#[path = "launcher/words.rs"]
+mod words;
 
 use journal::Commands;
 use lock::Lock;
+use mac::Role;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{Error, ErrorKind, IsTerminal};
@@ -32,6 +62,9 @@ const TOOLS: [&str; 4] = ["drafting-desk", "review-desk", "floor", "rulebook"];
 /// The app's own command, and the connection to every tool. No tool itself.
 const OURS: &str = "millryte";
 
+/// Who calls, for a tool on the Mac with the records: part 2 of docs/mac-agreement.md.
+const CALLER: &str = "MILLRYTE_CALLER";
+
 const WRONG_USE: i32 = 64;
 const NO_APP: i32 = 69;
 const TRY_AGAIN: i32 = 75;
@@ -42,6 +75,7 @@ fn fail(name: &str, code: i32, why: &str) -> ! {
 }
 
 fn main() {
+    let start = Instant::now();
     let home = home();
     // Before any file is opened, or one could land on a stale number and match.
     let handed = lock::handed_on(&home).then(|| {
@@ -54,17 +88,42 @@ fn main() {
         drop(handed);
         mcp::serve(name, home)
     }
+    let asks = name == OURS && std::env::args_os().nth(1).is_some_and(|a| a == "call");
     // Then there is no update either, and nothing to wait for.
     if app(&home).is_err() {
-        fail(name, NO_APP, &never_opened(&home))
+        let mut why = never_opened(&home);
+        if asks {
+            // That would be heard about the call, which can have been done.
+            why = why.replace(" Nothing was done.", "");
+        }
+        fail(name, NO_APP, &why)
     }
     if name == OURS {
         // It opens no store, and `millryte status` is what one asks during an update.
         drop(handed);
+        if asks {
+            if let Ok(Role::Joined(there)) = mac::role(&home, name) {
+                joined::look_up(&home, &there)
+            }
+        }
         become_it(name, &home, None)
     }
-    let held = wait(name, &home, handed);
-    become_it(name, &home, Some(held))
+    let (lock, swaps, handed) = wait(name, &home, handed);
+    // Under the lock: the role changes only while nobody has it.
+    match mac::role(&home, name) {
+        // One that was handed the lock was started by a tool, which says for whom.
+        Ok(Role::Normal) if handed => {}
+        Ok(Role::Normal) => std::env::remove_var(CALLER),
+        Ok(Role::Records(_)) if handed && std::env::var_os(CALLER).is_some() => {}
+        Ok(Role::Records(this)) => std::env::set_var(CALLER, this.caller()),
+        Ok(Role::Joined(there)) => joined::run(name, &home, &there, (lock, swaps), start),
+        Err(why) => {
+            let args: Vec<_> = std::env::args_os().skip(1).collect();
+            let args: Vec<_> = args.iter().map(|a| a.to_string_lossy().into()).collect();
+            joined::fail(name, &args, &far::no_role(why))
+        }
+    }
+    become_it(name, &home, Some((lock, swaps)))
 }
 
 /// Where the app is. It writes this link at its start.
@@ -127,12 +186,15 @@ fn cannot_be_started(app: &Path, program: &Path, e: &Error) -> String {
 
 /// `MILLRYTE_HOME` moves the folder, in safe mode only.
 fn home() -> PathBuf {
-    let set = |k| std::env::var_os(k).filter(|v| !v.is_empty());
-    let safe = set("MILLRYTE_SAFE_MODE").is_some_and(|v| v != "0");
-    match set("MILLRYTE_HOME").filter(|_| safe) {
+    let set = std::env::var_os("MILLRYTE_HOME").filter(|v| !v.is_empty());
+    match set.filter(|_| safe_mode()) {
         Some(h) => h.into(),
         None => std::env::home_dir().unwrap_or_default().join(".millryte"),
     }
+}
+
+fn safe_mode() -> bool {
+    std::env::var_os("MILLRYTE_SAFE_MODE").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 /// The name of the link it was started by, from macOS. The caller can set the first argument to anything.
@@ -168,8 +230,8 @@ fn patience(seconds: u64) -> Duration {
     Duration::from_secs(seconds)
 }
 
-/// The shared lock, and how often the app had been swapped when it was taken.
-fn wait(name: &str, home: &Path, mut handed: Option<File>) -> (Lock, u64) {
+/// The shared lock, how often the app had been swapped when it was taken, and whether one that holds it had handed it on.
+fn wait(name: &str, home: &Path, mut handed: Option<File>) -> (Lock, u64, bool) {
     let lock =
         Lock::open(home).unwrap_or_else(|e| fail(name, NO_APP, &lock_cannot_be_opened(home, &e)));
     // Time that the Mac sleeps does not count.
@@ -186,10 +248,10 @@ fn wait(name: &str, home: &Path, mut handed: Option<File>) -> (Lock, u64) {
             if mine {
                 // Read under the lock. Before it, the answer could be out of date by now.
                 match journal::commands(home) {
-                    Commands::Run(swaps) => return (lock, swaps),
+                    Commands::Run(swaps) => return (lock, swaps, was_handed),
                     Commands::Wait => {
                         if let Some(swaps) = was_handed.then(|| known(home)).flatten() {
-                            return (lock, swaps);
+                            return (lock, swaps, true);
                         }
                     }
                 }

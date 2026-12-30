@@ -3,6 +3,7 @@
 use crate::commands;
 use crate::config::{Config, Timing, ToolConfig};
 use crate::control;
+use crate::link::{find, keep, Link};
 use crate::status::{self, Notice, ToolStatus};
 use crate::supervisor::Supervisor;
 use crate::update::again::{Again, Seen, Went, NO_PROCESS};
@@ -89,6 +90,11 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
         (Start::Stay(_), Some(why)) => Start::Stay(why),
         (other, _) => other,
     };
+    // Before the first tool. A list from another Mac gets a new id here. If that fails, `keep::this_mac` gives none to the tools: then
+    // none of them starts, and the link and each tool say what is wrong.
+    if !matches!(start, Start::Stay(_)) {
+        let _ = keep::load(&config.home, &find::my_name);
+    }
     let tools = Arc::new(match &start {
         Start::Go => Supervisor::start(config, timing)?,
         Start::Check => Supervisor::checking(config, timing)?,
@@ -99,6 +105,7 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
     match start {
         // The update is over but for its helper, which only has to go away.
         Start::Go => {
+            tools.on_link(Link::of(config, &tools));
             say_the_end(&home, &table, &tools);
             if let Some(w) = watch {
                 std::thread::spawn(move || {
@@ -122,12 +129,14 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
                     w.tidy();
                 });
             }
-            let tools = tools.clone();
+            let (tools, config) = (tools.clone(), config.clone());
             std::thread::spawn(move || {
                 update::verdict(&home, |t| {
                     tools.say(Some(Notice::from_helper(t, |n| tools.title(n))));
                 });
                 tools.accept_changes();
+                // Not before: the version before this one may come back, and nobody else is to see this one until then.
+                tools.on_link(Link::of(&config, &tools));
                 say_the_end(&home, &table, &tools);
             });
         }

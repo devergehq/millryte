@@ -7,7 +7,7 @@ mod budget;
 mod service;
 
 use budget::Budget;
-use millryte::update::healthy::Seen;
+use millryte::update::healthy::{Running, Seen};
 use millryte::update::helper::{self, Answer, From, Helper, Limits, Outcome, Plan, Report, Told};
 use millryte::update::jobs::{Found, Job, Jobs};
 use millryte::update::journal::{self, Change, Commands, Owner, Pen, State};
@@ -368,7 +368,11 @@ impl World {
                     .unwrap();
             }
             if self.works.get() {
-                Seen::Good(pid)
+                Seen::Good(Running {
+                    app: pid,
+                    tools: vec![],
+                    read: Duration::ZERO,
+                })
             } else {
                 Seen::Bad("Floor does not answer".into())
             }

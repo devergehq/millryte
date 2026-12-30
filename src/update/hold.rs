@@ -3,7 +3,7 @@
 
 use super::journal::{Change, Pen};
 use super::lock::{self, Alone, Lock};
-use super::look::{Looker, Named, NotQuiet, LIMIT};
+use super::look::{Looker, Named, NotQuiet, Quiet, LIMIT};
 use super::store;
 use super::trial::Tried;
 use super::{CalledOff, Patience, Step};
@@ -34,9 +34,10 @@ impl Held<'_> {
 }
 
 fn let_go(pen: &Pen, lock: Option<Alone>, tools: &Supervisor) {
-    let cleared = pen.clear();
-    drop(lock.map(Alone::unlock));
+    // First. With the journal clear, a change of the role could hold them, and this would let them go in the middle of it.
     tools.release();
+    let cleared = pen.clear_mine();
+    drop(lock.map(Alone::unlock));
     if let Err(e) = cleared {
         // A full disk, most likely. The tools are of use meanwhile; the commands wait.
         crate::tell!("millryte: the journal could not be cleared, trying again: {e}");
@@ -84,7 +85,7 @@ pub fn hold<'a>(
         }
     };
     step("holding");
-    if !tools.hold(patience.stop) {
+    if !tools.hold(patience.stop, "Stopped for an update") {
         let_go(&pen, None, tools);
         return Err(CalledOff::Later("A tool could not be stopped".into()));
     }
@@ -124,44 +125,59 @@ pub fn hold<'a>(
     }
 }
 
+/// `None`: a command runs on.
+pub(crate) fn alone(mut lock: Lock, until: Instant) -> Option<Alone> {
+    loop {
+        match lock.try_alone() {
+            Ok(a) => return Some(a),
+            Err(l) => lock = l,
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(lock::TRY);
+    }
+}
+
+/// Looks again and again, until nobody has one of these stores open. The error is about the last look that had its full time.
+pub(crate) fn quiet<'a>(
+    alone: &'a Alone,
+    stores: &[PathBuf],
+    looker: &Looker,
+    until: Instant,
+) -> Result<Quiet<'a>, NotQuiet> {
+    let left = || until.saturating_duration_since(Instant::now());
+    let mut last = None;
+    let mut named = Named::default();
+    loop {
+        let limit = LIMIT.min(left());
+        let answer = looker.look(alone, stores, limit);
+        let cut_short = limit < LIMIT && matches!(answer, Err(NotQuiet::NoAnswer(_)));
+        match answer {
+            Ok(q) => return Ok(q),
+            Err(e) if !cut_short || last.is_none() => last = named.of(&e).or(Some(e)),
+            Err(_) => {}
+        }
+        if left() <= AGAIN {
+            return Err(last.unwrap_or(NotQuiet::NoAnswer(None)));
+        }
+        std::thread::sleep(AGAIN);
+    }
+}
+
 /// The error: the lock, if there was one, and who has a store open. `None`: a command runs on.
 fn still(
-    mut lock: Lock,
+    lock: Lock,
     stores: &[PathBuf],
     looker: &Looker,
     until: Instant,
     step: Step,
 ) -> Result<Alone, (Option<Alone>, Option<NotQuiet>)> {
-    let left = || until.saturating_duration_since(Instant::now());
-    let alone = loop {
-        match lock.try_alone() {
-            Ok(a) => break a,
-            Err(l) => lock = l,
-        }
-        if left().is_zero() {
-            return Err((None, None));
-        }
-        std::thread::sleep(lock::TRY);
-    };
+    let alone = alone(lock, until).ok_or((None, None))?;
     step("locked");
-    // The last answer to a look that had its full time.
-    let mut last = None;
-    let mut named = Named::default();
-    loop {
-        let limit = LIMIT.min(left());
-        let answer = looker.look(&alone, stores, limit).map(|_| ());
-        let cut_short = limit < LIMIT && matches!(answer, Err(NotQuiet::NoAnswer(_)));
-        match answer {
-            Ok(()) => {
-                step("nobody has them open");
-                return Ok(alone);
-            }
-            Err(e) if !cut_short || last.is_none() => last = named.of(&e).or(Some(e)),
-            Err(_) => {}
-        }
-        if left() <= AGAIN {
-            return Err((Some(alone), last.or(Some(NotQuiet::NoAnswer(None)))));
-        }
-        std::thread::sleep(AGAIN);
+    if let Err(e) = quiet(&alone, stores, looker, until).map(|_| ()) {
+        return Err((Some(alone), Some(e)));
     }
+    step("nobody has them open");
+    Ok(alone)
 }

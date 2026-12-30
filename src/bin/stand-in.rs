@@ -24,6 +24,9 @@
 //! | `slow=500` | Takes so many milliseconds before it does anything |
 //! | `tells` | Prints its address and a link, and ends with code 1 |
 //! | `real` | Says in `/health` that it is not in safe mode |
+//! | `rows-of=<id>` | Says in `/health` that rows without a Mac belong to this one, if the start line names a Mac |
+//! | `writes` | Adds a row to its store at each start, also in safe mode |
+//! | `spoils=<path>` | Writes to this file at each start, which is not its own |
 //!
 //! `STAND_IN_APP` is the identifier of the app that may have its sign-in link. Without it, it sends none. A real tool
 //! has the app's name built in, and never takes it from its environment. For the link there are more words:
@@ -33,14 +36,20 @@
 //! | `elsewhere` | Sends a link to another tool's page |
 //! | `two-links` | Sends two links for one ticket |
 //!
+//! With `STAND_IN_LINKS=<folder>` it brings the link to `links.sock` there instead, where `headless` listens. The file `how` in that folder
+//! says what it does at each click: nothing for one good link, `none`, `wrong` for one that is no sign-in of the Floor, `plain` for one
+//! without any, or `late=500`. It counts the clicks in `asked`, a line each. Such a link can be traded once at `/sign-in` for a cookie,
+//! and `/close` needs that.
+//!
 //! `STAND_IN_DB` names its store: SQLite, in WAL mode, with one table of notes. It stays open while the tool runs.
 //! Without it, `STAND_IN_DEFAULT_DB` does, which begins with `~/`, as a real tool has a store of its own there.
 
 use millryte::http::{self, Message};
 use serde_json::{json, Value};
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::FromRawFd;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -60,12 +69,18 @@ struct Tool {
     db: Option<String>,
     store: Option<Mutex<rusqlite::Connection>>,
     words: Vec<String>,
+    /// The start line names a Mac.
+    has_mac: bool,
     changes: AtomicBool,
     /// Until then it says that it is failing.
     opening: Instant,
     busy: AtomicUsize,
     stopping: AtomicBool,
     used: Mutex<(Option<String>, bool)>,
+    /// Those that were given out, and not used.
+    tokens: Mutex<Vec<String>>,
+    cookies: Mutex<Vec<String>>,
+    links: AtomicUsize,
 }
 
 fn end(code: i32, why: &str) -> ! {
@@ -116,7 +131,7 @@ fn accepts(name: &str, safe: bool, changes: bool, hostname: bool) -> bool {
 }
 
 /// Refuses a store that is newer than it knows, before anything is written, and upgrades an older one.
-fn open(at: &str, knows: i64, loses: bool) -> Result<rusqlite::Connection, String> {
+fn open(at: &str, knows: i64, loses: bool, writes: bool) -> Result<rusqlite::Connection, String> {
     let bad = |e: rusqlite::Error| format!("the store cannot be opened: {e}");
     let c = rusqlite::Connection::open(at).map_err(bad)?;
     let found: i64 = c
@@ -137,6 +152,10 @@ fn open(at: &str, knows: i64, loses: bool) -> Result<rusqlite::Connection, Strin
              COMMIT;"
         ))
         .map_err(bad)?;
+    }
+    if writes {
+        c.execute("INSERT INTO notes VALUES ('written')", [])
+            .map_err(bad)?;
     }
     if loses {
         c.execute(
@@ -168,6 +187,8 @@ fn main() {
         end(64, "stand-in: I do not know this version of the agreement");
     }
     let text = |k: &str| start[k].as_str().map(str::to_owned);
+    // For tests, in the log beside the one for errors: each start line, which has no secret.
+    millryte::answer!("{}", line.trim());
     let address = text("address").unwrap_or_default();
     let host = address
         .strip_prefix("http://")
@@ -214,10 +235,14 @@ fn main() {
     }
     let knows = number("store=").unwrap_or(1) as i64;
     let loses = words.iter().any(|w| w == "loses");
+    let writes = words.iter().any(|w| w == "writes");
+    if let Some(at) = words.iter().find_map(|w| w.strip_prefix("spoils=")) {
+        std::fs::write(at, "spoilt").expect("a file to spoil");
+    }
     let again = db
         .as_ref()
         .is_some_and(|d| std::path::Path::new(d).exists());
-    let store = db.as_ref().map(|d| match open(d, knows, loses) {
+    let store = db.as_ref().map(|d| match open(d, knows, loses, writes) {
         Ok(c) => Mutex::new(c),
         Err(e) => end(78, &format!("stand-in: {e}")),
     });
@@ -263,7 +288,11 @@ fn main() {
         busy: AtomicUsize::new(0),
         stopping: AtomicBool::new(false),
         used: Mutex::new((None, false)),
+        tokens: Mutex::default(),
+        cookies: Mutex::default(),
+        links: AtomicUsize::new(0),
         words,
+        has_mac: start["mac"]["id"].is_string(),
     });
     if !t.is("stubborn") {
         let s = t.clone();
@@ -302,7 +331,10 @@ fn main() {
                 .store(c && !(safe && TOOLS.contains(&t.name.as_str())), SeqCst);
         }
         if let Some(ticket) = v["open"].as_str() {
-            send_link(&t, ticket);
+            match std::env::var_os("STAND_IN_LINKS") {
+                Some(d) => bring_link(&t, ticket, d.into()),
+                None => send_link(&t, ticket),
+            }
         }
     }
     if !t.is("stubborn") {
@@ -335,6 +367,36 @@ fn send_link(t: &Tool, ticket: &str) {
             millryte::tell!("stand-in: no link was sent: {why}")
         });
     }
+}
+
+fn bring_link(t: &Arc<Tool>, ticket: &str, dir: std::path::PathBuf) {
+    let n = t.links.fetch_add(1, SeqCst);
+    let asked = std::fs::File::options()
+        .append(true)
+        .create(true)
+        .open(dir.join("asked"));
+    let _ = asked.and_then(|mut f| f.write_all(b"x\n"));
+    let how = std::fs::read_to_string(dir.join("how")).unwrap_or_default();
+    let token = format!("SECRET-WORD-{}-{n}", std::process::id());
+    let own = match &t.hostname {
+        Some(h) => format!("https://{h}"),
+        None => t.address.clone(),
+    };
+    let link = match &*how {
+        "none" => return,
+        "wrong" => format!("{own}/#auth={token}"),
+        "plain" => format!("{own}/"),
+        _ => format!("{own}/#sign-in={token}"),
+    };
+    let late = how.strip_prefix("late=").and_then(|ms| ms.parse().ok());
+    let (t, ticket) = (t.clone(), ticket.to_owned());
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(late.unwrap_or(0)));
+        t.tokens.lock().unwrap().push(token);
+        if let Ok(mut c) = UnixStream::connect(dir.join("links.sock")) {
+            let _ = c.write_all(format!("{ticket}\n{}\n{link}\n", t.name).as_bytes());
+        }
+    });
 }
 
 /// Part 2: take nothing new, finish what is being answered for up to 3 seconds, end with 0.
@@ -412,6 +474,8 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
                 return plain("400 Bad Request", "unsent is missing");
             };
             *t.used.lock().unwrap() = (Some("2026-01-01T00:00:00Z".into()), unsent);
+            // Done, and the answer takes so many milliseconds.
+            std::thread::sleep(Duration::from_millis(v["slow"].as_u64().unwrap_or(0)));
             return ("204 No Content", String::new(), String::new());
         }
         if !t.changes.load(SeqCst) {
@@ -421,6 +485,36 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
                 wait,
                 "updating, try again in a moment\n".into(),
             );
+        }
+        // For tests/across.rs: a decision as on Review Desk, noted by the number of its call. It asks for no sign-in.
+        if let Some(place) = std::env::var_os("PLACE").filter(|_| path.starts_with("/api/v1/")) {
+            let from = m.header("millryte-caller").unwrap_or_default();
+            let from: Value = serde_json::from_str(from).unwrap_or_default();
+            let line = format!("{}\n", from["call"].as_str().unwrap_or("none"));
+            let at = std::path::Path::new(&place).join("decided");
+            let f = std::fs::File::options().append(true).create(true).open(at);
+            f.and_then(|mut f| f.write_all(line.as_bytes())).unwrap();
+            return ("204 No Content", String::new(), String::new());
+        }
+        if path == "/sign-in" && method == "POST" {
+            let v: Value = serde_json::from_slice(&m.body).unwrap_or_default();
+            let mut tokens = t.tokens.lock().unwrap();
+            let Some(at) = tokens.iter().position(|k| v["token"] == **k) else {
+                return plain("403 Forbidden", "used already, or too old");
+            };
+            let cookie = tokens.remove(at).replace("SECRET", "COOKIE");
+            t.cookies.lock().unwrap().push(cookie.clone());
+            let set = format!("Set-Cookie: signed={cookie}; HttpOnly; SameSite=Strict; Path=/\r\n");
+            return ("200 OK", set, String::new());
+        }
+        let sent = m.header("cookie").unwrap_or_default();
+        let all = t.cookies.lock().unwrap();
+        let signed = sent
+            .split("; ")
+            .filter_map(|c| c.strip_prefix("signed="))
+            .any(|c| all.iter().any(|k| k == c));
+        if path == "/close" && method == "POST" && signed {
+            return ("204 No Content", String::new(), String::new());
         }
         return plain(
             "401 Unauthorized",
@@ -449,6 +543,10 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
             v["safe_mode"] = std::env::var("MILLRYTE_SAFE_MODE")
                 .is_ok_and(|v| !v.is_empty() && v != "0" && !t.is("real"))
                 .into();
+            if t.has_mac {
+                let of = t.words.iter().find_map(|w| w.strip_prefix("rows-of="));
+                v["old_rows_mac"] = of.into();
+            }
             match store {
                 Some(Some((version, notes))) => {
                     v["store"]["version"] = version.into();
@@ -483,6 +581,15 @@ fn route(t: &Tool, m: &Message) -> (&'static str, String, String) {
                 }),
             )
         }
+        // Which cookies came, and one of its own.
+        "/cookies" => (
+            "200 OK",
+            format!(
+                "Set-Cookie: who={}; HttpOnly; SameSite=Strict; Path=/\r\n",
+                std::process::id()
+            ),
+            m.header("cookie").unwrap_or("none").into(),
+        ),
         // Takes a second, to see whether a stop waits for it.
         "/slow" => {
             std::thread::sleep(Duration::from_secs(1));

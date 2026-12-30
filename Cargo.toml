@@ -30,6 +30,11 @@ test = false
 
 [dependencies]
 libc = "0.2.192"
+# The link between two Macs (src/link/net.rs). QUIC, with the keys of the Macs and no certificates.
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+sha2 = "0.10"
 # SQLite is built in, as in the four tools, so that a store is read the way they read it.
 rusqlite = { version = "0.43", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
@@ -43,6 +48,8 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 objc2-service-management = { version = "0.3", features = ["SMAppService"] }
 
 [dev-dependencies]
+# A clock that jumps, for waits of minutes.
+tokio = { version = "1", default-features = false, features = ["test-util"] }
 tempfile = "3"
 
 # Both panic when they cannot write, and a panic ends the whole app. Use `tell!` and `answer!` of src/say.rs.
@@ -52,3 +59,7 @@ print_stdout = "deny"
 
 [profile.release]
 panic = "abort"
+
+# A test tries millions of numbers.
+[profile.dev.package.sha2]
+opt-level = 3

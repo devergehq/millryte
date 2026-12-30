@@ -154,21 +154,29 @@ pub fn accept(l: &TcpListener) -> Result<TcpStream> {
     }
 }
 
-/// What answers on a tool's port while the tool is not there: `503` and "not running".
+/// What answers on a tool's port while the tool is not there: `503`, and why.
 pub struct Placeholder {
     wake: UnixStream,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Placeholder {
-    pub fn start(on: &Listeners, title: &str) -> Result<Placeholder> {
+    pub fn start(on: &Listeners, body: String) -> Result<Placeholder> {
+        Placeholder::with(on, move |mut c| {
+            let _ = http::read(&mut c, Instant::now() + Duration::from_millis(500), false);
+            let head = "Content-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\n";
+            let _ = http::answer(&mut c, "503 Service Unavailable", head, &body);
+        })
+    }
+
+    /// Gives each connection to `one`, one after the other. Whoever needs longer for it takes a thread of its own.
+    pub fn with(on: &Listeners, one: impl Fn(TcpStream) + Send + 'static) -> Result<Placeholder> {
         let mine = [on[0].try_clone()?, on[1].try_clone()?];
         for l in &mine {
             // Every time: the mode belongs to the socket, and the tool may have changed it.
             l.set_nonblocking(true)?;
         }
         let (wake, woken) = UnixStream::pair()?;
-        let body = format!("{title} is not running. Start it from the Millryte menu.\n");
         let thread = std::thread::spawn(move || {
             let watch = |fd| libc::pollfd {
                 fd,
@@ -188,13 +196,10 @@ impl Placeholder {
                     return;
                 }
                 for l in &mine {
-                    let Ok(mut c) = accept(l) else { continue };
+                    let Ok(c) = accept(l) else { continue };
                     // An accepted connection copies the listener's mode.
                     let _ = c.set_nonblocking(false);
-                    let _ = http::read(&mut c, Instant::now() + Duration::from_millis(500), false);
-                    let head =
-                        "Content-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\n";
-                    let _ = http::answer(&mut c, "503 Service Unavailable", head, &body);
+                    one(c);
                 }
             }
         });
@@ -320,7 +325,11 @@ pub(crate) mod tests {
             l.is_some()
         }));
         let l = l.unwrap();
-        let p = Placeholder::start(&l, "Floor").unwrap();
+        let p = Placeholder::start(
+            &l,
+            "Floor is not running. Start it from the Millryte menu.\n".into(),
+        )
+        .unwrap();
         for l in &l {
             let m = http::get(
                 l.local_addr().unwrap(),

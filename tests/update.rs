@@ -2,6 +2,7 @@
 //! ports.
 
 mod budget;
+mod quit;
 
 use budget::Budget;
 use millryte::config::{Config, StorePlace, Timing, ToolConfig};
@@ -92,6 +93,7 @@ fn fake(dir: &Path, body: &str) -> PathBuf {
 
 /// A process that starts at the same moment has a copy of every open file until it becomes its own program. So a lock that
 /// was closed can be held a moment longer.
+#[track_caller]
 fn alone(home: &Path) -> Alone {
     let end = std::time::Instant::now() + Duration::from_secs(5);
     let mut lock = Lock::open(home).unwrap();
@@ -719,7 +721,8 @@ impl World {
             journal::State::None,
             "the journal is not clear"
         );
-        assert!(Lock::open(home).unwrap().try_alone().is_ok());
+        // Not at the first look: see `alone`.
+        alone(home).unlock();
     }
 
     fn supervisor(&self) -> Supervisor {
@@ -1307,6 +1310,44 @@ fn a_command_that_runs_on_calls_it_off_and_the_tools_start_again() {
     s.quit();
 }
 
+/// With the journal clear, a change of this Mac's role can hold the tools at once. A word to let them go that comes after that would end
+/// its hold.
+#[test]
+fn an_update_that_is_called_off_lets_the_tools_go_before_anybody_else_can_hold_them() {
+    let mut w = World::new("store=2");
+    w.patience.hold = S(1);
+    let s = w.supervisor();
+    let home = w.now.home.clone();
+    let command = Lock::open(&home).unwrap();
+    assert!(command.try_shared());
+    let tried = w.try_it().unwrap();
+    let step = |at: &str| {
+        if at == "tools stopped" {
+            budget::the_journal_waits(&home);
+        }
+    };
+    let l = Looker::with_records(&w.helper, &w.records);
+    std::thread::scope(|t| {
+        let goes_on = budget::GoesOn(&home);
+        let holds = t.spawn(|| {
+            hold(tried, &home, &s, &l, &w.patience, &step)
+                .err()
+                .unwrap()
+        });
+        // It has stopped them, and then the time is up.
+        soon("they stop", || budget::the_journal_is_stuck(&home));
+        w.all_run(&s);
+        assert_eq!(journal::commands(&home), journal::Commands::Wait);
+        assert!(!holds.is_finished());
+        drop(goes_on);
+        let e = holds.join().unwrap().to_string();
+        assert!(e.contains("A command was still running"), "{e}");
+    });
+    drop(command);
+    w.is_clean();
+    s.quit();
+}
+
 // ---------------------------------------------------------------- the whole app, killed
 
 struct App {
@@ -1341,11 +1382,16 @@ impl App {
 
     fn start(dir: tempfile::TempDir, more: &[&str]) -> App {
         let budget = Budget::take(3);
+        // Of all apps that had this folder.
+        let mut log = std::fs::OpenOptions::new();
+        let log = log.create(true).append(true);
+        let log = log.open(dir.path().join("app.log")).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_headless"))
             .arg(dir.path().join("now.json"))
             .args(more)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
+            .stderr(log)
             .spawn()
             .unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
@@ -1416,8 +1462,9 @@ impl App {
 
     /// As at a logout, or when the user quits it.
     fn ask_to_stop(mut self) -> (Option<i32>, tempfile::TempDir) {
-        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
-        (self.child.wait().unwrap().code(), self.leave())
+        let log = self.dir.path().join("app.log");
+        let ended = quit::quits(&mut self.child, |_| logged(&log));
+        (ended.code(), self.leave())
     }
 
     fn leave(&mut self) -> tempfile::TempDir {
@@ -1428,9 +1475,17 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
-        let _ = self.child.wait();
+        let log = self.dir.path().join("app.log");
+        let asked = quit::ask(&mut self.child, |_| logged(&log));
+        if std::thread::panicking() {
+            millryte::tell!("the app said:\n{}", quit::masked(&logged(&log)));
+        }
+        quit::fails(asked);
     }
+}
+
+fn logged(at: &Path) -> String {
+    std::fs::read_to_string(at).unwrap_or_default()
 }
 
 #[test]
@@ -1476,7 +1531,8 @@ fn killed_at_every_step_the_next_app_cleans_up_and_the_tools_run() {
                 assert!(!home.join("trial").exists(), "{step}: copies are left");
                 let j = journal::read(&home).unwrap();
                 assert_eq!(j.state, journal::State::None, "{step}");
-                assert!(Lock::open(&home).unwrap().try_alone().is_ok(), "{step}");
+                println!("{step}: is the lock free?");
+                alone(&home).unlock();
                 for name in ["floor", "rulebook"] {
                     let s = a.dir.path().join(format!("{name}.db"));
                     assert_eq!(store::about(&s).unwrap().0, 1, "{step}");
@@ -1508,7 +1564,8 @@ fn asked_to_stop_at_every_step_it_leaves_nothing_behind() {
         let j = journal::read(&home).unwrap();
         assert_eq!(j.state, journal::State::None, "{step}");
         assert!(!home.join("trial").exists(), "{step}: copies are left");
-        assert!(Lock::open(&home).unwrap().try_alone().is_ok(), "{step}");
+        println!("{step}: is the lock free?");
+        alone(&home).unlock();
         for name in ["floor", "rulebook"] {
             let s = dir.path().join(format!("{name}.db"));
             assert_eq!(store::about(&s).unwrap().0, 1, "{step}");
@@ -1647,7 +1704,15 @@ fn a_journal_that_cannot_be_read_is_left_alone_and_the_menu_says_why() {
     assert_eq!(std::fs::read(&file).unwrap(), br#"{"format":2}"#);
     // Put away, as the user is told to: the app ends with 1, and macOS starts it afresh.
     std::fs::rename(&file, home.join("put-away")).unwrap();
-    assert_eq!(a.child.wait().unwrap().code(), Some(1));
+    let end = Instant::now() + S(30);
+    let code = loop {
+        if let Some(e) = a.child.try_wait().unwrap() {
+            break e.code();
+        }
+        assert!(Instant::now() < end, "the app goes on");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(code, Some(1));
     let new = tempfile::tempdir().unwrap();
     let dir = std::mem::replace(&mut a.dir, new);
     let a = App::start(dir, &[]);

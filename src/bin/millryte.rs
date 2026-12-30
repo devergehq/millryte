@@ -143,6 +143,11 @@ fn main() {
             Some(who) => millryte::answer!("{who}"),
             None => std::process::exit(1),
         },
+        // Where the app looks for Allele: `scripts/trial.sh check` asks a test copy.
+        ["allele-socket"] => match Config::built_in() {
+            Ok(c) => millryte::answer!("{}", millryte::across::allele::socket(&c).display()),
+            Err(e) => fail(69, &format!("this command is not inside the app: {e}")),
+        },
         // The same, about the stores (part 4). Without its last line, there was no answer.
         ["store-holders", ref stores @ ..] => {
             let stores: Vec<PathBuf> = stores.iter().map(PathBuf::from).collect();

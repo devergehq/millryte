@@ -1,11 +1,11 @@
 //! The whole app without its menu, as a process of its own: the command, a second app, and being killed.
 
 mod budget;
+mod quit;
 
 use budget::Budget;
 use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
-use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -88,16 +88,13 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
-        let _ = self.child.wait();
+        let asked = quit::ask(&mut self.child, quit::piped);
         // A panic in the app leaves nothing else.
-        if let (true, Some(mut e)) = (std::thread::panicking(), self.child.stderr.take()) {
-            // What it started can still have the other end.
-            unsafe { libc::fcntl(e.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
-            let mut said = vec![];
-            let _ = e.read_to_end(&mut said);
-            millryte::tell!("the app said:\n{}", text(&said));
+        if std::thread::panicking() && self.child.stderr.is_some() {
+            let said = quit::piped(&mut self.child);
+            millryte::tell!("the app said:\n{}", quit::masked(&said));
         }
+        quit::fails(asked);
     }
 }
 
@@ -188,8 +185,7 @@ fn a_second_app_in_the_same_folder_gives_up() {
             break e.code();
         }
         if Instant::now() > end {
-            unsafe { libc::kill(second.id() as i32, libc::SIGTERM) };
-            second.wait().unwrap();
+            quit::quits(&mut second, quit::piped);
             panic!("the second app kept running");
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -226,9 +222,61 @@ fn when_the_app_is_killed_its_tools_end_and_the_next_app_gets_the_ports() {
 fn asked_to_stop_the_app_ends_with_0_and_no_tool_is_left() {
     let mut a = App::new(&[]);
     let pids = a.running();
-    unsafe { libc::kill(a.child.id() as i32, libc::SIGTERM) };
-    assert_eq!(a.child.wait().unwrap().code(), Some(0));
+    assert_eq!(quit::quits(&mut a.child, quit::piped).code(), Some(0));
     assert!(pids.iter().all(|p| !alive(*p)));
+}
+
+/// What the tests of the whole app rely on when it hangs.
+#[test]
+fn an_app_that_does_not_end_when_asked_is_ended_and_its_last_words_are_shown() {
+    let deaf = "trap '' TERM; echo of a tool >&2; echo millryte: the last words >&2; echo ready; while :; do sleep 0.05; done";
+    let mut c = Command::new("/bin/sh")
+        .args(["-c", deaf])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = [0; 6];
+    let out = c.stdout.as_mut().unwrap();
+    out.read_exact(&mut ready).unwrap();
+    let why = quit::ask_within(Duration::from_millis(300), &mut c, quit::piped).unwrap_err();
+    assert!(
+        why.contains(": the app was asked to end")
+            && why.ends_with(" 1 lines of another kind:\nmillryte: the last words"),
+        "{why}"
+    );
+    assert!(c.try_wait().unwrap().is_some());
+}
+
+/// The logs of GitHub's runs are public.
+#[test]
+fn what_an_app_logged_is_shown_without_folders_keys_and_numbers() {
+    let key = "3f".repeat(32);
+    let says = format!("the key {key} is new");
+    let link = format!("http://floor.localhost:7341/?ticket={key}");
+    for (is, shown) in [
+        (
+            "/Users/somebody/x/calls.db: no such file",
+            "…/calls.db: no such file",
+        ),
+        ("at \"/Volumes/A/b.json\", then", "at \"…/b.json\", then"),
+        (
+            "approve 123 456: there is no such Mac",
+            "approve … … there is no such Mac",
+        ),
+        ("the number is 123456.", "the number is …."),
+        (says.as_str(), "the key … is new"),
+        (link.as_str(), "http:…/?ticket=…"),
+        (
+            "panicked at src/app.rs:35:9: in 300 ms",
+            "panicked at src/app.rs:35:9: in 300 ms",
+        ),
+    ] {
+        assert_eq!(quit::masked(is), shown);
+    }
+    let home = std::env::var("HOME").unwrap();
+    let said = quit::masked(&format!("in {home}/a b/c.db"));
+    assert!(!said.contains(&home) && said.ends_with("/c.db"), "{said}");
 }
 
 #[test]
@@ -301,8 +349,7 @@ fn a_shell_that_hangs_is_asked_once_and_keeps_nobody_waiting() {
     let mut a = App::new(&env);
     is_asked();
     let t = Instant::now();
-    unsafe { libc::kill(a.child.id() as i32, libc::SIGTERM) };
-    assert_eq!(a.child.wait().unwrap().code(), Some(0));
+    assert_eq!(quit::quits(&mut a.child, quit::piped).code(), Some(0));
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
 
     std::fs::remove_file(&asked).unwrap();
