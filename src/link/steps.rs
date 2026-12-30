@@ -1567,7 +1567,10 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let link = moved(dir.path(), &["gives"]);
             let l = link.clone();
+            let looks = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let looked = looks.clone();
             let meanwhile = move || {
+                looks.store(true, SeqCst);
                 if known == "meanwhile" {
                     assert!(l.0.make_sure(&mut l.0.lock()));
                 }
@@ -1589,6 +1592,8 @@ mod tests {
             // The clock of the link can have been faster.
             let known_already = link.0.lock().steps.unsure.is_none();
             assert!(back(&m, &link).is_err() || known_already, "{known}");
+            // The first thing on the way back. After it the folders would be moved, whatever becomes of the line.
+            assert!(!looked.load(SeqCst), "{known}: it has begun to go back");
             assert_eq!(kinds(&link), ["gives", "given"], "{known}");
             assert_eq!(link.0.lock().role(), Role::Joined, "{known}");
             if known == "after a start" {
@@ -1747,6 +1752,18 @@ mod tests {
             link.0.lock().wrong.as_ref() == Some(&end)
         });
         assert_eq!(link.0.lock().role(), Role::Records);
+        link.shut_down();
+        // The line is there, and `mac.json` follows a moment later.
+        let dir = tempfile::tempdir().unwrap();
+        let link = moved(dir.path(), &["gives"]);
+        let m = Mover::new(&link.handle(), Box::new(Holds(dir.path().into())));
+        m.sure.store(true, SeqCst);
+        writes(&link, Kind::Undone, false);
+        link.0.lock().steps.went_wrong = Some("The reason".into());
+        m.starts();
+        becomes("nobody says it again", || {
+            link.0.lock().wrong.as_ref() == Some(&end)
+        });
         link.shut_down();
         // The line is there after all, so the move goes on. What somebody else has said stays.
         let dir = tempfile::tempdir().unwrap();
