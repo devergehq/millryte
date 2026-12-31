@@ -842,3 +842,120 @@ fn a_list_asks_about_a_few_of_the_missing_sessions_and_each_gets_its_turn() {
     a.list().unwrap();
     assert_eq!(asked()[..12], ids);
 }
+
+/// As Allele 0.31.0 gives a session of a Mac that is paired with it.
+pub fn paired(id: &str, state: &str) -> Value {
+    let mut e = entry(id, state);
+    e["machine"] = "Mac B".into();
+    e["started_at"] = 0.into();
+    e["reply_to"] = Value::Null;
+    e
+}
+
+#[test]
+fn a_session_of_a_paired_mac_is_neither_listed_nor_remembered() {
+    let p = Place::new();
+    let own = [entry("s1", "idle"), entry("s2", "suspended")];
+    let all = [own.to_vec(), vec![paired("p1", "idle")]].concat();
+    let stand = Stand::new(&p.sock(), lists(all, vec![]));
+    let a = p.allele(SOON);
+    assert_eq!(a.list(), Ok(own.to_vec()));
+    // Asked about by its id, too.
+    assert_eq!(code(&a.status("p1")), "session_not_found");
+    // Its workspace is closed there, and this Allele does not list it any more.
+    stand.now(lists(own.to_vec(), vec![]));
+    assert_eq!(a.list(), Ok(own.to_vec()));
+    drop(a);
+    assert_eq!(p.allele(SOON).list(), Ok(own.to_vec()));
+}
+
+#[test]
+fn a_notice_for_a_session_of_a_paired_mac_is_not_typed_from_here() {
+    let p = Place::new();
+    let stand = Stand::new(&p.sock(), |v| match v["op"] == "sessions_status" {
+        true => Says(json!({ "result": "status", "session": paired("s1", "idle") })),
+        false => Says(prompted()),
+    });
+    assert_eq!(code(&give(&p.allele(SOON), "floor:1")), "session_not_found");
+    assert_eq!(stand.heard("sessions_prompt").len(), 0);
+}
+
+/// Session Sync of Allele copies a session to another Mac with its id, and the first Mac keeps its own. While its workspace is closed here,
+/// Allele only gives the other one, also as the last it knew of a Mac that is away.
+#[test]
+fn an_own_session_stays_suspended_when_allele_only_knows_it_from_a_paired_mac() {
+    let mut away = paired("s1", "idle");
+    away["unreachable"] = true.into();
+    let on_b = || Says(json!({ "result": "status", "session": paired("s1", "idle") }));
+    /// What Allele lists, and what it says of the session.
+    type Case = (Vec<Value>, fn() -> Does);
+    let cases: [Case; 5] = [
+        (vec![paired("s1", "idle")], on_b),
+        (vec![], on_b),
+        (vec![away], || Says(no("machine_unreachable"))),
+        (vec![], || Says(no("machine_unreachable"))),
+        (vec![], || Says(no("session_not_listed"))),
+    ];
+    for (n, (list, status)) in cases.into_iter().enumerate() {
+        let p = Place::new();
+        let own = entry("s1", "idle");
+        let stand = Stand::new(&p.sock(), lists(vec![own.clone()], vec![]));
+        let a = p.allele(SOON);
+        a.list().unwrap();
+        stand.now(move |v| match v["op"] == "sessions_list" {
+            true => Says(sessions(&list)),
+            false => status(),
+        });
+        let want = is(&[("s1", "suspended")]);
+        assert_eq!(states(&a.list().unwrap()), want, "{n}");
+        assert_eq!(a.status("s1")["session"]["state"], "suspended", "{n}");
+        assert_eq!(code(&give(&a, "floor:1")), "session_not_live", "{n}");
+        assert_eq!(stand.heard("sessions_prompt").len(), 0, "{n}");
+        // Also after a new start.
+        drop(a);
+        let a = p.allele(SOON);
+        assert_eq!(states(&a.list().unwrap()), want, "{n}");
+        // Its workspace is open again.
+        stand.now(lists(vec![own.clone()], vec![]));
+        assert_eq!(a.list(), Ok(vec![own]), "{n}");
+    }
+}
+
+#[test]
+fn a_session_that_was_never_here_is_not_found_whatever_allele_knows_of_other_macs() {
+    for says in NOT_OPEN_HERE {
+        let p = Place::new();
+        let _stand = Stand::new(&p.sock(), move |_| Says(no(says)));
+        assert_eq!(
+            code(&p.allele(SOON).status("s9")),
+            "session_not_found",
+            "{says}"
+        );
+    }
+}
+
+/// 0.19.1 took down the sessions of a paired Mac as if they were of this one.
+#[test]
+fn what_an_older_millryte_remembered_of_a_paired_mac_does_not_come_back() {
+    let p = Place::new();
+    let about = |id: &str, began: i64| {
+        (
+            id.to_owned(),
+            json!({ "session_id": id, "project": "bakery", "started_at": began }),
+        )
+    };
+    let known = Notices::open(p.0.path()).unwrap();
+    let bare = (
+        "s2".to_owned(),
+        json!({ "session_id": "s2", "project": "bakery" }),
+    );
+    known.listed(vec![about("s1", 7), bare, about("p1", 0)], &[]);
+    drop(known);
+    let _stand = Stand::new(&p.sock(), lists(vec![], vec![]));
+    let a = p.allele(SOON);
+    assert_eq!(code(&a.status("p1")), "session_not_found");
+    let own = is(&[("s1", "suspended"), ("s2", "suspended")]);
+    assert_eq!(states(&a.list().unwrap()), own);
+    // It is off the disk, too.
+    a.known.sql("CREATE TEMP TABLE t (n INTEGER CHECK (n = 0)); INSERT INTO t SELECT count(*) FROM sessions WHERE id = 'p1'");
+}

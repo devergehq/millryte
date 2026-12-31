@@ -64,7 +64,7 @@ struct Inner {
     sessions: BTreeMap<String, Session>,
     /// What `clock` said, as it is on the disk.
     ran: i64,
-    /// Sessions that have ended and are still on the disk.
+    /// Sessions that have ended, or are not of this Mac, and are still on the disk.
     over: BTreeSet<String>,
     /// What could not be written down of a notice: its answer, or that nothing was typed.
     owed: BTreeMap<String, Option<Value>>,
@@ -95,7 +95,7 @@ impl Notices {
             .open(&at)
             .and_then(|f| f.set_permissions(std::fs::Permissions::from_mode(0o600)))
             .map_err(|e| bad(&e))?;
-        let (db, sessions, ran) = open(&at).map_err(|e| bad(&e))?;
+        let (db, sessions, over, ran) = open(&at).map_err(|e| bad(&e))?;
         let start = clock();
         let clock: Clock = Box::new(move || ran + clock() - start);
         let now = ran;
@@ -103,7 +103,7 @@ impl Notices {
             db,
             sessions,
             ran,
-            over: BTreeSet::new(),
+            over,
             owed: BTreeMap::new(),
             turn: 0,
             cleaned: now,
@@ -368,7 +368,8 @@ impl Inner {
     }
 }
 
-type Opened = (Connection, BTreeMap<String, Session>, i64);
+/// The sessions, and the ids of those that are not of this Mac.
+type Opened = (Connection, BTreeMap<String, Session>, BTreeSet<String>, i64);
 
 fn open(at: &Path) -> Result<Opened, Box<dyn std::error::Error>> {
     let mut db = Connection::open(at)?;
@@ -420,7 +421,13 @@ fn open(at: &Path) -> Result<Opened, Box<dyn std::error::Error>> {
         };
         (id, one)
     };
-    Ok((db, sessions.into_iter().map(session).collect(), ran))
+    let mut sessions: BTreeMap<_, _> = sessions.into_iter().map(session).collect();
+    // Up to 0.19.1, Millryte also took down the sessions of Macs that are paired with Allele. Of those Allele does not know when they began,
+    // and gives 0. Of its own it always knows. One that it has just started there has a time for a minute, and may stay as a suspended one.
+    let elsewhere = sessions.iter().filter(|(_, x)| x.about["started_at"] == 0);
+    let elsewhere: BTreeSet<String> = elsewhere.map(|(id, _)| id.clone()).collect();
+    sessions.retain(|id, _| !elsewhere.contains(id));
+    Ok((db, sessions, elsewhere, ran))
 }
 
 #[cfg(test)]
