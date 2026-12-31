@@ -1115,8 +1115,10 @@ and the answer is Allele's own, unchanged, or an error of the same form with one
   Millryte ran there. One list asks Allele about 5 of the missing ones at most, so with many of them it can take some lists until that is seen. A session that
   was discarded, and of which Allele has no archive any more, is called suspended for those 30 days. A list is empty with `reached: true` only if nothing is remembered.
 - **Each Mac gives its own sessions only.** Since 0.31.0, Allele also lists those of the Macs that are paired with it, with a `machine`. Such an entry is left out and not
-  remembered, and its id gets `session_not_found`, also for a notice: the other Mac's Millryte gives it. Both Macs need a Millryte that does this. Up to 0.19.1 it gave them as
-  its own, so each notice came twice. What it remembered of them is dropped when a newer one opens `notices.db`: their `started_at` is 0, and Allele's own always have one.
+  remembered, and its id gets `session_not_found`, also for a notice: the other Mac's Millryte gives it. **It says nothing about a session with the same id here.** Allele's
+  Session Sync makes such a copy. The own one stays remembered, and is `suspended` while its workspace is closed. Both Macs need a Millryte that does this. Up to 0.19.1 it
+  gave the others as its own, so each notice came twice. What it remembered of them with a `started_at` of 0 is dropped when a newer one opens `notices.db`. Allele's own
+  always have a time.
 - **One odd entry in Allele's list costs no session its notices.** Without a `project` it gets the one it had, or an empty one, and `input` is `unknown`, so nothing is sent to
   it for now. Without a `session_id` it is left out, and its session counts as missing, as above.
 - `notices.db` belongs to its Mac. It is not moved, copied or set aside with the records.

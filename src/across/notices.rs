@@ -423,7 +423,7 @@ fn open(at: &Path) -> Result<Opened, Box<dyn std::error::Error>> {
     };
     let mut sessions: BTreeMap<_, _> = sessions.into_iter().map(session).collect();
     // Up to 0.19.1, Millryte also took down the sessions of Macs that are paired with Allele. Of those Allele does not know when they began,
-    // and gives 0. Of its own it always knows.
+    // and gives 0. Of its own it always knows. One that it has just started there has a time for a minute, and may stay as a suspended one.
     let elsewhere = sessions.iter().filter(|(_, x)| x.about["started_at"] == 0);
     let elsewhere: BTreeSet<String> = elsewhere.map(|(id, _)| id.clone()).collect();
     sessions.retain(|id, _| !elsewhere.contains(id));

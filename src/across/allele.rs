@@ -209,9 +209,9 @@ impl Allele {
                 e.insert("input".into(), "unknown".into());
             }
             let e = Value::Object(e);
-            // Also when it was here before and has moved.
+            // It says nothing about one of the same id here: a session that was copied to another Mac is on both. If that one is remembered,
+            // it counts as missing.
             if is_elsewhere(&e) {
-                ended.push(id);
                 continue;
             }
             if has_ended(&e) {
@@ -236,9 +236,11 @@ impl Allele {
                 self.known.asked(&id);
                 let ask = json!({ "op": "sessions_status", "session_id": id });
                 match line.ask(&ask, until) {
-                    Ok(mut v) if v["session"]["session_id"] == *id => {
+                    Ok(mut v)
+                        if v["session"]["session_id"] == *id && !is_elsewhere(&v["session"]) =>
+                    {
                         let e = v["session"].take();
-                        if has_ended(&e) || is_elsewhere(&e) {
+                        if has_ended(&e) {
                             gone.push(id);
                             continue;
                         }
@@ -286,12 +288,8 @@ impl Allele {
             .ask(&ask, until)
             .map_err(|e| cannot_reach(format!("Allele there gave no answer: {e}")))?;
         let e = &said["session"];
-        // Of one that a paired Mac has listed and does not list now, it may still be remembered here: it can have moved to this Mac.
-        if NOT_OPEN_HERE.contains(&code(&said)) {
-            return Ok(not_here());
-        }
-        if is_elsewhere(e) {
-            self.known.listed(vec![], &[id.to_owned()]);
+        // One of the same id may still be remembered here, as in a list.
+        if is_elsewhere(e) || NOT_OPEN_HERE.contains(&code(&said)) {
             return Ok(not_here());
         }
         if has_ended(e) {
