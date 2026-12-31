@@ -5,6 +5,9 @@
 //!
 //! **A session whose workspace is closed has not ended**, although Allele does not list it then, and does not know its id. So this Mac
 //! remembers what was listed, and gives such a session as suspended.
+//!
+//! **Allele also names the sessions of the Macs that are paired with it**, since 0.31.0. Those are not of this Mac: their own Millryte gives
+//! them. Given twice, a session would get every notice twice.
 
 use super::check::LINE;
 use super::notices::{Before, Notices};
@@ -30,6 +33,9 @@ pub const NOT_TYPED: [&str; 6] = [
     "session_awaiting_person",
     "session_not_live",
 ];
+
+/// Allele gives these for a session that it only knows from a paired Mac. Read in its code, version 0.31.0.
+const NOT_OPEN_HERE: [&str; 2] = ["machine_unreachable", "session_not_listed"];
 
 /// Of an entry in the list, what stays the same. The rest says how the session is just now.
 const ABOUT: [&str; 9] = [
@@ -133,12 +139,22 @@ fn not_known() -> Value {
     )
 }
 
+/// Allele's own code for it, which the tools know.
+fn not_here() -> Value {
+    error("session_not_found", "This session is not on this Mac")
+}
+
 fn code(v: &Value) -> &str {
     v["code"].as_str().unwrap_or_default()
 }
 
 fn has_ended(session: &Value) -> bool {
     matches!(session["state"].as_str(), Some("archived" | "done"))
+}
+
+/// Whether an entry is of a session on another Mac, one that is paired with this Allele. It names the Mac then, and never with its own.
+fn is_elsewhere(session: &Value) -> bool {
+    !session["machine"].is_null()
 }
 
 fn suspended(id: &str, about: Value) -> Value {
@@ -193,6 +209,11 @@ impl Allele {
                 e.insert("input".into(), "unknown".into());
             }
             let e = Value::Object(e);
+            // Also when it was here before and has moved.
+            if is_elsewhere(&e) {
+                ended.push(id);
+                continue;
+            }
             if has_ended(&e) {
                 ended.push(id);
             } else {
@@ -217,7 +238,7 @@ impl Allele {
                 match line.ask(&ask, until) {
                     Ok(mut v) if v["session"]["session_id"] == *id => {
                         let e = v["session"].take();
-                        if has_ended(&e) {
+                        if has_ended(&e) || is_elsewhere(&e) {
                             gone.push(id);
                             continue;
                         }
@@ -265,6 +286,14 @@ impl Allele {
             .ask(&ask, until)
             .map_err(|e| cannot_reach(format!("Allele there gave no answer: {e}")))?;
         let e = &said["session"];
+        // Of one that a paired Mac has listed and does not list now, it may still be remembered here: it can have moved to this Mac.
+        if NOT_OPEN_HERE.contains(&code(&said)) {
+            return Ok(not_here());
+        }
+        if is_elsewhere(e) {
+            self.known.listed(vec![], &[id.to_owned()]);
+            return Ok(not_here());
+        }
         if has_ended(e) {
             self.known.listed(vec![], &[id.to_owned()]);
         } else if e["session_id"] == id {

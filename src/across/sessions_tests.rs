@@ -1,7 +1,7 @@
 //! Two or three Macs in folders of their own, each with a stand-in for Allele, and a socket in place of the link.
 
 use super::super::allele::tests::{
-    entry, knows, lists, no, prompted, Hangs, Place, Says, Stand, SOON,
+    entry, knows, lists, no, paired, prompted, Hangs, Place, Says, Stand, SOON,
 };
 use super::*;
 use std::collections::BTreeMap;
@@ -181,6 +181,29 @@ fn the_list_has_the_sessions_of_all_macs_each_with_its_mac() {
         (json!("s1"), json!("laptop"), json!("Mac laptop"))
     );
     assert_eq!(of[1]["input"], "deliverable_now");
+}
+
+/// Each Allele names the sessions of the other Mac, too. The Floor would send each notice to all of them.
+#[test]
+fn two_macs_whose_alleles_are_paired_give_each_session_once() {
+    let h = hub();
+    let (_place, stand) = laptop(&h);
+    h.allele.now(lists(
+        vec![entry("h1", "idle"), paired("s1", "idle")],
+        vec![],
+    ));
+    stand.now(lists(
+        vec![entry("s1", "idle"), paired("h1", "idle")],
+        vec![],
+    ));
+    let v = h.asks(json!({ "op": "sessions_list" }));
+    let all = v["sessions"].as_array().unwrap().iter();
+    let of: Vec<_> = all.map(|e| (&e["session_id"], &e["mac"])).collect();
+    let want = [
+        (&json!("h1"), &json!("hub")),
+        (&json!("s1"), &json!("laptop")),
+    ];
+    assert_eq!(of, want);
 }
 
 #[test]
