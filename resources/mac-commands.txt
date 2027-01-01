@@ -97,10 +97,10 @@ write drafting-desk session suggest-close --session= --outcome= --reason=
 write drafting-desk req add --session= --kind= --origin= --quote= --text= --key= --spec-kind= --spec-text= --held
 write drafting-desk req amend <TARGET> --session= --text= --reason= --ruling= --cause=
 write drafting-desk req intent <TARGET> <TEXT> --session=
-write drafting-desk sheet add --session= --kind= --title= --body-file=<- --mermaid-file=<- --author= --supersedes= --section= --alias= --depends= --req= --illustrates=
+write drafting-desk sheet add --session= --kind= --title= --body-file=<- --mermaid-file=<- --author= --supersedes= --reason= --section= --alias= --depends= --req= --illustrates=
 write drafting-desk sheet place <TARGET> --session= --section=
-write drafting-desk sheet revise <TARGET> --session= --body-file=<- --mermaid-file=<-
-write drafting-desk decision add --session= --title= --context= --chosen= --rejected= --supersedes= --resolves= --kind= --alias= --repo= --depends= --req= --illustrates=
+write drafting-desk sheet revise <TARGET> --session= --reason= --body-file=<- --mermaid-file=<-
+write drafting-desk decision add --session= --title= --context= --chosen= --rejected= --supersedes= --reason= --resolves= --kind= --alias= --repo= --depends= --req= --illustrates=
 write drafting-desk section set <KEY> --session= --template= --heading= --intro= --summary= --hide --show
 read  drafting-desk section list --session=
 write drafting-desk point add --session= --section= --label= --scope --title= --question= --context= --option= --options-file=<- --req=
@@ -121,7 +121,7 @@ read  drafting-desk ruling list --project=
 write drafting-desk question add <REFERENCE> --project= --question= --owner= --state= --url= --key=
 write drafting-desk question set <REFERENCE> --project= --question= --owner= --state= --answer= --answered-by= --answered-on= --ruling= --url= --key=
 read  drafting-desk question list --project=
-write drafting-desk rule add --session= --alias= --statement= --layer= --mechanism= --prevents= --context= --rejected= --depends= --supersedes= --req= --illustrates=
+write drafting-desk rule add --session= --alias= --statement= --layer= --mechanism= --prevents= --context= --rejected= --depends= --supersedes= --reason= --req= --illustrates=
 write drafting-desk linear import --project= --dir=<*/linear-links.jsonl --area= --file=<-
 write drafting-desk linear refresh --project= --file=<!
 read  drafting-desk linear show --project= --area=
