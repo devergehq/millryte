@@ -1,6 +1,6 @@
 {
   "tools": [
-    { "name": "drafting-desk", "version": "0.25.0", "commit": "045fe091f2626e0fdafa8b6b550712da1914a449",
+    { "name": "drafting-desk", "version": "0.26.0", "commit": "bc18e51ebd18ae51be2138cc3158440e092296a2",
       "repository": "https://github.com/devergehq/drafting-desk.git",
       "web": { "node": "24.22.3", "pnpm": "10.17.1" } },
     { "name": "review-desk", "version": "0.5.0", "commit": "8c07fb97c8538b61a162aa2ebb10e5099a61102f",
