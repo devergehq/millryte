@@ -1538,6 +1538,28 @@ fn a_new_command_of_the_other_mac_is_sent() {
     assert_eq!((s.code, &*s.out), (Some(4), "ok\n"), "{s:?}");
 }
 
+#[test]
+fn a_search_over_findings_goes_to_the_other_mac_or_says_why_not() {
+    let t = Two::desks();
+    let search = ["finding", "search", "echo ok", "--repo", "shop/api"];
+    assert_eq!(t.review(&search).out, "ok\n");
+    assert_eq!(
+        t.reads("words").trim(),
+        "finding search --repo=shop/api -- echo ok"
+    );
+    t.writes("call", "TEXT=found");
+    let mut s = Session::connected(&t, "millryte");
+    let id = s.call("review_search", json!({ "rule": "R7" }));
+    assert_eq!(s.text(id), "found");
+
+    // The Millryte there is from before the search.
+    let before = "write review-desk finding set --review= --finding=\n";
+    t.keeps_list(before);
+    *t.link.lists.lock().unwrap() = Some(before.into());
+    let why = "The Millryte on Tower does not know this yet";
+    t.review(&search).is(77, &[why, "Nothing was done."]);
+}
+
 /// They could move the cursor, clear the screen, or look like a line of another program.
 #[test]
 fn a_refusal_has_nothing_in_it_that_a_terminal_obeys() {

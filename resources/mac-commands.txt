@@ -71,6 +71,7 @@ write review-desk finding link --review= --finding= --github-comment=
 write review-desk finding carry --review= --from= --finding= --status= --by= --checked= --commit=
 write review-desk finding became --review= --finding= --status= --by= --checked= --commit=
 write review-desk finding set --review= --finding= --disposition= --reason=
+read  review-desk finding search [WORDS] --repo= --rule=
 write review-desk outcome add --review= --finding= --kind= --by= --detail= --at=
 write review-desk provenance sources --review= --file=<-
 write review-desk provenance criteria --review= --file=<-
