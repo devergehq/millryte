@@ -94,6 +94,8 @@ pub fn start(config: &Config, timing: Timing) -> Result<App> {
     // none of them starts, and the link and each tool say what is wrong.
     if !matches!(start, Start::Stay(_)) {
         let _ = keep::load(&config.home, &find::my_name);
+        // Nor before `mac.json` says what the last step of a move was. An error is said by the link, and stops each tool by itself.
+        let _ = keep::put_right(&config.home, &find::my_name);
     }
     let tools = Arc::new(match &start {
         Start::Go => Supervisor::start(config, timing)?,

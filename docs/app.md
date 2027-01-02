@@ -822,9 +822,15 @@ LAUNCHER=<new Millryte.app>/Contents/Helpers/launcher cargo test --manifest-path
 The tests in `together::` are about `millryte mcp`, which a launcher up to 0.13.0 does not know. With such a launcher, add
 `-- --skip together::`.
 
+## Using the tools of another Mac
+
+[mac-agreement.md](mac-agreement.md) describes how it works. What passes calls on and answers them is in `src/across/`, and the
+link carries it. The Mac with the records gives out the tools' pages to read (`pages.rs`) and makes changes on them (`change.rs`), and a joined Mac shows them at the usual addresses (`front.rs`). A click in its menu opens them signed in (`sign_in.rs`). Notices and the states of sessions go through `sessions.rs`, `allele.rs` and `notices.rs`: `waker.rs` has `sessions.sock` there while this Mac has the records, and a test copy asks a stand-in for Allele in its own folder.
+
+This was tried between two Macs, and has been in real use since 0.19.0 (30 December 2026). What real use has not shown yet is a long sleep of the joined Mac.
+
 ## Not built yet
 
 Putting the commands on PATH.
 
-Using the tools of another Mac, as [mac-agreement.md](mac-agreement.md) describes it. What passes calls on and answers them is in `src/across/`, and the
-link carries it. The Mac with the records gives out the tools' pages to read (`pages.rs`) and makes changes on them (`change.rs`), and a joined Mac shows them at the usual addresses (`front.rs`). A click in its menu opens them signed in (`sign_in.rs`). Notices and the states of sessions go through `sessions.rs`, `allele.rs` and `notices.rs`: `waker.rs` has `sessions.sock` there while this Mac has the records, and a test copy asks a stand-in for Allele in its own folder. A trial between two Macs is still to come.
+Moving the records to another Mac. The steps are there (`src/link/steps.rs`), but nothing in the app begins them.

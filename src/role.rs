@@ -13,7 +13,7 @@ use std::io::{Error, ErrorKind};
 use std::path::Path;
 use std::time::Instant;
 
-const WHY: &str = "Stopped for a moment, for the link to another Mac";
+pub(crate) const WHY: &str = "Stopped for a moment, for the link to another Mac";
 
 /// Why nothing was done, for the user.
 fn text(e: &Error) -> String {

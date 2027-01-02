@@ -27,6 +27,7 @@
 
 mod asked;
 pub mod find;
+mod giving;
 mod joined;
 pub mod keep;
 pub mod moves;
@@ -35,7 +36,9 @@ mod number;
 pub(crate) mod places;
 mod records;
 pub mod speaks;
+pub mod steps;
 mod streams;
+mod taking;
 pub mod wire;
 pub mod words;
 
@@ -368,6 +371,8 @@ struct Open {
     millryte: String,
     fits: Option<Update>,
     said_hello: bool,
+    /// What `State::only_moves` said when it came. Its streams, what it hears in the hello and its place all follow from that.
+    only_moves: bool,
 }
 
 /// A Mac that has to hear how a move ended, and that nothing else connects to this one. See `Moves::to_tell`.
@@ -394,6 +399,8 @@ struct State {
     mode: Mode,
     /// The lines of `moves.json`. They stand beside the mode, because they count more than it.
     moves: Moves,
+    /// What is so about a move and does not stand in a line.
+    steps: steps::Now,
     window: Option<Window>,
     asking: Vec<Ask>,
     tickets: u64,
@@ -485,26 +492,27 @@ impl State {
 
     /// The records are being moved from or to this Mac.
     fn is_moving(&self) -> bool {
-        self.book().is_some_and(|b| self.moves.is_open(b))
+        self.steps.is_open() || self.book().is_some_and(|b| self.moves.is_open(b))
     }
 
     /// Why this Mac can neither join another one nor leave the one that it has joined.
     fn in_the_way(&self) -> Option<&'static str> {
-        self.moves.in_the_way(self.book())
+        let lines = self.moves.in_the_way(self.book());
+        lines.or(self.steps.is_open().then_some(words::NOT_WHILE_MOVING))
     }
 
     /// The Macs that may connect to this one: also while it gives its records away, and afterwards, until they have followed.
-    fn let_in(&self) -> &[Mac] {
+    fn let_in(&self) -> Vec<Mac> {
         let Mode::Known(b, _) = &self.mode else {
-            return &[];
+            return vec![];
         };
         if b.role == Role::Records {
-            return &b.macs;
+            return b.macs.clone();
         }
         match (&b.records, self.moves.last()) {
             // One that has joined yet another Mac since cannot say where the records are now.
-            (Some(r), Some(last)) if r.id == last.other.id => self.moves.macs(),
-            _ => &[],
+            (Some(r), Some(last)) if r.id == last.other.id => self.moves.let_in(),
+            _ => vec![],
         }
     }
 
@@ -527,7 +535,9 @@ impl State {
     fn connects(&self) -> bool {
         match &self.mode {
             Mode::Known(b, _) => {
-                let gives = self.moves.last().is_some_and(|l| l.kind == Kind::Gives);
+                // Nor one that has gone back, until `mac.json` says so.
+                let own = |l: &moves::Line| matches!(l.kind, Kind::Gives | Kind::Undone);
+                let gives = self.moves.last().is_some_and(own);
                 b.role == Role::Joined && !gives
             }
             _ => false,
@@ -705,6 +715,14 @@ impl State {
     }
 }
 
+/// Why the role has not changed.
+enum Written {
+    /// All is as before. With a line that was taken back: what the two files say now.
+    Not(std::io::Error, Option<Box<(Book, Moves)>>),
+    /// Nobody can tell what the files say. The next start looks again.
+    Unclear(std::io::Error),
+}
+
 /// What was so when saving began.
 struct Before {
     shown: Option<LinkStatus>,
@@ -770,9 +788,26 @@ struct Inner {
 #[derive(Clone)]
 pub struct Link(Arc<Inner>);
 
-/// Goes on while the Mac sleeps.
+/// Goes on while the Mac sleeps. **It counts from the start of the Mac**, so it can be less than any limit here.
+#[cfg(not(test))]
 fn now() -> Duration {
     Time::now().all
+}
+#[cfg(test)]
+use clock::now;
+
+/// A test sets it forward, for its own thread. Setting back when something was is not the same: a Mac can have run for a minute only.
+#[cfg(test)]
+mod clock {
+    use super::{Duration, Time};
+    use std::cell::Cell;
+
+    thread_local!(pub static AHEAD: Cell<Duration> = const { Cell::new(Duration::ZERO) });
+    thread_local!(pub static STARTED: Cell<Option<Duration>> = const { Cell::new(None) });
+
+    pub fn now() -> Duration {
+        STARTED.get().unwrap_or_else(|| Time::now().all) + AHEAD.get()
+    }
 }
 
 impl Link {
@@ -782,6 +817,7 @@ impl Link {
         let port = port.and_then(|p| p.parse().ok()).unwrap_or(PORT + 1);
         let own = Box::new(own::Records::of(config, tools));
         let calls = Box::new(Wired::of(config, tools));
+        let moving = own::moves(config, tools);
         let tools = Arc::downgrade(tools);
         let (all, home) = (tools.clone(), config.home.clone());
         Link::start(With {
@@ -802,18 +838,23 @@ impl Link {
             }),
             calls: Some(calls),
             own: Some(own),
-            moving: None,
+            moving: Some(moving),
         })
     }
 
     /// Reads what is kept, and takes up from there. In normal mode that is nothing at all.
     pub fn start(with: With) -> Link {
         // A new key comes before the lines: those of the old one count for nothing.
-        let found = keep::load(&with.home, &with.name);
-        let found = found.map_err(|e| (words::broken(&e.to_string()), e));
-        let found = found.and_then(|f| match keep::moves(&with.home) {
-            Ok(moves) => Ok((f, moves)),
-            Err(e) => Err((words::unclear(&e.to_string()), e)),
+        let load = || {
+            let found = keep::load(&with.home, &with.name);
+            found.map_err(|e| (words::broken(&e.to_string()), e))
+        };
+        let found = load().and_then(|_| {
+            let moves = keep::put_right(&with.home, &with.name)
+                .and_then(|()| keep::moves(&with.home))
+                .map_err(|e| (words::unclear(&e.to_string()), e))?;
+            // It can be another one now, or there for the first time.
+            Ok((load()?, moves))
         });
         let (mode, moves) = match found {
             Ok((Found::Nothing, moves)) => (Mode::Normal, moves),
@@ -830,6 +871,7 @@ impl Link {
             state: Mutex::new(State {
                 mode,
                 moves,
+                steps: steps::Now::begin(),
                 window: None,
                 asking: vec![],
                 tickets: 0,
@@ -1040,18 +1082,85 @@ impl Inner {
 
     /// **The only place where this Mac's role changes**: it has joined another one, or uses its own records again. On the disk first, and
     /// nothing has changed if that fails. **Only while all is held still** (`own`): the tools are stopped, and the update waits.
-    fn take_role(self: &Arc<Self>, s: &mut State, b: Book, key: Key) -> std::io::Result<()> {
+    ///
+    /// Where the records have ever moved, a line of `moves.json` comes first, or this Mac could never join a third one. If `mac.json` cannot be
+    /// written after it, **another line takes it back**. If that cannot be written either, nobody knows the role, and nothing is given out.
+    fn take_role(self: &Arc<Self>, s: &mut State, mut b: Book, key: Key) -> std::io::Result<()> {
         if self.quits.load(SeqCst) {
             return Err(std::io::Error::other("Millryte is ending"));
         }
-        // An error can come after the file has changed, and then the next start would do what nobody was told. What is there counts.
-        self.on_disk(s, || {
-            let saved = keep::save(&self.with.home, &b);
-            saved.or_else(|e| match keep::is_saved(&self.with.home, &b) {
-                true => Ok(()),
-                false => Err(e),
-            })
-        })?;
+        b.no_promise();
+        let home = &self.with.home;
+        // Written again every second, until that is no error.
+        let unsure = std::cell::Cell::new(false);
+        let written = self.on_disk(s, || {
+            let files = keep::writing();
+            // An error can come after the file has changed, and then the next start would do what nobody was told. What is there counts.
+            let save = |b: &Book| {
+                let saved = files.save_surely(home, b);
+                saved.or_else(|e| match files.is_saved(home, b) {
+                    true => {
+                        unsure.set(true);
+                        Ok(())
+                    }
+                    false => Err(e),
+                })
+            };
+            let no = |e| Written::Not(e, None);
+            if !moves::is_there(home).map_err(no)? {
+                return save(&b).map(|()| None).map_err(no);
+            }
+            // A Mac with a new key has no lines yet.
+            let same_mac = s.book().is_some_and(|old| old.id == b.id);
+            let known = if same_mac {
+                s.moves.clone()
+            } else {
+                Moves::default()
+            };
+            let line = moves::Line::of_role(&b, s.book()).map_err(no)?;
+            let add = |known: &Moves, line: &moves::Line| match files.add(home, known, line) {
+                Err(moves::NotAdded::Unsure(e)) => match files.make_sure(home, known, line) {
+                    Ok(Some(now)) => Ok(now),
+                    Ok(None) => Err(Written::Not(e, None)),
+                    Err(e) => Err(Written::Unclear(e)),
+                },
+                Err(moves::NotAdded::No(e)) => Err(Written::Not(e, None)),
+                Ok(now) => Ok(now),
+            };
+            let now = add(&known, &line)?;
+            b.set_line(&line.named());
+            let Err(e) = save(&b) else {
+                return Ok(Some(now));
+            };
+            // As it was.
+            let back = s.book().cloned().map(|mut old| {
+                let line = moves::Line::of_role(&old, Some(&b)).ok()?;
+                let now = add(&now, &line).ok()?;
+                old.set_line(&line.named());
+                save(&old).ok()?;
+                Some((old, now))
+            });
+            match back.flatten() {
+                Some(was) => Err(Written::Not(e, Some(Box::new(was)))),
+                None => Err(Written::Unclear(e)),
+            }
+        });
+        s.unsure |= unsure.get();
+        match written {
+            Ok(Some(moves)) => s.moves = moves,
+            Ok(None) => {}
+            Err(Written::Not(e, was)) => {
+                if let (Some(was), Mode::Known(b, _) | Mode::JoinAgain(b)) = (was, &mut s.mode) {
+                    (**b, s.moves) = *was;
+                }
+                return Err(e);
+            }
+            Err(Written::Unclear(e)) => {
+                s.mode = Mode::Broken(words::unclear(&e.to_string()));
+                self.settle(s);
+                return Err(e);
+            }
+        }
         // Joined to the same Mac again: it has just approved this one, so nobody leaves.
         let same = |r: &keep::Records| b.records.as_ref().is_some_and(|n| n.id == r.id);
         let stays = s.book().and_then(|b| b.records.as_ref()).is_some_and(same);
@@ -1215,6 +1324,12 @@ impl Inner {
             }
             _ => {}
         }
+        // One that was here only because of a move is approved now. It comes again, as any other one, instead of keeping 16 streams for all its calls.
+        for (id, o) in &s.open {
+            if o.only_moves && !s.only_moves(id) {
+                o.conn.close(wire::code(wire::why::DONE), b"");
+            }
+        }
         let to_tell = match &s.mode {
             Mode::Known(b, _) if self.can_move() && !self.quits.load(SeqCst) => s.moves.to_tell(b),
             _ => vec![],
@@ -1331,6 +1446,7 @@ async fn each_second(link: std::sync::Weak<Inner>) {
         if s.unsure {
             let _ = s.keep(&i, |_| {});
         }
+        i.make_sure(s);
         i.settle(s);
     }
 }
@@ -1869,7 +1985,11 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
-    fn quiet_link(home: &std::path::Path) -> Link {
+    pub(super) fn quiet_link(home: &std::path::Path) -> Link {
+        quiet_link_with(home, None)
+    }
+
+    pub(super) fn quiet_link_with(home: &std::path::Path, calls: Option<Box<dyn Calls>>) -> Link {
         Link::start(With {
             moving: None,
             own: None,
@@ -1880,13 +2000,19 @@ mod tests {
             near: |_| false,
             name: Box::new(|| "Mac".into()),
             tools: Box::new(BTreeMap::new),
-            calls: None,
+            calls,
             still: at_once(),
         })
     }
 
     /// A joined Mac with these lines about a move with the one that it has joined, as its app finds it at the start.
-    fn moved(home: &std::path::Path, kinds: &[&str]) -> Link {
+    pub(super) fn moved(home: &std::path::Path, kinds: &[&str]) -> Link {
+        has_moved(home, kinds);
+        quiet_link(home)
+    }
+
+    /// The same before its app starts.
+    pub(super) fn has_moved(home: &std::path::Path, kinds: &[&str]) {
         let (mut b, _) = keep::begin(home, "Mac").unwrap();
         let to = "ab".repeat(32);
         b.role = Role::Joined;
@@ -1911,7 +2037,6 @@ mod tests {
         let at = moves::file(home);
         std::fs::write(&at, text).unwrap();
         std::fs::set_permissions(at, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-        quiet_link(home)
     }
 
     /// Every click while a move is open. Nothing on the disk changes.
@@ -2147,5 +2272,171 @@ mod tests {
             }
             link.shut_down();
         }
+    }
+
+    // ------------------------------------------------------------ mac.json follows from the last line
+
+    fn text(at: std::path::PathBuf) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(at).unwrap()).unwrap()
+    }
+
+    /// Whatever `mac.json` says at the start, also nothing or another Mac, it says what follows from the last line before a tool looks at it.
+    #[test]
+    fn at_the_start_the_last_line_decides_and_not_an_older_mac_json() {
+        let studio = "ab".repeat(32);
+        for (kinds, role) in [
+            (&["gives"][..], "joined"),
+            (&["gives", "given"], "joined"),
+            (&["gives", "given", "done"], "joined"),
+            (&["takes"], "joined"),
+            (&["gives", "undone"], "records"),
+            (&["joined"], "joined"),
+            (&["records"], "records"),
+        ] {
+            for older in ["alone", "with a list", "joined", "another", "none"] {
+                let what = format!("{kinds:?}, {older}");
+                let dir = tempfile::tempdir().unwrap();
+                moved(dir.path(), kinds).shut_down();
+                let at = keep::file(dir.path());
+                let to = |id: &str| serde_json::json!({ "id": id, "name": "Studio", "host": "localhost" });
+                let mut b = serde_json::json!({ "format": 1, "id": text(at.clone())["id"], "name": "Mac", "role": "records" });
+                match older {
+                    "joined" => (b["role"], b["records"]) = ("joined".into(), to(&studio)),
+                    "another" => {
+                        (b["role"], b["records"]) = ("joined".into(), to(&"77".repeat(32)))
+                    }
+                    "with a list" => {
+                        b["macs"] = serde_json::json!([{ "id": "cd".repeat(32), "name": "Air" }])
+                    }
+                    _ => {}
+                }
+                std::fs::write(&at, b.to_string()).unwrap();
+                if older == "none" {
+                    std::fs::remove_file(&at).unwrap();
+                }
+                keep::put_right(dir.path(), &|| "Mac".into()).unwrap();
+                let now = text(at.clone());
+                assert_eq!(now["role"], role, "{what}");
+                assert_eq!(now["line"]["kind"], *kinds.last().unwrap(), "{what}");
+                if role == "joined" {
+                    assert_eq!(now["records"]["id"], *studio, "{what}");
+                    assert_eq!(now["macs"], serde_json::json!([]), "{what}");
+                }
+                // Those of the move, where the list was not there.
+                if kinds.contains(&"undone") && !matches!(older, "alone" | "none") {
+                    let id = if older == "with a list" { "cd" } else { "ef" };
+                    assert_eq!(now["macs"][0]["id"], id.repeat(32), "{what}");
+                }
+                // Lost with the file, and not taken from the move: a Mac that was removed since would be let in again.
+                if role == "records" && matches!(older, "alone" | "none") {
+                    assert!(keep::moves(dir.path()).is_ok(), "{what}");
+                    assert!(now["macs"].as_array().is_none_or(Vec::is_empty), "{what}");
+                }
+                assert!(keep::this_mac(dir.path()).is_ok(), "{what}");
+                let link = quiet_link(dir.path());
+                assert!(matches!(link.0.lock().mode, Mode::Known(..)), "{what}");
+                assert_eq!(text(at), now, "{what}: once is enough");
+                link.shut_down();
+            }
+        }
+    }
+
+    /// The one that it gave them to is let in by itself, and only then: with `joined`, each Mac that has joined one would listen.
+    #[test]
+    fn the_mac_that_gets_the_records_is_let_in_although_no_list_names_it() {
+        let studio = "ab".repeat(32);
+        // One that takes them connects to Old by itself. Old would be let in, and nobody listens for it.
+        for (kinds, lets, listens) in [
+            (&["gives"][..], Lets::In, true),
+            (&["gives", "given"], Lets::In, true),
+            (&["gives", "given", "done"], Lets::In, true),
+            (&["takes"], Lets::In, false),
+            (&["joined"], Lets::NotNow, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let link = moved(dir.path(), kinds);
+            let s = link.0.lock();
+            assert_eq!(s.lets(&studio), lets, "{kinds:?}");
+            assert_eq!(s.listens(), listens, "{kinds:?}");
+            drop(s);
+            link.shut_down();
+        }
+    }
+
+    fn joins_a_third(link: &Link) -> std::io::Result<()> {
+        let mut s = link.0.lock();
+        let (mut b, k) = match &s.mode {
+            Mode::Known(b, k) => ((**b).clone(), k.clone()),
+            _ => panic!("no book"),
+        };
+        b.is_joined_to(&moves::Peer {
+            id: "33".repeat(32),
+            name: "Third".into(),
+            host: "third.example".into(),
+        });
+        b.set_archive("20261230T000000.000Z");
+        link.0.take_role(&mut s, b, k)
+    }
+
+    fn kinds(home: &std::path::Path) -> Vec<String> {
+        let all = text(moves::file(home));
+        let all = all["lines"].as_array().unwrap().iter();
+        all.map(|l| l["kind"].as_str().unwrap().into()).collect()
+    }
+
+    /// Without a line for it, the last one would lead the next start back to the Mac before.
+    #[test]
+    fn after_a_move_each_change_of_the_role_has_a_line_and_holds_over_a_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = moved(dir.path(), &["gives", "given", "done"]);
+        joins_a_third(&link).unwrap();
+        link.shut_down();
+        assert_eq!(kinds(dir.path()), ["gives", "given", "done", "joined"]);
+        let link = quiet_link(dir.path());
+        assert_eq!(link.0.lock().joined_to(), Some(&*"33".repeat(32)));
+        assert!(!link.0.lock().is_moving());
+        link.leave().unwrap();
+        link.shut_down();
+        assert_eq!(kinds(dir.path()).last().unwrap(), "records");
+        let link = quiet_link(dir.path());
+        assert_eq!(link.0.lock().role(), Role::Records);
+        link.shut_down();
+        // A Mac that never moved gets no such file.
+        let dir = tempfile::tempdir().unwrap();
+        keep::has_joined(dir.path(), "one");
+        std::fs::remove_file(keep::file(dir.path())).unwrap();
+        let link = quiet_link(dir.path());
+        let (b, k) = keep::begin(dir.path(), "Mac").unwrap();
+        link.0.lock().mode = Mode::Known(Box::new(b), k);
+        joins_a_third(&link).unwrap();
+        assert!(!moves::file(dir.path()).exists());
+        link.shut_down();
+    }
+
+    /// The line is there, and `mac.json` cannot follow.
+    #[test]
+    fn a_change_of_the_role_that_fails_halfway_is_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = moved(dir.path(), &["undone"]);
+        assert_eq!(link.0.lock().role(), Role::Records);
+        keep::fails::ONLY.set(Some(2));
+        assert!(joins_a_third(&link).is_err());
+        assert_eq!(link.0.lock().role(), Role::Records);
+        assert_eq!(keep::role(dir.path()).unwrap().unwrap().0, Role::Records);
+        assert!(joins_a_third(&link).is_ok(), "and it can be tried again");
+        link.shut_down();
+    }
+
+    #[test]
+    fn with_nothing_to_take_back_a_change_that_failed_before_its_line_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = moved(dir.path(), &["joined"]);
+        let before = (text(moves::file(dir.path())), text(keep::file(dir.path())));
+        keep::fails::ONLY.set(Some(1));
+        assert!(joins_a_third(&link).is_err());
+        let after = (text(moves::file(dir.path())), text(keep::file(dir.path())));
+        assert_eq!(after, before);
+        assert!(!link.0.lock().is_moving());
+        link.shut_down();
     }
 }

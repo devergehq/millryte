@@ -14,7 +14,7 @@ use crate::link::keep::{self, Role};
 use crate::link::Handle;
 use crate::status::{State, ToolStatus};
 use crate::supervisor::Supervisor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -148,6 +148,9 @@ impl Calls for Wired {
     }
     fn before_joining(&self) -> Result<(), String> {
         self.side.before_joining()
+    }
+    fn take_in(&self, from: &Path) -> Result<(), String> {
+        self.side.take_in(from)
     }
     fn ending(&self) {
         // The last answers to other Macs first: all of this has six seconds. A `sessions.sock` that stays goes at the next start.

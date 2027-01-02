@@ -114,8 +114,10 @@ pub enum Answer {
 pub enum Word {
     /// Old: not decided, or not surely on the disk yet.
     Open,
-    /// Old: there is no such move any more.
-    Over,
+    /// Old: there is no such move any more. `Some`: it has gone back from it and uses its records again, and that is on its disk. `true`: they
+    /// are those of the copy. `false`: that is not known. **`None`: Old may never have heard of the move**, because it was restored from an
+    /// older backup. **Only `true` lets the copy on New go**: otherwise that can be the newest one.
+    Over { undone: Option<bool> },
     /// Old: the records are New's.
     Given(IsGiven),
     /// New: they are, and it is not finished yet.
@@ -214,7 +216,8 @@ pub trait Steps: Send + Sync {
     fn connected(&self, mac: &str, other: &dyn Other) -> Next;
 
     /// A line has come in. `from` is the key that the connection has proved. `Todo::HashAnew` and `Todo::WriteTaking` are done in here and never
-    /// given back: their answer is a `Say`. Every other `Todo` is for the link.
+    /// given back: their answer is a `Say`. **If what has to be written first cannot be written, it is `May::No` with `unavailable`, and never
+    /// `false`**: that would mean that this Mac will never take the records. Every other `Todo` is for the link.
     fn heard(&self, from: &str, line: &Line) -> May;
 
     /// `id` is the move. It can come late, or twice for the same copy, and **an old one changes nothing**: how the move stands is looked at again
@@ -298,7 +301,8 @@ impl Word {
     fn value(&self) -> Value {
         match self {
             Word::Open => json!({ "open": {} }),
-            Word::Over => json!({ "over": {} }),
+            Word::Over { undone: None } => json!({ "over": {} }),
+            Word::Over { undone: Some(is) } => json!({ "over": { "undone": is } }),
             Word::Given(g) => {
                 let mut with = given(&g.given);
                 if g.done {
@@ -545,7 +549,14 @@ impl Word {
         let empty = |word| with::<Empty>(text).map(|_| word);
         match word.as_str() {
             "open" => empty(Word::Open),
-            "over" => empty(Word::Over),
+            "over" => {
+                #[derive(Deserialize)]
+                struct Is {
+                    undone: Option<bool>,
+                }
+                let Is { undone } = with(text)?;
+                Some(Word::Over { undone })
+            }
             "given" => {
                 let Is { copy, macs, done } = with(text)?;
                 let given = Given { copy, macs };
@@ -583,8 +594,15 @@ impl Word {
 pub enum Standing {
     /// Nobody knows: a file cannot be read, this Mac is `stopped`, or it is not known which Mac the other one is.
     Unclear,
-    /// This Mac has the records, and nothing here names this move, or it has gone back from it.
+    /// This Mac has the records, and nothing here names this move.
     NoSuch,
+    /// It is written that this Mac has gone back from this move, and it has the records.
+    Undone {
+        /// As in `Of`. Only this one hears that there was a move.
+        other: String,
+        /// The records that came back are those of the copy. False: that is not known.
+        fits: bool,
+    },
     Of {
         /// The id of the one other Mac of this move, which is the key of its connection. On a joined Mac that has not heard of the move, it
         /// is the one that it has joined.
@@ -701,16 +719,20 @@ pub fn may(line: &Line, from: &str, standing: &Standing) -> May {
     use At::*;
     let at = match standing {
         Standing::Unclear => return unsure(),
-        Standing::NoSuch => {
+        Standing::NoSuch | Standing::Undone { .. } => {
+            let undone = match standing {
+                Standing::Undone { other, fits } if other == from => Some(*fits),
+                _ => None,
+            };
             return match line.what {
-                What::How => how(Word::Over),
+                What::How => how(Word::Over { undone }),
                 What::Open
                 | What::Offer(_)
                 | What::Fetch(_)
                 | What::Checked(_)
                 | What::Still(_)
                 | What::Given(_) => not_now(),
-            }
+            };
         }
         // The same words as for a line at the wrong time: it hears nothing about the move, not even that there is one.
         Standing::Of { other, .. } if other != from => return not_now(),
@@ -926,18 +948,18 @@ mod tests {
 
     /// As in the plan. `no` is `not_allowed`, `?` is `unavailable`. The line names the copy that this Mac has, or that was given.
     #[rustfmt::skip]
-    const COLUMNS: [&str; 19] =
-        ["unclear", "none", "old, no copy", "old", "old given", "old done", "old unsure", "busy", "busy, whole", "own there", "own there, whole", "joined", "joined, whole", "new unsure", "taking", "finished", "done", "old removed", "gave up"];
+    const COLUMNS: [&str; 21] =
+        ["unclear", "none", "undone", "undone, differs", "old, no copy", "old", "old given", "old done", "old unsure", "busy", "busy, whole", "own there", "own there, whole", "joined", "joined, whole", "new unsure", "taking", "finished", "done", "old removed", "gave up"];
     #[rustfmt::skip]
-    const ROWS: [(&str, [&str; 19]); 8] = [
-        ("open",    ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "listen"  , "listen"  , "listen"  , "listen"  , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
-        ("trial",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "take"    , "take"    , "take"    , "take"    , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
-        ("offer",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "?"       , "?"       , "take"    , "take"    , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
-        ("still",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "?"       , "?"       , "false"   , "hash"    , "?"       , "no"      , "no"      , "no"      , "no"      , "false"   ]),
-        ("given",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "?"       , "?"       , "no_copy" , "write"   , "?"       , "true"    , "no"      , "no"      , "no"      , "false"   ]),
-        ("fetch",   ["?"       , "no"      , "no"      , "give"    , "again"   , "no_copy" , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
-        ("checked", ["?"       , "no"      , "no"      , "decides" , "compares", "no"      , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
-        ("how",     ["?"       , "over"    , "open"    , "open"    , "given"   , "given"   , "open"    , "unknown" , "waiting" , "unknown" , "waiting" , "unknown" , "waiting" , "taking"  , "taking"  , "taking"  , "done"    , "bare"    , "gave_up" ]),
+    const ROWS: [(&str, [&str; 21]); 8] = [
+        ("open",    ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "listen"  , "listen"  , "listen"  , "listen"  , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
+        ("trial",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "take"    , "take"    , "take"    , "take"    , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
+        ("offer",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "?"       , "?"       , "take"    , "take"    , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
+        ("still",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "?"       , "?"       , "false"   , "hash"    , "?"       , "no"      , "no"      , "no"      , "no"      , "false"   ]),
+        ("given",   ["?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "?"       , "?"       , "?"       , "?"       , "no_copy" , "write"   , "?"       , "true"    , "no"      , "no"      , "no"      , "false"   ]),
+        ("fetch",   ["?"       , "no"      , "no"      , "no"      , "no"      , "give"    , "again"   , "no_copy" , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
+        ("checked", ["?"       , "no"      , "no"      , "no"      , "no"      , "decides" , "compares", "no"      , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      , "no"      , "?"       , "no"      , "no"      , "no"      , "no"      , "no"      ]),
+        ("how",     ["?"       , "over"    , "undone"  , "differs" , "open"    , "open"    , "given"   , "given"   , "open"    , "unknown" , "waiting" , "unknown" , "waiting" , "unknown" , "waiting" , "taking"  , "taking"  , "taking"  , "done"    , "bare"    , "gave_up" ]),
     ];
 
     /// **A new standing does not compile here.**
@@ -945,6 +967,8 @@ mod tests {
         let at = match s {
             Standing::Unclear => return "unclear",
             Standing::NoSuch => return "none",
+            Standing::Undone { fits: true, .. } => return "undone",
+            Standing::Undone { fits: false, .. } => return "undone, differs",
             Standing::Of { at, .. } => at,
         };
         match at {
@@ -983,6 +1007,14 @@ mod tests {
         let all = vec![
             Standing::Unclear,
             Standing::NoSuch,
+            Standing::Undone {
+                other: key("c"),
+                fits: true,
+            },
+            Standing::Undone {
+                other: key("c"),
+                fits: false,
+            },
             of(At::OldOpen { copy: None }),
             of(At::OldOpen { copy: Some(n("2")) }),
             of(At::OldGiven(given_of("2"))),
@@ -1034,6 +1066,10 @@ mod tests {
                 match a {
                     Answer::Still(yes) | Answer::Given(yes) => yes.to_string(),
                     Answer::How(Word::Done(d)) if d == Done::default() => "bare".into(),
+                    Answer::How(Word::Over { undone: Some(true) }) => "undone".into(),
+                    Answer::How(Word::Over {
+                        undone: Some(false),
+                    }) => "differs".into(),
                     Answer::How(word) => {
                         if let Word::Given(g) = &word {
                             assert_eq!(g.given, given_of("2"));
@@ -1081,6 +1117,11 @@ mod tests {
                         // The same as for everybody.
                         Standing::Unclear | Standing::NoSuch => {
                             assert_eq!(said, may(&line(what.clone()), &key("c"), &standing));
+                        }
+                        // As if it had never been.
+                        Standing::Undone { .. } => {
+                            let none = may(&line(what.clone()), from, &Standing::NoSuch);
+                            assert_eq!(said, none, "{at}");
                         }
                         // Always the same words, so that they do not tell where it stands.
                         Standing::Of { .. } => {
@@ -1405,7 +1446,11 @@ mod tests {
     fn every_word() -> Vec<Word> {
         let all = vec![
             Word::Open,
-            Word::Over,
+            Word::Over { undone: None },
+            Word::Over {
+                undone: Some(false),
+            },
+            Word::Over { undone: Some(true) },
             Word::Given(is_given(false)),
             Word::Given(is_given(true)),
             Word::Taking,
@@ -1417,7 +1462,7 @@ mod tests {
         // A new one does not compile here.
         for w in &all {
             match w {
-                Word::Open | Word::Over | Word::Given(_) | Word::Taking | Word::Done(_) => {}
+                Word::Open | Word::Over { .. } | Word::Given(_) | Word::Taking | Word::Done(_) => {}
                 Word::GaveUp | Word::Waiting { .. } | Word::Unknown => {}
             }
         }
@@ -1560,7 +1605,16 @@ mod tests {
         }
         // What a newer Millryte says besides is passed over.
         let more = Answer::read(&how, br#"{"how":{"over":{"later":1}}}"#);
-        assert_eq!(more, Some(Answer::How(Word::Over)));
+        assert_eq!(more, Some(Answer::How(Word::Over { undone: None })));
+        for (undone, text) in [
+            (None, r#"{"how":{"over":{}}}"#),
+            (Some(false), r#"{"how":{"over":{"undone":false}}}"#),
+            (Some(true), r#"{"how":{"over":{"undone":true}}}"#),
+        ] {
+            let over = Answer::How(Word::Over { undone });
+            assert_eq!(over.text(), text);
+            assert_eq!(Answer::read(&how, text.as_bytes()), Some(over));
+        }
         // Nothing that a terminal obeys.
         let no = Answer::read(&how, br#"{"refused":{"code":"x\u001b","text":"a\nb"}}"#);
         let is = |code: &str, text: &str| Answer::Refused {

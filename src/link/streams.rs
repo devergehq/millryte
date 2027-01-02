@@ -244,6 +244,10 @@ impl Link {
 }
 
 impl Handle {
+    pub(super) fn inner(&self) -> Option<Arc<Inner>> {
+        self.0.upgrade()
+    }
+
     /// The records are on another Mac, also if this one has to join it again.
     pub fn joined(&self) -> bool {
         let i = self.0.upgrade();
