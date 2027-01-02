@@ -912,7 +912,7 @@ allowed as on the Mac with the records, they hold for all Macs, and they decide 
 
 ### Agent tools
 
-`agent-tools.txt` has 45 tools: 19 of the Floor, 9 of the rulebook, 8 of Drafting Desk and 9 of Review Desk. That list was made so that none of
+`agent-tools.txt` has 46 tools: 19 of the Floor, 9 of the rulebook, 8 of Drafting Desk and 10 of Review Desk. That list was made so that none of
 them signs off, answers for the user or changes what the user decided. **They are allowed from a joined Mac.**
 
 `review_post` goes over as a call of that tool, not as the command `review-desk post`, and it has no argument for a go-ahead line. For a Mac without the right
@@ -929,7 +929,7 @@ A path would be one on the wrong Mac, so no path is sent. The list marks an argu
 A tool that names a file later needs its mark in that list first. A mark that cannot be read makes the whole list invalid.
 
 These change nothing in the store: `floor_guide`, `rulebook_for`, `rulebook_list`, `rulebook_show`, `rulebook_guide`, `drafting_find`,
-`drafting_read`, `review_find` and `review_read`, except that `review_read` with `messages` may note that they were read. `drafting_inbox` marks what it
+`drafting_read`, `review_find`, `review_search` and `review_read`, except that `review_read` with `messages` may note that they were read. `drafting_inbox` marks what it
 gives out as read, as `floor_inbox` does. All others are to be taken as `write`. The tools of the Floor also
 note that the agent was there.
 

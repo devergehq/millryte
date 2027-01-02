@@ -581,9 +581,9 @@ mod tests {
     #[test]
     fn the_lists_of_this_app_can_be_read() {
         let l = Lists::built_in();
-        assert_eq!(l.commands.len(), 128);
+        assert_eq!(l.commands.len(), 129);
         assert_eq!(l.pages.len(), 49);
-        assert_eq!(l.agent_tools.len(), 45);
+        assert_eq!(l.agent_tools.len(), 46);
         let refresh = l.command("drafting-desk", "linear refresh").unwrap();
         let needed = Takes::File {
             stdin: false,
@@ -599,6 +599,16 @@ mod tests {
         assert_eq!(l.command("drafting-desk", "say").unwrap().values, (0, 1));
         let stands = l.pages.iter().filter(|p| p.unless.is_some());
         assert_eq!(stands.count(), 1);
+    }
+
+    /// As a command that writes, an agent would be told to look before it repeats a search. And `--rule` alone is enough for Review Desk.
+    #[test]
+    fn a_search_over_findings_only_reads_and_needs_no_words() {
+        let l = Lists::built_in();
+        let search = l.command("review-desk", "finding search").unwrap();
+        assert_eq!((search.how, search.values), (How::Read, (0, 1)));
+        let all = json!({ "words": "a", "repo": "shop/api", "rule": "R7", "from": 1 });
+        assert_eq!(l.agent_tool("review-desk", "review_search", &all), Ok(()));
     }
 
     #[test]
